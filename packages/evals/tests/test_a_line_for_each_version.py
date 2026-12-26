@@ -5,6 +5,7 @@ which ``test_one_figure_behind_the_words`` holds.
 
 from __future__ import annotations
 
+import asyncio
 import html
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -14,10 +15,11 @@ from typing import Any
 
 import pytest
 
-from threetears.evals import Eval
+from threetears.evals import Answer, Eval, Result
 from threetears.evals.analysis import campaign_report_html
 from threetears.evals.analysis.report.model import CampaignReport, DisclosureBlock
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
+from threetears.evals.storage import InMemoryDocumentStore
 
 from packages.evals.tests.campaign_moment_support import (
     ACCURACY,
@@ -29,7 +31,8 @@ from packages.evals.tests.campaign_moment_support import (
     campaign_at,
     raised,
 )
-from packages.evals.tests.campaign_page_support import first_screen_markdown
+from packages.evals.tests.campaign_page_support import first_screen_markdown, joined_comparisons
+from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.pass_checks_support import (
     BRISK,
     CITED,
@@ -320,9 +323,10 @@ async def test_how_many_cases_a_version_answered_is_said_where_its_share_is_not_
 
     page = await _quick({"v1": lambda n: 1.0, "v2": crashing, "v3": lambda n: 1.0}, _nearness)
     assert _lead_of(page).text.split("\n") == [
-        "No version is shown better or worse than v1; see the table.",
+        "No version is shown better or worse than v1; see Contrasts.",
         "v2 answered 18 of 20 cases.",
     ]
+    assert "\n### Contrasts\n" in campaign_report_markdown(page)
 
 
 def test_versions_on_one_aspect_led_by_a_listed_check_have_a_line_each() -> None:
@@ -362,10 +366,13 @@ def test_what_is_shown_on_cost_is_said_wherever_the_lead_says_what_is_not_shown(
         "shown worse on tone."
     )
     level: _Moved = {"v2": {"billing": 1, "tone": 2}, "v3": {"billing": 2, "tone": 0}}
-    assert _lines(_costing(level, costs)) == [
-        "Pass rate: no version is shown better or worse than production; see the table.",
-        cost,
-    ]
+    tied: _Moved = {"v2": {"billing": 0, "tone": 0}, "v3": {"billing": 0, "tone": 0}}
+    # A rate every version ties on is never named (owner, 2026-12-10), so what is not shown is said without one.
+    for moved in (level, tied):
+        assert _lines(_costing(moved, costs)) == [
+            "No version is shown better or worse than production on any reading but cost; see the table.",
+            cost,
+        ]
     better: _Moved = {"v2": {"billing": 6, "tone": 2}, "v3": {"billing": 2, "tone": 0}}
     assert _lines(_costing(better, costs)) == [
         "v2 shown better than production on billing. Pass rate 40% → 70% on billing (luck 2%).",
@@ -373,7 +380,7 @@ def test_what_is_shown_on_cost_is_said_wherever_the_lead_says_what_is_not_shown(
         "Nothing else is shown; see the table.",
     ]
     assert _lines(_costing({"v2": level["v2"]}, costs)) == [
-        "Pass rate: v2 is shown neither better nor worse than production; see the table.",
+        "v2 is shown neither better nor worse than production on any reading but cost; see the table.",
         "Production cost: v2 shown worse than production on billing and tone.",
     ]
 
@@ -381,8 +388,9 @@ def test_what_is_shown_on_cost_is_said_wherever_the_lead_says_what_is_not_shown(
 def test_a_margin_a_measure_declares_is_not_said_to_be_one_the_reader_accepts() -> None:
     led: dict[str, Any] = {"listed": [ACCURACY], "primary": [ACCURACY]}
     level: _Moved = {"v2": {"billing": 1, "tone": 2}, "v3": {"billing": 2, "tone": 0}}
+    # The scorecard's table has the pass rate alone.
     assert _lines(_moment(level, scored=0.05, **led)) == [
-        "No version is shown better or worse than production; see the table."
+        "No version is shown better or worse than production; see Contrasts under billing and tone."
     ]
     # One shown worse inside it says both, in the words the table has.
     (line, *_) = _lines(_moment({"v2": {"billing": -8, "tone": 0}}, scored=0.9, planned=1, **led))
@@ -608,3 +616,155 @@ def test_what_to_do_about_a_spent_plan_is_said_of_the_aspect_whose_plan_is_spent
         "v3 not judged yet on tone (a run has not finished).",
         "v2 and v3 not judged on billing: this is read 2 of a plan of 1. Ask the question again in a new campaign.",
     ]
+
+
+def _scores(dropped: float, cases: int) -> list[float]:
+    """A score near 0.9 on each case, less ``dropped``, no two gaps alike."""
+    return [
+        round(0.9 - case % 2 / 20 - (dropped + (case % 3 - 1) / 20 if dropped else 0.0), 3) for case in range(cases)
+    ]
+
+
+#: Whatever billing leads on, and how many more of 20 cases v2 and v3 pass there than production.
+_LEADS: dict[str, tuple[dict[str, Any], tuple[int, int]]] = {
+    "its pass rate": ({}, (2, 1)),
+    "a tie": ({}, (0, 0)),
+    "a listed score": ({"primary": [ACCURACY], "listed": [ACCURACY]}, (2, 1)),
+    "its own line": ({}, (2, 1)),
+    "its pairs": ({"choice": True}, (2, 1)),
+    "pairs that tie": ({"choice": True}, (0, 0)),
+}
+
+
+def _billing_in(state: str, leads: str) -> Moment:
+    """Three versions on billing, where v2 is late, its run is going, or the plan is spent, and on tone, read as usual."""
+    options, (v2, v3) = _LEADS[leads]
+    kept: dict[str, Any] = {"its own line": {"checked": False}}.get(leads, {})
+    billing = [
+        Launch(arm, raised(by), scores=_scores(0.0, 20) if leads in ("a listed score", "its own line") else (), **kept)
+        for arm, by in ((CONTROL, 0), ("v2", v2), ("v3", v3))
+    ]
+    tone = [Launch(arm, raised(by), "tone") for arm, by in ((CONTROL, 0), ("v2", 2), ("v3", 1))]
+    arms = dict.fromkeys((CONTROL, "v2", "v3"), BEFORE)
+    if state == "spent":
+        billing += [replace(one, at=200.0, starts=20) for one in billing]
+        options = {**options, "planned": 1}
+    elif state == "late":
+        billing, tone = ([replace(one, at=30.0) if one.arm == "v2" else one for one in ran] for ran in (billing, tone))
+        arms, options = {**arms, "v2": 20.0}, {**options, "planned": 2}
+    else:
+        billing[1] = replace(billing[1], status="running", landed=10)
+    return campaign_at([*billing, *tone], arms=arms, **options, **_TWO)
+
+
+@pytest.mark.parametrize("leads", list(_LEADS))
+@pytest.mark.parametrize(
+    ("state", "why", "of_pairs"),
+    [
+        (
+            "spent",
+            "v2 and v3 not judged on billing: this is read 2 of a plan of 1. Ask the question again in a new campaign.",
+            "No pair is judged on billing, since this is read 2 of a plan of 1. Ask the question again in a new campaign.",
+        ),
+        (
+            "late",
+            "v2 not judged on billing and tone (added after the first results).",
+            "production against v2 and v2 against v3 not judged on billing and tone (added after the first results).",
+        ),
+        (
+            "going",
+            "v2 not judged yet on billing (a run has not finished).",
+            "production against v2 and v2 against v3 not judged yet on billing (a run has not finished).",
+        ),
+    ],
+)
+def test_whatever_an_aspect_leads_on_a_version_not_judged_there_is_named_with_the_reason(
+    leads: str, state: str, why: str, of_pairs: str
+) -> None:
+    """A version that ties, or one an aspect's own line leaves undecided, is no more judged than one with a gap."""
+    lines = _lines(_billing_in(state, leads))
+    assert (of_pairs if "pairs" in leads else why) in lines, lines
+    assert "undecided" not in lines[-1] and not any("levels unavailable" in line for line in lines), lines
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_an_aspect_whose_test_setup_failed_shows_nothing_of_its_graders_readings(listed: bool) -> None:
+    """The score says v2 is far worse on what was not lost, and the aspect has no verdict: a second line that said so
+    would claim what the first denies."""
+    tone = [
+        Launch(arm, raised(40, base=0, cases=40), "tone", scores=_scores(dropped, 40), checked=listed)
+        for arm, dropped in ((CONTROL, 0.0), ("v2", 0.7))
+    ]
+    billing = [
+        Launch(arm, raised(by), scores=_scores(0.0, 20) if listed else ()) for arm, by in ((CONTROL, 0), ("v2", 1))
+    ]
+    led: dict[str, Any] = {"primary": [ACCURACY], "listed": [ACCURACY]} if listed else {}
+    sound = "\n".join(_lines(campaign_at([*billing, *tone], **led, **_TWO)))
+    assert "v2 shown worse than production" in sound
+    lines = _lines(campaign_at([*billing, tone[0], replace(tone[1], lost=range(14))], **led, **_TWO))
+    assert lines[0].startswith("v2 is shown neither better nor worse than production; see ")
+    assert lines[1].startswith("On tone: The test setup failed: ")
+    assert not [line for line in lines if "shown worse" in line or "likely" in line], lines
+
+
+def test_a_cost_on_too_few_cases_adds_nothing_to_the_version_s_own_reason() -> None:
+    few = [Launch(arm, [0, 1, 0, 1], cost=0.002 if arm == CONTROL else 0.004) for arm in (CONTROL, "v2", "v3")]
+    tone = [Launch(arm, raised(by), "tone") for arm, by in ((CONTROL, 0), ("v2", 2), ("v3", 1))]
+    arms = dict.fromkeys((CONTROL, "v2", "v3"), BEFORE)
+    assert _lines(campaign_at([*few, *tone], arms=arms, asks=["cost"], **_TWO)) == [
+        "No version is shown better or worse than production; see the table.",
+        "v2 and v3 not tested on billing (4 cases, under the 5 a rate needs).",
+    ]
+
+
+def test_each_version_likely_worse_is_said_where_an_aspect_s_own_line_names_only_the_closest() -> None:
+    """The line names one gap, so a reader about to choose the other version would not be warned."""
+    drops = {CONTROL: 0.0, "v2": 0.4, "v3": 0.36}
+    scored = [Launch(arm, raised(20), "tone", scores=_scores(drop, 20), checked=False) for arm, drop in drops.items()]
+    billing = [Launch(arm, raised(0)) for arm in drops]
+    lines = _lines(campaign_at([*billing, *scored], arms=dict.fromkeys(drops, BEFORE), **_TWO))
+    assert lines[1].startswith("On tone: No difference is shown") and "v2 likely worse than production" in lines[1]
+    assert lines[2:] == ["Field accuracy: v3 likely worse than production on tone, not shown."]
+
+
+def test_the_lead_says_where_to_find_what_it_leaves_out_on_each_aspect() -> None:
+    """The scorecard's table has the pass rate alone, so a score an aspect leads on is in that aspect's contrasts."""
+    scored = [
+        Launch(arm, raised(0), scores=_scores(dropped, 20))
+        for arm, dropped in ((CONTROL, 0.0), ("v2", 0.05), ("v3", 0.1))
+    ]
+    plain = [Launch(arm, raised(by), "tone") for arm, by in ((CONTROL, 0), ("v2", 12), ("v3", 1))]
+    arms = dict.fromkeys((CONTROL, "v2", "v3"), BEFORE)
+    moment = campaign_at([*scored, *plain], arms=arms, primary=["passed", ACCURACY], listed=[ACCURACY], **_TWO)
+    lines = _lines(moment)
+    assert lines[0].startswith("v2 shown better than production on tone.")
+    assert lines[1:] == ["Nothing else is shown; see the table and Contrasts under billing."]
+    page = moment.page()
+    assert "\n### Contrasts\n" in page[page.index("\n## billing\n") : page.index("\n## tone\n")]
+
+
+def test_a_cost_shown_on_a_quick_comparison_is_said_beside_the_line_that_nothing_else_is() -> None:
+    """Joined with one whose versions tie, its bet still open: a reader told only that nothing is shown would adopt a
+    version shown to cost more."""
+
+    def answering(passes: int, cost: float) -> Callable[..., Any]:
+        async def run(case: Mapping[str, Any]) -> object:
+            spent = cost * (1 + case["n"] % 3 / 10)
+            return Answer(case["n"] < passes, model="m-1", input_tokens=10, output_tokens=2, cost_usd=spent)
+
+        return run
+
+    async def compared() -> dict[str, Result]:
+        store, cases = InMemoryDocumentStore(), [{"id": f"c{number}", "n": number} for number in range(20)]
+        arms = {
+            "a": {"v1": answering(10, 0.01), "v2": answering(12, 0.022)},
+            "b": {"v1": answering(10, 0.01), "v2": answering(10, 0.01)},
+        }
+        return {
+            name: await Eval(cases, ran, [_right], k=1, name=name).run(store=store, scope="joined")
+            for name, ran in arms.items()
+        }
+
+    lines = _lead_of(off_loop(joined_comparisons, asyncio.run(compared()))).text.split("\n")
+    assert "v2 is shown neither better nor worse than v1 on any reading but cost; see the table." in lines
+    assert lines[-1] == "Production cost: v2 shown worse than v1 on a."

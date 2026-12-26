@@ -8,17 +8,19 @@ are read off alpha and beta (a choice) and alpha alone (a measurement). Each asp
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
-
+from threetears.evals import Result
 from threetears.evals.analysis import (
     AnalysisContextBundle,
     CampaignReadings,
     CampaignReport,
     build_code_only_report,
     campaign_readings,
+    campaign_report,
     campaign_report_html,
+    create_campaign,
 )
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
@@ -30,6 +32,7 @@ from threetears.evals.analysis.report.model import (
 )
 from threetears.evals.analysis.report.words import campaign_arm_tags
 from threetears.evals.kernel.campaign import EvalCampaign
+from threetears.evals.kernel.candidate_kind import QUICK_PATH_FILER
 from threetears.evals.kernel.declaration import CampaignCall, RateDrop
 from threetears.evals.storage import InMemoryDocumentStore
 
@@ -234,3 +237,23 @@ __all__ = [
     "opening",
     "page_of",
 ]
+
+
+def joined_comparisons(results: Mapping[str, Result]) -> CampaignReport:
+    """One page of several quick comparisons of ``v1`` and ``v2`` kept in one store and one scope, each an aspect of it under
+    its name, with what each asked and when. It reads the store, so a test calls it off its event loop."""
+    held = list(results.values())
+    host, scope_id = held[0].host, held[0].scope_id
+    arms = [
+        {"label": arm, "role": role, "from_run_ids": [result.arms[arm].run_id for result in held]}
+        for arm, role in (("v1", "control"), ("v2", "candidate"))
+    ]
+    campaign = create_campaign(
+        host.storage,
+        {"name": "both", "subject_id": "both", "behavior": "both", "arms": arms},
+        aspects_from=[{"campaign_id": result.campaign_id, "label": name} for name, result in results.items()],
+        scope_id=scope_id,
+        created_by=QUICK_PATH_FILER,
+        profile=host.profile,
+    )
+    return campaign_report(host, campaign.id, scope_id)

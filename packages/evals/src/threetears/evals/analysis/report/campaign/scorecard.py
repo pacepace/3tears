@@ -185,7 +185,7 @@ __all__ = [
     "row_held",
     "row_levels",
     "row_luck",
-    "pairs_past_plan",
+    "read_past_plan",
     "row_past_plan",
     "row_sentence",
     "campaign_verdict",
@@ -329,9 +329,9 @@ def row_past_plan(row: AspectReading, bundle: AnalysisContextBundle, control: st
     return looks.past_plan if spent and looks is not None else None
 
 
-def pairs_past_plan(bundle: AnalysisContextBundle | None) -> tuple[int, int] | None:
-    """The read this is and the reads planned, where an aspect's versions are compared two by two and its plan is spent, so no
-    pair of them is judged; None for any other.
+def read_past_plan(bundle: AnalysisContextBundle | None) -> tuple[int, int] | None:
+    """The read this is and the reads planned, where an aspect's plan is spent, so that nothing it is decided on is judged;
+    None for any other.
 
     :param bundle: The aspect's evidence; None where it is not at hand.
     :return: The two counts.
@@ -346,6 +346,18 @@ ASK_AGAIN = "Ask the question again in a new campaign."
 #: Where the cases a next step counts are run when this campaign can no longer read them. A size is for a campaign whose one
 #: look may spend the whole 1 in 20: with no plan its first look has half of that, and the same cases show the gap less often.
 _NEW_CAMPAIGN = "in a new campaign that plans one look"
+
+
+def arms_held(bundle: AnalysisContextBundle, first: str, second: str) -> Withheld | None:
+    """That nothing is claimed of two versions on an aspect whatever is read of them, and why: its plan is spent, one came
+    late, or one's run has not finished. None where they are judged.
+
+    :param bundle: The aspect's evidence.
+    :param first: The control's variant key, or with none the first version's.
+    :param second: The other's.
+    :return: The words (:func:`~threetears.evals.analysis.report.luck_words.not_judged`).
+    """
+    return not_judged("spent" if read_past_plan(bundle) else pass_rate_withheld(bundle, first, second))
 
 
 def next_steps(
@@ -398,7 +410,7 @@ def next_steps(
         need, margin = projection.if_observed, forms.declared(row.margin).text
         points = f"{margin} {'point' if margin == '1' else 'points'}"
         if need.kind == "more":
-            shown = f"at most {points} worse{on}"
+            shown = f"at most {points} worse"
             cost, anew = projection.cost(need), projection.new_campaign
             # Two words shorter than a gap's, which leaves room for the points and the aspect in one plain sentence.
             sized(row.arm_label, shown, need.cases, cost, anew=anew, least=need.least, if_so="if it differs as here")
@@ -2031,7 +2043,7 @@ def aspect_shows(
         paired = [
             label for pair in readings.pairs if pair.aspect == aspect for label in (pair.first_label, pair.second_label)
         ]
-        if bundle is not None and arms_tie_on_pass_rate(bundle) and paired and pairs_past_plan(bundle) is None:
+        if bundle is not None and arms_tie_on_pass_rate(bundle) and paired and read_past_plan(bundle) is None:
             # Every arm passed the same count of the same trials, and a choice reads its arms on nothing else: no pair
             # can separate them, so the aspect says it of them all at once, each pair staying in its table as data.
             return all_alike(list(dict.fromkeys(paired)))
@@ -2140,7 +2152,7 @@ def pairs_words(readings: CampaignReadings, aspect: str, bundle: AnalysisContext
     :return: The words, or None.
     """
     said = [_pair_words(pair, readings, bundle) for pair in readings.pairs if pair.aspect == aspect]
-    if said and (spent := pairs_past_plan(bundle)) is not None:
+    if said and (spent := read_past_plan(bundle)) is not None:
         return f"no pair is judged, since this is read {spent[0]} of a plan of {spent[1]}"
     # A clause with a comma of its own would run into the next pair's.
     return ("; " if any(", " in clause for clause in said) else ", ").join(said) or None
@@ -2198,9 +2210,7 @@ def _pair_sides(pair: PairReading) -> tuple[str, str]:
 
 def pair_held(pair: PairReading, bundle: AnalysisContextBundle | None) -> Withheld | None:
     """That nothing is claimed of a pair, and why, as :func:`row_held` says it of a row; None for one that is judged."""
-    if bundle is None:
-        return None
-    return not_judged("spent" if pairs_past_plan(bundle) else pass_rate_withheld(bundle, pair.first, pair.second))
+    return None if bundle is None else arms_held(bundle, pair.first, pair.second)
 
 
 def pair_levels(

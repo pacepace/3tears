@@ -10,6 +10,7 @@ governed_by:
     dispositions:
       - "2026-12-25, one word for a gap that is called -> conforms: shown, likely and not shown are said as they were"
       - "2026-12-24, both facts of a drop inside the margin -> conforms: shown worse, within the margin you accept"
+      - "2026-12-10 (later), a reading every version ties on is not named in a headline -> conforms: the line names none"
       - "rendered pages go to the owner before a merge -> conforms"
   - artifact: project-preferences
     dispositions:
@@ -66,6 +67,14 @@ Not in it: the aspect's own page, the quick print, a written report's page, any 
   nothing of it, as before | user can veto]`
 - `[DECISION, the builder's: in Markdown a lead of one line stays bold throughout, figures and all | every verdict of one
   line is, on every page, and a host may read it so; in HTML its decision alone is bold | user can veto]`
+- `[DECISION, the builder's: the line that nothing is shown names no reading; where a cost is shown beside it, it says "on any
+  reading but cost" | the owner ruled on 2026-12-10 that a reading every version ties on is not named there, and the aspect's
+  own line already says it so | user can veto]`
+- `[DECISION, the builder's: "see the table" names an aspect's contrasts instead where the aspect leads on a reading the
+  scorecard's table does not hold | the table has the pass rate alone, so the reader would find nothing | user can veto]`
+- `[DECISION, the builder's: an aspect that leads on its graders' readings and whose test setup failed says that alone; one that
+  leads on its pass rate keeps its rows, which count each version's lost trials | its own page gives it no verdict, and the
+  scorecard judges each row on its own | user can veto]`
 - What a bet read (a quick comparison) keeps its own sentences, which the print says too, a line each, its advice
   opening the aspect's first.
 - What no table row holds is still said: why a reading is not judged, and an aspect with no pass or fail.

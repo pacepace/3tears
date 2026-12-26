@@ -206,7 +206,8 @@ def luck_blocks(
         not change.lead and not change.silent
         for bundle in bundles
         if bundle.aspect not in in_parts
-        for change in on[bundle.aspect]
+        # An aspect no pair of which is judged has none.
+        for change in on.get(bundle.aspect, ())
     )
     if not held or not (rowed or paired or judged or says_luck(led)):
         return []

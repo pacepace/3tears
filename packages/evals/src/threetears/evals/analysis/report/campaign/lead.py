@@ -3,9 +3,14 @@
 One version on one aspect is one sentence, which :mod:`.page` writes. Several in turn are a paragraph no reader can take
 in, so here a version's readings are gathered into one line: what it is shown to be and on which aspects, in bold, then
 each figure that rests on, the control's level first. A likely gap has its line too, said to be not shown, since a reader
-told only that nothing else is shown would miss a version that is likely worse. What is not shown is left to the table
-under the lead, and one line says so; as a campaign may be decided on more than the reading an aspect leads on, what is
-shown on another, as on cost, is said beside that line, which would else be false.
+told only that nothing else is shown would miss a version that is likely worse. One line says that nothing else is shown and
+where to find it: the table under the lead has the pass rate alone, so any other reading an aspect leads on is in the
+contrasts under that aspect. As a campaign may be decided on more than the reading an aspect leads on, what is shown on
+another, as on cost, is said beside that line, which would else be false.
+
+Every reading is asked what it came to in one order (:func:`_came`): not tested, not judged, shown, likely, and else open.
+Whatever an aspect leads on, its other readings are gathered at one place (:func:`_read_aspect`), so no path leaves them
+out; and where the test setup failed, an aspect that leads on its graders' readings says that and nothing else.
 
 How many comparisons a luck figure is read among is not said here: the line under the lead that explains luck says it,
 once (:func:`~.provenance.luck_blocks`). A reading a quick comparison's bet calls keeps the sentences its print says, a
@@ -17,12 +22,12 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Final, Literal
+from typing import Literal, NamedTuple
 
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
 from threetears.evals.analysis.bundle.trials import holds_a_check, pass_count
 from threetears.evals.analysis.campaign_readings import AspectReading, CampaignReadings, PairReading
-from threetears.evals.analysis.completeness import bundle_has_no_verdict
+from threetears.evals.analysis.completeness import bundle_has_no_verdict, setup_failed
 from threetears.evals.analysis.report.aspect.common import case_namer
 from threetears.evals.analysis.report.aspect.contrasts import (
     ContrastStanding,
@@ -36,13 +41,14 @@ from threetears.evals.analysis.report.campaign.common import ANSWERED_WORDS, rat
 from threetears.evals.analysis.report.campaign.names import AspectNames
 from threetears.evals.analysis.report.campaign.scorecard import (
     ASK_AGAIN,
+    arms_held,
     aspect_shows,
     marked_lead,
     next_steps,
     pair_held,
     pair_levels,
     pair_luck,
-    pairs_past_plan,
+    read_past_plan,
     row_held,
     row_levels,
     row_luck,
@@ -70,11 +76,12 @@ from threetears.evals.analysis.report.verdict import (
     arms_tie_on_pass_rate,
     besides_verdicts,
     graded_contrast,
+    is_cost,
+    is_pass_rate,
     led_sentences,
     led_verdicts,
     under_the_floor,
     ungraded_sentences,
-    verdicts_apart,
 )
 from threetears.evals.analysis.style import EVIDENCE_TERM, LUCK_TERM, UNDECIDED_TERM, as_sentence
 from threetears.evals.kernel.campaign import EvalCampaign
@@ -82,8 +89,37 @@ from threetears.evals.kernel.declaration import Aspect
 
 __all__ = ["aspect_line", "compares_several", "leads_on", "not_graded", "version_lead"]
 
-#: What closes the lines where some reading is not shown.
-_NOTHING_ELSE: Final = "Nothing else is shown; see the table."
+
+class _Came(NamedTuple):
+    """What a contrast came to, as a line may say it.
+
+    :ivar shows: As :attr:`_ToldReading.shows`.
+    :ivar better: As :attr:`_ToldReading.better`.
+    :ivar held: Why nothing is claimed of it; None where it is judged.
+    :ivar untested: Whether no test read it, whatever its typed outcome, which too few cases may still set.
+    """
+
+    shows: Literal["shown", "inside", "likely"] | None = None
+    better: bool = False
+    held: Withheld | None = None
+    untested: bool = False
+
+
+def _came(bundle: AnalysisContextBundle, verdict: Verdict, stands: ContrastStanding) -> _Came:
+    """What a contrast came to, asked in the one order the lead asks it in."""
+    spent = verdict.past_plan is not None
+    if not spent and verdict.reason in ("too_few_cases", "untestable"):
+        return _Came(untested=True)
+    if (held := not_judged("spent" if spent else stands.withheld)) is not None:
+        return _Came(held=held)
+    if verdict.outcome == "equivalent":
+        return _Came("inside", not verdict.shown_worse)
+    if verdict.outcome in ("improved", "regressed"):
+        return _Came("shown", verdict.outcome == "improved")
+    # Evidence a bet read is graded by its strength, and never called likely.
+    if stands.luck is not None and _likely(stands.luck) and not graded_contrast(bundle, verdict):
+        return _Came("likely", bool(stands.luck.better))
+    return _Came()
 
 
 @dataclass(frozen=True)
@@ -99,7 +135,8 @@ class _ToldReading:
     :ivar margin: The margin's size, where it is inside one whose size a sentence can say; else empty.
     :ivar in_points: Whether that size is in points.
     :ivar lead: Whether the campaign's question is not asked of it.
-    :ivar measure: The reading's name.
+    :ivar measure: The reading's name; of one no aspect leads on that is a cost, ``cost``.
+    :ivar tabled: Whether the scorecard's table holds it, which has the pass rate alone.
     :ivar levels: The figure it moved from, and to.
     :ivar luck: Its luck, where the line gives it; else None.
     :ivar added: What its table's words add to the decision, opening on its own space or stop; empty for nothing.
@@ -115,6 +152,7 @@ class _ToldReading:
     in_points: bool = True
     lead: bool = False
     measure: str = ""
+    tabled: bool = True
     levels: tuple[str, str] | None = None
     luck: ChangeLuck | None = None
     added: str = ""
@@ -158,7 +196,8 @@ class _Lines:
     :ivar besides: What is shown, or likely, on a reading no aspect leads on, by its name.
     :ivar constant: The change on such a reading that was the same on every case, so that no test can set it against luck:
         its table's words, with the aspects they are said of.
-    :ivar unshown: What each aspect whose versions tie would have led on, so that nothing on it can be shown.
+    :ivar tied: Whether the versions of some aspect tie on its pass rate, so that nothing on it can be shown. That they
+        did alike is no finding, so no line says it.
     :ivar margined: Whether any reading is held to a margin the campaign accepts.
     :ivar kept: The lines said whole, each with its decisions.
     :ivar kept_shows: Whether one of them says that something is shown.
@@ -176,7 +215,7 @@ class _Lines:
     readings: list[_ToldReading] = field(default_factory=list)
     besides: dict[str, list[_ToldReading]] = field(default_factory=dict)
     constant: dict[tuple[str, str], list[str]] = field(default_factory=dict)
-    unshown: list[str] = field(default_factory=list)
+    tied: bool = False
     margined: bool = False
     kept: list[tuple[str, list[str]]] = field(default_factory=list)
     kept_shows: bool = False
@@ -352,60 +391,55 @@ def _read_aspect(
     bundle, own = report.bundle, aspect_forms.get(aspect.label)
     order = aspect.design.measure_order if aspect.design is not None else []
     on = f" on {name}" if name else ""
+    leads = leads_on(aspect, readings, report)
+    if leads in ("contrasts", "own line") and setup_failed(bundle):
+        # The aspect has no verdict, so nothing on it is shown. A row of the scorecard counts a version's lost trials itself.
+        _keep_line(lines, aspect_line(aspect, readings, report, aspect_forms), name=name)
+        return True
     # Read off the reading fixed in advance, whatever the lead passes over as tied.
     fixed = advised_verdicts(bundle, report.verdicts, order)
     advised = contrast_advice(bundle, forms=own, on=on)(fixed) if fixed else None
-    leads = leads_on(aspect, readings, report)
     led = led_verdicts(bundle, report.verdicts, order) if leads == "contrasts" else []
-    if any(graded_contrast(bundle, verdict) for verdict in led):
+    by_bet = any(graded_contrast(bundle, verdict) for verdict in led)
+    if advised is not None and not by_bet:
+        lines.advice.append(advised.said)
+    said: Sequence[Verdict] = led
+    answered_said = False
+    if by_bet:
         # What to do opens the aspect's own sentences, as it opens its page and the print.
         opens = "" if advised is None else f"{advised.said} "
         _keep_graded(lines, led, bundle, report, order, opens=opens, own=own, on=on, asked=asked)
-        return False
-    if advised is not None:
-        lines.advice.append(advised.said)
-    if leads == "contrasts":
+    elif leads == "contrasts":
         standing = contrast_standing(bundle, forms=own)
+        rowed = bool(readings.on_aspect(aspect.label))
         for verdict in led:
-            _read_verdict(lines, verdict, standing(verdict), name=name, asked=asked)
-        _read_besides(lines, bundle, report, led, name=name, asked=asked, own=own)
-        return False
-    if leads == "own line":
+            tabled = rowed and is_pass_rate(bundle, verdict)
+            _read_verdict(lines, verdict, standing(verdict), bundle, name=name, asked=asked, tabled=tabled)
+    elif leads == "own line":
         line = aspect_line(aspect, readings, report, aspect_forms)
-        _keep_own(lines, line, bundle, report, name=name, asked=asked, own=own)
-        return True
-    pairs = [pair for pair in readings.pairs if pair.aspect == aspect.label]
-    if pairs and (past_plan := pairs_past_plan(bundle)) is not None:
-        lines.hold_pairs(name, past_plan)
-        return False
-    words = rate_words([bundle])
-    if leads == "tie":
-        tied = None if readings.kind == "choice" else aspect_line(aspect, readings, report, aspect_forms)
-        if name and (tied is None or tied.undecided):
-            # The table has the tie; that every version did alike is no finding.
-            lines.unshown.append(words.heading)
-            _read_besides(lines, bundle, report, [], name=name, asked=asked, own=own)
-        elif tied is None:
-            decision = as_sentence(aspect_shows(readings, aspect.label, bundle=bundle))
-            lines.kept.append((f"{decision}.", [decision]))
-            lines.undecided = True
-        else:
-            _keep_own(lines, tied, bundle, report, name=name, asked=asked, own=own)
-        return False
-    if leads == "rows":
+        said = _keep_own(lines, line, bundle, report, name=name, control=readings.control)
+        answered_said = True
+    elif leads == "neither":
+        shows = aspect_shows(readings, aspect.label, bundle=bundle)
+        decision = f"On {name}, {shows}" if name else as_sentence(shows)
+        lines.kept.append((f"{decision}.", [decision]))
+    else:
         rows = readings.on_aspect(aspect.label)
-        told = [_read_row(lines, row, readings, bundle, name=name, asked=asked, forms=forms) for row in rows]
-        _read_besides(lines, bundle, report, [], name=name, asked=asked, own=own)
-        # A share the lines do not print is said beside them, as every other count of the answered is.
-        return words is ANSWERED_WORDS and all(told)
-    if leads == "pairs":
-        for pair in pairs:
-            _read_pair(lines, pair, readings, bundle, name=name, forms=forms)
-        return False
-    shows = aspect_shows(readings, aspect.label, bundle=bundle)
-    decision = f"On {name}, {shows}" if name else as_sentence(shows)
-    lines.kept.append((f"{decision}.", [decision]))
-    return False
+        pairs = [pair for pair in readings.pairs if pair.aspect == aspect.label]
+        if pairs and (past_plan := read_past_plan(bundle)) is not None:
+            lines.hold_pairs(name, past_plan)
+        elif leads == "tie":
+            own_line = None if readings.kind == "choice" else aspect_line(aspect, readings, report, aspect_forms)
+            said = _read_tie(lines, aspect, rows, pairs, own_line, readings, report, name=name)
+        elif leads == "rows":
+            told = [_read_row(lines, row, readings, bundle, name=name, asked=asked, forms=forms) for row in rows]
+            # A share the lines do not print is said beside them, as every other count of the answered is.
+            answered_said = rate_words([bundle]) is ANSWERED_WORDS and all(told)
+        else:
+            for pair in pairs:
+                _read_pair(lines, pair, readings, bundle, name=name, forms=forms)
+    _read_besides(lines, bundle, report, said, name=name, asked=asked, own=own)
+    return answered_said
 
 
 def _keep_graded(
@@ -439,99 +473,148 @@ def _keep_graded(
     lines.kept_shows = lines.kept_shows or any(verdict.reason in ("separated", "inside_margin") for verdict in led)
 
 
-def _keep_own(
-    lines: _Lines,
-    line: VerdictLine,
-    bundle: AnalysisContextBundle,
-    report: Report,
-    *,
-    name: str,
-    asked: bool,
-    own: PageForms | None,
-) -> None:
-    """Keep an aspect's own verdict line, as its page and the quick print say it, and what the aspect shows that it leaves
-    out."""
+def _keep_line(lines: _Lines, line: VerdictLine, *, name: str) -> None:
+    """Keep an aspect's own verdict line whole, as its page and the quick print say it."""
     decisions = [as_sentence(one) if index == 0 else one for index, one in enumerate(line.decisions)]
     lines.kept.append((f"{f'On {name}: ' if name else ''}{as_sentence(line.lead or line.text)}", decisions))
     lines.undecided = lines.undecided or line.undecided
     lines.graded = lines.graded or line.graded
     lines.by_luck = lines.by_luck or line.by_luck
     # A line decides more than what is shown: that a version is not compared, or that its question is untested.
-    apart = verdicts_apart(bundle, report.verdicts, asked=bundle.question_declared) if line.decisions else []
-    lines.kept_shows = lines.kept_shows or bool(apart)
-    # One that leaves its versions undecided names the likeliest gap itself.
-    _read_besides(lines, bundle, report, apart, name=name, asked=asked, own=own, likely=not line.undecided)
+    lines.kept_shows = lines.kept_shows or any(verdict.outcome in ("improved", "regressed") for verdict in line.states)
+
+
+def _keep_own(
+    lines: _Lines, line: VerdictLine, bundle: AnalysisContextBundle, report: Report, *, name: str, control: str | None
+) -> Sequence[Verdict]:
+    """Keep the own line of an aspect that has no pass rate, with why any version on it is not judged, which the line does
+    not say; where none is judged that is all there is to say.
+
+    :return: The contrasts the line states, which nothing beside it repeats.
+    """
+    arms = {verdict.variant_key: verdict for verdict in report.verdicts if verdict.kind == "contrast"}
+    judged = [
+        verdict
+        for key, verdict in arms.items()
+        if not _version_not_judged(lines, verdict.arm, bundle, control, key, name=name)
+    ]
+    if arms and not judged and line.undecided:
+        return ()
+    _keep_line(lines, line, name=name)
+    return line.states
+
+
+def _row_not_judged(
+    lines: _Lines, row: AspectReading, bundle: AnalysisContextBundle, control: str | None, *, name: str
+) -> bool:
+    """Whether nothing is claimed of a version's pass rate, which the lines then say, and why."""
+    return _held(lines, row.arm_label, name, row_held(row, bundle, control), row_past_plan(row, bundle, control))
+
+
+def _version_not_judged(
+    lines: _Lines, who: str, bundle: AnalysisContextBundle, control: str | None, arm: str, *, name: str
+) -> bool:
+    """The same of all an aspect is decided on, where its pass rate may be a lead or it has none."""
+    held = None if control is None else arms_held(bundle, control, arm)
+    return _held(lines, who, name, held, read_past_plan(bundle))
+
+
+def _held(lines: _Lines, who: str, name: str, held: Withheld | None, past_plan: tuple[int, int] | None) -> bool:
+    """Whether nothing is claimed of a version or a pair, which the lines then say, and why."""
+    if held is not None:
+        lines.hold(who, name, held, past_plan)
+    return held is not None
+
+
+def _read_tie(
+    lines: _Lines,
+    aspect: Aspect,
+    rows: Sequence[AspectReading],
+    pairs: Sequence[PairReading],
+    line: VerdictLine | None,
+    readings: CampaignReadings,
+    report: Report,
+    *,
+    name: str,
+) -> Sequence[Verdict]:
+    """Put an aspect whose versions tie on the pass rate into the lines: a tie is open, and one that is not judged is no tie.
+
+    :param line: The aspect's own line; None where the campaign names no control.
+    :return: The contrasts a line kept here states.
+    """
+    bundle, control = report.bundle, readings.control
+    held = [
+        *(
+            _row_not_judged(lines, row, bundle, control, name=name)
+            or _version_not_judged(lines, row.arm_label, bundle, control, row.arm, name=name)
+            for row in rows
+        ),
+        *(_held(lines, _paired(pair), name, pair_held(pair, bundle), None) for pair in pairs),
+    ]
+    if held and all(held):
+        return ()
+    if (name or any(held)) and (line is None or line.undecided):
+        lines.tied = True
+    elif line is None:
+        decision = as_sentence(aspect_shows(readings, aspect.label, bundle=bundle))
+        lines.kept.append((f"{decision}.", [decision]))
+        lines.undecided = True
+    else:
+        _keep_line(lines, line, name=name)
+        return line.states
+    return ()
 
 
 def _read_besides(
     lines: _Lines,
     bundle: AnalysisContextBundle,
     report: Report,
-    led: Sequence[Verdict],
+    said: Sequence[Verdict],
     *,
     name: str,
     asked: bool,
     own: PageForms | None,
-    likely: bool = True,
 ) -> None:
-    """Put what an aspect shows on any other reading its campaign is decided on into the lines, so that a line never says
-    nothing else is shown beside a cost that is; and, where ``likely``, a gap there that is only likely, or that no test can
-    set against luck, which a reader told that nothing is shown would miss."""
+    """Put what an aspect shows on any reading not in ``said`` into the lines, so that a line never says nothing else is
+    shown beside a cost that is; and a gap there that is only likely, or that no test can set against luck, which a reader
+    told that nothing is shown would miss."""
     standing = contrast_standing(bundle, forms=own)
-    for verdict in besides_verdicts(bundle, report.verdicts, led):
-        shows: Literal["shown", "inside", "likely"]
-        if verdict.reason in ("separated", "inside_margin"):
-            shows = "inside" if verdict.outcome == "equivalent" else "shown"
-            better = not verdict.shown_worse if shows == "inside" else verdict.outcome == "improved"
-        elif not likely or verdict.outcome != "not_separated" or graded_contrast(bundle, verdict):
-            continue
-        elif (stands := standing(verdict)).withheld == "constant":
+    for verdict in besides_verdicts(bundle, report.verdicts, said):
+        came = _came(bundle, verdict, stands := standing(verdict))
+        if came.held is not None and verdict.past_plan is None and stands.withheld == "constant":
             lines.constant.setdefault((verdict.heading, verdict.words), []).append(name)
-            continue
-        elif stands.luck is not None and _likely(stands.luck):
-            shows, better = "likely", bool(stands.luck.better)
-        else:
+        if came.shows is None:
             continue
         lines.besides.setdefault(verdict.heading, []).append(
             _ToldReading(
                 arm=verdict.arm,
                 against=verdict.control or "",
                 aspect=name,
-                shows=shows,
-                better=better,
+                shows=came.shows,
+                better=came.better,
                 lead=asked and verdict.aspect is None,
+                measure="cost" if is_cost(verdict.name, bundle) else verdict.heading,
             )
         )
 
 
-def _read_verdict(lines: _Lines, verdict: Verdict, standing: ContrastStanding, *, name: str, asked: bool) -> None:
+def _read_verdict(
+    lines: _Lines,
+    verdict: Verdict,
+    standing: ContrastStanding,
+    bundle: AnalysisContextBundle,
+    *,
+    name: str,
+    asked: bool,
+    tabled: bool,
+) -> None:
     """Put a grader's reading an aspect leads on into the lines."""
-    if verdict.past_plan is None and verdict.reason in ("too_few_cases", "untestable"):
-        # Its typed outcome is its test's, which too few cases may still set.
+    came = _came(bundle, verdict, standing)
+    if came.untested:
         lines.hold_untested(verdict.arm, name, verdict.reason_detail)
         return
-    held = not_judged("spent" if verdict.past_plan is not None else standing.withheld)
-    if held is not None:
-        lines.hold(verdict.arm, name, held, verdict.past_plan)
+    if _held(lines, verdict.arm, name, came.held, verdict.past_plan):
         return
-    luck = standing.luck
-    likely = verdict.outcome == "not_separated" and _likely(luck)
-    shows: Literal["shown", "inside", "likely"] | None = (
-        "shown"
-        if verdict.outcome in ("improved", "regressed")
-        else "inside"
-        if verdict.outcome == "equivalent"
-        else "likely"
-        if likely
-        else None
-    )
-    better = (
-        bool(luck is not None and luck.better)
-        if likely
-        else not verdict.shown_worse
-        if shows == "inside"
-        else verdict.outcome == "improved"
-    )
     # A margin its measure or its runs declare is none the reader accepted.
     lines.margined = lines.margined or verdict.margin_source == "campaign"
     _add(
@@ -540,16 +623,17 @@ def _read_verdict(lines: _Lines, verdict: Verdict, standing: ContrastStanding, *
             arm=verdict.arm,
             against=verdict.control or "",
             aspect=name,
-            shows=shows,
-            better=better,
+            shows=came.shows,
+            better=came.better,
             margin=standing.margin,
             in_points=standing.in_points,
             lead=asked and verdict.aspect is None,
             measure=verdict.heading,
+            tabled=tabled,
             levels=standing.levels,
             added=standing.added,
         ),
-        luck,
+        standing.luck,
     )
 
 
@@ -567,8 +651,7 @@ def _read_row(
 
     :return: Whether its line gives the rate.
     """
-    if (held := row_held(row, bundle, readings.control)) is not None:
-        lines.hold(row.arm_label, name, held, row_past_plan(row, bundle, readings.control))
+    if _row_not_judged(lines, row, bundle, readings.control, name=name):
         return False
     if (why := _untested(row, readings, bundle)) is not None:
         lines.hold_untested(row.arm_label, name, why)
@@ -579,6 +662,8 @@ def _read_row(
     shows: Literal["shown", "inside", "likely"] | None = (
         "inside" if inside else "likely" if likely else "shown" if row.reading in ("better", "worse") else None
     )
+    if shows is None and _version_not_judged(lines, row.arm_label, bundle, readings.control, row.arm, name=name):
+        return False
     lines.margined = lines.margined or row.margin is not None
     if likely and row.margin is None:
         # One held to a margin is settled by the margin's test, and the To settle table has the cases that takes.
@@ -623,12 +708,11 @@ def _read_pair(
     forms: PageForms,
 ) -> None:
     """Put two versions compared with no control into the lines, on the line of the one that is ahead."""
-    if (held := pair_held(pair, bundle)) is not None:
-        lines.hold(f"{pair.first_label} against {pair.second_label}", name, held, None)
+    if _held(lines, _paired(pair), name, pair_held(pair, bundle), None):
         return
     # One that answered nothing passed no trial, as the pairs' own tables count it.
     if (cases := min(pair.first_cases, pair.second_cases)) < MIN_CASES:
-        lines.hold_untested(f"{pair.first_label} against {pair.second_label}", name, under_the_floor(cases))
+        lines.hold_untested(_paired(pair), name, under_the_floor(cases))
         return
     luck = pair_luck(pair, readings, bundle)
     likely = pair.ahead is None and _likely(luck)
@@ -649,6 +733,11 @@ def _read_pair(
         ),
         luck,
     )
+
+
+def _paired(pair: PairReading) -> str:
+    """How a line names a pair it claims nothing of."""
+    return f"{pair.first_label} against {pair.second_label}"
 
 
 def _likely(luck: ChangeLuck | None) -> bool:
@@ -703,17 +792,17 @@ def _laid(lines: _Lines, readings: CampaignReadings, forms: PageForms) -> list[t
     told = [reading for reading in lines.readings if reading.shows is not None]
     some_shown = lines.kept_shows or any(reading.shows != "likely" for reading in told)
     laid: list[tuple[str, list[str]]] = [(said, []) for said in lines.advice]
-    open_ones = bool(lines.unshown) or len(told) < len(lines.readings)
-    if none_shown := not some_shown and bool(lines.unshown or lines.readings):
+    open_ones = lines.tied or len(told) < len(lines.readings)
+    if none_shown := not some_shown and bool(lines.tied or lines.readings):
         nothing = _nothing_shown(lines, readings)
-        laid.append((f"{nothing}; see the table.", [nothing]))
+        laid.append((f"{nothing}; see {_where_open(lines)}.", [nothing]))
     laid += _version_lines(told, choice=readings.kind == "choice")
     laid += lines.kept
     if none_shown or open_ones:
         # Either line would be false beside a reading the campaign is decided on too, and shows.
         laid += [(line, []) for line in [*_beside_lines(lines.besides), *_constant_lines(lines.constant)]]
     if some_shown and open_ones:
-        laid.append((_NOTHING_ELSE, []))
+        laid.append((f"Nothing else is shown; see {_where_open(lines)}.", []))
     laid += [(line, []) for line in _held_lines(lines.held)]
     laid += [(line, []) for line in lines.notes]
     ungraded, ran = lines.ungraded
@@ -724,23 +813,38 @@ def _laid(lines: _Lines, readings: CampaignReadings, forms: PageForms) -> list[t
     return laid
 
 
+def _where_open(lines: _Lines) -> str:
+    """Where a reader finds what the lines leave open: the scorecard's table, or the contrasts of each aspect that leads on a
+    reading the table does not hold."""
+    left = [one for one in lines.readings if one.shows is None]
+    if not left and not lines.tied:
+        # Every one is likely, and has its line.
+        left = lines.readings
+    under = list(dict.fromkeys(one.aspect for one in left if not one.tabled))
+    contrasts = f"Contrasts{f' under {listed(under)}' if any(under) else ''}"
+    if not under:
+        return "the table"
+    return f"the table and {contrasts}" if lines.tied or any(one.tabled for one in left) else contrasts
+
+
 def _nothing_shown(lines: _Lines, readings: CampaignReadings) -> str:
-    """What the lead opens on where no version is shown to be anything on what its aspects lead on: named, where one is
-    on another reading."""
+    """What the lead opens on where no version is shown to be anything on what its aspects lead on, which is not named (one
+    every version ties on may be among them): where something is shown on another reading, that one is excepted."""
     if readings.kind == "choice":
         return "No version is shown better than another"
     control = readings.control_label or "the control"
     rated = (label for key, label in readings.arm_labels().items() if key != readings.control)
     # One compared on numbers alone has no row on the pass rate, and is named by what was read of it.
     versions = list(dict.fromkeys([*rated, *(one.arm for one in lines.readings)]))
-    beside = any(one.shows != "likely" for told in lines.besides.values() for one in told)
-    measures = dict.fromkeys([*(one.measure for one in lines.readings), *lines.unshown]) if beside else ()
-    of = f"{listed(list(measures))}: " if measures else ""
+    besides = dict.fromkeys(one.measure for told in lines.besides.values() for one in told if one.shows != "likely")
+    but = f" on any reading but {listed(list(besides))}" if besides else ""
     if len(versions) == 1:
         inside = ", nor within the margin you accept" if lines.margined else ""
-        return f"{of}{versions[0]} is shown neither better nor worse than {control}{inside}"
-    inside = ", or within the margin you accept" if lines.margined else ""
-    return f"{of}{'no' if of else 'No'} version is shown better or worse than {control}{inside}"
+        said = f"{versions[0]} is shown neither better nor worse than {control}{inside}"
+    else:
+        inside = ", or within the margin you accept" if lines.margined else ""
+        said = f"No version is shown better or worse than {control}{inside}"
+    return f"{said}{',' if inside and but else ''}{but}"
 
 
 def _beside_lines(besides: Mapping[str, Sequence[_ToldReading]]) -> list[str]:

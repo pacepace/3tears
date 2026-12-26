@@ -81,7 +81,7 @@ from threetears.evals.analysis.report.campaign.scorecard import (
     row_held,
     row_luck,
     row_figures,
-    pairs_past_plan,
+    read_past_plan,
     row_past_plan,
     row_sentence,
     settle_blocks,
@@ -511,7 +511,7 @@ def _lead_blocks(
             # aspect's fold says it, never each tied pair.
             undecided = True
             decision = as_sentence(aspect_shows(readings, aspect.label, bundle=report.bundle))
-            spent = spent or pairs_past_plan(report.bundle) is not None
+            spent = spent or read_past_plan(report.bundle) is not None
             sentences.append(f"{decision}.")
             decisions.append(decision)
         elif leads == "tie":
@@ -574,7 +574,7 @@ def _lead_blocks(
         elif leads == "pairs" and (paired := pairs_words(readings, aspect.label, report.bundle)):
             undecided = undecided or reads_undecided(readings, aspect.label)
             by_luck = by_luck or aspect.label in lucks
-            spent = spent or pairs_past_plan(report.bundle) is not None
+            spent = spent or read_past_plan(report.bundle) is not None
             # An arm's label is a name, printed as given, even where it opens the sentence; the undecided reading's
             # own words open with a capital, as a sentence does (:func:`as_sentence`).
             decision = as_sentence(paired)

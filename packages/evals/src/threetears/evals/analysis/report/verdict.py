@@ -39,14 +39,16 @@ or two arms read under different definitions, or under none recorded. No rule sa
 that it is undecided; a sentence of its own says it is not compared, and why (:func:`_not_compared`).
 
 **One result, one sentence.** The aspect page's verdict and the quick print's first line print
-:attr:`VerdictLine.text`; the exit line opens with :attr:`~VerdictLine.lead`. A campaign page leading on a measure a
-contrast tested says the same decision and figures (:func:`led_sentences`, over the figures
-:func:`~threetears.evals.analysis.report.aspect.contrasts.contrast_evidence` reads); one leading on an aspect's pass-rate row (its
-margin's reading) says the row's own, in the same form (``scorecard.row_sentence`` and ``scorecard.row_figures``).
+:attr:`VerdictLine.text`; the exit line opens with :attr:`~VerdictLine.lead`. The page of a campaign of one version on one
+aspect says the same decision and figures where it leads on a measure a contrast tested (:func:`led_sentences`, over the
+figures :func:`~threetears.evals.analysis.report.aspect.contrasts.contrast_evidence` reads), and the row's own, in the same
+form, where it leads on the pass rate (``scorecard.row_sentence`` and ``scorecard.row_figures``). A campaign of more says a
+line for each version (:mod:`~threetears.evals.analysis.report.campaign.lead`), and keeps these sentences for what a quick
+comparison's bet read.
 After the decision, each arm
 is the subject of its figures and the interval says what it allows (:func:`interval_words`), never its level, which
 the table's header states. Each measure and guardrail is named as the page names it, and a cost is never code's lead
-(:func:`_is_cost`); where a model writes the headline, a cost leads when it is the takeaway.
+(:func:`is_cost`); where a model writes the headline, a cost leads when it is the takeaway.
 
 **A reading every arm ties on is never the lead, and is not named there** (owner, 2026-12-09 and 2026-12-10): no
 contrast on it can tell the arms apart, so a line leading on it would state the obvious in the place of what the
@@ -456,6 +458,8 @@ class VerdictLine:
         :func:`~threetears.evals.analysis.report.aspect.contrasts.contrast_advice`), whatever ``text`` leads on; empty
         where there is none to say. Where it says to switch to an arm that breached a guardrail it opens on the breach,
         which ``text`` then leaves to it.
+    :ivar states: The contrasts ``lead`` states, each with what it came to, so that a page saying more beside the line
+        neither repeats one nor leaves one out.
     """
 
     rule: VerdictRule
@@ -466,6 +470,7 @@ class VerdictLine:
     graded: bool = False
     by_luck: bool = False
     advice: str = ""
+    states: tuple[Verdict, ...] = ()
 
     @property
     def advised(self) -> str:
@@ -837,7 +842,7 @@ def _between(low: float, high: float, amount: Callable[[float], str]) -> str:
     return f"up to {amount(far)}" if near and amount(near) == "0" else f"between {amount(near)} and {amount(far)}"
 
 
-def _is_cost(measure: str, bundle: AnalysisContextBundle) -> bool:
+def is_cost(measure: str, bundle: AnalysisContextBundle) -> bool:
     """Whether a measure is a cost: money, or on the cost merit axis, as the aspect's catalog describes it. A cost is
     never what a result leads on.
 
@@ -865,7 +870,7 @@ def _first_listed(bundle: AnalysisContextBundle, tested: Iterable[str], order: S
     if not order:
         return None if bundle.question_declared or ACCURACY_MEASURE not in held else ACCURACY_MEASURE
     listed = listed_readings(order, bundle.measure_catalog)
-    return next((name for name in listed if name in held and not _is_cost(name, bundle)), None)
+    return next((name for name in listed if name in held and not is_cost(name, bundle)), None)
 
 
 def _lead_measure(bundle: AnalysisContextBundle, tested: Iterable[str], order: Sequence[str]) -> str | None:
@@ -935,6 +940,13 @@ def graded_contrast(bundle: AnalysisContextBundle, verdict: Verdict) -> bool:
     )
 
 
+def is_pass_rate(bundle: AnalysisContextBundle, verdict: Verdict) -> bool:
+    """Whether a contrast is of the pass rate itself, or of the one check that makes a pass, whose rate is the same: what a
+    campaign's scorecard lays out."""
+    found = _comparison_of(bundle, verdict)
+    return found is not None and (found.reading == "trial" or found.whole_pass)
+
+
 def besides_verdicts(
     bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], led: Sequence[Verdict]
 ) -> list[Verdict]:
@@ -946,19 +958,13 @@ def besides_verdicts(
     :param led: Those the result says; empty where it leads on the pass rate, whose contrasts are then left out.
     :return: Each of them, whatever it came to.
     """
-    rate = {
-        (comparison.name, comparison.reading)
-        for family in bundle.multiple_comparisons.families
-        for comparison in family.comparisons
-        if not led and (comparison.reading == "trial" or comparison.whole_pass)
-    }
     # By the comparison and not its measure: a line may say one version's on it and leave out another's.
     found = [
         verdict
         for verdict in verdicts
-        if verdict.kind == "contrast" and verdict not in led and (verdict.name, verdict.reading) not in rate
+        if verdict.kind == "contrast" and verdict not in led and (led or not is_pass_rate(bundle, verdict))
     ]
-    return sorted(found, key=lambda verdict: _is_cost(verdict.name, bundle))
+    return sorted(found, key=lambda verdict: is_cost(verdict.name, bundle))
 
 
 def led_verdicts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], order: Sequence[str]) -> list[Verdict]:
@@ -1085,38 +1091,32 @@ def verdict_line(
                 graded=any(verdict.outcome == "not_separated" and graded_contrast(bundle, verdict) for verdict in led),
                 by_luck=any(verdict.luck is not None and not graded_contrast(bundle, verdict) for verdict in led),
                 advice=advised_said,
+                states=tuple(led),
             )
-    said = (
-        _told_apart(bundle, verdicts, asked=declared_question)
-        if verdicts
-        else _separated(bundle, arm, asked=declared_question)
-    )
-    costs_only = (
-        bool(verdicts)
-        and bool(said)
-        and all(
-            _is_cost(verdict.name, bundle)
-            for verdict in verdicts
-            if verdict.kind == "contrast" and f"{verdict.heading}: {verdict.words}" in said
-        )
-    )
+    apart = _told_apart(bundle, verdicts, asked=declared_question)
+    said = _in_words(apart) if verdicts else _separated(bundle, arm, asked=declared_question)
+    costs_only = bool(apart) and all(is_cost(verdict.name, bundle) for verdict in apart)
     read = _read_against_control(bundle)
     not_compared = _not_compared_sentences(bundle, arm)
     # Whether the line says no reading tells any arm apart from the control (:func:`_undecided`).
     undecided = True
     tied = ""
+    closest: Verdict | None = None
     if said and costs_only and read:
         # A cost is never the lead on its own: what the evidence leaves undecided first, then the cost. Only where
         # some arm is read against the control: an arm never compared with it is not undecided.
-        result = f"{_undecided(bundle, arm, verdicts, _where_undecided(bundle, but_cost=True))}; " + "; ".join(said)
+        opening_said, closest = _undecided(bundle, arm, verdicts, _where_undecided(bundle, but_cost=True))
+        result = f"{opening_said}; " + "; ".join(said)
     elif said:
         result, undecided = "; ".join(said), False
     elif declared_question and not any(family.aspect is not None for family in bundle.multiple_comparisons.families):
         result, undecided = "The declared question is untested", False
     elif read and (leaning := _leaning_costs(bundle, verdicts)):
-        result = f"{_undecided(bundle, arm, verdicts, _where_undecided(bundle, but_cost=True))}; " + "; ".join(leaning)
+        opening_said, closest = _undecided(bundle, arm, verdicts, _where_undecided(bundle, but_cost=True))
+        result = f"{opening_said}; " + "; ".join(_in_words(leaning))
+        apart = leaning
     elif read:
-        result = _undecided(bundle, arm, verdicts, _where_undecided(bundle))
+        result, closest = _undecided(bundle, arm, verdicts, _where_undecided(bundle))
         if advised_said and len(advised) == 1 and evidence is not None and arms_tie_on(bundle, advised[0].name):
             # The advice says the action alone on a tie, so the counts and the range it rests on follow here.
             tied = f" {evidence(advised[0]) or ''}".rstrip()
@@ -1141,6 +1141,7 @@ def verdict_line(
         undecided=undecided,
         by_luck=undecided and _least_lucky(bundle, verdicts) is not None,
         advice=advised_said,
+        states=(*([closest] if closest is not None else ()), *apart),
     )
 
 
@@ -1335,7 +1336,7 @@ def _open_contrasts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) 
         for verdict in verdicts
         if verdict.kind == "contrast"
         and verdict.outcome == "not_separated"
-        and not _is_cost(verdict.name, bundle)
+        and not is_cost(verdict.name, bundle)
         and not graded_contrast(bundle, verdict)
     ]
 
@@ -1378,7 +1379,7 @@ def _comparison_of(bundle: AnalysisContextBundle, said: Verdict) -> FamilyCompar
     )
 
 
-def _leaning_costs(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list[str]:
+def _leaning_costs(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list[Verdict]:
     """Each cost left undecided that luck is unlikely to give, or that changed by the same amount on every case, which no
     test can set against luck, as its row says it: a line that said no reading differs would deny it."""
 
@@ -1389,11 +1390,11 @@ def _leaning_costs(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -
         return found is not None and luck_withheld(bundle, found) == "constant"
 
     return [
-        f"{verdict.heading}: {verdict.words}"
+        verdict
         for verdict in verdicts
         if verdict.kind == "contrast"
         and verdict.outcome == "not_separated"
-        and _is_cost(verdict.name, bundle)
+        and is_cost(verdict.name, bundle)
         and leans(verdict)
         and not graded_contrast(bundle, verdict)
     ]
@@ -1401,8 +1402,9 @@ def _leaning_costs(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -
 
 def _undecided(
     bundle: AnalysisContextBundle, arm: Callable[[str], str], verdicts: Sequence[Verdict], where: str
-) -> str:
-    """What a line says where no reading is called, ``where`` naming the readings: the reading luck is least
+) -> tuple[str, Verdict | None]:
+    """What a line says where no reading is called, ``where`` naming the readings, and the one contrast it states, if
+    any: the reading luck is least
     likely to give and what it comes to, since "undecided" beside a luck of 2% says less than is known; where none
     holds a luck figure, that the evidence leaves them undecided (:func:`_left_undecided`).
 
@@ -1416,7 +1418,7 @@ def _undecided(
     if read and all(change is not None and change.too_few and not change.undecided for change in read):
         cases = max(change.cases or 0 for change in read if change is not None)
         few = TOO_FEW_ONE if cases == 1 else TOO_FEW.format(cases=cases)
-        return f"{few} {' or '.join(named)} from {control}{where}"
+        return f"{few} {' or '.join(named)} from {control}{where}", None
     if graded:
         apart = [
             (change.luck, verdict)
@@ -1427,12 +1429,12 @@ def _undecided(
     if least is None or (not graded and (least.luck or 0.0) >= HALF_THE_TIME):
         unsaid = least is None and not (graded and all(change is not None and change.level for change in read))
         if unsaid or any(change is None or change.undecided or change.too_few for change in read):
-            return _left_undecided(bundle, arm) + where
+            return _left_undecided(bundle, arm) + where, None
         if len(named) == 1:
-            return f"{NO_CLEAR_DIFFERENCE} between {named[0]} and {control}{where}"
-        return f"{NO_CLEAR_DIFFERENCE} from {control} for {' or '.join(named)}{where}"
+            return f"{NO_CLEAR_DIFFERENCE} between {named[0]} and {control}{where}", None
+        return f"{NO_CLEAR_DIFFERENCE} from {control} for {' or '.join(named)}{where}", None
     closest = f"The closest to shown is {least.heading}: {least.words}"
-    return f"{NO_DIFFERENCE_SHOWN}{where}. {closest}"
+    return f"{NO_DIFFERENCE_SHOWN}{where}. {closest}", least
 
 
 def _where_undecided(bundle: AnalysisContextBundle, *, but_cost: bool = False) -> str:
@@ -1444,7 +1446,7 @@ def _where_undecided(bundle: AnalysisContextBundle, *, but_cost: bool = False) -
             comparison
             for family in bundle.multiple_comparisons.families
             for comparison in family.comparisons
-            if not (but_cost and _is_cost(comparison.name, bundle))
+            if not (but_cost and is_cost(comparison.name, bundle))
         ]
         if decided and all(comparison.reading == "trial" or comparison.whole_pass for comparison in decided):
             return " on the pass rate"
@@ -1627,13 +1629,12 @@ def _also(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], led: set[s
         for verdict in verdicts
         if verdict.kind == "contrast" and verdict.outcome in _DIRECTIONAL and verdict.heading not in led
     ]
-    found.sort(key=lambda verdict: _is_cost(verdict.name, bundle))
-    return list(dict.fromkeys(f"{verdict.heading}: {verdict.words}" for verdict in found))
+    found.sort(key=lambda verdict: is_cost(verdict.name, bundle))
+    return _in_words(found)
 
 
-def verdicts_apart(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], *, asked: bool) -> list[Verdict]:
-    """The contrasts an aspect's own line says are shown better or worse where it leads on none (:func:`verdict_line`), a
-    cost after every other reading.
+def _told_apart(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], *, asked: bool) -> list[Verdict]:
+    """The contrasts shown better or worse, a cost after every other reading.
 
     :param bundle: The aspect's evidence.
     :param verdicts: The aspect's typed verdicts.
@@ -1645,14 +1646,12 @@ def verdicts_apart(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], *
         for verdict in verdicts
         if verdict.kind == "contrast" and verdict.outcome in _DIRECTIONAL and (verdict.aspect is not None or not asked)
     ]
-    return sorted(found, key=lambda verdict: _is_cost(verdict.name, bundle))
+    return sorted(found, key=lambda verdict: is_cost(verdict.name, bundle))
 
 
-def _told_apart(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], *, asked: bool) -> list[str]:
-    """Each contrast shown better or worse (:func:`verdicts_apart`), in its verdict's words (``Accuracy: v2 shown better
-    than v1``)."""
-    found = verdicts_apart(bundle, verdicts, asked=asked)
-    return list(dict.fromkeys(f"{verdict.heading}: {verdict.words}" for verdict in found))
+def _in_words(verdicts: Sequence[Verdict]) -> list[str]:
+    """Each contrast in its verdict's words (``Accuracy: v2 shown better than v1``), those that read the same said once."""
+    return list(dict.fromkeys(f"{verdict.heading}: {verdict.words}" for verdict in verdicts))
 
 
 #: How a result's line says what a guardrail an arm is not shown safe on means for the decision, by its decision, the

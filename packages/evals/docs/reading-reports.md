@@ -87,12 +87,14 @@ In Markdown a lead of one line is bold throughout, as every verdict of one line 
 - A gap that is **likely, not shown** has its line too, after the lines of what is shown. For a candidate's pass rate
   against the control's, with no margin declared, a line says how many cases would settle it.
 - `Nothing else is shown; see the table.` closes the lines where a reading is neither. Where nothing at all is shown, the
-  one line is `No version is shown better or worse than production; see the table.`
+  one line is `No version is shown better or worse than production; see the table.` The table has the pass rate alone, so
+  where an aspect leads on a score or another check, the line names that aspect's own: `see Contrasts under billing.`
 - Beside either of those two, a reading the page does not lead on, such as cost, has a line where it is shown or likely:
-  `Production cost: v2 shown worse than production on billing.` So does one that changed by the same amount on every case,
-  which no test can set against luck.
+  `Production cost: v2 shown worse than production on billing.` The line that nothing is shown then says `on any reading but
+  cost`. A reading that changed by the same amount on every case, which no test can set against luck, has a line too.
 - A version that is not judged, or not tested, is named with the reason (`v2 not tested on tone (3 cases, under the 5 a rate
-  needs).`), and what to do where its plan is spent.
+  needs).`), and what to do where its plan is spent. An aspect that leads on its graders' scores and whose test setup failed
+  says that and how to fix it, and nothing on it is shown.
 - With no control, a version's rates are over the cases both versions ran, and the line says so where one of them ran more.
 - What would settle a reading held to a margin is in the scorecard's **To settle** table.
 - Trials nothing graded are counted once for the page. **Trials**, under each aspect, lists them with the reason.
@@ -106,9 +108,9 @@ linked to the glossary; its first line calls a gap as any other page's does. A m
 to its lead, its pass rate as a count: `reply passed 40 of 40 trials on 20 cases.` An eval that declares its question
 (`Eval(question=...)`) has it quoted there instead, and its readings read as answers; a reading it does not ask about is
 marked ", a lead". The report the page stands in for takes one line, where it stands in for one: an analysis this
-version no longer reads or a retired writer wrote, or a report document read by its id that no longer reads. A rate on
-the first screen carries the count it is computed over, here and in the scorecard's matrix (`100 (40 of 40 trials, 20
-cases)`).
+version no longer reads or a retired writer wrote, or a report document read by its id that no longer reads. A rate in the
+scorecard's matrix carries the count it is computed over (`100 (40 of 40 trials, 20 cases)`), and so does one in a
+sentence of its own; a line for a version gives its rates alone, their counts in the matrix.
 
 What warns is one bold line per arm and kind, under the answer and never above the title (in HTML each a
 `<p class="flag warning">`, never announced with `role="alert"`), saying what it means for the arm (`Adopting v2
