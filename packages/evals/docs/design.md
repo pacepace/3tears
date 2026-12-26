@@ -37,7 +37,7 @@ adopting it into a later campaign never re-dates it.
 Code reads each aspect against the control: shown better, shown worse, no worse than the margin or unclear, on an
 interval. A model may
 write the recommendation over that evidence; neither decides. A floor (a typed clause, never words a parser reads)
-only warns, loudly, as the page's first line: a rule that blocked would decide for the person reading it, on a
+only warns, loudly, in a line of its own under the page's verdict: a rule that blocked would decide for the person reading it, on a
 handful of cases where almost every line is unclear.
 
 **A report shows tradeoffs, not a winner.**

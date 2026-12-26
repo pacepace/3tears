@@ -76,8 +76,8 @@ Not in it: the aspect's own page, the quick print, a written report's page, any 
 - `[DECISION, the builder's: "see the table" names an aspect's contrasts instead where the aspect leads on a reading the
   scorecard's table does not hold | the table has the pass rate alone, so the reader would find nothing | user can veto]`
 - `[DECISION, the builder's: an aspect that leads on its graders' readings and whose test setup failed says that alone; one that
-  leads on its pass rate keeps its rows, which count each version's lost trials | its own page gives it no verdict, and the
-  scorecard judges each row on its own | user can veto]`
+  leads on its pass rate keeps its rows, which count each version's lost trials, and says nothing of its other readings, which
+  count none | its own page gives it no verdict, and the scorecard judges each row on its own | user can veto]`
 - What a bet read (a quick comparison) keeps its own sentences, which the print says too, a line each, its advice
   opening the aspect's first.
 - What no table row holds is still said: why a reading is not judged, and an aspect with no pass or fail.

@@ -114,6 +114,7 @@ from threetears.evals.analysis.report.verdict import (
     answered_nothing,
     arms_tie_on,
     breach_said,
+    comparison_finder,
     under_the_floor,
     verdict_line,
 )
@@ -218,17 +219,6 @@ _CALLED_ON = CALLED_INTERVAL[0].lower() + CALLED_INTERVAL[1:]
 MARGIN_DRAWN = "Where a row draws a margin, its line is the interval the margin is read on, not its likely range."
 
 
-def _tested(
-    bundle: AnalysisContextBundle,
-) -> dict[tuple[str, str, str, str | None], tuple[FamilyComparison, ComparisonFamily]]:
-    """Each contrast the bundle tested with its family, by its arm, reading and aspect, as a verdict names it."""
-    return {
-        (comparison.contrast.variant_key, comparison.name, comparison.reading, family.aspect): (comparison, family)
-        for family in bundle.multiple_comparisons.families
-        for comparison in family.comparisons
-    }
-
-
 def contrast_lead(bundle: AnalysisContextBundle, *, forms: PageForms | None = None) -> Callable[[Verdict], str]:
     """What a page's first lines say each contrast verdict over ``bundle`` came to: its own words, with the margin's size
     where the margin is what it came to, since no column beside a sentence holds it: ``v2 shown worse than v1, within the
@@ -242,10 +232,10 @@ def contrast_lead(bundle: AnalysisContextBundle, *, forms: PageForms | None = No
     page = forms if forms is not None else PageForms.of_bundle(bundle)
     if page.bundle is not bundle:
         raise ValueError("an aspect page's forms were handed in beside a bundle they were not built from")
-    rulers, tested = bundle_rulers(bundle), _tested(bundle)
+    rulers, tested = bundle_rulers(bundle), comparison_finder(bundle)
 
     def words(verdict: Verdict) -> str:
-        found = tested.get((verdict.variant_key, verdict.name, verdict.reading, verdict.aspect))
+        found = tested(verdict)
         if found is None or verdict.outcome != "equivalent" or verdict.control is None:
             return verdict.words
         comparison, _ = found
@@ -282,10 +272,10 @@ def contrast_evidence(
         raise ValueError("an aspect page's forms were handed in beside a bundle they were not built from")
     surface = bundle_decision_surface(bundle)
     rulers = bundle_rulers(bundle)
-    tested = _tested(bundle)
+    tested = comparison_finder(bundle)
 
     def figures(verdict: Verdict) -> str | None:
-        found = tested.get((verdict.variant_key, verdict.name, verdict.reading, verdict.aspect))
+        found = tested(verdict)
         if found is None:
             return None
         comparison, family = found
@@ -430,10 +420,10 @@ def contrast_standing(
     page = forms if forms is not None else PageForms.of_bundle(bundle)
     if page.bundle is not bundle:
         raise ValueError("an aspect page's forms were handed in beside a bundle they were not built from")
-    surface, rulers, tested = bundle_decision_surface(bundle), bundle_rulers(bundle), _tested(bundle)
+    surface, rulers, tested = bundle_decision_surface(bundle), bundle_rulers(bundle), comparison_finder(bundle)
 
     def standing(verdict: Verdict) -> ContrastStanding:
-        found = tested.get((verdict.variant_key, verdict.name, verdict.reading, verdict.aspect))
+        found = tested(verdict)
         if found is None:
             return ContrastStanding(None, None, None, "", False, "")
         comparison, _ = found
@@ -523,7 +513,7 @@ def contrast_advice(
     if page.bundle is not bundle:
         raise ValueError("an aspect page's forms were handed in beside a bundle they were not built from")
     rulers = bundle_rulers(bundle)
-    tested = _tested(bundle)
+    tested = comparison_finder(bundle)
 
     def size(comparison: FamilyComparison, change: float, *, whole: bool = False) -> str:
         ruler = rulers.of(comparison.name, comparison.reading)
@@ -535,10 +525,7 @@ def contrast_advice(
 
     def advise(led: Sequence[Verdict]) -> Advised | None:
         found = [
-            (verdict, *hit)
-            for verdict in led
-            if verdict.control is not None
-            and (hit := tested.get((verdict.variant_key, verdict.name, verdict.reading, verdict.aspect))) is not None
+            (verdict, *hit) for verdict in led if verdict.control is not None and (hit := tested(verdict)) is not None
         ]
         read = [(verdict, comparison, family) for verdict, comparison, family in found if comparison.advice is not None]
         if not read:

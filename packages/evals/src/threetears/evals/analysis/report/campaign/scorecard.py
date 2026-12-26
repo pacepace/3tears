@@ -413,7 +413,7 @@ def next_steps(
         if need.kind == "more":
             shown = f"at most {points} worse"
             cost, anew = projection.cost(need), projection.new_campaign
-            # Two words shorter than a gap's, which leaves room for the points and the aspect in one plain sentence.
+            # Two words shorter than a gap's, which leaves room for the points in one plain sentence.
             sized(row.arm_label, shown, need.cases, cost, anew=anew, least=need.least, if_so="if it differs as here")
     return [line for lines in said.values() for line in lines]
 

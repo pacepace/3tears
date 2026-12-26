@@ -232,6 +232,7 @@ __all__ = [
     "campaign_fixture",
     "first_screen_markdown",
     "header_html",
+    "joined_comparisons",
     "kind_fixture",
     "kind_page_of",
     "opening",

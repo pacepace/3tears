@@ -245,7 +245,7 @@ def test_a_lead_opens_on_its_cell_s_reading_for_a_drop_shown_within_the_margin_a
     page = kairo_page()
     (lead,) = _said(page.blocks, "verdict", "answer")
     # qwen3.8-flash ran 897 trials and 2 were not graded (lost to the test setup), which its rate leaves out: the lead says
-    # so (T1, coordinator ruling), counted over the page, and the aspect's Trials names the two and why.
+    # so, counted over the page, and the aspect's Trials names the two and why.
     assert lead.text.split("\n") == [
         "qwen3.8-flash shown worse than September, within the 15-point margin you accept. Pass rate 85.3% → 77.7% (luck "
         "under 0.1%).",

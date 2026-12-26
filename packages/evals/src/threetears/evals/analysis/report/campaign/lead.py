@@ -166,7 +166,7 @@ class _Lines:
     :ivar readings: Every reading a line may gather.
     :ivar besides: What is shown, or likely, on a reading no aspect leads on, by its name.
     :ivar constant: The change on such a reading that was the same on every case, so that no test can set it against luck:
-        its table's words, with the aspects they are said of.
+        its table's words, with each aspect they are said of and whether its own sentence leaves them out.
     :ivar tied: Whether the versions of some aspect tie on its pass rate, so that nothing on it can be shown. That they
         did alike is no finding, so no line says it.
     :ivar margined: Whether any reading is held to a margin the campaign accepts.
@@ -185,7 +185,7 @@ class _Lines:
     advice: list[str] = field(default_factory=list)
     readings: list[_ToldReading] = field(default_factory=list)
     besides: dict[str, list[_ToldReading]] = field(default_factory=dict)
-    constant: dict[tuple[str, str], list[str]] = field(default_factory=dict)
+    constant: dict[tuple[str, str], list[tuple[str, bool]]] = field(default_factory=dict)
     tied: bool = False
     margined: bool = False
     kept: list[tuple[str, list[str]]] = field(default_factory=list)
@@ -462,7 +462,7 @@ def _keep_graded(
 def _keep_line(lines: _Lines, line: VerdictLine, *, name: str) -> None:
     """Keep an aspect's own verdict line whole, as its page and the quick print say it."""
     decisions = [as_sentence(one) if index == 0 else one for index, one in enumerate(line.decisions)]
-    lines.kept.append((f"{f'On {name}: ' if name else ''}{as_sentence(line.lead or line.text)}", decisions))
+    lines.kept.append((f"{f'On {name}: ' if name else ''}{as_sentence(line.lead)}", decisions))
     lines.undecided = lines.undecided or line.undecided
     lines.graded = lines.graded or line.graded
     lines.by_luck = lines.by_luck or line.by_luck
@@ -615,7 +615,7 @@ def _read_besides(
         if _untested_contrast(verdict):
             continue
         if verdict.past_plan is None and stands.withheld == "constant":
-            lines.constant.setdefault((verdict.heading, verdict.words), []).append(name)
+            lines.constant.setdefault((verdict.heading, verdict.words), []).append((name, kept is not None))
         if verdict.past_plan is not None or not_judged(stands.withheld) is not None:
             continue
         shows, better = _contrast_shows(bundle, verdict, stands.luck)
@@ -848,12 +848,12 @@ def _laid(lines: _Lines, readings: CampaignReadings, forms: PageForms) -> list[t
         laid.append((f"{nothing}; see {_where_open(lines)}.", [nothing]))
     laid += _version_lines(told, choice=readings.kind == "choice")
     laid += lines.kept
-    if none_shown or open_ones:
-        # Either line speaks for every reading, so it would be false beside one that is shown, and hide one that is likely.
-        laid += [(line, []) for line in [*_beside_lines(lines.besides), *_constant_lines(lines.constant)]]
-    else:
-        left_out = {heading: [one for one in held if one.left_out] for heading, held in lines.besides.items()}
-        laid += [(line, []) for line in _beside_lines({heading: held for heading, held in left_out.items() if held})]
+    # Either line speaks for every reading, so it would be false beside one that is shown, and hide one that is likely. Else
+    # only an aspect's own sentence does, for those of its aspect.
+    every = none_shown or open_ones
+    besides = {heading: [one for one in held if every or one.left_out] for heading, held in lines.besides.items()}
+    constant = {said: [on for on, left_out in held if every or left_out] for said, held in lines.constant.items()}
+    laid += [(line, []) for line in [*_beside_lines(besides), *_constant_lines(constant)]]
     if some_shown and open_ones:
         laid.append((f"Nothing else is shown; see {_where_open(lines)}.", []))
     laid += [(line, []) for line in _held_lines(lines.held)]
@@ -905,6 +905,8 @@ def _beside_lines(besides: Mapping[str, Sequence[_ToldReading]]) -> list[str]:
     ``Production cost: v2 and v3 shown worse than production on billing.`` Those that show the same are said together."""
     alike: dict[str, list[str]] = {}
     for heading, told in besides.items():
+        if not told:
+            continue
         by_clause: dict[str, list[str]] = {}
         for arm, held in _by_arm(told):
             by_clause.setdefault(_clauses(held, choice=False), []).append(arm)
@@ -918,6 +920,8 @@ def _constant_lines(constant: Mapping[tuple[str, str], Sequence[str]]) -> list[s
     much as production, not judged (every case changed by the same amount).``"""
     together: dict[str, list[str]] = {}
     for (heading, words), aspects in constant.items():
+        if not aspects:
+            continue
         together.setdefault(f"{heading}{_on(aspects)}", []).append(words)
     return [f"{where}: {'; '.join(said)}." for where, said in together.items()]
 

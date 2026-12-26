@@ -27,7 +27,8 @@ before. A host that shows the page as served needs no change. One that matches t
 **Fixed.** A grader's error whose message runs over several lines is said on one, on every page and in the print. The page of
 a campaign that names no control is laid out where one aspect's plan is spent and another's is not; it raised a `KeyError`.
 The page of one version on one aspect that leads on its graders' scores gives no advice where its test setup failed: it says
-that alone, as the print does.
+that alone, as the print does. Where a version ran under several test setups, each setup's own figures stand beside its
+verdict, in the page's first lines, on an aspect's page and in the print; the last setup's stood beside them all.
 
 ### evals: a broken guardrail is said before "switch", and a guardrail of 0 means never
 

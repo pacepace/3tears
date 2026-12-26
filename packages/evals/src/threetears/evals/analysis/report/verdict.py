@@ -83,6 +83,7 @@ from threetears.evals.analysis.bundle.schema import (
     ArmExclusions,
     ArmScoreboard,
     FailCause,
+    ComparisonFamily,
     FamilyComparison,
 )
 from threetears.evals.analysis.bundle.trials import (
@@ -441,8 +442,8 @@ class VerdictLine:
     :ivar rule: The rule that fired.
     :ivar text: Every sentence: the result, then what else the evidence tells apart and each guardrail an arm is not
         shown safe on. The aspect page and the quick print print it.
-    :ivar lead: The result's sentence alone, which the campaign page leads with (its guardrails are its warnings) and
-        the exit line opens with; ``text`` where the line has one sentence.
+    :ivar lead: The result's sentence alone, without its guardrails, which a campaign's page says as its warnings: what that
+        page says of an aspect it does not word itself, and what the exit line opens with; ``text`` where the line has one sentence.
     :ivar decisions: Each decision ``text`` says, word for word and in its order, which a page sets in bold while the
         figures it rests on and the guardrails stay regular; none where nothing is decided (one arm's count, a failed
         setup, too few cases).
@@ -951,21 +952,42 @@ def is_pass_rate(bundle: AnalysisContextBundle, verdict: Verdict) -> bool:
 
 
 def _contrast_of(verdict: Verdict) -> tuple[str | None, ...]:
-    """Which comparison a contrast verdict is of. Two copies of one may differ in what a page has added since."""
+    """Which comparison a contrast verdict is of: every coordinate that tells two apart, the test setup among them, as one
+    version may be read on several. Two copies of one verdict may differ in what a page has added since."""
     return verdict.aspect, verdict.reading, verdict.name, verdict.variant_key, verdict.apparatus_class_id
+
+
+def comparison_finder(
+    bundle: AnalysisContextBundle,
+) -> Callable[[Verdict], tuple[FamilyComparison, ComparisonFamily] | None]:
+    """What finds the comparison a contrast's verdict was read from, and its family: the one way from a verdict to its
+    figures, so that no surface prints one test setup's beside another's verdict.
+
+    :param bundle: The aspect's evidence.
+    :return: From a contrast verdict to both; None where no family holds it.
+    """
+    tested: dict[tuple[str | None, ...], tuple[FamilyComparison, ComparisonFamily]] = {
+        (family.aspect, one.reading, one.name, one.contrast.variant_key, one.contrast.apparatus_class_id): (one, family)
+        for family in bundle.multiple_comparisons.families
+        for one in family.comparisons
+    }
+    return lambda verdict: tested.get(_contrast_of(verdict))
 
 
 def besides_verdicts(
     bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], led: Sequence[Verdict]
 ) -> list[Verdict]:
     """Every contrast verdict a result does not say, a cost after every other: where one shows something a page must say it,
-    or not claim that nothing else is shown.
+    or not claim that nothing else is shown. None where the test setup failed, which leaves no reading a verdict: a cost or a
+    score counts no lost trials of its own, so nothing else would hold it back.
 
     :param bundle: The aspect's evidence.
     :param verdicts: The aspect's typed verdicts.
     :param led: Those the result says; empty where it leads on the pass rate, whose contrasts are then left out.
     :return: Each of them, whatever it came to.
     """
+    if setup_failed(bundle):
+        return []
     # By the comparison and not its measure: a line may say one version's on it and leave out another's.
     said = {_contrast_of(verdict) for verdict in led}
     found = [
@@ -987,7 +1009,10 @@ def led_verdicts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], ord
 
 def advised_verdicts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], order: Sequence[str]) -> list[Verdict]:
     """The contrast verdicts the advice reads: those on the reading fixed in advance (:func:`_first_listed`), whatever
-    the lead passes over as tied. Every surface that advises reads these, never :func:`led_verdicts`."""
+    the lead passes over as tied. Every surface that advises reads these, never :func:`led_verdicts`. None where the test
+    setup failed: there is no verdict to act on."""
+    if setup_failed(bundle):
+        return []
     contrasts = [verdict for verdict in verdicts if verdict.kind == "contrast" and verdict.reading != "trial"]
     fixed = _first_listed(bundle, (verdict.name for verdict in contrasts), order)
     return [verdict for verdict in contrasts if verdict.name == fixed]
@@ -1381,16 +1406,8 @@ def _changes(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list
 
 def _comparison_of(bundle: AnalysisContextBundle, said: Verdict) -> FamilyComparison | None:
     """The comparison a contrast's verdict was read from; None where no family holds it."""
-    place = (said.reading, said.name, said.variant_key, said.apparatus_class_id)
-    return next(
-        (
-            one
-            for family in bundle.multiple_comparisons.families
-            for one in family.comparisons
-            if (one.reading, one.name, one.contrast.variant_key, one.contrast.apparatus_class_id) == place
-        ),
-        None,
-    )
+    found = comparison_finder(bundle)(said)
+    return None if found is None else found[0]
 
 
 def _leaning_costs(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list[Verdict]:
@@ -1895,8 +1912,15 @@ def _separated(bundle: AnalysisContextBundle, arm: Callable[[str], str], *, aske
 __all__ = [
     "Advised",
     "breach_said",
+    "answered_nothing",
+    "answered_sentences",
+    "besides_verdicts",
+    "comparison_finder",
     "graded_contrast",
+    "is_cost",
+    "is_pass_rate",
     "led_verdicts",
+    "under_the_floor",
     "FAIL_CAUSE_WORDS",
     "GUARDRAIL_SAID",
     "ACCOUNT_REFUSED_REMEDY",

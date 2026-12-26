@@ -505,12 +505,9 @@ def _lead_blocks(
             # nothing set in bold.
             line = aspect_line(aspect, readings, report, aspect_forms)
             undecided = undecided or line.undecided
-            said = as_sentence(line.lead or line.text)
+            said = as_sentence(line.lead)
             answered_said = True
             sentences.append(f"On {names(aspect.label)}: {said}" if several else said)
-            if not line.lead:
-                # The whole line says the trials nothing graded already.
-                continue
         elif leads == "tie" and readings.kind == "choice":
             # Every arm passed the same count of the same trials, so no pair on the pass rate can separate them, and a
             # choice reads its arms on nothing else: the lead says there is no clear difference between them, once, as the

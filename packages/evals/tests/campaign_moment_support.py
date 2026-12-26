@@ -149,6 +149,7 @@ class Launch:
     :ivar checked: Whether a check reads its trials; with none, nothing on them passes or fails.
     :ivar raises: Whether the version failed on every case without answering.
     :ivar served: The models that answered, turn by turn over the cases; empty where its own did.
+    :ivar rig: The test setup its trials ran under, by the reviewer pool the toy host records as one; empty for its default.
     """
 
     arm: str
@@ -174,12 +175,14 @@ class Launch:
     checked: bool = True
     raises: bool = False
     served: Sequence[str] = ()
+    rig: str = ""
 
     @property
     def run_id(self) -> str:
         """Its id, which its aspect, version, launch time and set-up make."""
         again = f"-again{self.replicate}" if self.replicate > 1 else ""
-        return f"run-{self.aspect}-{self.arm}-{self.at:g}-{self.starts}{again}"
+        on = f"-{self.rig}" if self.rig else ""
+        return f"run-{self.aspect}-{self.arm}-{self.at:g}-{self.starts}{again}{on}"
 
     def lands(self, index: int) -> float | None:
         """When its ``index``-th case lands; None where it has not."""
@@ -275,6 +278,7 @@ def _run(launch: Launch) -> EvalRun:
         completeness=None if launch.deleted is None else _delivered(launch),
         **({"rubric_scales": {GUARDED: "pass_fail"}} if launch.safe else {}),
         **({"apparatus_settings": {REPLICATE: launch.replicate}} if launch.replicate > 1 else {}),
+        **({"host_payload": {"toyhost": {"reviewer_pool": launch.rig}}} if launch.rig else {}),
     )
 
 

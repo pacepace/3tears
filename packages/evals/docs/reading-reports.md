@@ -96,7 +96,8 @@ In Markdown a lead of one line is bold throughout, as every verdict of one line 
 - A version that is not judged, or not tested, is named with the reason (`v2 not tested on tone (3 cases, under the 5 a rate
   needs).`), and what to do where its plan is spent. One that came late, or whose run is still going, is said to be not
   judged for that, however few cases it has. An aspect that leads on its graders' scores and whose test setup failed says
-  that and how to fix it, and nothing else.
+  that and how to fix it, and nothing else. One that leads on its pass rate keeps its versions' rates, which leave the lost
+  trials out and count them, and says nothing of its other readings.
 - With no control, a version's rates are over the cases both versions ran, and the line says so where one of them ran more.
 - What would settle a reading held to a margin is in the scorecard's **To settle** table.
 - Trials nothing graded are counted once for the page. **Trials**, under each aspect, lists them with the reason.

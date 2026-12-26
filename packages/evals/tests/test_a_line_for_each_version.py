@@ -752,6 +752,72 @@ def test_an_aspect_whose_test_setup_failed_shows_nothing_of_its_graders_readings
     assert len(lines) == 2, lines
 
 
+@pytest.mark.parametrize("lost_by", [("v2",), (CONTROL, "v2")])
+def test_no_score_is_said_on_an_aspect_whose_test_setup_failed(lost_by: Sequence[str]) -> None:
+    """Its rows on the pass rate stay, as each counts the trials its version lost. A score counts none, so nothing but the
+    setup would hold it back, and the aspect's own page gives it no verdict."""
+    tone = [
+        Launch(arm, raised(20, base=0, cases=40), "tone", scores=_scores(dropped, 40))
+        for arm, dropped in ((CONTROL, 0.0), ("v2", 0.7))
+    ]
+    billing = [Launch(arm, raised(by), scores=_scores(0.0, 20)) for arm, by in ((CONTROL, 0), ("v2", 1))]
+    primary = ["passed", ACCURACY]
+    sound = "\n".join(_lines(campaign_at([*billing, *tone], primary=primary, **_TWO)))
+    assert "Field accuracy: v2 shown worse than production" in sound, sound
+    left = [replace(one, lost=range(26, 40)) if one.arm in lost_by else one for one in tone]
+    assert _lines(campaign_at([*billing, *left], primary=primary, **_TWO)) == [
+        "v2 is shown neither better nor worse than production; see the table.",
+        f"Trials not graded, so in no rate here: {14 * len(lost_by)} of 120, listed under Trials.",
+    ]
+
+
+def test_a_version_read_under_two_test_setups_has_each_one_s_own_figures() -> None:
+    """Under one it fell far, and under the other it held level, or fell by less than luck rules out."""
+
+    def ran(first: float, second: float) -> list[Launch]:
+        return [
+            Launch(arm, raised(20), "tone", scores=_scores(drop, 20), rig=rig)
+            for rig, dropped in (("pool-1", first), ("pool-2", second))
+            for arm, drop in ((CONTROL, 0.0), ("v2", dropped))
+        ]
+
+    billing = [Launch(arm, raised(0), scores=_scores(0.0, 20)) for arm in (CONTROL, "v2")]
+    led: dict[str, Any] = {"primary": ["passed", ACCURACY], "listed": [ACCURACY]}
+    for first, second in ((0.6, 0.0), (0.0, 0.6)):
+        shown, *others = _lines(campaign_at([*billing, *ran(first, second)], **led, **_TWO))
+        assert "shown worse than production" in shown and "Field accuracy 88% → 28% on tone" in shown, shown
+        assert not [line for line in others if "worse" in line], others
+        alone = _lead(campaign_at(ran(first, second), aspects={"tone": BEFORE}, **led)).text
+        assert "28% on v2" in alone, alone
+    shown, likely, *_ = _lines(campaign_at([*billing, *ran(0.6, 0.36)], **led, **_TWO))
+    assert "shown worse than production" in shown and "→ 27.7% on tone" in shown, shown
+    assert "likely worse than production" in likely and "→ 51.7% on tone" in likely, likely
+
+
+def test_a_cost_that_rose_alike_on_every_case_is_said_beside_an_aspect_s_own_line() -> None:
+    """Every version is shown better on both aspects, so no other line would say that one costs twice as much."""
+    by = {CONTROL: 0, "v2": 12, "v3": 12}
+    billing = [Launch(arm, raised(up)) for arm, up in by.items()]
+    tone = [
+        Launch(
+            arm,
+            raised(20),
+            "tone",
+            scores=_scores(0.0 if up else 0.6, 20),
+            checked=False,
+            cost=0.004 if arm == "v3" else 0.002,
+        )
+        for arm, up in by.items()
+    ]
+    lines = _lines(campaign_at([*billing, *tone], arms=dict.fromkeys(by, BEFORE), asks=["quality", "cost"], **_TWO))
+    assert lines[0].startswith("v2 shown better") and lines[1].startswith("v3 shown better"), lines
+    assert lines[2].startswith("On tone: Field accuracy: v2 shown better than production"), lines
+    assert (
+        "Production cost on tone: v3 costs 2.0× as much as production, not judged (every case changed by the same amount)."
+        in lines
+    ), lines
+
+
 def test_a_page_of_one_version_whose_test_setup_failed_says_that_alone() -> None:
     """Advice to keep or switch beside it would act on what the line says is no verdict."""
     ran = [
