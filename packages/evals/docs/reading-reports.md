@@ -12,6 +12,7 @@ Read a comparison's page from the top and stop when you can decide:
 | You see | It means | So |
 |---|---|---|
 | `Advice: switch to v2` | On the question you asked, the evidence for v2 is good enough to act on. It reads the question alone. `though the gap could still be luck` after it says you would act before the gap is proven. | Read the guardrails next, then switch if you could switch back. |
+| `v2 breaches the Safe score guardrail. Advice on Right score alone: switch to v2.` | v2 is better on the question and worse, by more than you allow, on something you said must not get worse. | Do not switch. Fix the breach, then run it again. |
 | `Advice: keep v1` | v2 has not shown enough. It does not say v1 is better. | Keep v1, or add cases. |
 | a guardrail `breached` or `undecided` | v2 is worse there than you allow, or might be. No gain pays for it. | Do not ship on it. `undecided` needs more cases that could fail it. |
 | `luck 2%` | Two identical versions would differ this much 2% of the time. | A pass/fail gap is shown better or worse at 5% or less. From 5 to 10% it is `likely better, not shown`, over 10% it could be chance. |
@@ -309,7 +310,8 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   evidence tells apart; with no question, `Exploratory:` (linked to the glossary) and the same, or `no difference is
   shown on any reading. The closest to shown is …`, never "the same". A guardrail an
   arm is not shown safe on is the last sentence, what it means for the decision: `v2 may do worse than v1 on the No
-  invented total score guardrail.` No floor writes this line.
+  invented total score guardrail.` A breach the advice above the verdict opens on is not said again here. No floor writes
+  this line.
 - **A broken floor**, where one is: one bold line per candidate under the verdict, never above the title (in HTML a
   `<p class="flag warning">`, never `role="alert"`): `Adopting v2 overrides the 5-point floor it breaks on routing.` The
   rate that broke it and its interval are the Floors section's. A floor warns and never decides: the verdict above
@@ -518,6 +520,10 @@ reading, asked or not, fixed before anything runs:
 - **Switch** once the evidence that v2 is better has reached 3, while v2 is still ahead. Where the switch would be hard to
   undo, declare it before anything runs (`Eval(..., undo="hard")`) and it takes 10.
 - **Keep** otherwise. A tie keeps the control: it costs nothing, and it is right whenever the candidate is not better.
+- **A guardrail the version breached is said before the switch:** `v2 breaches the Safe score guardrail. Advice on Right
+  score alone: switch to v2. At worst it is 47 points ahead of v1.` The evidence is what it was, and the gate still
+  fails. An `undecided` guardrail stays the last sentence of the verdict, and one breached by a version the advice does
+  not switch to is said there too.
 - **A switch can come before the gap is shown**, since it takes less evidence, and the same sentence says so: `though the
   gap could still be luck`. Once the gap is shown the advice follows it: better reads switch, worse reads keep.
 - **On a question with a margin** (`Eval(..., margin=0.05)`, is v2 no worse?) the evidence is that v2 is no worse than
@@ -720,10 +726,13 @@ measure the host declared `guardrail`. On the quick path, `grader(fn, guard=marg
 `Judge(guard={dimension: margin})` one on a judged dimension, every grade higher-is-better
 ([rung 3c](ladder.md#rung-3c-a-guardrail-decided-on-its-own)). The Guardrails table
 (`guardrails` in the bundle, under the contrasts on every report, `Result.guardrails()` in code) decides each one
-for each arm, on its own 95% interval on `arm − control`. A guardrail has no row in the contrasts table and joins no
+for each arm: one with an allowance on its own 95% interval on `arm − control`, and one declared at 0
+[by a count](#a-guardrail-of-0-means-never). A guardrail has no row in the contrasts table and joins no
 composite, so a gain there cannot hide a loss here. A guardrail that is a check (a pass/fail grader, or a host's
 boolean with a better end) still fails each trial it fails, in the pass rate and in pass^k, and its row here is read on
 top. A judged guardrail fails no trial.
+
+**A guardrail with an allowance** reads:
 
 | Decision | Means | Do |
 |---|---|---|
@@ -733,7 +742,31 @@ top. A judged guardrail fails no trial.
 
 The margin is the measure's `materiality_threshold`, and a judged dimension's is the one its campaign declares
 (`AspectDesign.guardrail_margins`). A guardrail with no margin declared is held at zero change: `held` then
-needs the arm shown no worse at all, which a few cases rarely show. An `Eval` always states one: `guard=0` is refused.
+needs the arm shown no worse at all, which a few cases rarely show. An `Eval` always states one.
+
+### A guardrail of 0 means never
+
+It is counted, not tested. `grader(fn, guard=0)`, or a host's guardrail measure whose `materiality_threshold` is 0, reads:
+
+| Decision | Means | Beside it |
+|---|---|---|
+| breached | on at least one case the arm did worse than the control, with no allowance for luck | how many cases, and the one it fell furthest on: `worse on 3 of 60 cases, double-charge among them` |
+| held | every trial the runs planned was read, on every case of both arms, and on none did the arm do worse | what so many clear cases cannot rule out: `worse on none of 60 cases, though up to 5% of cases like these could still be`. That is the exact 95% bound on a count of none, `1 − 0.05^(1/n)`, about 3 in n and rounded up: 26% at 10 cases, 5% at 60, 1% at 300. It is right at every look, so adding cases costs nothing |
+| undecided | something was not read: a trial lost, failed or never run, a case only one arm ran, or a run still going | which it was, and how many: `worse on no case read, but 1 of v2's 60 trials has not run`. A case that read worse all the same is named: `worse on 1 case read, q07, which the trials not read could undo` |
+
+It has no interval, needs no declared range, and its margin reads `0 (never worse)`. `Result.guardrails()` gives the count
+as `count`. An arm is worse on a case when its trials there came out worse than the control's, whatever a trial with no
+reading would have said, a lost one included. Where an arm answered a case with no value of the reading, and no trial of
+any version gave one, the reading does not apply to that case, so it is in no count. Where one version's cases were answered
+by two models, or by one nothing names, each set-up has a row and a count of its own: a breach under either is a breach, and
+the printed line gives the breach, or else the count over the fewest cases.
+
+**Where luck alone could breach it, the breach says so.** If the control fell short itself, two versions exactly alike could
+breach it, so give it an allowance. Where the two were tried a different number of times, the decision says how often: `v2 was
+tried 180 times and v1 60`. More tries are more chances to fail a case. A judged dimension takes no 0, since a judge's scores
+move between two readings of the same answer.
+
+### What an allowance is read by
 
 **`held` is a claim of safety, so it is read only off a test that holds its error rate.** On a declared range
 (`value_range` on a measure, `grader(..., range=)` on the quick path; a pass/fail and a judged scale have one already)
@@ -743,7 +776,7 @@ at the margin on coarse, skewed scores (a rare four-point drop on 1-5, pass/fail
 is the truth about coarse data: a perfect record shows a pass/fail guardrail within 0.1 of the control only from
 41 cases, and within 0.05 from 83, since fewer agreeing cases cannot rule out a rare drop. The bounded test
 bets in a fixed pseudo-random order, so the order cases were listed in cannot steer it. **With no declared range a
-guardrail is never `held`**: no test of a mean holds its rate there (an unbounded value can hide a rare large
+guardrail with an allowance is never `held`**: no test of a mean holds its rate there (an unbounded value can hide a rare large
 move), so the row reads `undecided` and says to declare the range. It can still read `breached`, off the t interval,
 which blocks an arm rather than clearing one, unless the control failed trials the row leaves out; that claim's rate is
 not guaranteed on skewed values
@@ -952,7 +985,8 @@ heading says otherwise. The case is the unit of analysis: a case's repeats are a
 | A quick question on a pass/fail reading | A bet on which way each case falls, staked evenly on both sides and averaged over seven sizes of stake; each side's evidence reaches `c` at most `1/2c` of the time however often it is read (Ville's inequality). Called at 20 times the comparisons tested together. The interval holds every gap no read has ruled out. |
 | `equivalent` | Paired TOST against the measure's `materiality_threshold`, corrected over its aspect's rows and read at the look's share of α; each one-sided test is the bounded test by betting (Waudby-Smith & Ramdas) on the measure's declared range, which holds α for any distribution on the range at any n; a measure with no declared range is not tested for equivalence. |
 | A bar | Three-valued: the cell's interval against the threshold less the margin (cleared, missed, undecided). A seeded threshold is the incumbent's mean moved √2 − 1 of its half-width toward the permissive end. A spend's or a time's seed uses the clustered t interval's half-width. |
-| A guardrail | Non-inferiority: the 95% interval on arm − control against zero change less the margin. On a declared range the interval is the bounded test by betting (each end a one-sided 2.5% bound; paired on the differences, unpaired each arm's mean at 1.25% and the gap between them); with no declared range it is the comparison's t interval, which can read `breached` but never `held`. |
+| A guardrail with an allowance | Non-inferiority: the 95% interval on arm − control against zero change less the margin. On a declared range the interval is the bounded test by betting (each end a one-sided 2.5% bound; paired on the differences, unpaired each arm's mean at 1.25% and the gap between them); with no declared range it is the comparison's t interval, which can read `breached` but never `held`. |
+| A guardrail of 0 | A count, with no test: `breached` on one case worse, `held` on none over every trial planned. Beside a hold, the exact one-sided 95% bound on a count of none, `1 − 0.05^(1/n)`, which is right however often it is read. |
 | Scope divergence, mechanism checks | The difference tested directly, paired or Welch as for a contrast; a gap with no spread is read by the bounded test on the measure's declared range (a remainder's range from the whole's and the part's), and with none is never called: a mechanism reads `uniform_move_needs_range`, a divergence is counted untested. |
 | Frontier | Dominance by the contrasts' test, Holm across the subject's pairs (a gap of one amount on cost or latency, which declare no range, is never shown); latency ranked on the mean; p95 median-unbiased (Hyndman–Fan type 8) from 13 observations; cost band a lognormal prediction band. |
 | Run history | Paired test per adjacent pair of runs, uncorrected (every case moved by one amount: the bounded test on the declared range, or `not_separated` with the reason); `equivalent` by the same bounded TOST against the threshold, on the measure's declared range (with none, untested, and each step's flag says why). |

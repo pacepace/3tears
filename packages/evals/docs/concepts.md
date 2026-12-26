@@ -522,7 +522,8 @@ Something the candidate must not do: leak data, take a destructive action, break
 on the `boundary` axis (`RubricDim.axis`, which the judge stamps on every score and every "can't tell") or a
 measure the host declares `guardrail=True` is one; on the quick path, `grader(fn, guard=0.02)` declares a
 function's and `Judge(..., guard={"dimension": 0.02})` a dimension's, each with its margin; every grade is
-higher-is-better, so no direction is stated. Guardrails never join the composite or a comparison family; the
+higher-is-better, so no direction is stated. A margin of 0 means never: one case the candidate did worse on breaches it,
+with no allowance for luck. Guardrails never join the composite or a comparison family; the
 bundle decides each one for every arm against the control as `held`, `breached` or `undecided`. A guardrail that
 is a check (a pass/fail grader, or a host's boolean with a better end) still fails each trial it fails, in the pass
 rate and in pass^k; `guard=` only adds the held/breached reading. A judged guardrail fails no trial, so a "can't
@@ -630,7 +631,8 @@ design names (`AspectDesign.primary_readings`); every other reading is a **lead*
 #### Advice
 What to do on a comparison, said above its verdict on the first grader's reading: `switch` to the candidate once the
 evidence that it is better reaches moderate (strong where the switch was declared hard to undo, `Eval(undo="hard")`),
-while it is still ahead, and whenever the verdict has decided it better; `keep` the control otherwise. However often
+while it is still ahead, and whenever the verdict has decided it better; `keep` the control otherwise. Where the
+candidate breached a guardrail, the line says so before it says switch. However often
 anyone looks, if the candidate is not really better (on a question with a margin: if it is worse by more than the
 margin, read as that share of the reading's scale: 5 points are 0.2 of a 1 to 5 score), the advice says switch at most one time in three, or one time in ten for a switch declared hard to undo. A
 program reads

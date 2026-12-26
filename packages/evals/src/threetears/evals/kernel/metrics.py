@@ -563,7 +563,8 @@ class MetricDescriptor(EvalBaseModel):
             "optimized: it serves no merit axis, joins no comparison family and no composite, and the bundle "
             "decides it on its own for each arm against the control (`guardrails`): held, breached or "
             "undecided against its `materiality_threshold` as the margin, or at zero change when it declares "
-            "none. Requires a better end, since 'worse' needs a direction, and no merit axis."
+            "none. A `materiality_threshold` of 0 means never: one case the candidate did worse on breaches it, a count "
+            "with no allowance for luck, so it suits a check the control never fails. Requires a better end, since 'worse' needs a direction, and no merit axis."
         ),
     )
 

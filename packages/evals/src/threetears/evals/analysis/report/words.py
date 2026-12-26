@@ -43,13 +43,14 @@ from threetears.evals.analysis.style import (
     judged_name,
     measure_name,
 )
+from threetears.evals.analysis.report.number_forms.fixed import FixedForms
 from threetears.evals.analysis.report.level_words import EMPTY, NOT_CHANGED, is_empty, is_unset
 from threetears.evals.kernel.campaign import (
     ConfidenceTier,
 )
 from threetears.evals.kernel.declaration import PASS_RATE_READING, CampaignArm
 from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MATCH_MEASURE, goal_check_measure, goal_check_of
-from threetears.evals.kernel.surface import DecisionSurface, GuardrailDecision
+from threetears.evals.kernel.surface import DecisionSurface, GuardrailCheck, GuardrailDecision
 
 if TYPE_CHECKING:
     from threetears.evals.analysis.campaign_bundle import ArmSpelling, CampaignBundle
@@ -354,19 +355,28 @@ _COULD_BE_LUCK = ", though the gap could still be luck"
 
 
 def advice_words(
-    advice: Literal["switch", "keep"], arm: str, control: str, *, on: str = "", uncalled: bool = False
+    advice: Literal["switch", "keep"],
+    arm: str,
+    control: str,
+    *,
+    on: str = "",
+    uncalled: bool = False,
+    alone: str | None = None,
 ) -> str:
     """The advice line's action, the one owner of it: ``Advice: switch to v2.`` or ``Advice: keep v1.``; on a page of
     several aspects, ``Advice on billing: switch to v2.``; ahead of a call, ``Advice: switch to v2, though the gap could still
-    be luck.``
+    be luck.``; after a breach the arm is said to have made, ``Advice on Right score alone: switch to v2.``
 
     :param advice: What the advice says.
     :param arm: The arm it advises switching to, as the page names it.
     :param control: The control it advises keeping, as the page names it.
     :param on: The aspect it is about, opening on its space (`` on billing``); empty on a page of one aspect.
     :param uncalled: Whether it switches on a gap not called better, on a question with no margin.
+    :param alone: The reading the advice rests on, as the page heads it, where the arm broke a guardrail that reading does
+        not hold: the advice is said to be on it alone. None elsewhere.
     :return: The sentence, with its closing stop.
     """
+    on = on if alone is None else f" on {alone}{on} alone"
     said = _ADVICE_ACTIONS[advice].format(arm=arm, control=control, on=on)
     return f"{said.removesuffix('.')}{_COULD_BE_LUCK}." if uncalled else said
 
@@ -601,6 +611,75 @@ def guardrail_words(decision: GuardrailDecision, arm: str, control: str) -> str:
     """A guardrail's decision in words, each arm by its label: ``held: v2 shown no worse than v1 by more than the
     margin``."""
     return GUARDRAIL_DECISION_WORDS[decision].format(arm=arm, control=control)
+
+
+#: How a stored reason names the two sides of a guardrail, each said by its label where a page names them.
+_STORED_SIDE = re.compile(r"\bthe (arm|control)\b")
+
+
+def guardrail_reason_words(check: GuardrailCheck, *, arm: str, control: str) -> str:
+    """Why a guardrail is undecided, as the bundle stores it, each arm by its label.
+
+    :param check: The guardrail.
+    :param arm: The arm checked, by its label.
+    :param control: The control, by its label.
+    :return: The reason, with no closing stop.
+    """
+    named = {"arm": arm, "control": control}
+    return _STORED_SIDE.sub(lambda side: named[side[1]], reason_words(check.undecided_reason) or "")
+
+
+def guardrail_count_words(
+    check: GuardrailCheck, *, arm: str, control: str, case_name: Callable[[str], str], forms: FixedForms
+) -> str:
+    """What a guardrail that must never get worse came to, in words for beside its decision: ``worse on 3 of 60 cases,
+    double-charge among them``. After it, what a reader must know of the count: how often each arm was tried where that
+    differs, and that luck alone could make the breach where the control fell short itself.
+
+    :param check: The guardrail, decided on a count (:attr:`~threetears.evals.kernel.surface.GuardrailCheck.count`).
+    :param arm: The arm checked, by its label.
+    :param control: The control, by its label.
+    :param case_name: Names a case as the page does.
+    :param forms: The page's forms, which hand out its figures.
+    :return: The words, with no closing stop.
+    :raises ValueError: The guardrail was not decided on a count.
+    """
+    count = check.count
+    if count is None:
+        raise ValueError(f"the guardrail {check.name!r} was decided on its interval, not on a count of cases")
+    said = []
+    if check.decision == "held" and count.could_be_worse is not None:
+        said.append(
+            f"worse on none of {forms.count(count.cases).text} cases, though up to "
+            f"{forms.bound_share(count.could_be_worse).text} of cases like these could still be"
+        )
+    elif count.worse_case is not None:
+        among = "" if count.worse == 1 else " among them"
+        said.append(
+            f"worse on {forms.count(count.worse).text} of {forms.count(count.cases).text} cases, "
+            f"{case_name(count.worse_case)}{among}"
+        )
+    else:
+        reason = guardrail_reason_words(check, arm=arm, control=control)
+        if count.in_doubt_case is None:
+            return f"worse on no case read, but {reason}"
+        several = "" if count.in_doubt == 1 else "s"
+        among = " among them" if several else ""
+        return (
+            f"worse on {forms.count(count.in_doubt).text} case{several} read, {case_name(count.in_doubt_case)}{among}, "
+            f"which the trials not read could undo: {reason}"
+        )
+    if count.tries is not None:
+        ours, theirs = count.tries
+        times = "time" if theirs == 1 else "times"
+        said.append(f"{arm} was tried {forms.count(theirs).text} {times} and {control} {forms.count(ours).text}")
+    if count.worse:
+        short = count.control_short
+        cases = "" if short is None else f"{forms.count(short).text} case{'' if short == 1 else 's'}"
+        why = "its score has no declared best" if short is None else f"{control} itself fell short on {cases}"
+        if short != 0:
+            said.append(f"{why}, so luck alone could breach this: give it an allowance")
+    return "; ".join(said)
 
 
 #: What a bar came to on one arm, as a reader says it.

@@ -42,8 +42,8 @@ against the 2.5% it states.
 ### A guardrail is held only on a declared range (accepted limit)
 
 Decided with the fix that made `held` a bounded test's claim (no issue filed yet; tracked with
-[#697](https://github.com/pacepace/3tears/issues/697)'s guardrail pillar): a guardrail on a reading that declares no
-`value_range` is never read `held`.
+[#697](https://github.com/pacepace/3tears/issues/697)'s guardrail pillar): a guardrail with an allowance, on a reading that
+declares no `value_range`, is never read `held`. One declared at 0 is a count and makes no such claim, so it can be.
 
 `held` is a claim of safety. With no declared range no test of a mean holds its error rate at a few cases, and the
 t interval the engine read it off claimed `held` up to 9.5% of the time against 2.5% at the margin on skewed coarse

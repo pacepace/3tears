@@ -72,7 +72,7 @@ import math
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Final, Literal, get_args
+from typing import Final, get_args, Literal, NamedTuple, TYPE_CHECKING
 
 from threetears.evals.analysis.bundle.schema import (
     SEPARATED_VERDICTS,
@@ -414,6 +414,18 @@ def fail_words(cause: str) -> CauseWords:
     return worded
 
 
+class Advised(NamedTuple):
+    """The advice line, and the arm whose broken guardrails it opens on.
+
+    :ivar said: The line, its sentences with their closing stops.
+    :ivar breached: The variant key of the arm it says to switch to, where that arm breached a guardrail and the line opens
+        on it, so the verdict after it does not say so again; None elsewhere.
+    """
+
+    said: str
+    breached: str | None = None
+
+
 @dataclass(frozen=True)
 class VerdictLine:
     """The verdict as the first screen prints it: which rule fired, and the sentences it wrote.
@@ -436,7 +448,8 @@ class VerdictLine:
     :ivar advice: What to do, said above ``text`` (the proof) on every first screen: the advice line over the
         contrasts on the reading fixed in advance (:func:`advised_verdicts`,
         :func:`~threetears.evals.analysis.report.aspect.contrasts.contrast_advice`), whatever ``text`` leads on; empty
-        where there is none to say.
+        where there is none to say. Where it says to switch to an arm that breached a guardrail it opens on the breach,
+        which ``text`` then leaves to it.
     """
 
     rule: VerdictRule
@@ -934,7 +947,7 @@ def verdict_line(
     verdicts: Sequence[Verdict] = (),
     order: Sequence[str] = (),
     evidence: Callable[[Verdict], str | None] | None = None,
-    advice: Callable[[Sequence[Verdict]], str | None] | None = None,
+    advice: Callable[[Sequence[Verdict]], Advised | None] | None = None,
     words: Callable[[Verdict], str] | None = None,
 ) -> VerdictLine:
     """The verdict line, by the first rule that fires (the module docstring's order).
@@ -1001,12 +1014,17 @@ def verdict_line(
         ]
     if any(board.usable_cases < MIN_CASES for board in boards):
         lead = "" if declared_question else "Exploratory: "
-        return VerdictLine(rule="too_small", text=lead + _too_small(bundle, arm) + ungraded)
+        # A breach is decided on however few cases, so it is said before the difference that is not.
+        breaches = [breach_said(bundle, board.variant_key, arm(board.variant_key)) for board in boards]
+        broken = "".join(f"{breach}. " for breach in breaches if breach is not None)
+        few = lead + _too_small(bundle, arm)
+        return VerdictLine(rule="too_small", text=broken + few + ungraded, lead=few)
     rule: VerdictRule = "declared" if declared_question else "exploratory"
     prefix = "" if declared_question else "Exploratory: "
     # The advice reads the reading fixed in advance, whatever the lead below passes over as tied.
     advised = advised_verdicts(bundle, verdicts, order)
-    advised_said = (advice(advised) or "") if advice is not None and advised else ""
+    opening = (advice(advised) if advice is not None and advised else None) or Advised("")
+    advised_said = opening.said
     if verdicts:
         if led := _led_verdicts(bundle, verdicts, order):
             others = _also(bundle, verdicts, {verdict.heading for verdict in led})
@@ -1017,7 +1035,11 @@ def verdict_line(
             decisions = tuple(said.removesuffix(".") for said in led_as())
             return VerdictLine(
                 rule=rule,
-                text=prefix + text + ungraded + _guardrail_sentences(verdicts) + _not_compared_sentences(bundle, arm),
+                text=prefix
+                + text
+                + ungraded
+                + _guardrail_sentences(verdicts, said_of=opening.breached)
+                + _not_compared_sentences(bundle, arm),
                 lead=result,
                 decisions=decisions,
                 undecided=any(
@@ -1070,7 +1092,9 @@ def verdict_line(
     # Every arm not read against the control is said to be, and why, whatever else the line says (its own text, where
     # nothing else was compared, already is that).
     guardrails = (
-        _guardrail_sentences(verdicts) if verdicts else "".join(f" {line}" for line in guardrail_lines(bundle, arm))
+        _guardrail_sentences(verdicts, said_of=opening.breached)
+        if verdicts
+        else "".join(f" {line}" for line in guardrail_lines(bundle, arm))
     ) + not_compared
     return VerdictLine(
         rule=rule,
@@ -1590,14 +1614,17 @@ GUARDRAIL_SAID: dict[str, str] = {
 }
 
 
-def _guardrail_sentences(verdicts: Sequence[Verdict]) -> str:
+def _guardrail_sentences(verdicts: Sequence[Verdict], *, said_of: str | None) -> str:
     """`` v2 may do worse than v1 on the No invented total score guardrail.`` — one sentence per arm and decision,
-    each guardrail named as the page heads it; empty when every guardrail held."""
+    each guardrail named as the page heads it; empty when every guardrail held. The breaches of ``said_of``, an arm's
+    variant key, are left out: the advice before these opens on them (:func:`breach_said`)."""
     said = []
     for decision, template in GUARDRAIL_SAID.items():
         by_arm: dict[tuple[str, str], list[str]] = {}
         for verdict in verdicts:
             if verdict.kind == "guardrail" and verdict.outcome == decision:
+                if decision == "breached" and verdict.variant_key == said_of:
+                    continue
                 names = by_arm.setdefault((verdict.arm, verdict.control or ""), [])
                 if verdict.heading not in names:
                     names.append(verdict.heading)
@@ -1687,6 +1714,25 @@ def guardrail_lines(bundle: AnalysisContextBundle, arm: Callable[[str], str]) ->
         for (name, control), headings in by_arm.items():
             said.append(template.format(arm=name, control=control, named=_guardrails_named(headings)) + ".")
     return said
+
+
+def breach_said(bundle: AnalysisContextBundle, variant_key: str, arm: str) -> str | None:
+    """Every guardrail an arm breached, in the words every other surface says a breach in: ``v2 breaches the Safe score
+    guardrail``.
+
+    :param bundle: The aspect's evidence.
+    :param variant_key: The arm.
+    :param arm: The arm, as the page names it.
+    :return: The words, with no closing stop; None where it breached none.
+    """
+    named = list(
+        dict.fromkeys(
+            guardrail_name(bundle, check.name, check.reading)
+            for check in bundle.guardrails.checks
+            if check.decision == "breached" and check.contrast.variant_key == variant_key
+        )
+    )
+    return GUARDRAIL_SAID["breached"].format(arm=arm, named=_guardrails_named(named)) if named else None
 
 
 def _guardrails_named(headings: Sequence[str]) -> str:
@@ -1785,6 +1831,8 @@ def _separated(bundle: AnalysisContextBundle, arm: Callable[[str], str], *, aske
 
 
 __all__ = [
+    "Advised",
+    "breach_said",
     "graded_contrast",
     "FAIL_CAUSE_WORDS",
     "GUARDRAIL_SAID",

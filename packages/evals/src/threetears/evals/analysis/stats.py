@@ -2379,6 +2379,89 @@ def guardrail_whichever_way(
     return verdict._replace(decision="undecided"), graded.decision != "undecided"
 
 
+def unseen_share(cases: int) -> float:
+    """Of cases like those read, the most that could be of a kind none of them was: the one-sided 95% bound on a count of
+    none, exact (``1 - 0.05 ** (1 / cases)``, about 3 in ``cases``).
+
+    Reading it again as cases are added costs nothing: the bound is wrong only where every case up to the first count it
+    would be wrong at came out clear, and that happens at most 5% of the time however many later counts are read.
+
+    :param cases: The cases read, at least one, none of which was of the kind.
+    :return: The share, over 0 and under 1.
+    """
+    return 1.0 - math.pow(SIGNIFICANCE_ALPHA, 1.0 / cases)
+
+
+class CasesRead(NamedTuple):
+    """One arm's cases on a reading that must never get worse, each case's value a mean over its trials.
+
+    :ivar values: Each case's value over the trials read on it.
+    :ivar worst: The same with each trial that gave no reading at the reading's worst; a case with one is left out where
+        nothing bounds what it would have read.
+    :ivar best: The same at its best.
+    """
+
+    values: Mapping[str, float]
+    worst: Mapping[str, float]
+    best: Mapping[str, float]
+
+
+def _falls_short(value: float, against: float, *, higher_is_better: bool) -> bool:
+    """Whether a case's value is on the worse side of another, past what rounding a mean of the same trials leaves."""
+    if math.isclose(value, against, rel_tol=1e-9, abs_tol=1e-12):
+        return False
+    return value < against if higher_is_better else value > against
+
+
+class CasesWorse(NamedTuple):
+    """The cases an arm did worse on than the control, read on both, by id, the one it fell furthest on first and ties in
+    the cases' order.
+
+    :ivar shown: Those it did worse on whatever the trials with no reading would have read.
+    :ivar in_doubt: Those it did worse on as read, where such a trial could undo it.
+    """
+
+    shown: list[str]
+    in_doubt: list[str]
+
+
+def cases_worse(control: CasesRead, contrast: CasesRead, *, higher_is_better: bool) -> CasesWorse:
+    """The cases an arm did worse on than the control: what a guardrail that must never get worse counts, with no allowance
+    for luck.
+
+    :param control: The control's cases.
+    :param contrast: The arm's.
+    :param higher_is_better: Which way is better on the reading.
+    :return: The cases it is shown worse on, and those in doubt.
+    """
+    worse = [
+        case
+        for case in sorted(control.values.keys() & contrast.values.keys())
+        if _falls_short(contrast.values[case], control.values[case], higher_is_better=higher_is_better)
+    ]
+    worse.sort(key=lambda case: -abs(contrast.values[case] - control.values[case]))
+    shown = [
+        case
+        for case in worse
+        if case in control.worst
+        and case in contrast.best
+        and _falls_short(contrast.best[case], control.worst[case], higher_is_better=higher_is_better)
+    ]
+    settled = set(shown)
+    return CasesWorse(shown, [case for case in worse if case not in settled])
+
+
+def cases_short(values: Iterable[float], best: float, *, higher_is_better: bool) -> int:
+    """How many cases fell short of a reading's best: on a check, those it failed at least once.
+
+    :param values: Each case's value.
+    :param best: The end of the reading's range that is better.
+    :param higher_is_better: Which way is better on the reading.
+    :return: The count.
+    """
+    return sum(1 for value in values if _falls_short(value, best, higher_is_better=higher_is_better))
+
+
 class SeparationTest(NamedTuple):
     """What :func:`separation_test` came to: the two-sided p where a test ran, and why none did where one was refused.
 
@@ -4461,6 +4544,7 @@ def paired_case_variance(
 
 __all__ = [
     "BAR_SEED_HALF_WIDTH_FRACTION",
+    "CasesRead",
     "DECLARED_DIRECTION_SHARE",
     "DETECTABLE_POWER",
     "ADVICE_BARS",
@@ -4499,7 +4583,9 @@ __all__ = [
     "bounded_mean_p",
     "case_means",
     "case_rate_interval",
+    "cases_short",
     "cases_to_clear",
+    "cases_worse",
     "ci_half_width",
     "clustered_standard_error",
     "cohen_kappa",
@@ -4551,6 +4637,7 @@ __all__ = [
     "bounded_separation_p",
     "UNIFORM_MOVE_NEEDS_RANGE",
     "UNIFORM_MOVE_OUTSIDE_RANGE",
+    "unseen_share",
     "small_sample_case_means",
     "standard_error_of_mean",
     "t_critical_two_sided",

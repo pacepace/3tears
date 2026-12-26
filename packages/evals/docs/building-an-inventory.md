@@ -308,8 +308,10 @@ cases of the same kind as well: an edit nearly always passes the misses it was w
 
 **To show nothing got worse** (a [margin](ladder.md#rung-3b-good-enough-within-a-margin) or a
 [guardrail](ladder.md#rung-3c-a-guardrail-decided-on-its-own)) with no failure on either side takes 41 cases for a margin
-of 10 points, 83 for 5 and 211 for 2, and more once either side fails any. Count only the cases that could fail it: the
-rest pass whatever the version does, so they make the count without showing anything.
+of 10 points, 83 for 5 and 211 for 2, and more once either side fails any. A guardrail that must never get worse
+(`guard=0`) holds on two cases or more, every trial of them read, and says what they cannot rule out: 60 clear ones leave up to 5% of cases like them,
+100 leave 3% and 300 leave 1%. Count only the cases that could fail it: the rest pass whatever the version does, so they make
+the count without showing anything.
 
 **To read one version's own rate**, look at the 95% interval beside it. For a model that got 90% right, one run per case:
 

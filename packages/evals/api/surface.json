@@ -2641,6 +2641,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.kernel.GuardrailCount": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.kernel.GuardrailDecision": {
       "kind": "literal",
       "signature": "",

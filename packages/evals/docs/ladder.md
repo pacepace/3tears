@@ -379,7 +379,8 @@ and the warning on its page:
 ```
 
 **The lesson: undecided is not safe, and the advice does not know that.** The advice reads the question alone, so it says
-switch while the gate fails. Read the guardrail before you act on it.
+switch while the gate fails. Read the guardrail before you act on it. Had v2 broken the guardrail, the advice would open on
+that: `v2 breaches the No invented total score guardrail. Advice on Whole invoice score alone: switch to v2.`
 
 **Most of your cases may have nothing to say about it.** Only 7 of these 30 invoices print no total, and the other 23
 pass whatever the model does. So 99% flatters both prompts: each invented a total once in the 21 tries where it could.
@@ -388,6 +389,16 @@ of their own, so the page reads the rule on them alone.
 
 **Count the cost when you declare it.** With nothing going wrong on either side, showing "no more than 10 points worse"
 takes 41 cases, 5 points takes 83 and 2 points takes 211. Do not widen the margin to make it pass.
+
+**Where never means never, declare `guard=0`.** It is a count and no test: one case v2 did worse on than v1 breaches it, and
+the line names it, `guardrail breached against v1: worse on 1 of 60 cases, freight-credit`. With every case read on both and
+none worse it is held, and the line says what so many clear cases cannot rule out: `worse on none of 60 cases, though up to 5%
+of cases like these could still be`.
+
+A trial that was lost, failed or never run leaves it undecided, which fails the build, so nothing is held on answers nobody
+saw. Use it on a check v1 never fails. Where v1 fails now and then, two prompts exactly alike could breach it by luck, and
+the page says so: give that one an allowance. A judge's dimension takes no 0, since its scores move between two readings of one
+answer.
 
 ## Rung 3d: the gate in CI
 

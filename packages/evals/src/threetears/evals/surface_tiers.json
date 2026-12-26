@@ -529,6 +529,7 @@
 "threetears.evals.kernel.GroupsRead": "provisional",
 "threetears.evals.kernel.GuardrailCell": "provisional",
 "threetears.evals.kernel.GuardrailCheck": "provisional",
+"threetears.evals.kernel.GuardrailCount": "provisional",
 "threetears.evals.kernel.GuardrailDecision": "provisional",
 "threetears.evals.kernel.GuardrailMargin": "provisional",
 "threetears.evals.kernel.GuardrailReadings": "provisional",

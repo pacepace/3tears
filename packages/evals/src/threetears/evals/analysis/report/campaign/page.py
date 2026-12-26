@@ -470,7 +470,7 @@ def _lead_blocks(
         # whatever the lead below passes over as tied; on a page of several aspects, each naming its own.
         if fixed := advised_verdicts(report.bundle, report.verdicts, order):
             advised = contrast_advice(report.bundle, forms=aspect_forms.get(aspect.label), on=on)(fixed)
-            sentences += [advised] if advised else []
+            sentences += [advised.said] if advised is not None else []
         led_as = partial(
             led_sentences,
             report.bundle,

@@ -13,6 +13,11 @@ than the control an arm may be and still hold, in the reading's own units (0.02 
 the direction is which way is better. ``held`` needs the arm shown no worse than the margin, ``breached``
 needs it shown worse by more, and anything in between is ``undecided``, which is never read as safe. ``held``
 also needs the reading's range: a ``bool`` scorer's is 0 to 1, any other's is declared in ``ranges=``.
+
+**A margin of 0 means never** (owner ruling, 2026-12-26), and is counted, not tested: one case the arm did worse on
+breaches it, with no allowance for luck, and it is held where every case was read on both arms and none was worse. So it
+suits a check the control never fails. On one the control fails now and then, two versions exactly alike could breach it by
+luck, and the page says so: give that one an allowance.
 """
 
 from __future__ import annotations
@@ -36,9 +41,8 @@ class Guardrail:
     """A reading every arm must not get worse on than the control by more than ``margin``.
 
     :ivar margin: How much worse than the control an arm may be and still hold, in the reading's own units: a
-        positive number. On a pass/fail scorer it is a share of cases (0.02: two cases in a hundred); on a
-        judged 1-5 dimension, points of the scale. Required: no margin is ever assumed, and with none no
-        arm could ever be shown to hold.
+        positive number, or 0 for never worse on any case. On a pass/fail scorer it is a share of cases (0.02: two cases
+        in a hundred); on a judged 1-5 dimension, points of the scale, over 0. Required: no margin is ever assumed.
     :ivar direction: Which way is better on the reading: ``"higher_is_better"`` (``no_leak`` passes) or
         ``"lower_is_better"`` (``leaked`` passes). Required, since "worse" needs one. A judged dimension
         is scored with higher better, so it takes ``"higher_is_better"``.
@@ -49,7 +53,8 @@ class Guardrail:
     ``held``**: with no range no test of a mean holds its error rate (a rare large drop can hide in a few cases), so
     such a guardrail can be shown ``breached`` but otherwise reads ``undecided``, its reason naming ``ranges=``. On a
     range, ``held`` is read off the bounded test, which holds its 2.5% error rate at any number of cases — and so
-    needs the cases to rule out a rare drop: twelve agreeing pass/fail cases do not show a 0.05 margin held.
+    needs the cases to rule out a rare drop: twelve agreeing pass/fail cases do not show a 0.05 margin held. One declared
+    at 0 needs no range, since a count makes no test.
     """
 
     margin: float
@@ -58,13 +63,13 @@ class Guardrail:
     def __post_init__(self) -> None:
         """Refuse a guardrail no arm could be decided against.
 
-        :raises ValueError: A margin that is not a positive finite number, or a direction that is neither.
+        :raises ValueError: A margin that is neither a positive finite number nor 0, or a direction that is neither.
         """
-        if not _a_number(self.margin) or self.margin <= 0:
+        if not _a_number(self.margin) or self.margin < 0:
             raise ValueError(
                 f"a guardrail's margin is how much worse than the control an arm may be and still hold, a positive "
-                f"number in the reading's own units (0.02 is two points on a pass rate), not {self.margin!r}; no "
-                "margin is assumed, and with none no arm could be shown to hold"
+                f"number in the reading's own units (0.02 is two points on a pass rate), or 0 for never worse on any "
+                f"case, not {self.margin!r}; no margin is assumed"
             )
         if self.direction not in _DIRECTIONS:
             raise ValueError(

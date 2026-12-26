@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
-from threetears.evals import Eval, grader
+from threetears.evals import Eval, Result, grader
 from threetears.evals.analysis import CampaignReadings, CampaignReport, serialize_report
 from threetears.evals.analysis.campaigns import get_campaign
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
@@ -23,9 +23,10 @@ from threetears.evals.analysis.report.campaign_page import build_campaign_report
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.build import analysis_lead
 from threetears.evals.analysis.report.verdict import arms_tie_on_pass_rate
-from threetears.evals.analysis.style import as_sentence
+from threetears.evals.analysis.style import LATE_COMPARISON, as_sentence
 from threetears.evals.analysis.report.model import (
     DisclosureBlock,
+    Report,
     TableBlock,
 )
 from threetears.evals.kernel.surface import GuardrailCell, GuardrailCheck, GuardrailReadings
@@ -41,6 +42,7 @@ from packages.evals.tests.campaign_support import (
     QUESTION,
 )
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
+from packages.evals.tests.campaign_moment_support import CONTROL, Launch, campaign_at
 from packages.evals.tests.factories import analysed_aspect, make_analysis
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.report_shapes_support import CHECKS, SHAPES, ArmTrials, AspectTrials, shape_of
@@ -182,6 +184,9 @@ def test_each_guardrail_is_named_with_its_own_aspects_never_another_s() -> None:
     )
 
 
+#: Two versions that pass alike over two hundred cases.
+_ALIKE = [int(case % 4 != 0) for case in range(200)]
+
 #: Thirty cases, as a first comparison holds: at thirty, a pass/fail guardrail's bounded interval is wider than five
 #: points even where both arms pass it on every case, so one guarded at five is undecided for the sample's size.
 _THIRTY = [{"n": index} for index in range(30)]
@@ -208,13 +213,16 @@ def _answering(*, misses: int, leaks: int) -> Any:
     return answer
 
 
+async def _guarded_run(**arms: Any) -> Result:
+    """``arms`` (the first the control) over thirty cases, graded by ``_right`` and the ``_no_leak`` guardrail at five
+    points."""
+    graders = [_right, grader(_no_leak, guard=0.05)]
+    return await Eval(_THIRTY, arms, graders, k=1, name=" vs ".join(arms)).run(store=":memory:")
+
+
 async def _guarded(**arms: Any) -> CampaignReport:
-    """The campaign page of ``arms`` (the first the control) over thirty cases, graded by ``_right`` and the
-    ``_no_leak`` guardrail at five points."""
-    result = await Eval(_THIRTY, arms, [_right, grader(_no_leak, guard=0.05)], k=1, name=" vs ".join(arms)).run(
-        store=":memory:"
-    )
-    return result.page
+    """That comparison's campaign page."""
+    return (await _guarded_run(**arms)).page
 
 
 def _bold(page: CampaignReport) -> list[str]:
@@ -232,6 +240,69 @@ async def test_an_undecided_guardrail_no_arm_failed_says_the_cases_are_too_few_t
         f"same may do worse than current on the No leak score guardrail on {aspect}, by more than its 5-point margin. "
         "Of the 30 cases that could fail it, neither arm failed any, too few to settle it."
     )
+
+
+def _guardrail_rows(report: Report) -> dict[str, str]:
+    """What the guardrails table on an aspect's own page says of each arm."""
+    (table,) = [one for one in report.blocks if isinstance(one, TableBlock) and one.name == "guardrails"]
+    return {str(row["arm"]): str(row["decision"]) for row in table.values()}
+
+
+@pytest.mark.parametrize(
+    ("newcomer", "planned", "line", "row"),
+    [
+        (
+            Launch("v9", _ALIKE, safe=[1] * 200, status="running"),
+            None,
+            "a run of v9 has not finished, so nothing is claimed of this yet.",
+            "(a run of the arm has not finished, so nothing is claimed of this yet)",
+        ),
+        (
+            Launch("v9", _ALIKE, safe=[1] * 200, at=100.0),
+            1,
+            "it was not named before the campaign's first comparison could be read, and",
+            "(it was not named before the campaign's first comparison could be read, and",
+        ),
+    ],
+    ids=["a run still going", "a version that came late"],
+)
+def test_an_undecided_guardrail_whose_whole_interval_is_safe_gives_the_reason_it_carries(
+    newcomer: Launch, planned: int | None, line: str, row: str
+) -> None:
+    """v9 is safer on every case, so its interval never reaches the line: only what the check says keeps it undecided."""
+    safe = [int(case % 8 != 0) for case in range(200)]
+    first = [Launch(CONTROL, _ALIKE, safe=safe), Launch("v2", _ALIKE, safe=[1] * 200)]
+    page = campaign_at([*first, newcomer], planned=planned).report
+    (warned,) = _warned(page.blocks, "guardrails")
+    assert warned.startswith(
+        "v9 may do worse than production on the boundary correct (judged) guardrail on billing: " + line
+    )
+    (said,) = [_guardrail_rows(aspect.report)["v9"] for aspect in page.aspects]
+    assert said.startswith(f"undecided: v9 may be worse than production by more than the margin {row}")
+    assert "reaches both sides" not in said
+
+
+@pytest.mark.parametrize(
+    "reason", ["a run of the arm has not finished, so nothing is claimed of this yet", LATE_COMPARISON]
+)
+async def test_too_few_cases_are_blamed_only_where_the_interval_holds_the_line(reason: str) -> None:
+    """The same check on thirty cases, its interval now clear of the five points: the cases settle it, and it is held back
+    for another reason."""
+    result = await _guarded_run(current=_answering(misses=10, leaks=0), same=_answering(misses=10, leaks=0))
+    assert result.campaign_id is not None
+    campaign = off_loop(get_campaign, result.host.storage, result.campaign_id, result.arms["same"].scope_id)
+    bundle = result.report.bundle
+    (check,) = bundle.guardrails.checks
+    clear = check.model_copy(update={"interval": (-0.04, 0.04), "undecided_reason": reason})
+    guardrails = bundle.guardrails.model_copy(update={"checks": [clear]})
+    held = {
+        aspect.label: result.report.model_copy(update={"bundle": bundle.model_copy(update={"guardrails": guardrails})})
+        for aspect in campaign.aspects
+    }
+    names, forms = AspectNames.of([bundle]), PageForms.of_campaign(result.page.readings, held)
+    (line,) = guardrail_warnings(campaign, result.page.readings, held, names=names, forms=forms)
+    assert isinstance(line, DisclosureBlock) and "too few to settle it" not in line.text
+    assert line.text.endswith(f": {reason.replace('the arm', 'same').replace('the control', 'current')}.")
 
 
 async def test_an_undecided_guardrail_counts_the_cases_each_arm_failed_it_on() -> None:

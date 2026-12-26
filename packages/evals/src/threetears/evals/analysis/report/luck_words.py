@@ -28,7 +28,7 @@ from typing import Final, Literal, NamedTuple
 from threetears.evals.analysis.luck import LUCK_EDGE
 from threetears.evals.analysis.report.number_forms.fixed import FixedForms
 from threetears.evals.analysis.report.unit_once import interval_beside
-from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, unseen_share
 from threetears.evals.analysis.style import ADDITIONS_UNTIMED, COUNTED_SINCE, NO_CLEAR_DIFFERENCE
 
 __all__ = [
@@ -386,7 +386,7 @@ def shown_means(
         said = f"{alike} 1 campaign in {FixedForms().one_in(SIGNIFICANCE_ALPHA).text} would show any gap."
     else:
         said = f"{alike} {FixedForms().confidence_share(at_most).text} of campaigns would show any gap. {COUNTED_SINCE}"
-    rarest = FixedForms().one_in(1.0 - SIGNIFICANCE_ALPHA ** (1.0 / fewest)).text
+    rarest = FixedForms().one_in(unseen_share(fewest)).text
     said = f"{said} " if said else ""
     said += (
         f"With {fewest} case{'' if fewest == 1 else 's'}, a kind of case rarer than about 1 in {rarest} may be missing, and "

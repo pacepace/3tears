@@ -65,6 +65,7 @@ from threetears.evals.kernel import (
     CONFUSION_CELL_MEASURE,
     MATCH_MEASURE,
     ArmGuardrails,
+    GuardrailCheck,
     GuardrailMargin,
     GuardrailReadings,
     confusion_cell,
@@ -158,6 +159,9 @@ QUIET_MISSES = 5
 
 #: How many characters of an answer a miss line shows where the graded field cannot be read off it.
 _MISS_ANSWER_CHARS = 120
+
+#: What a guardrail comes to, from the one that lets an arm through to the one that keeps it back.
+_KEEPS_BACK = ("held", "undecided", "breached")
 
 
 def coordinates(arm: str) -> dict[str, str] | None:
@@ -743,14 +747,28 @@ class Result:
 
     def _guardrail_said(self, arm: str) -> dict[str, str]:
         """What this comparison came to on each guardrail for ``arm``, by measure name, as its measure line says it:
-        ``guardrail undecided against v1``; the control's, that the other arms are decided against it."""
+        ``guardrail undecided against v1``, and of one that must never get worse what was counted, ``guardrail breached
+        against v1: worse on 3 of 60 cases, double-charge among them``; the control's, that the other arms are decided
+        against it. A count read under several set-ups says the one that keeps the arm back most: a breach under any, then
+        one undecided, then the one held on fewest cases."""
         if arm == self.control:
             return {
                 check.name: "the guardrail the other arms are decided against"
                 for check in self.guardrail_readings.checks
             }
         control = _shown_arm_name(self.control)
-        return {row["measure_id"]: f"guardrail {row['outcome']} against {control}" for row in self.guardrails(arm)}
+        rows = self.guardrails(arm)
+        # The last row of a measure is the one its line says.
+        rows.sort(
+            key=lambda row: (
+                (0, 0) if row["count"] is None else (_KEEPS_BACK.index(row["outcome"]), -row["count"]["cases"])
+            )
+        )
+        return {
+            row["measure_id"]: f"guardrail {row['outcome']} against {control}"
+            + ("" if row["count"] is None else str(row["decision"]).removeprefix(row["outcome"]))
+            for row in rows
+        }
 
     def _measure_texts(self, forms: PageForms, summary: EvalSummary, arm: str) -> list[str]:
         """Each measure's line, the classifier's ``match`` under its field's name and its matrix's count left out.
@@ -1200,7 +1218,8 @@ class Result:
 
         A guardrail (``grader(guard=...)``, ``Judge(guard=...)``) is decided on its own for each arm against the
         control, never in the contrasts: ``held`` when the arm is shown no worse than the control by more than the
-        margin, ``breached`` when it is shown worse by more, and ``undecided`` otherwise, which is never safe.
+        margin, ``breached`` when it is shown worse by more, and ``undecided`` otherwise, which is never safe. One declared
+        at 0 must never get worse: a single case the arm did worse on breaches it.
 
         :param arm: Only this arm's rows, by its key in :attr:`arms`; ``None`` keeps every arm's.
         :return: One row per guardrail and arm, keyed ``arm`` (the arm checked, by its key in :attr:`arms`),
@@ -1208,7 +1227,11 @@ class Result:
             ``breached`` or ``undecided``), ``contrast`` (the arm, as the report names it), and the table's other
             columns: ``guardrail`` (as the report heads it), ``control_mean`` and ``arm_mean``, ``cases``,
             ``delta`` (arm minus control), ``interval`` (on the delta), ``margin`` and ``decision`` (the outcome in
-            words, with why when undecided); empty when no reading is a guardrail or no control resolved.
+            words, with why when undecided). ``count`` is what a guardrail declared at 0 is decided on, as
+            :class:`~threetears.evals.kernel.surface.GuardrailCount` holds it (``cases``, ``worse``, ``worse_case``,
+            ``in_doubt``, ``in_doubt_case``, ``could_be_worse``, ``control_short``, ``tries``), each case by the id its
+            author gave it, else its place, and None on every other. Empty when no reading is a guardrail or no
+            control resolved.
         :raises ValueError: ``arm`` names no arm.
         """
         if arm is not None:
@@ -1223,6 +1246,15 @@ class Result:
         if len(checks) != len(rows):
             return []
         arm_of_variant = {variant: key for key, variant in self.arm_variants.items()}
+        # Each case as its author wrote it, never the id it is stored under.
+        written = {one.case_id: one.case for summary in self.arms.values() for one in summary.case_results or ()}
+
+        def counted(check: GuardrailCheck) -> dict[str, Any] | None:
+            if check.count is None:
+                return None
+            held = check.count.model_dump()
+            return held | {key: written.get(held[key], held[key]) for key in ("worse_case", "in_doubt_case")}
+
         return [
             {
                 "arm": arm_of_variant.get(check.contrast.variant_key),
@@ -1230,6 +1262,7 @@ class Result:
                 "outcome": check.decision,
                 "contrast": row["arm"],
                 **{key: value for key, value in row.items() if key != "arm"},
+                "count": counted(check),
             }
             for check, row in zip(checks, rows, strict=True)
             if arm is None or arm_of_variant.get(check.contrast.variant_key) == arm

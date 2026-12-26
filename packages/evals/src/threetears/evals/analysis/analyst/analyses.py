@@ -402,10 +402,10 @@ def _implied(report_input: ReportInput, arm: str) -> list[ImpliedFact]:
 
 
 def breached_guardrails(report_input: ReportInput, arm: str) -> list[str]:
-    """The guardrails the pipeline read breached for an arm, by the name the input gives each (its dimension,
-    measure or id); ``guardrail`` where it gives none."""
+    """The guardrails the pipeline read breached for an arm, each by the key of its measure or judged dimension (its
+    ``name`` in the input); ``guardrail`` where the input names none."""
     return [
-        str(guardrail.get("dimension") or guardrail.get("measure") or guardrail.get("id") or "guardrail")
+        str(guardrail.get("name") or "guardrail")
         for guardrail in report_input.guardrails
         if str(guardrail.get("arm")) == arm and guardrail.get("decision") == "breached"
     ]

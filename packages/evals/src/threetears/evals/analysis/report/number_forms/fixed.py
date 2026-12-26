@@ -163,6 +163,17 @@ class FixedForms:
         digits = spell_at(size / 10**places, places)
         return self._issue("", "", "share", share, digits + PERCENT, digits, PERCENT)
 
+    def bound_share(self, share: float) -> Printed:
+        """The most a share could be, in the form :meth:`banded_share` prints and rounded up, so no printed bound is under
+        the one computed: ``1.2%`` is ``2%``, and ``0.75%`` is ``0.8%``.
+
+        :param share: The bound, 0 to 1.
+        :return: The bound.
+        """
+        steps = 1000 if share <= 0.009 else 100
+        # What the scaling adds in floating point is no part of the bound, and would round a whole percent up.
+        return self.banded_share(math.ceil(round(share * steps, 9)) / steps, under=(), over=())
+
     def one_in(self, share: float) -> Printed:
         """How many there are to each one a small share counts, whole: the ``20`` of "1 campaign in 20" for a share of
         0.05. The words around it are the caller's.

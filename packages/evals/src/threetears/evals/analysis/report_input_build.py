@@ -768,6 +768,7 @@ class _Builder:
                 "margin": check.margin,
                 "margin_declared": check.margin_declared,
                 "decision": check.decision,
+                **({} if check.count is None else {"count": check.count.model_dump()}),
             }
             for aspect in self.bundle.aspects
             for check in aspect.guardrails.checks

@@ -109,9 +109,11 @@ from threetears.evals.analysis.report.parts.words import (
 )
 from threetears.evals.analysis.report.verdict import (
     MIN_CASES,
+    Advised,
     VerdictLine,
     answered_nothing,
     arms_tie_on,
+    breach_said,
     verdict_line,
 )
 from threetears.evals.analysis.report.words import (
@@ -402,7 +404,7 @@ def contrast_evidence(
 
 def contrast_advice(
     bundle: AnalysisContextBundle, *, forms: PageForms | None = None, on: str = ""
-) -> Callable[[Sequence[Verdict]], str | None]:
+) -> Callable[[Sequence[Verdict]], Advised | None]:
     """The advice line over ``bundle``'s contrasts on the reading fixed in advance
     (:func:`~threetears.evals.analysis.report.verdict.advised_verdicts`), said above their proof: what to do, read off
     each contrast's stored ``advice`` (:func:`~threetears.evals.analysis.stats.advice_path`), in the advice's words
@@ -413,7 +415,9 @@ def contrast_advice(
       gap not called better says in the same sentence that it could still be luck. On a question with a margin the advice
       rests on the margin and not on the gap: it says what the margin's own test shows
       (:func:`~threetears.evals.analysis.report.words.advice_margin_words`), and leaves how far behind the arm could be to
-      the likely range after it, so one gap has one worst case;
+      the likely range after it, so one gap has one worst case. Where that arm breached a guardrail the line opens on the
+      breach and says which reading alone the advice is on, since a reader may stop there (owner, 2026-12-26): ``v2 breaches
+      the Safe score guardrail. Advice on Right score alone: switch to v2.``;
     - **keep**, where no arm is advised: on a question with a margin, that the leading arm could be worse by more than it;
       otherwise where the leading arm stands, and, where it is ahead, the bar a switch needs beside its evidence.
 
@@ -443,7 +447,7 @@ def contrast_advice(
         said = page.ruled_change_size(ruler, change, places=places, measure=comparison.name, kind=comparison.reading)
         return f"{said}{'' if ruler.unit != PERCENT else ' point' if said == '1' else ' points'}"
 
-    def advise(led: Sequence[Verdict]) -> str | None:
+    def advise(led: Sequence[Verdict]) -> Advised | None:
         found = [
             (verdict, *hit)
             for verdict in led
@@ -455,7 +459,8 @@ def contrast_advice(
             # An engine campaign's: no bet read any of its families, so nothing keeps a running evidence.
             engine = not any(read_by_bet(family) for family in bundle.multiple_comparisons.families)
             tested_once = any(comparison.p_raw is not None for _, comparison, _ in found)
-            return DECIDE_BY_PROOF_SENTENCE if engine and tested_once and bundle.question_declared and not on else None
+            proof = engine and tested_once and bundle.question_declared and not on
+            return Advised(DECIDE_BY_PROOF_SENTENCE) if proof else None
 
         def gain(entry: tuple[Verdict, FamilyComparison, ComparisonFamily]) -> float:
             delta = entry[1].delta or 0.0
@@ -487,44 +492,53 @@ def contrast_advice(
         # What holds a row back is the caveat that matters most.
         if comparison.held_back == "lost" and not switching and (margin is not None or lead > 0):
             action = advice_words("keep", verdict.arm, verdict.control, on=on)
-            return f"{action} {advice_lost_words(verdict.arm, accepted=accepted)}"
+            return Advised(f"{action} {advice_lost_words(verdict.arm, accepted=accepted)}")
         if comparison.held_back == "disagree" and (
             margin is None or not interval_holds(comparison.bounded_interval, comparison.delta)
         ):
-            return f"{advice_words('keep', verdict.arm, verdict.control, on=on)} {ADVICE_CASES_DISAGREE}"
+            return Advised(f"{advice_words('keep', verdict.arm, verdict.control, on=on)} {ADVICE_CASES_DISAGREE}")
         if switching:
             # A question with a margin is answered by the margin's own reading, and its caveat says how far that reaches.
             uncalled = margin is None and comparison.verdict != "improved"
-            action = advice_words("switch", verdict.arm, verdict.control, on=on, uncalled=uncalled)
+            breach = breach_said(bundle, verdict.variant_key, verdict.arm)
+            alone = None if breach is None else verdict.heading
+            action = advice_words("switch", verdict.arm, verdict.control, on=on, uncalled=uncalled, alone=alone)
+            opening = Advised(
+                action if breach is None else f"{breach}{on}. {action}",
+                None if breach is None else verdict.variant_key,
+            )
+
+            def noting(caveat: str) -> Advised:
+                return opening._replace(said=f"{opening.said} {caveat}")
+
             if (fallen := _fallen_since(comparison, family, page)) is not None:
-                return f"{action} {fallen}"
+                return noting(fallen)
             if comparison.held_back == "lost" and accepted is not None and not past:
                 # Its graded trials alone may put it ahead at worst, which the others leave open.
-                return f"{action} {advice_lost_words(verdict.arm, accepted=accepted, switching=True)}"
+                return noting(advice_lost_words(verdict.arm, accepted=accepted, switching=True))
             if low is None:
-                return action
+                return opening
             if accepted is not None and comparison.verdict != "improved":
                 worse = comparison.verdict == "regressed"
-                caveat = advice_margin_words(verdict.arm, accepted, shown=not past, worse=worse, keep=False)
-                return f"{action} {caveat}"
+                return noting(advice_margin_words(verdict.arm, accepted, shown=not past, worse=worse, keep=False))
             at_worst = _worst_case(page, rulers.of(comparison.name, comparison.reading), low, past=None)
             worst = size(comparison, abs(at_worst), whole=True)
             # A low end that prints as no change at all reads level, never "0 points behind".
             side = "level" if worst.split(" ")[0] in ("0", "$0") else standing_side(at_worst, higher_is_better=True)
-            return f"{action} {advice_worst_words(side, verdict.control, worst)}"
+            return noting(advice_worst_words(side, verdict.control, worst))
         action = advice_words("keep", verdict.arm, verdict.control, on=on)
         if arms_tie_on(bundle, comparison.name) and not past:
             # Every arm reads the advised reading alike: where an arm stands beside the control is the tie, true but
             # obvious (owner, 2026-12-10), so the action is said alone. A margin the arm could still be past is not: it is
             # why the control is kept.
-            return action
+            return Advised(action)
         if past and accepted is not None:
             caveat = advice_margin_words(verdict.arm, accepted, shown=False, worse=False, keep=True)
-            return f"{action} {caveat}"
+            return Advised(f"{action} {caveat}")
         evidence = comparison.evidence_better
         bar = family.advice_bar
         if evidence is None or bar is None:
-            return action
+            return Advised(action)
         together = tested_together(family, comparison)
         # An analysis stored while the bar counted the arms alone keeps the bar it holds.
         counted = bar in {step * together for step in ADVICE_BARS.values()}
@@ -537,7 +551,7 @@ def contrast_advice(
             bar=page.declared(bar).text,
             hard=bar / max(1, advised) >= EVIDENCE_STEPS[1],
         )
-        return f"{action} {caveat}"
+        return Advised(f"{action} {caveat}")
 
     return advise
 
@@ -786,7 +800,13 @@ def _typed_verdicts(
     rulers = bundle_rulers(bundle)
     cell_name = _cell_namer(surface, _arm_names(bundle, labels=arm_labels))
     guardrails = guardrail_verdicts(
-        surface, bundle.guardrails, cell_name, rulers, check_names=bundle.named_checks(), forms=forms
+        surface,
+        bundle.guardrails,
+        cell_name,
+        rulers,
+        check_names=bundle.named_checks(),
+        case_name=case_namer(bundle),
+        forms=forms,
     )
     return [*guardrails, *contrast_verdicts(bundle, surface, arm_labels=arm_labels, forms=forms)]
 
