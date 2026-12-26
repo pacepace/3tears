@@ -13,7 +13,7 @@ A likely gap has its line too, said to be not shown. For a candidate's pass rate
 
 A page of one version on one aspect keeps its sentence. A quick comparison of several versions keeps the sentences its print says, its advice first, a line each. With no control, the rates beside a version are over the cases both versions ran, as the gap is. No verdict, gate or stored value changes.
 
-A grader's error whose message runs over several lines is said on one, on every page and in the print. The page of a campaign that names no control is laid out where one aspect's plan is spent and another's is not; it raised a `KeyError`. The page of one version on one aspect that leads on its graders' scores gives no advice where its test setup failed. Where a version ran under several test setups, each setup's own figures stand beside its verdict in the first lines, in the evidence and in the advice; the last setup's stood beside them all.
+A grader's error whose message runs over several lines is said on one, on every page and in the print. The page of a campaign that names no control is laid out where one aspect's plan is spent and another's is not; it raised a `KeyError`. The page of one version on one aspect that leads on its graders' scores gives no advice where its test setup failed. Where a version ran under several test setups, each setup's own figures stand beside its verdict in the first lines, in the evidence and in the advice; the last setup's stood beside them all. The first line of a quick comparison of two versions whose bet has called the gap no longer ends on a stray `(luck)` link: its sentence says the evidence, and never luck.
 
 ## Consumer note
 

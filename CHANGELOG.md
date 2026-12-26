@@ -14,10 +14,10 @@ which aspects, in bold, then its rates with the control's first, and the luck. A
 shown. "Nothing else is shown; see the table." closes the lines where a reading is neither, and where nothing is shown one
 line says that. Where an aspect leads on a reading the table does not hold, that line names the aspect's contrasts instead.
 Beside either, or beside an aspect's own sentence that leaves it out, a reading the page does not lead on, such as cost, has
-a line where it is shown or likely. A version that is not judged, or not tested, is named with the reason, and an aspect that leads on its graders' scores says where its test
-setup failed. With no control, a version's rates are over the cases both versions ran, as the gap between them is. How many
-comparisons the luck covers is said once. A page of one version on one aspect keeps its sentence, and no verdict, gate or
-stored value changes.
+a line where it is shown or likely. A version that is not judged, or not tested, is named with the reason, and an aspect
+that leads on its graders' scores says where its test setup failed. With no control, a version's rates are over the cases
+both versions ran, as the gap between them is. How many comparisons the luck covers is said once. A page of one version on
+one aspect keeps its sentence, and no verdict, gate or stored value changes.
 
 **Changed for a host.** The verdict block of such a page holds several lines: its `text` has a newline between them, and its
 `emphasis` a decision a line. The HTML sets each in a `<span class="said">` inside the one `<p class="verdict">`, and the
@@ -28,7 +28,9 @@ before. A host that shows the page as served needs no change. One that matches t
 a campaign that names no control is laid out where one aspect's plan is spent and another's is not; it raised a `KeyError`.
 The page of one version on one aspect that leads on its graders' scores gives no advice where its test setup failed: it says
 that alone, as the print does. Where a version ran under several test setups, each setup's own figures stand beside its
-verdict, in the page's first lines, on an aspect's page and in the print; the last setup's stood beside them all.
+verdict, in the page's first lines, on an aspect's page and in the print; the last setup's stood beside them all. The first
+line of a quick comparison of two versions whose bet has called the gap no longer ends on a stray `(luck)` link: its sentence
+says the evidence, and never luck.
 
 ### evals: a broken guardrail is said before "switch", and a guardrail of 0 means never
 

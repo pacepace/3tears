@@ -445,6 +445,38 @@ def test_trials_nobody_read_are_said_of_the_aspect_they_leave_open() -> None:
     assert line.endswith(" On tone: 2 of brisk's 40 trials were not read on every check, enough to change this.")
 
 
+def test_trials_nobody_read_are_not_said_to_change_a_result_the_margin_decides() -> None:
+    """The margin's test holds however those trials came out, so what the line says of it is settled."""
+    asked = []
+    for label, short in (("billing", 0.05), ("tone", 0)):
+        one = asked_campaign(
+            (FILED, CITED),
+            asked=True,
+            label=label,
+            trials=read_alike(40, short=BRISK, share=short, seed=7, rates=(0.3, 0.45)),
+        )
+        (aspect,) = one.campaign.aspects
+        margined = one.campaign.model_copy(update={"aspects": [aspect.model_copy(update={"margin": 15.0})]})
+        asked.append(replace(one, campaign=margined))
+    campaign, bundle = campaign_of(*asked)
+    assert [row.reading for row in bundle.readings.readings] == ["within_margin", "within_margin"]
+    (line,) = [line for line in code_page(campaign, bundle).splitlines() if line.startswith("**brisk ")]
+    assert line.startswith(
+        "**brisk no more than 15 points worse than steady on billing and tone, the most you accept**. "
+    )
+    assert "enough to change this" not in line
+
+
+async def test_a_lead_links_luck_only_where_a_decision_is_said_by_it() -> None:
+    """A gap the bet called is said by its evidence, so a link to luck would follow a sentence that never says it."""
+    called = _lead_of(await _quick({"v1": lambda n: n < 4, "v2": lambda n: n < 17}, _right))
+    assert "v2 shown better than v1, decided at " in called.text and "luck" not in called.text
+    assert called.term is None
+
+    tested = _lead_of(await _quick({"v1": lambda n: 1.0 + n % 2 / 10, "v2": lambda n: 5.0 + n % 3 / 10}, _nearness))
+    assert "shown better than v1" in tested.text and tested.term == "luck"
+
+
 #: Where a control and one version run on two aspects.
 _TWO: dict[str, Any] = {"aspects": dict.fromkeys(("billing", "tone"), BEFORE)}
 _UNSHOWN = "v2 is shown neither better nor worse than production; see the table."

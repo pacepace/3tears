@@ -372,8 +372,8 @@ def next_steps(
     with the price. The To settle table has the rest, and says where no number of cases would do.
 
     :param rows: The rows the lead states, each with its luck, its aspect's evidence, and what the page calls the aspect
-        after ``on``, opening on its space (`` on tone``); empty on a page of one aspect, the only page that states a row
-        held to a margin here.
+        after ``on``, opening on its space (`` on tone``); empty on a page of one aspect. One held to a margin is said with
+        no aspect.
     :param family_size: The rows the campaign is decided on.
     :param forms: The page's forms.
     :return: The sentences.

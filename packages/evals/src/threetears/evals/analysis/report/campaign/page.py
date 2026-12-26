@@ -29,7 +29,7 @@ Every arm is named by its label, never by its role; every line code writes is he
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from functools import partial
 
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
@@ -102,7 +102,6 @@ from threetears.evals.analysis.report.model import (
     DisclosureBlock,
     Report,
     ReportBlock,
-    Verdict,
 )
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import Aspect, CampaignArm, CampaignCall
@@ -116,8 +115,9 @@ from threetears.evals.analysis.report.aspect.contrasts import (
 from threetears.evals.analysis.report.aspect.common import case_namer
 from threetears.evals.analysis.report.verdict import (
     answered_sentences,
-    graded_contrast,
+    led_said_by,
     led_sentences,
+    led_verdicts,
     advised_verdicts,
     arms_tie_on_pass_rate,
     unfinished_line,
@@ -462,23 +462,6 @@ def _lead_blocks(
         # The aspect's own verdict line's sentence, as its page and the quick print say it (verdict.py), in the forms
         # its page was built in.
         figures = contrast_evidence(report.bundle, forms=aspect_forms.get(aspect.label))
-        led_undecided: list[bool] = []
-        led_graded: list[bool] = []
-        led_luck: list[bool] = []
-
-        def evidence(
-            verdict: Verdict,
-            figures: Callable[[Verdict], str | None] = figures,
-            bundle: AnalysisContextBundle = report.bundle,
-        ) -> str | None:
-            # Each led contrast's own reading says whether its sentence leaves the arms undecided; one the bet read
-            # says where the arm stands and grades its evidence instead.
-            graded = verdict.outcome == "not_separated" and graded_contrast(bundle, verdict)
-            led_undecided.append(verdict.outcome == "not_separated" and not graded)
-            led_graded.append(graded)
-            led_luck.append(verdict.luck is not None and not graded)
-            return figures(verdict)
-
         leads = leads_on(aspect, readings, report)
         if leads == "setup failed":
             # No verdict, so no advice and no figure of it either: its line says what was lost, and what to do.
@@ -499,10 +482,11 @@ def _lead_blocks(
             words=contrast_lead(report.bundle, forms=aspect_forms.get(aspect.label)),
         )
         if leads == "contrasts":
-            sentences += led_as(evidence=evidence)
-            undecided = undecided or any(led_undecided)
-            graded_lead = graded_lead or any(led_graded)
-            by_luck = by_luck or any(led_luck)
+            sentences += led_as(evidence=figures)
+            turns = led_said_by(report.bundle, led_verdicts(report.bundle, report.verdicts, order))
+            undecided = undecided or turns.undecided
+            graded_lead = graded_lead or turns.graded
+            by_luck = by_luck or turns.by_luck
             decisions += [decision.removesuffix(".") for decision in led_as()]
         elif leads == "own line":
             # Nothing the aspect grades can fail a trial and no row compares how often the arms answered, so it has no

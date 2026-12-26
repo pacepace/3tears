@@ -11,7 +11,7 @@ aspect's own sentence, which speaks for all its readings and may name only some.
 
 What every page must hold to is decided once, whatever an aspect leads on. Why a reading is not judged or not tested is asked
 before what it shows (:func:`_not_judged`). An aspect's other readings are gathered at one place (:func:`_read_besides`), and
-which of them are said is asked at one (:func:`_laid`). An aspect whose test setup failed says that alone (:func:`leads_on`).
+which of them are said is asked at one (:func:`_laid`).
 
 How many comparisons a luck figure is read among is not said here: the line under the lead that explains luck says it,
 once (:func:`~.provenance.luck_blocks`). A reading a quick comparison's bet calls keeps the sentences its print says, a
@@ -76,6 +76,7 @@ from threetears.evals.analysis.report.verdict import (
     graded_contrast,
     is_cost,
     is_pass_rate,
+    led_said_by,
     led_sentences,
     led_verdicts,
     under_the_floor,
@@ -449,13 +450,10 @@ def _keep_graded(
     said = led_as(evidence=contrast_evidence(bundle, forms=own))
     said[0] = f"{opens}{said[0]}"
     lines.kept += [(line, [decision]) for line, decision in zip(said, decided, strict=True)]
-    graded = [graded_contrast(bundle, verdict) for verdict in led]
-    waits = [by_bet for verdict, by_bet in zip(led, graded, strict=True) if verdict.outcome == "not_separated"]
-    lines.graded = lines.graded or any(waits)
-    lines.undecided = lines.undecided or not all(waits)
-    lines.by_luck = lines.by_luck or any(
-        verdict.luck is not None and not by_bet for verdict, by_bet in zip(led, graded, strict=True)
-    )
+    turns = led_said_by(bundle, led)
+    lines.graded = lines.graded or turns.graded
+    lines.undecided = lines.undecided or turns.undecided
+    lines.by_luck = lines.by_luck or turns.by_luck
     lines.kept_shows = lines.kept_shows or _says_shown(led)
 
 
@@ -800,7 +798,8 @@ def _add(lines: _Lines, reading: _ToldReading, luck: ChangeLuck | None) -> None:
     if luck is None:
         lines.readings.append(reading)
         return
-    # The margin's own test decides one that is only inside it, so the luck of its gap is the table's.
+    # The margin's own test decides one that is only inside it, and holds however the trials nobody read came out: the luck
+    # of its gap, and what those trials do to that luck, are the table's.
     by_margin = reading.shows == "inside" and reading.better
     said = luck.unknown_said(reading.arm, reading.against)
     unread = f"{f'On {reading.aspect}: ' if reading.aspect else ''}{said}." if said else ""
@@ -810,7 +809,7 @@ def _add(lines: _Lines, reading: _ToldReading, luck: ChangeLuck | None) -> None:
         replace(
             reading,
             luck=None if luck.silent or by_margin else luck,
-            unread="" if reading.shows is None else unread,
+            unread="" if reading.shows is None or by_margin else unread,
         )
     )
 

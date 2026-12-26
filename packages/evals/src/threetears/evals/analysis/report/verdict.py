@@ -930,6 +930,33 @@ def led_sentences(
     return said
 
 
+class SaidBy(NamedTuple):
+    """What the decisions a lead says of its led contrasts turn on, which picks the word it links the definition of.
+
+    :ivar by_luck: Whether one is said by how often luck alone would do it. One a bet read is said by its bet.
+    :ivar undecided: Whether one leaves two versions undecided.
+    :ivar graded: Whether one a bet read and left open has its evidence graded instead.
+    """
+
+    by_luck: bool
+    undecided: bool
+    graded: bool
+
+
+def led_said_by(bundle: AnalysisContextBundle, led: Sequence[Verdict]) -> SaidBy:
+    """What the decisions on the contrasts a lead leads on turn on, whichever surface says them.
+
+    :param bundle: The aspect's evidence.
+    :param led: The contrasts it leads on (:func:`led_verdicts`).
+    """
+    read = [(verdict, graded_contrast(bundle, verdict)) for verdict in led]
+    return SaidBy(
+        by_luck=any(verdict.luck is not None and not by_bet for verdict, by_bet in read),
+        undecided=any(verdict.outcome == "not_separated" and not by_bet for verdict, by_bet in read),
+        graded=any(verdict.outcome == "not_separated" and by_bet for verdict, by_bet in read),
+    )
+
+
 def graded_contrast(bundle: AnalysisContextBundle, verdict: Verdict) -> bool:
     """Whether the bet read the contrast ``verdict`` states, so its evidence is graded: read off the bundle's comparison,
     never off the verdict's words."""
@@ -1107,6 +1134,7 @@ def verdict_line(
             text = " ".join(led_as(evidence=evidence, also=others))
             # each decision alone, its closing stop off, as the line says it before its figures (or its "; also")
             decisions = tuple(said.removesuffix(".") for said in led_as())
+            turns = led_said_by(bundle, led)
             return VerdictLine(
                 rule=rule,
                 text=prefix
@@ -1116,11 +1144,9 @@ def verdict_line(
                 + _not_compared_sentences(bundle, arm),
                 lead=result,
                 decisions=decisions,
-                undecided=any(
-                    verdict.outcome == "not_separated" and not graded_contrast(bundle, verdict) for verdict in led
-                ),
-                graded=any(verdict.outcome == "not_separated" and graded_contrast(bundle, verdict) for verdict in led),
-                by_luck=any(verdict.luck is not None and not graded_contrast(bundle, verdict) for verdict in led),
+                undecided=turns.undecided,
+                graded=turns.graded,
+                by_luck=turns.by_luck,
                 advice=advised_said,
                 states=tuple(led),
                 compares=compares,
@@ -1912,6 +1938,7 @@ __all__ = [
     "graded_contrast",
     "is_cost",
     "is_pass_rate",
+    "led_said_by",
     "led_verdicts",
     "under_the_floor",
     "FAIL_CAUSE_WORDS",
