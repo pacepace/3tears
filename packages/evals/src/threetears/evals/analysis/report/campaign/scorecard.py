@@ -372,7 +372,8 @@ def next_steps(
     with the price. The To settle table has the rest, and says where no number of cases would do.
 
     :param rows: The rows the lead states, each with its luck, its aspect's evidence, and what the page calls the aspect
-        after ``on``, opening on its space (`` on tone``); empty on a page of one aspect.
+        after ``on``, opening on its space (`` on tone``); empty on a page of one aspect, the only page that states a row
+        held to a margin here.
     :param family_size: The rows the campaign is decided on.
     :param forms: The page's forms.
     :return: The sentences.
@@ -2003,16 +2004,15 @@ def aspect_shows(
     """What code read on one aspect, beside its fold's heading, by the campaign's kind: ``v2 shown worse``, ``alpha
     ahead of beta``, ``alpha misses a bar``, ``reply passed 40 of 40 trials on 20 cases``. Where every arm ties on the
     pass rate (:func:`~threetears.evals.analysis.report.verdict.arms_tie_on_pass_rate`) no tied row or pair is what it
-    shows, as none is the lead: a choice, read on the pass rate alone, shows plainly that nothing separates its arms
-    (``the evidence leaves C, R-ground and Bad undecided``); a change shows what the aspect's own verdict line decides,
-    the campaign's lead on it (``Reply cites policy check: Bad shown worse than C``).
+    shows: a choice, read on the pass rate alone, shows plainly that nothing separates its arms
+    (``the evidence leaves C, R-ground and Bad undecided``); a change shows what the aspect's own verdict line decides
+    (``Reply cites policy check: Bad shown worse than C``).
 
     :param readings: What code read off the campaign.
     :param aspect: The aspect's label.
     :param bundle: The aspect's evidence, which a measurement's pass count is read off
         (:func:`measured_figure`), and whether the arms tie on the pass rate; a measurement's words need it.
-    :param line: The aspect's own verdict line, as its page and the campaign's lead read it (``aspect_verdict`` over
-        its graders' order), which a change whose arms tie on the pass rate shows; None elsewhere.
+    :param line: The aspect's own verdict line, as its page reads it (``aspect_verdict`` over its graders' order), which a change whose arms tie on the pass rate shows; None elsewhere.
     :return: The words.
     :raises ValueError: A measurement's words asked for with no ``bundle``, or a change whose arms tie on the pass rate
         asked for with no ``line``.

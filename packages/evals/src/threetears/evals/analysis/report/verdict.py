@@ -933,15 +933,8 @@ def led_sentences(
 def graded_contrast(bundle: AnalysisContextBundle, verdict: Verdict) -> bool:
     """Whether the bet read the contrast ``verdict`` states, so its evidence is graded: read off the bundle's comparison,
     never off the verdict's words."""
-    return any(
-        comparison.evidence_better is not None
-        for family in bundle.multiple_comparisons.families
-        if family.aspect == verdict.aspect
-        for comparison in family.comparisons
-        if comparison.contrast.variant_key == verdict.variant_key
-        and comparison.name == verdict.name
-        and comparison.reading == verdict.reading
-    )
+    found = _comparison_of(bundle, verdict)
+    return found is not None and found.evidence_better is not None
 
 
 def is_pass_rate(bundle: AnalysisContextBundle, verdict: Verdict) -> bool:

@@ -882,14 +882,20 @@ def _where_open(lines: _Lines) -> str:
 
 def _nothing_shown(lines: _Lines, readings: CampaignReadings) -> str:
     """What the lead opens on where no version is shown to be anything on what its aspects lead on, which is not named (one
-    every version ties on may be among them): where something is shown on another reading, that one is excepted."""
+    every version ties on may be among them): where another reading shows what this denies, that one is excepted."""
     if readings.kind == "choice":
         return "No version is shown better than another"
     control = readings.control_label or "the control"
     rated = (label for key, label in readings.arm_labels().items() if key != readings.control)
     # One compared on numbers alone has no row on the pass rate, and is named by what was read of it.
     versions = list(dict.fromkeys([*rated, *(one.arm for one in lines.readings)]))
-    besides = dict.fromkeys(one.measure for told in lines.besides.values() for one in told if one.shows != "likely")
+    besides = dict.fromkeys(
+        one.measure
+        for told in lines.besides.values()
+        for one in told
+        # One only shown to be no worse than its margin is denied where the margin is.
+        if one.shows == "shown" or (one.shows == "inside" and (lines.margined or not one.better))
+    )
     but = f" on any reading but {listed(list(besides))}" if besides else ""
     if len(versions) == 1:
         inside = ", nor within the margin you accept" if lines.margined else ""

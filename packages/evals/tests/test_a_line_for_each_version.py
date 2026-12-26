@@ -829,7 +829,50 @@ def test_a_page_of_one_version_whose_test_setup_failed_says_that_alone() -> None
     assert sound.startswith("Decide by what is proven: ") and "v2 shown worse than production" in sound, sound
     failed = _lead(campaign_at([ran[0], replace(ran[1], lost=range(14))], **led))
     assert failed.text.startswith("The test setup failed: ") and not failed.emphasis
+    assert failed.tone == "failed", "as on the aspect's own page"
     assert "Decide by" not in failed.text and "shown worse" not in failed.text, failed.text
+
+
+@pytest.mark.parametrize(("sound", "tone"), [(False, "failed"), (True, "decided")])
+def test_the_lead_is_toned_failed_only_where_all_it_says_is_that_the_test_setup_failed(sound: bool, tone: str) -> None:
+    ran = [
+        Launch(arm, raised(40, base=0, cases=40), aspect, scores=_scores(dropped, 40))
+        for aspect in ("billing", "tone")
+        for arm, dropped in ((CONTROL, 0.0), ("v2", 0.7))
+    ]
+    left = [
+        one if one.arm == CONTROL or (sound and one.aspect == "billing") else replace(one, lost=range(14))
+        for one in ran
+    ]
+    lead = _lead(campaign_at(left, primary=[ACCURACY], listed=[ACCURACY], **_TWO))
+    assert lead.text.count("The test setup failed: ") == (1 if sound else 2), lead.text
+    assert lead.tone == tone
+
+
+@pytest.mark.parametrize(
+    ("dropped", "but", "said"),
+    [
+        (0.05, "", "no worse than the margin against production on billing and tone"),
+        (
+            0.6,
+            " on any reading but Field accuracy",
+            "no worse than the margin against production on billing; shown worse on tone, within the margin",
+        ),
+    ],
+)
+def test_only_a_reading_shown_better_or_worse_is_an_exception_to_what_is_not_shown(
+    dropped: float, but: str, said: str
+) -> None:
+    """Being no worse than the margin its measure declares is neither, so the line that denies both needs no exception."""
+    tone = [
+        Launch(arm, raised(by), "tone", scores=_scores(drop, 20))
+        for arm, by, drop in ((CONTROL, 0, 0.0), ("v2", 1, dropped))
+    ]
+    billing = [Launch(arm, raised(0), scores=_scores(0.0, 20)) for arm in (CONTROL, "v2")]
+    assert _lines(campaign_at([*billing, *tone], primary=["passed", ACCURACY], scored=0.8, **_TWO)) == [
+        f"v2 is shown neither better nor worse than production{but}; see the table.",
+        f"Field accuracy: v2 {said}.",
+    ]
 
 
 def test_a_cost_on_too_few_cases_adds_nothing_to_the_version_s_own_reason() -> None:

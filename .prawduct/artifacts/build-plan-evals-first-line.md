@@ -53,6 +53,9 @@ Not in it: the aspect's own page, the quick print, a written report's page, any 
   the table." | "nothing else" needs something before it | user can veto]`
 - `[DECISION, the builder's: on such a page the cases that would settle a row open against its margin are left to the "To
   settle" table under it, which lists every one | nine rows took nine sentences | user can veto]`
+- `[DECISION, the builder's: how many cases would settle a likely gap is said for a candidate's pass rate against the
+  control's, with no margin declared, and for no other reading | the sentence sized those alone before, and nothing in the
+  evidence sizes another | user can veto]`
 - `[DECISION, the builder's: a comparison with no control takes the same lines, a version against each it is shown better
   than | it opened on every pair in turn, the same fault | user can veto]`
 - `[DECISION, the builder's: trials nothing graded are counted once for the page, "Trials not graded, so in no rate here: 25

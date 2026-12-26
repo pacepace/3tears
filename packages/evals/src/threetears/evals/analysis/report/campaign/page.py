@@ -423,9 +423,14 @@ def _lead_blocks(
     the question does not ask is marked a lead, unless the campaign asks none, which its first line says once
     (``Exploratory comparison.``). A choice leads on its pair. One arm measured leads on its pass rate, as
     its count (``reply passed 40 of 40 trials on 20 cases.``), its percent and interval in the scorecard under it. An aspect with none of these says what its fold heads it with. The tone is decided where every aspect
-    is asked a question, else open."""
+    is asked a question, else open; and failed where all the lead has to say is that the test setup failed, as on the
+    aspect's own page."""
     bundles = [reports[aspect.label].bundle for aspect in campaign.aspects]
     rule = "declared" if bundles and all(bundle.question_declared for bundle in bundles) else "exploratory"
+    # Those the lead speaks for: the page opened on what stopped any other.
+    spoken = [aspect for aspect in campaign.aspects if not bundle_has_no_verdict(reports[aspect.label].bundle)]
+    if spoken and all(leads_on(aspect, readings, reports[aspect.label]) == "setup failed" for aspect in spoken):
+        rule = "setup"
     tone = DisclosureBlock.verdict_tone(rule)
     if compares_several(readings, reports):
         return version_lead(campaign, readings, reports, names=names, forms=forms, aspect_forms=aspect_forms, tone=tone)

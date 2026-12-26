@@ -481,8 +481,8 @@ header over three words, and the declared question only on its own quoted line. 
 identifier passes on its way to a reader. Those rules hold the text code writes. The analyst's words are printed as
 written: code checks code, through the report's invariants (every number a figure key, no internal id above the
 appendix), and a model's prose is measured by a model, the editor and the writer's own eval, calibrated by people,
-in whatever language the report is written. No floor rewrites a report's recommendation: a floor only warns, and the
-page's first line is the warning.
+in whatever language the report is written. No floor rewrites a report's recommendation: a floor only
+warns, in a line under the page's verdict.
 
 ### The marks
 

@@ -173,7 +173,7 @@ FLAGGED_CAVEATS: frozenset[str] = frozenset({"caveat-late", CHANGED_SINCE_ANCHOR
 #: scoreboard that changes how the verdict is read, in normal weight: the case floor, an arm's label that its own row
 #: contradicts. ``basis``: the question declared, quoted whole under the title. ``timing``: under it, each criterion
 #: set after the readings it judges were visible, with when, or that its time is not recorded. ``floor``: on the first
-#: screen, a broken floor's warning, the page's first line; in the Decision section, the lines under the floors table
+#: screen, a broken floor's warning; in the Decision section, the lines under the floors table
 #: saying a floor warns and never decides, and how the cases that would settle one were counted. ``verdict``: the
 #: verdict line. ``design``, ``charts`` and ``cost``: how the run was laid out, what was not charted and where a cost
 #: is a floor, in the methods; ``cost`` is also the detail saying each cost figure is its runs' provider routing's. ``memo``: where the campaign's report is, where it has one. ``runs``: member runs left out, unfinished or short. ``measurement``: how and when the runs

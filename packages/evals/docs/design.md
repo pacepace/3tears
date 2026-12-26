@@ -174,8 +174,8 @@ usual low. A lead's risk of reading the wrong way is stated beside the lead, and
 **The first screen carries the result and every fact that changes how it reads; the rest is one step down.**
 On the analyst's page: the headline and lede, a flag for what a reader must know first, the confidence with its open
 caveats, the decision and the options table, with every arm's cost and its price source; the claims follow, and the full
-results, what was left out and why, and the method sit in the appendix. On the code-only page: a broken floor, then
-the title, the declared question quoted whole, the arms and the design, the verdict and the scoreboard; contrasts
+results, what was left out and why, and the method sit in the appendix. On the code-only page: the
+title, the declared question quoted whole, the arms and the design, the verdict, a broken floor and the scoreboard; contrasts
 follow as one table, and cases, trials, what was not tested, the methods and the glossary start folded. A figure is stated in the reader's terms (a rate as a percent, its change in points) with its
 interval beside it, and the only picture besides the outcome bar is each interval drawn in the row that states it
 ([the page](reading-reports.md#the-report-one-page-result-first)).
