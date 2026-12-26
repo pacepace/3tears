@@ -160,6 +160,9 @@ QUIET_MISSES = 5
 #: How many characters of an answer a miss line shows where the graded field cannot be read off it.
 _MISS_ANSWER_CHARS = 120
 
+#: What a guardrail comes to, from the one that lets an arm through to the one that keeps it back.
+_KEEPS_BACK = ("held", "undecided", "breached")
+
 
 def coordinates(arm: str) -> dict[str, str] | None:
     """An arm named as ``k=v`` pairs, by factor (``"prompt=v2, effort=low"`` is two factors), or ``None`` for a name.
@@ -746,17 +749,25 @@ class Result:
         """What this comparison came to on each guardrail for ``arm``, by measure name, as its measure line says it:
         ``guardrail undecided against v1``, and of one that must never get worse what was counted, ``guardrail breached
         against v1: worse on 3 of 60 cases, double-charge among them``; the control's, that the other arms are decided
-        against it."""
+        against it. A count read under several set-ups says the one that keeps the arm back most: a breach under any, then
+        one undecided, then the one held on fewest cases."""
         if arm == self.control:
             return {
                 check.name: "the guardrail the other arms are decided against"
                 for check in self.guardrail_readings.checks
             }
         control = _shown_arm_name(self.control)
+        rows = self.guardrails(arm)
+        # The last row of a measure is the one its line says.
+        rows.sort(
+            key=lambda row: (
+                (0, 0) if row["count"] is None else (_KEEPS_BACK.index(row["outcome"]), -row["count"]["cases"])
+            )
+        )
         return {
             row["measure_id"]: f"guardrail {row['outcome']} against {control}"
             + ("" if row["count"] is None else str(row["decision"]).removeprefix(row["outcome"]))
-            for row in self.guardrails(arm)
+            for row in rows
         }
 
     def _measure_texts(self, forms: PageForms, summary: EvalSummary, arm: str) -> list[str]:

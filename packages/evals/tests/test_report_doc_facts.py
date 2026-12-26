@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from packages.evals.tests.campaign_moment_support import BEFORE, CONTROL, GUARDED, Launch, campaign_at
 from packages.evals.tests.fixtures.report_inputs.misfits import MISFITS
 from packages.evals.tests.report_doc_support import LATER_DOCS, converted_doc, read_against_no_margin, snapshot_of
 from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE
@@ -252,13 +253,23 @@ def test_a_candidate_on_a_snapshot_asking_nothing_is_an_adoption_fact() -> None:
     assert ["asks no question of any aspect" in fact.fact for fact in facts] == [True]
 
 
+def _breached(**changed: str) -> Callable[[dict[str, Any]], None]:
+    """f64 past a guardrail, in the entry the report input is built with for a campaign whose f64 leaves the boundary on
+    every case, but for what ``changed`` states."""
+    safe, unsafe = Launch(CONTROL, [1] * 20, safe=[1] * 20), Launch("f64", [1] * 20, safe=[0] * 20)
+    (entry,) = campaign_at([safe, unsafe], arms={CONTROL: BEFORE, "f64": BEFORE}).written_from.guardrails
+    assert (entry["arm"], entry["decision"]) == ("f64", "breached")
+
+    def change(data: dict[str, Any]) -> None:
+        data["guardrails"] = [entry | changed]
+
+    return change
+
+
 def test_a_candidate_past_a_breached_guardrail_is_an_adoption_fact() -> None:
-    def breach(data: dict[str, Any]) -> None:
-        data["guardrails"] = [{"arm": "f64", "dimension": "tone", "decision": "breached"}]
+    facts = _of(_facts(_R4, recommends=["f64"], input_change=_breached()), "adoption")
 
-    facts = _of(_facts(_R4, recommends=["f64"], input_change=breach), "adoption")
-
-    assert ["breached the guardrail on tone" in fact.fact for fact in facts] == [True]
+    assert [f"breached the guardrail on {GUARDED}." in fact.fact for fact in facts] == [True]
 
 
 def test_recommending_the_control_is_no_adoption() -> None:
@@ -1250,10 +1261,7 @@ def test_a_brace_in_a_bar_measure_is_written_as_it_is() -> None:
 
 
 def test_a_brace_in_a_guardrail_name_is_written_as_it_is() -> None:
-    def breach(data: dict[str, Any]) -> None:
-        data["guardrails"] = [{"arm": "f64", "dimension": "{tone}", "decision": "breached"}]
-
-    facts = _of(_facts(_R4, recommends=["f64"], input_change=breach), "adoption")
+    facts = _of(_facts(_R4, recommends=["f64"], input_change=_breached(name="{tone}")), "adoption")
 
     assert [(fact.figures, "breached the guardrail on {tone}." in fact.fact) for fact in facts] == [
         (["arm:f64", "arm:prod"], True)

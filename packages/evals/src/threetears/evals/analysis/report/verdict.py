@@ -1017,7 +1017,8 @@ def verdict_line(
         # A breach is decided on however few cases, so it is said before the difference that is not.
         breaches = [breach_said(bundle, board.variant_key, arm(board.variant_key)) for board in boards]
         broken = "".join(f"{breach}. " for breach in breaches if breach is not None)
-        return VerdictLine(rule="too_small", text=broken + lead + _too_small(bundle, arm) + ungraded)
+        few = lead + _too_small(bundle, arm)
+        return VerdictLine(rule="too_small", text=broken + few + ungraded, lead=few)
     rule: VerdictRule = "declared" if declared_question else "exploratory"
     prefix = "" if declared_question else "Exploratory: "
     # The advice reads the reading fixed in advance, whatever the lead below passes over as tied.

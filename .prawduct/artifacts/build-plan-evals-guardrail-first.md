@@ -121,3 +121,13 @@ it in the reader's words.
   - Tests, on the pool: 28,770 passed and 27 skipped over every test file that reads a guardrail, a bundle, a page or a
     guide, with the guards. One failed, a guard against a mutable default argument, which was fixed; the run after it passed
     20,036, with 20 skipped. No golden moved. Each test of the round was seen to fail against the fault it names.
+- 2026-12-26, after the fixes were verified:
+  - A guardrail of 0 is not read on a pair of set-ups that shares no case, where each of the two shares some with another
+    set-up of the other version: a comparison continued after the provider moved a model, or whose app names none, could
+    otherwise never be held. Whatever either set-up holds, lost trials among it, is counted on the pair it shares cases in, so
+    nothing unread goes with the pair left out. Two versions that share no case stay undecided, and a guardrail with an
+    allowance is read as before.
+  - The printed line, one for each guardrail, says a breach under any set-up ahead of a hold under another.
+  - Under five cases the exit line and the campaign page say the breach once.
+  - A written report names the guardrail an arm breached by the `name` the report input gives it.
+  - Tests, on the pool: 25,688 passed and 20 skipped, none failed. No golden moved.

@@ -757,7 +757,9 @@ It is counted, not tested. `grader(fn, guard=0)`, or a host's guardrail measure 
 It has no interval, needs no declared range, and its margin reads `0 (never worse)`. `Result.guardrails()` gives the count
 as `count`. An arm is worse on a case when its trials there came out worse than the control's, whatever a trial with no
 reading would have said, a lost one included. Where an arm answered a case with no value of the reading, and no trial of
-either arm gave one, the reading does not apply to that case, so it is in no count.
+any version gave one, the reading does not apply to that case, so it is in no count. Where one version's cases were answered
+by two models, or by one nothing names, each set-up has a row and a count of its own: a breach under either is a breach, and
+the printed line gives the breach, or else the count over the fewest cases.
 
 **Where luck alone could breach it, the breach says so.** If the control fell short itself, two versions exactly alike could
 breach it, so give it an allowance. Where the two were tried a different number of times, the decision says how often: `v2 was

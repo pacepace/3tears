@@ -3866,13 +3866,31 @@ def multiple_comparisons(
             waits_on=waits_on if reread_order is None else (False, False),
         )
 
-    checks = [
-        guarded(reading, control_key, contrast_key)
-        for reading in sorted(guardrail_readings)
-        for control_key, contrast_key in sorted(pairs, key=lambda pair: (pair[0][1], pair[1][0]))
-        if (values[control_key].get(reading) or values[contrast_key].get(reading))
-        and not {control_key, contrast_key} & silent_cells
-    ]
+    def guarded_pairs(reading: tuple[ReadingKind, str]) -> list[tuple[CellKey, CellKey]]:
+        """The pairs of set-ups one guardrail is read on. One that must never get worse is not read on a pair with no case in
+        common where each of the two shares some with another set-up of the other version, as when cases are added under a
+        model the provider has moved: no further case could settle that pair, and every case and lost trial of either is
+        counted on the pair it shares cases in."""
+        held = {
+            (control_key, contrast_key): values[control_key].get(reading, {}).keys()
+            & values[contrast_key].get(reading, {}).keys()
+            for control_key, contrast_key in sorted(pairs, key=lambda pair: (pair[0][1], pair[1][0]))
+            if (values[control_key].get(reading) or values[contrast_key].get(reading))
+            and not {control_key, contrast_key} & silent_cells
+        }
+        if guardrail_readings[reading].margin != 0:
+            return list(held)
+        # Each set-up, with the version it shares a case with.
+        sharing = {
+            one for (ours, theirs), shared in held.items() if shared for one in ((ours, theirs[0]), (theirs, ours[0]))
+        }
+        return [
+            (ours, theirs)
+            for (ours, theirs), shared in held.items()
+            if shared or not {(ours, theirs[0]), (theirs, ours[0])} <= sharing
+        ]
+
+    checks = [guarded(reading, *pair) for reading in sorted(guardrail_readings) for pair in guarded_pairs(reading)]
     floor_contrasts = [
         _floor_contrast(
             reading,

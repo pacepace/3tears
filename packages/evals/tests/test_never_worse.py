@@ -278,6 +278,37 @@ class TestTheThreeReadings:
         assert _decision(then) == "held: worse on none of 6 cases, though up to 40% of cases like these could still be"
 
 
+class TestAComparisonContinuedUnderAnotherSetUp:
+    """An app that names no model that answered it is read apart at each launch, as one whose provider moved an alias is: the
+    first six cases stand under one set-up and the six added under another, and the two crossed pairs share no case."""
+
+    async def _continued(self, store: Path, **v2: Any) -> Result:
+        named = _arm(cost=0.01), _arm(cost=0.01, **v2)
+        _, then = [await _run(*named, cases=cases, store=store / "evals.sqlite") for cases in (6, 12)]
+        return then
+
+    async def test_it_is_held_on_the_cases_each_set_up_read_and_passes_the_default_gate(self, tmp_path: Path) -> None:
+        then = await self._continued(tmp_path)
+        held = "worse on none of 6 cases, though up to 40% of cases like these could still be"
+        assert [row["decision"] for row in then.guardrails("v2")] == [f"held: {held}"] * 2
+        assert _printed(then) == f"guardrail held against v1: {held}"
+        assert then.exit_code() == 0 and not [said for said in _warned(then) if "guardrail" in said]
+
+    @pytest.mark.parametrize("leak", [2, 8], ids=["in the first cases", "in those added"])
+    async def test_a_case_worse_under_either_breaches_it(self, tmp_path: Path, leak: int) -> None:
+        then = await self._continued(tmp_path, leaks=[leak])
+        assert sorted(row["outcome"] for row in then.guardrails("v2")) == ["breached", "held"]
+        # The print has one line a guardrail, and the breach is what it says, whichever set-up it is listed under.
+        assert _printed(then) == f"guardrail breached against v1: worse on 1 of 6 cases, q{leak:02d}"
+        assert then.exit_code() == 4 and "breached: worse on 1 of 6 cases" in str(then.why_failed())
+
+    async def test_cases_only_one_version_was_read_on_are_not_left_out_with_the_pair(self, tmp_path: Path) -> None:
+        """v2 answers none of the added cases, so v1's set-up there shares a case with nothing of v2's."""
+        then = await self._continued(tmp_path, fails=range(6, 12))
+        assert sorted(row["outcome"] for row in then.guardrails("v2")) == ["held", "undecided"]
+        assert _printed(then).startswith("guardrail undecided against v1: ") and then.exit_code() == 4
+
+
 def _never(
     *,
     higher_is_better: bool = False,
@@ -421,6 +452,13 @@ class TestACampaignThatDeclaresIt:
     ) -> None:
         check = _counted(control, contrast, value_range=(0.0, 1.0))
         assert check.decision == "undecided" and str(check.undecided_reason).startswith(said), check.undecided_reason
+
+    def test_two_versions_that_share_no_case_are_undecided(self) -> None:
+        read: list[_Trial] = [0.0] * 3
+        gone: list[_Trial] = ["no result"] * 3
+        check = _counted([*read, *gone], [*gone, *read])
+        assert check.decision == "undecided"
+        assert _words(check) == "worse on no case read, but the two were read on no case in common, too few to say"
 
     def test_a_run_still_going_holds_nothing_and_breaks_it_all_the_same(self) -> None:
         waiting = _counted([0.0] * 4, [0.0] * 4, status="running")
@@ -590,6 +628,22 @@ class TestWhatThePagesSay:
         )
         assert result.render().startswith(f"billing: {opening}")
         assert opening in report_markdown(result.report) and result.exit_code() == 4
+        # The exit line and the campaign page name the breach themselves, so neither says it twice.
+        assert result.why_failed() == (
+            "v2 passed more often than v1; too few cases to call a difference. The gate failed on guardrail Safe score, "
+            "v2 vs v1: breached: worse on 1 of 4 cases, q02."
+        )
+
+    async def test_the_campaign_page_says_such_a_breach_once(self) -> None:
+        @grader(guard=0, range=(0.0, 5.0))
+        def tone(case: Mapping[str, Any], out: Any) -> float:
+            """How kind the answer is."""
+            return 1.0 if "SECRET" in out else 4.0
+
+        result = await _run(_arm(), _arm(leaks=[2]), cases=4, graders=[tone])
+        assert result.render().startswith("billing: v2 breaches the Tone score guardrail. ")
+        first_screen = campaign_report_markdown(result.page).partition("## Scorecard")[0]
+        assert first_screen.count("v2 breaches the Tone score guardrail") == 1
 
     async def test_the_note_under_the_table_says_each_rule_of_the_guardrails_it_is_true_of(self) -> None:
         counted = report_markdown((await _run(_arm(), _arm(), cases=6)).report)
