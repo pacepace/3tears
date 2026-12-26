@@ -6,6 +6,13 @@
      earlier one is a new entry naming the one it replaces, by its date and subject, never by
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
+**2026-12-26 (the guardrail build merges into evals/main; the nightly test fix joins #1692 after a review).** Asked two
+questions, each with yes recommended: "May I push the guardrail work and merge it into `evals/main`, then delete its branch
+and worktree?" and "May I add the nightly database test fix to #1692 once it passes an independent review?", the owner:
+"Yes to all recommendations". The owner had been told that no reviewer saw the build's last small change (bf37ffafb), and
+that a guardrail already declared at 0 gets stricter. Not covered: a merge of #1692 or any other pull request, a merge into
+`develop` or `main`, a tag, a release, or a consumer's pin.
+
 **2026-12-26 (a broken guardrail comes before "switch"; a guardrail of 0 means never).** Asked "When a version wins but
 breaks a guardrail, should the page's first line say so before it says "switch"?" and "Should setting a guardrail to 0 mean
 "never get worse"?", each with yes recommended, the owner: "2. Yes 3. Yes". Built under
