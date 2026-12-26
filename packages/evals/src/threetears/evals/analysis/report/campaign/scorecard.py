@@ -2203,20 +2203,35 @@ def pair_held(pair: PairReading, bundle: AnalysisContextBundle | None) -> Withhe
     return not_judged("spent" if pairs_past_plan(bundle) else pass_rate_withheld(bundle, pair.first, pair.second))
 
 
-def pair_levels(pair: PairReading, forms: PageForms) -> tuple[str, str] | None:
-    """What the two arms of a pair passed of their trials, as the matrix prints each.
+def pair_levels(
+    pair: PairReading, bundle: AnalysisContextBundle, forms: PageForms
+) -> tuple[tuple[str, str] | None, int | None]:
+    """The rates of a pair's two arms that its change is read from, as :func:`row_levels` gives a row's: over the cases both
+    ran, where one of them ran more, which the matrix's rates count too.
 
     :param pair: The pair.
+    :param bundle: Its aspect's evidence.
     :param forms: The page's forms.
-    :return: The first arm's rate and the second's; None where either ran no trial.
+    :return: The first arm's rate and the second's, None where either ran no trial; and how many cases both ran, None where
+        each arm's rate is over all of its own.
     """
     if not (pair.first_trials and pair.second_trials):
-        return None
+        return None, None
+    # Read the first in key order as the control, as the campaign's pairs are.
+    low, high = sorted((pair.first, pair.second))
+    rate = aspect_pass_rate(bundle, low, high)
+    shares = None if rate is None or rate.samples is None else dict(zip((low, high), rate.samples, strict=True))
+    if rate is None or shares is None or not all(shares.values()):
+        pooled = (
+            _rate_level(forms, 100 * pair.first_passed / pair.first_trials).text,
+            _rate_level(forms, 100 * pair.second_passed / pair.second_trials).text,
+        )
+        return pooled, None
     first, second = (
-        _rate_level(forms, 100 * passed / trials).text
-        for passed, trials in ((pair.first_passed, pair.first_trials), (pair.second_passed, pair.second_trials))
+        _rate_level(forms, 100 * math.fsum(shares[key]) / len(shares[key])).text for key in (pair.first, pair.second)
     )
-    return first, second
+    both = len(shares[pair.first]) if rate.paired else None
+    return (first, second), both if both is not None and both < max(pair.first_cases, pair.second_cases) else None
 
 
 def _pair_words(pair: PairReading, readings: CampaignReadings, bundle: AnalysisContextBundle | None) -> str:

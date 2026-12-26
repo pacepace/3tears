@@ -82,14 +82,18 @@ Then, each under its heading: code's readings, under **Scorecard** ([below](#the
 
 A page that compares several versions, or one on several aspects, opens on a line for each version that something is
 shown of: what it is shown to be and on which aspects, in bold, then the figures that rests on, the control's rate first.
+In Markdown a lead of one line is bold throughout, as every verdict of one line is.
 
 - A gap that is **likely, not shown** has its line too, after the lines of what is shown. For a candidate's pass rate
   against the control's, with no margin declared, a line says how many cases would settle it.
 - `Nothing else is shown; see the table.` closes the lines where a reading is neither. Where nothing at all is shown, the
   one line is `No version is shown better or worse than production; see the table.`
-- Beside either of those two, a reading the page does not lead on, such as cost, has a line where it is shown:
-  `Production cost: v2 shown worse than production on billing.`
-- A version that is not judged, or not tested, is named with the reason, and what to do about it.
+- Beside either of those two, a reading the page does not lead on, such as cost, has a line where it is shown or likely:
+  `Production cost: v2 shown worse than production on billing.` So does one that changed by the same amount on every case,
+  which no test can set against luck.
+- A version that is not judged, or not tested, is named with the reason (`v2 not tested on tone (3 cases, under the 5 a rate
+  needs).`), and what to do where its plan is spent.
+- With no control, a version's rates are over the cases both versions ran, and the line says so where one of them ran more.
 - What would settle a reading held to a margin is in the scorecard's **To settle** table.
 - Trials nothing graded are counted once for the page. **Trials**, under each aspect, lists them with the reason.
 - How many comparisons the luck covers is said once, in the line that explains luck.

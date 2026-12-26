@@ -114,6 +114,7 @@ from threetears.evals.analysis.report.verdict import (
     answered_nothing,
     arms_tie_on,
     breach_said,
+    under_the_floor,
     verdict_line,
 )
 from threetears.evals.analysis.report.words import (
@@ -1297,7 +1298,7 @@ def contrast_verdicts(
                 words = f"not tested ({nothing})"
             elif small is not None:
                 reason = "too_few_cases"
-                detail = f"{small} case{'' if small == 1 else 's'}, under the {MIN_CASES} a rate needs"
+                detail = under_the_floor(small)
                 words = f"not tested (n={small})"
             else:
                 primary = comparison.name == family.primary and comparison.reading != "trial"

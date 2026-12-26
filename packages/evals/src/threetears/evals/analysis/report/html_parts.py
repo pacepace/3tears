@@ -69,6 +69,7 @@ article > header > h1 { max-width: var(--col); font-size: var(--t-lg); line-heig
 .verdict { font-size: var(--t-base); line-height: 1.45; padding: .15rem 0 .15rem .9rem; border-left: 3px solid var(--base); }
 .verdict .said { display: block; }
 .verdict .said + .said { margin-top: .4rem; }
+.verdict .iv { white-space: nowrap; }
 .verdict[data-tone="decided"] { border-left-color: var(--accent); }
 .verdict[data-tone="open"] { border-left-color: var(--warn); }
 .verdict[data-tone="failed"] { border-left-color: var(--bad); }

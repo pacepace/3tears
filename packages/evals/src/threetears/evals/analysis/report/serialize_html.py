@@ -694,6 +694,16 @@ _LINKED_IN_PLACE: dict[str, re.Pattern[str]] = {
 }
 
 
+#: A rate and the one it moved to in a verdict's text, once escaped: never across a tag.
+_MOVED = re.compile(r"([^\s<>]+ → [^\s<>]+)")
+
+
+def _moves_held(text: str) -> str:
+    """A verdict's raw text escaped, each rate and the one it moved to held on one line by the stylesheet, so the page's text
+    stays the verdict's own."""
+    return _MOVED.sub(r'<span class="iv">\1</span>', code_html(text))
+
+
 def _verdict_markup(block: DisclosureBlock) -> str:
     """The verdict line's markup: each piece of its raw text escaped on its own (:meth:`DisclosureBlock.verdict_lines`),
     its decisions set in bold, its figures and guardrails regular, so one weight carries the one emphasis. The
@@ -707,7 +717,7 @@ def _verdict_markup(block: DisclosureBlock) -> str:
     for line in block.verdict_lines():
         out = []
         for piece, bold in line:
-            said = code_html(piece)
+            said = _moves_held(piece)
             # linked only outside a code span, so neither half of the piece cuts one: the first such match, since an
             # earlier one may cross a span while a whole one follows it
             found = (
@@ -724,9 +734,9 @@ def _verdict_markup(block: DisclosureBlock) -> str:
             )
             if found is not None and block.term is not None:
                 said = (
-                    code_html(piece[: found.start()])
+                    _moves_held(piece[: found.start()])
                     + term_link(block.term, escape(found.group(0)))
-                    + code_html(piece[found.end() :])
+                    + _moves_held(piece[found.end() :])
                 )
                 linked = True
             out.append(f"<strong>{said}</strong>" if bold else said)
@@ -735,8 +745,8 @@ def _verdict_markup(block: DisclosureBlock) -> str:
         lines[-1] += " " + term_link(block.term, f"({escape(block.term)})", css="term")
     if len(lines) == 1:
         return lines[0]
-    arrow = "\N{NO-BREAK SPACE}→\N{NO-BREAK SPACE}"
-    return "".join(f'<span class="said">{line.replace(" → ", arrow)}</span>' for line in lines)
+    # A copy of the page's text keeps the lines apart, whatever its style does.
+    return "\n".join(f'<span class="said">{line}</span>' for line in lines)
 
 
 #: Elements HTML never closes, which hold nothing.

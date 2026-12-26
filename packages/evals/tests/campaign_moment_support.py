@@ -144,6 +144,11 @@ class Launch:
         reads it.
     :ivar cost: What every attempt costs, in dollars.
     :ivar billed: Whether each trial carries what its document cost too, a second reading on cost.
+    :ivar scores: What every attempt scores on each case (:data:`ACCURACY`), whatever it passes; empty where nothing
+        scores it so.
+    :ivar checked: Whether a check reads its trials; with none, nothing on them passes or fails.
+    :ivar raises: Whether the version failed on every case without answering.
+    :ivar served: The models that answered, turn by turn over the cases; empty where its own did.
     """
 
     arm: str
@@ -165,6 +170,10 @@ class Launch:
     replicate: int = 1
     cost: float = 0.002
     billed: bool = False
+    scores: Sequence[float] = ()
+    checked: bool = True
+    raises: bool = False
+    served: Sequence[str] = ()
 
     @property
     def run_id(self) -> str:
@@ -303,11 +312,14 @@ def _results(run: EvalRun, launch: Launch, *, two_checks: bool, billed: bool, sc
                     goal_state_outcomes=[
                         GoalStateOutcome(expression=CHECK, passed=attempt <= passing),
                         *([GoalStateOutcome(expression=ALWAYS, passed=True)] if two_checks else []),
-                    ],
+                    ]
+                    if launch.checked and not launch.raises
+                    else [],
                     cost_usd=launch.cost,
                     host_measures={
                         **({"cost_per_document_usd": 0.004} if billed or launch.billed else {}),
                         **({ACCURACY: float(attempt <= passing)} if scored else {}),
+                        **({ACCURACY: launch.scores[index]} if launch.scores else {}),
                     },
                     usage=[
                         RoleUsage(
@@ -315,7 +327,7 @@ def _results(run: EvalRun, launch: Launch, *, two_checks: bool, billed: bool, sc
                             model=launch.arm,
                             cost_usd=launch.cost,
                             call_count=1,
-                            served_model=launch.arm,
+                            served_model=launch.served[index % len(launch.served)] if launch.served else launch.arm,
                         )
                     ],
                     rubric_scores=[
@@ -323,6 +335,7 @@ def _results(run: EvalRun, launch: Launch, *, two_checks: bool, billed: bool, sc
                         for score in launch.safe[index : index + 1]
                     ],
                     **({"infra_error": "the service was unreachable"} if index in launch.lost else {}),
+                    **({"candidate_error": "RuntimeError: down"} if launch.raises else {}),
                 )
             )
     return results

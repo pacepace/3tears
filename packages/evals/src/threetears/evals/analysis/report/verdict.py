@@ -145,6 +145,12 @@ if TYPE_CHECKING:
 #: across arms, whatever its declared reading.
 MIN_CASES: Final = SMALL_N_BAND_FLOOR
 
+
+def under_the_floor(cases: int) -> str:
+    """Why a rate on fewer than :data:`MIN_CASES` cases is not tested: ``4 cases, under the 5 a rate needs``."""
+    return f"{cases} case{'' if cases == 1 else 's'}, under the {MIN_CASES} a rate needs"
+
+
 #: Which rule decided the verdict line.
 VerdictRule = Literal["setup", "unfinished", "one_arm", "too_small", "declared", "exploratory"]
 
@@ -929,27 +935,28 @@ def graded_contrast(bundle: AnalysisContextBundle, verdict: Verdict) -> bool:
     )
 
 
-def shown_besides(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], led: Sequence[Verdict]) -> list[Verdict]:
-    """The contrast verdicts that show something on a reading other than the one a result leads on, a cost after every
-    other: what a page must say, or not claim that nothing else is shown.
+def besides_verdicts(
+    bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], led: Sequence[Verdict]
+) -> list[Verdict]:
+    """Every contrast verdict a result does not say, a cost after every other: where one shows something a page must say it,
+    or not claim that nothing else is shown.
 
     :param bundle: The aspect's evidence.
     :param verdicts: The aspect's typed verdicts.
-    :param led: Those the result leads on; empty where it leads on the pass rate.
-    :return: Each shown better, worse or inside its margin.
+    :param led: Those the result says; empty where it leads on the pass rate, whose contrasts are then left out.
+    :return: Each of them, whatever it came to.
     """
-    on = {(verdict.name, verdict.reading) for verdict in led} or {
+    rate = {
         (comparison.name, comparison.reading)
         for family in bundle.multiple_comparisons.families
         for comparison in family.comparisons
-        if comparison.reading == "trial" or comparison.whole_pass
+        if not led and (comparison.reading == "trial" or comparison.whole_pass)
     }
+    # By the comparison and not its measure: a line may say one version's on it and leave out another's.
     found = [
         verdict
         for verdict in verdicts
-        if verdict.kind == "contrast"
-        and verdict.reason in ("separated", "inside_margin")
-        and (verdict.name, verdict.reading) not in on
+        if verdict.kind == "contrast" and verdict not in led and (verdict.name, verdict.reading) not in rate
     ]
     return sorted(found, key=lambda verdict: _is_cost(verdict.name, bundle))
 
@@ -1624,15 +1631,27 @@ def _also(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], led: set[s
     return list(dict.fromkeys(f"{verdict.heading}: {verdict.words}" for verdict in found))
 
 
-def _told_apart(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], *, asked: bool) -> list[str]:
-    """Each contrast shown better or worse, in its verdict's words (``Accuracy: v2 shown better than v1``), a cost after every
-    other reading; ``asked`` reads only the question's family."""
+def verdicts_apart(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], *, asked: bool) -> list[Verdict]:
+    """The contrasts an aspect's own line says are shown better or worse where it leads on none (:func:`verdict_line`), a
+    cost after every other reading.
+
+    :param bundle: The aspect's evidence.
+    :param verdicts: The aspect's typed verdicts.
+    :param asked: Whether the aspect declares a question, whose family alone is read.
+    :return: The verdicts.
+    """
     found = [
         verdict
         for verdict in verdicts
         if verdict.kind == "contrast" and verdict.outcome in _DIRECTIONAL and (verdict.aspect is not None or not asked)
     ]
-    found.sort(key=lambda verdict: _is_cost(verdict.name, bundle))
+    return sorted(found, key=lambda verdict: _is_cost(verdict.name, bundle))
+
+
+def _told_apart(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], *, asked: bool) -> list[str]:
+    """Each contrast shown better or worse (:func:`verdicts_apart`), in its verdict's words (``Accuracy: v2 shown better
+    than v1``)."""
+    found = verdicts_apart(bundle, verdicts, asked=asked)
     return list(dict.fromkeys(f"{verdict.heading}: {verdict.words}" for verdict in found))
 
 

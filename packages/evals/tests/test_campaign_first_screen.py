@@ -53,8 +53,7 @@ _ARMS = "production vs v2 · billing, tone"
 #: The line a change's first screen warns of billing's broken floor in.
 _FLOOR_WARNING = "Adopting v2 overrides the 10-point floor it breaks on billing."
 
-#: The lead a change over billing and tone opens on, on every page: each aspect's reading on its first measure, what
-#: what Accuracy was on each arm and what the interval allows.
+#: The lead a change over billing and tone opens on, on every page: what v2 is shown to be on each, then the rates.
 _CHANGE_LEAD = (
     "v2 shown worse than production on billing, shown better on tone. Accuracy 90% → 30% on billing (luck under 0.1%) · "
     "30% → 95% on tone (luck under 0.1%)."

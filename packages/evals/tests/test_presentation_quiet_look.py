@@ -652,7 +652,7 @@ def test_the_campaign_lead_sets_its_decisions_in_bold_in_its_rows_and_pairs_form
     assert bold == [
         "v2 shown worse than production on billing; no more than 10 points worse on tone and refunds, the most you accept"
     ], bold
-    assert "Pass rate 90%\N{NO-BREAK SPACE}→\N{NO-BREAK SPACE}30% on billing (luck 2%)" in regular, regular
+    assert "Pass rate 90% → 30% on billing (luck 2%)" in regular, regular
     pairs = s2_choice()
     bold, regular = _bold_and_regular(
         campaign_report_html(build_campaign_report(pairs.campaign, pairs.readings, pairs.reports))

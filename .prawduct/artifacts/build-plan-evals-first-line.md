@@ -61,8 +61,11 @@ Not in it: the aspect's own page, the quick print, a written report's page, any 
 - `[DECISION, the builder's: on a page of one aspect where every version ties on the pass rate, the sentence that says so
   stays | it is one short sentence, and the print says the same | user can veto]`
 - `[DECISION, the builder's: where a line says nothing, or nothing else, is shown, a reading beyond the one an aspect leads
-  on that is shown, such as cost, has a line beside it, its figures left to the aspect's table | the claim would be false,
-  and a cost is never what a page leads on; a page that makes no such claim says nothing of it, as before | user can veto]`
+  on that is shown or likely, such as cost, has a line beside it, its figures left to the aspect's table | the claim would be
+  false, or hide a version likely worse, and a cost is never what a page leads on; a page that makes no such claim says
+  nothing of it, as before | user can veto]`
+- `[DECISION, the builder's: in Markdown a lead of one line stays bold throughout, figures and all | every verdict of one
+  line is, on every page, and a host may read it so; in HTML its decision alone is bold | user can veto]`
 - What a bet read (a quick comparison) keeps its own sentences, which the print says too, a line each, its advice
   opening the aspect's first.
 - What no table row holds is still said: why a reading is not judged, and an aspect with no pass or fail.
