@@ -582,7 +582,8 @@ async def publish_unjoined(
 ) -> None:
     """publish ``payload`` as nats-py's ``publish`` does, without copying it into one command.
 
-    nats-py's ``publish`` then ``_send_publish``, step for step (an ``HPUB`` when given headers): subject checks
+    nats-py's ``publish`` then ``_send_publish``, step for step (an ``HPUB`` when given headers, which count toward
+    the server's limit here as in :class:`HeaderCountingClient`): subject checks
     unless the connection skips them, closed / draining / reconnect-buffer / max-payload refusals,
     ``out_msgs`` / ``out_bytes`` stats, the pending-size flush past the limit and the flusher
     wake. The differences: the ``PUB`` line, the payload object and the CRLF go into the

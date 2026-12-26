@@ -174,8 +174,9 @@ class ForwardTooLargeError(PicklesWhole, GitStoreError, TransactionTooLargeError
         """
         self.size = size
         self.limit = limit
+        over = "over" if size > limit else "which with the request's headers is over"
         super().__init__(
-            f"a change forwarded to the writer of {lease_key} is {size} bytes, over the broker's max_payload of "
+            f"a change forwarded to the writer of {lease_key} is {size} bytes, {over} the broker's max_payload of "
             f"{limit}; nothing was sent or committed"
         )
 

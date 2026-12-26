@@ -398,6 +398,7 @@ default_selection = [
     "packages/nats/tests/integration/test_forged_door_delivery_live.py",
     "packages/nats/tests/integration/test_forward_grants_live.py",
     "packages/nats/tests/integration/test_forward_round_trip.py",
+    "packages/nats/tests/integration/test_headers_count_toward_the_limit_live.py",
     "packages/nats/tests/integration/test_hitl_grant_silent_failure_live.py",
     "packages/nats/tests/integration/test_key_watch_renewal_handover_live.py",
     "packages/nats/tests/integration/test_kv_aged_marker_purge_live.py",

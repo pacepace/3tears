@@ -53,7 +53,12 @@ async def test_a_payload_that_fits_only_without_its_headers_is_refused_unsent(
                 await send(client, bytes(limit - 1))
             await client.flush()
     assert not isinstance(refused.value, RequestTimeoutError)
-    assert isinstance(refused.value, MaxPayloadError) or isinstance(refused.value.__cause__, MaxPayloadError)
+    if isinstance(refused.value, RequestError):
+        # what a caller reads to tell "too large", the same every time, from an unreachable broker
+        cause = refused.value.__cause__
+        assert isinstance(cause, PayloadTooLargeError)
+        assert (cause.size_bytes, cause.max_payload) == (limit - 1, limit)
+        assert isinstance(cause.__cause__, MaxPayloadError)
     assert [subject for subject, _, _ in server.received if subject == _SUBJECT] == []
 
 

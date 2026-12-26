@@ -16,8 +16,17 @@ revision or expire. nats-py's own `publish` has the same gap, so `NatsClient` co
 counts the headers first (`HeaderCountingClient`). A live test sends exactly the limit, which the server takes, and one
 byte more, which is refused with the connection untouched. Closes #1450.
 
+A request refused for its size now names a `PayloadTooLargeError` as the cause of its `RequestError`, so a caller can tell
+it from an unreachable broker. The git store's writer reads that in place of a size check of its own, which ignored the
+headers: a change forwarded in that window is a `ForwardTooLargeError`, not "the writer could not be reached".
+
+Carried from #1689, the same change to the same file: the NATS version check (`test_testament_image_services.py`) leaves
+out a virtual environment under `packages/`. A pool runner that has run the sidecar suite keeps one there, and the check
+failed on every branch that lacked this (#1697).
+
 ## Consumer note
 
 A payload within a header block of the server's limit now raises what a larger one always did: `RequestError`,
 `PayloadTooLargeError` or `KvValueTooLargeError`. Before, it raised a timeout and dropped the connection. Size a payload a
-little under `NatsClient.max_payload`, not to it.
+little under `NatsClient.max_payload`, not to it. The cause of a `RequestError` for a request that is too large is now a
+`PayloadTooLargeError`, whose own cause is nats-py's `MaxPayloadError`.

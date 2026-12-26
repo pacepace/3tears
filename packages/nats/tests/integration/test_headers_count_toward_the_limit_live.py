@@ -16,10 +16,9 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 
 import pytest
-from nats.errors import MaxPayloadError
 
 from threetears.nats import IncomingMessage, NatsClient, Subject, set_default_namespace
-from threetears.nats.errors import KvValueTooLargeError, RequestError
+from threetears.nats.errors import KvValueTooLargeError, PayloadTooLargeError, RequestError
 
 from .nats_support import running_nats, until
 
@@ -84,7 +83,7 @@ async def test_a_request_of_exactly_the_limit_is_answered_and_one_byte_more_is_r
         assert reply == str(fits).encode()
         with pytest.raises(RequestError) as refused:
             await client.request_raw(subject=subject, payload=bytes(fits + 1), timeout=timedelta(seconds=10))
-        assert isinstance(refused.value.__cause__, MaxPayloadError)
+        assert isinstance(refused.value.__cause__, PayloadTooLargeError)
 
 
 async def test_a_guarded_kv_write_of_exactly_the_limit_is_stored_and_one_byte_more_is_refused(server_uri: str) -> None:

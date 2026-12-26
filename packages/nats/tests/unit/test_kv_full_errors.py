@@ -155,17 +155,20 @@ async def test_a_key_not_found_is_never_misread_as_a_refusal_for_room() -> None:
 
 # parity-exempt: a client whose JetStream publish refuses every payload over its advertised max_payload, as nats-py does
 class _PayloadBoundClient:
-    """a connected client advertising ``max_payload``, whose publish refuses a payload over it client-side."""
+    """a connected client advertising ``max_payload``, whose publish refuses a payload over it client-side.
 
-    def __init__(self, max_payload: int) -> None:
+    ``headers_size`` is what each record's headers add to the payload."""
+
+    def __init__(self, max_payload: int, headers_size: int = 0) -> None:
         self.max_payload = max_payload
+        self.headers_size = headers_size
         self.published: list[bytes] = []
 
     def jetstream_context(self) -> _PayloadBoundClient:
         return self
 
     async def publish(self, subject: str, payload: bytes, **_kwargs: object) -> object:
-        if len(payload) > self.max_payload:
+        if len(payload) + self.headers_size > self.max_payload:
             raise NatsMaxPayloadError()
         self.published.append(payload)
         return type("_Ack", (), {"seq": len(self.published)})()
@@ -184,3 +187,13 @@ async def test_a_change_log_record_over_the_brokers_max_payload_is_too_large_nam
     assert "1025" in str(raised.value) and "1024" in str(raised.value)
     assert client.published == [], "nothing was published"
     assert await change_log.append("t._all", b"x" * 1024, msg_id="m2") == 1, "a record at the limit is appended"
+
+
+async def test_a_change_log_record_that_fits_only_without_its_headers_says_the_headers_took_it_over() -> None:
+    """Flips if the refusal claims a record smaller than the limit is over it, which sends its reader after a wrong
+    number."""
+    client = _PayloadBoundClient(max_payload=1024, headers_size=100)
+    change_log = NatsChangeLog(client, "epoch_changes", "ns_epoch_changes")  # type: ignore[arg-type]
+
+    with pytest.raises(KvValueTooLargeError, match="is 1000 bytes, which with its headers is over the broker's"):
+        await change_log.append("t._all", b"x" * 1000, msg_id="m1")
