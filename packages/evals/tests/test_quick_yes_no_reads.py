@@ -1268,7 +1268,8 @@ async def test_two_versions_that_read_alike_are_ahead_of_each_other_nowhere(aske
     result = await _compared(arms, 20, k=1, question=asked)
     pending = "; proof pending" if asked else ""
     for said in (str(result), campaign_report_markdown(result.page)):
-        assert f"Passed score: no clear difference between v3 and v1{pending}. " in said
+        # The page sets the decision in bold, on a line of its own.
+        assert f"Passed score: no clear difference between v3 and v1{pending}. " in said.replace("**", "")
         assert "v3 level with v1" not in said and "v3 ahead" not in said and "v3 behind" not in said
     assert "| 40% · 0 pts (no clear difference) |" in campaign_report_markdown(result.page)
 

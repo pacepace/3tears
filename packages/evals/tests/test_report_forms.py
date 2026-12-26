@@ -985,8 +985,8 @@ def test_the_control_cell_issues_only_the_level_it_prints(two_aspects: bool) -> 
     """On a change's matrix each pass rate level issued is one a cell prints: the control's (its pooled rate and its
     candidates' baselines compared, not issued), each candidate's level beside its change, and each baseline a cell
     names in words; on the row across the aspects, the control's level across them in place of its own figure; each
-    arm's pass rate the cost and pass rate chart states; and, over several aspects, the two rates the first sentence says
-    with each change."""
+    arm's pass rate the cost and pass rate chart states; and the two rates a line of the lead says with each change it
+    tells, never one it leaves to the table."""
     # The page and the one forms it was built with, built once: every check below reads that page.
     page, forms = _page_and_forms(lambda: _scaled_page(two_aspects=two_aspects))
     rows = _named(page.blocks, "scorecard").rows
@@ -1003,8 +1003,8 @@ def test_the_control_cell_issues_only_the_level_it_prints(two_aspects: bool) -> 
         len(block.points) for block in page.blocks if isinstance(block, ChartBlock) and block.chart == "cost_quality"
     )
     lead = next(one.text for one in page.blocks if isinstance(one, DisclosureBlock) and one.source == "verdict")
-    said = 2 * len(re.findall(r"passed \d[\d.]*% and ", lead))
-    assert said == (2 * len(page.readings.readings) if two_aspects else 0), lead
+    said = 2 * len(re.findall(r"\d[\d.]*% → \d[\d.]*%", lead))
+    assert said == (0 if two_aspects else 2), lead
     levels = forms.issued("passed", kind="trial", role="level")
     assert len(levels) == len(printed) + named + charted + said
     controls = [cell for cell in printed if cell.level is None]

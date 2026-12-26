@@ -183,6 +183,7 @@ __all__ = [
     "change_size",
     "row_figures",
     "row_held",
+    "row_levels",
     "row_luck",
     "pairs_past_plan",
     "row_past_plan",
@@ -194,6 +195,9 @@ __all__ = [
     "measured_figure",
     "next_steps",
     "pair_blocks",
+    "pair_held",
+    "pair_levels",
+    "pair_luck",
     "pair_lucks",
     "pairs_words",
     "settle_blocks",
@@ -468,7 +472,6 @@ def row_figures(
     forms: PageForms,
     words: RateWords = PASS_WORDS,
     luck: ChangeLuck | None = None,
-    brief: bool = False,
     bundle: AnalysisContextBundle | None = None,
     control_key: str | None = None,
 ) -> str:
@@ -483,9 +486,6 @@ def row_figures(
     :param words: How the row's rate is worded: what each arm did with the trials it counts.
     :param luck: The row's luck, whose likely range is what the change could be, and the interval stated where no margin is
         declared; None where it holds none.
-    :param brief: Whether the counts and the interval are left to the matrix under the lead, as on a page of several
-        aspects, whose lead already says a sentence a row: it then says the two rates, so no change stands without the
-        control's.
     :param bundle: The aspect's evidence: a count over an arm's graded trials names them so where some were not
         graded, and the lead says how many in a sentence after these
         (:func:`~threetears.evals.analysis.report.verdict.ungraded_sentences`).
@@ -524,14 +524,25 @@ def row_figures(
                 named="The likely range" if row.margin is None or interval == likely else "The interval",
             )
         )
-    if brief and control_key is not None and bundle is not None:
-        # The decision states the change's size.
-        base, _ = _baseline(row, aspect_pass_rate(bundle, control_key, row.arm))
-        rates = [_rate_level(forms, level).text for level in (base, base + row.change)]
-        said = [f"{control} {verb} {rates[0]} and {row.arm_label} {rates[1]}."]
     if luck is not None and row.reading == "within_margin" and not luck.opposed and row.change:
-        said.insert(len(said) if brief else 0, luck.inside_margin)
+        said.insert(0, luck.inside_margin)
     return " ".join(said)
+
+
+def row_levels(
+    row: AspectReading, bundle: AnalysisContextBundle, control: str | None, forms: PageForms
+) -> tuple[str, str]:
+    """The control's rate and the arm's, as the matrix prints them: the level the row's change is read from, and that plus
+    the change, so no change stands without the control's.
+
+    :param row: The row.
+    :param bundle: Its aspect's evidence.
+    :param control: The control's variant key.
+    :param forms: The page's forms.
+    :return: The two, the control's first.
+    """
+    base, _ = _baseline(row, None if control is None else aspect_pass_rate(bundle, control, row.arm))
+    return _rate_level(forms, base).text, _rate_level(forms, base + row.change).text
 
 
 def _undecided(row: AspectReading) -> bool:
@@ -2140,7 +2151,7 @@ def pairs_words(readings: CampaignReadings, aspect: str, bundle: AnalysisContext
     return ("; " if any(", " in clause for clause in said) else ", ").join(said) or None
 
 
-def _pair_luck(
+def pair_luck(
     pair: PairReading, readings: CampaignReadings, bundle: AnalysisContextBundle | None = None
 ) -> ChangeLuck | None:
     """The luck of a pair's gap, read from its higher arm's side: the figure the campaign calls it by, among every pair it is
@@ -2154,7 +2165,7 @@ def _pair_luck(
     """
     decided = pair.p_holm is not None
     luck = pair.p_holm if decided else pair.p
-    if luck is None or _pair_held(pair, bundle) is not None or (bundle is not None and open_on_unread(pair, bundle)):
+    if luck is None or pair_held(pair, bundle) is not None or (bundle is not None and open_on_unread(pair, bundle)):
         return None
     return ChangeLuck(
         luck=luck,
@@ -2170,7 +2181,7 @@ def _pair_luck(
 
 
 def pair_lucks(readings: CampaignReadings, reports: Mapping[str, Report]) -> dict[str, list[ChangeLuck]]:
-    """The luck of every pair that holds one (:func:`_pair_luck`), by its aspect: what the line that explains luck is read off
+    """The luck of every pair that holds one (:func:`pair_luck`), by its aspect: what the line that explains luck is read off
     on a page whose arms are compared two by two.
 
     :param readings: What code read off the campaign.
@@ -2180,7 +2191,7 @@ def pair_lucks(readings: CampaignReadings, reports: Mapping[str, Report]) -> dic
     held: dict[str, list[ChangeLuck]] = {}
     for pair in readings.pairs:
         bundle = reports[pair.aspect].bundle if pair.aspect in reports else None
-        if (luck := _pair_luck(pair, readings, bundle)) is not None:
+        if (luck := pair_luck(pair, readings, bundle)) is not None:
             held.setdefault(pair.aspect, []).append(luck)
     return held
 
@@ -2190,19 +2201,35 @@ def _pair_sides(pair: PairReading) -> tuple[str, str]:
     return (pair.first_label, pair.second_label) if pair.change >= 0 else (pair.second_label, pair.first_label)
 
 
-def _pair_held(pair: PairReading, bundle: AnalysisContextBundle | None) -> Withheld | None:
+def pair_held(pair: PairReading, bundle: AnalysisContextBundle | None) -> Withheld | None:
     """That nothing is claimed of a pair, and why, as :func:`row_held` says it of a row; None for one that is judged."""
     if bundle is None:
         return None
     return not_judged("spent" if pairs_past_plan(bundle) else pass_rate_withheld(bundle, pair.first, pair.second))
 
 
+def pair_levels(pair: PairReading, forms: PageForms) -> tuple[str, str] | None:
+    """What the two arms of a pair passed of their trials, as the matrix prints each.
+
+    :param pair: The pair.
+    :param forms: The page's forms.
+    :return: The first arm's rate and the second's; None where either ran no trial.
+    """
+    if not (pair.first_trials and pair.second_trials):
+        return None
+    first, second = (
+        _rate_level(forms, 100 * passed / trials).text
+        for passed, trials in ((pair.first_passed, pair.first_trials), (pair.second_passed, pair.second_trials))
+    )
+    return first, second
+
+
 def _pair_words(pair: PairReading, readings: CampaignReadings, bundle: AnalysisContextBundle | None) -> str:
     """A pair as a sentence says it: ``alpha shown better than beta (luck 0.9%)``, ``the evidence leaves alpha and beta
     undecided``, ``alpha and beta not judged (added after the first results)``."""
-    if (held := _pair_held(pair, bundle)) is not None:
+    if (held := pair_held(pair, bundle)) is not None:
         return f"{pair.first_label} and {pair.second_label} {held.aside}"
-    if (luck := _pair_luck(pair, readings, bundle)) is None:
+    if (luck := pair_luck(pair, readings, bundle)) is None:
         return left_undecided([pair.first_label], pair.second_label)
     return luck.beside(luck.clause(*_pair_sides(pair), figure=False))
 
@@ -2262,8 +2289,8 @@ def pair_blocks(
     for pair in readings.pairs:
         change = _rate_change(forms, pair.change)
         bundle = reports[pair.aspect].bundle if pair.aspect in reports else None
-        held = _pair_held(pair, bundle)
-        luck = _pair_luck(pair, readings, bundle)
+        held = pair_held(pair, bundle)
+        luck = pair_luck(pair, readings, bundle)
         said = UNDECIDED if luck is None else luck.verdict(_pair_sides(pair)[0])
         cells = table_row(
             {

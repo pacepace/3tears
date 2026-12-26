@@ -238,38 +238,31 @@ def test_page_b_s_lead_says_what_the_interval_allows_each_arm_the_subject(rungs:
 
 
 def test_a_lead_opens_on_its_cell_s_reading_for_a_drop_shown_within_the_margin_and_for_one_not_shown() -> None:
-    """qwen3.8-flash's drop is shown and lies within the 15-point margin: the lead opens on the reading in the scorecard
-    cell's own term, as 1017's does, September the subject of its own count (owner ruling, 2026-12-24: a drop shown worse
-    says so, and says beside it that it is within the margin the campaign accepted). Every figure reads at the pass rate's tenth of a point, as Kairo's pages print it (number
-    policy, rule 2: two significant figures of its narrowest interval's width, 7.0 points)."""
+    """qwen3.8-flash's drop is shown and lies within the 15-point margin: its line opens on the reading in the scorecard
+    cell's own term, as 1017's does (owner ruling, 2026-12-24: a drop shown worse says so, and says beside it that it is
+    within the margin the campaign accepted). Every rate reads at the pass rate's tenth of a point, as Kairo's pages print
+    it (number policy, rule 2: two significant figures of its narrowest interval's width, 7.0 points)."""
     page = kairo_page()
     (lead,) = _said(page.blocks, "verdict", "answer")
-    # Re-pinned deliberately (T1, coordinator ruling): qwen3.8-flash ran 897 trials and 2 were not graded (lost to the
-    # test setup); its count left them out of its denominator without saying so. The lead now says so after it, through
-    # the one owner of a pass count, with the two cases the bundle holds and whose failure the bundle records (the
-    # judge's call). Its count names its trials as the graded ones (#1211); the control's, all graded, does not.
-    assert lead.text == (
-        "Pass rate: qwen3.8-flash is 7.6 points lower than September, shown worse, within the 15-point margin you accept: luck "
-        "alone would do this under 0.1% of the time, on at least one of 16 comparisons. Of 897 trials, September "
-        "passed 765. Of 895 graded, qwen3.8-flash passed 695. The likely range puts qwen3.8-flash between 1.8 and "
-        "12.9 points worse. Pass rate: 1017 is 3.0 points lower than September, no more than 15 points worse, the most you accept. "
-        "The gap itself could be luck (28%). Of 897 trials each, September "
-        "passed 765 and 1017 738. The interval allows 1017 to be as much as 5.8 points worse or 1.1 better. "
-        "qwen3.8-flash's figures are over its graded trials: 2 of 897 were not graded. Not graded on qwen3.8-flash: "
-        "sup-most-overrated-dj, sup-festival-closer (the judge's call failed)."
-    )
-    # Each arm's first clause says its scorecard cell's reading after its change, with the size of the margin it is read by.
+    # qwen3.8-flash ran 897 trials and 2 were not graded (lost to the test setup), which its rate leaves out: the lead says
+    # so (T1, coordinator ruling), counted over the page, and the aspect's Trials names the two and why.
+    assert lead.text.split("\n") == [
+        "qwen3.8-flash shown worse than September, within the 15-point margin you accept. Pass rate 85.3% → 77.7% (luck "
+        "under 0.1%).",
+        "1017 no more than 15 points worse than September, the most you accept. Pass rate 85.3% → 82.3%.",
+        "Trials not graded, so in no rate here: 2 of 2,691, listed under Trials.",
+    ]
+    markdown = campaign_report_markdown(page)
+    trials = markdown[markdown.index("### Trials") :]
+    for case in ("sup-most-overrated-dj", "sup-festival-closer"):
+        assert re.search(rf"\| {case} \| qwen3\.8-flash \| lost \| lost: setup fault \|", trials), case
+    # Each arm's line says its scorecard cell's reading, with the size of the margin it is read by.
     sized = {
-        "shown worse, within the margin": "shown worse, within the 15-point margin you accept",
-        "no worse than the margin": "no more than 15 points worse, the most you accept",
+        "shown worse, within the margin": "shown worse than September, within the 15-point margin you accept",
+        "no worse than the margin": "no more than 15 points worse than September, the most you accept",
     }
     (rows,) = [block for block in page.blocks if isinstance(block, TableBlock) and block.name == "aspects"]
-    for row in rows.rows:
-        term = sized[row["reading"].text]
-        decision = (
-            rf"Pass rate: {re.escape(row['arm'].text)} is [\d.]+ points lower than September, {re.escape(term)}[:.]"
-        )
-        assert re.search(decision, lead.text), (decision, lead.text)
+    assert lead.emphasis == [f"{row['arm'].text} {sized[row['reading'].text]}" for row in rows.rows]
 
 
 def test_a_measure_s_figure_takes_its_own_verb_and_only_the_pass_rate_passes(rungs: dict[str, _Surfaces]) -> None:
@@ -291,27 +284,19 @@ def test_any_other_counted_reading_s_verb_is_neutral_never_a_decision_word_of_th
     assert "held" in decisions and not set(verb.split()) & set(decisions)
 
 
-def test_a_lead_under_a_margin_states_the_count_its_to_settle_row_states() -> None:
-    """The row's own count and price, and what a run of it would show; where every case read alike both say the count is the
-    fewest that could."""
+def test_a_lead_under_a_margin_leaves_the_counts_of_several_readings_to_the_to_settle_table() -> None:
+    """Most readings are open against their margin, and a sentence for each buried what was shown. The lead points at the
+    table, whose rows give the count and the price; where every case read alike, the fewest that could."""
     page = s1_change(planned=1).page()
     (lead,) = _said(page.blocks, "verdict", "answer")
+    assert "To show" not in lead.text and lead.text.endswith("\nNothing else is shown; see the table.")
     (settle,) = [block for block in page.blocks if isinstance(block, TableBlock) and block.name == "to_settle"]
     counts = [
         row["observed"].text
         for row in settle.rows
         if row["shows"].text.startswith("no worse") and row["observed"].text != "none would"
     ]
-    sentences = (
-        r"To show v\d at most \d+ points worse on \w+ four times in five takes about ([\d,]+) cases in a new campaign "
-        r"that plans one look \((\$[\d.]+)\), if it differs as here\."
-        r"|To show v\d at most \d+ points worse on \w+ takes (at least [\d,]+) cases in a new campaign that plans "
-        r"one look \((\$[\d.]+)\): every case read alike here\."
-    )
-    said = [f"{found[1] or found[3]} cases, {found[2] or found[4]}" for found in re.finditer(sentences, lead.text)]
-    # The lead takes each version in turn, and the table each aspect.
-    assert sorted(said) == sorted(counts) and counts[:2] == ["352 cases, $1.41", "40 cases, $0.12"]
-    assert "at least 41 cases, $0.16" in counts
+    assert counts[:2] == ["352 cases, $1.41", "40 cases, $0.12"] and "at least 41 cases, $0.16" in counts
 
 
 def test_rung_4_s_three_surfaces_say_one_sentence_and_it_exits_clean(rungs: dict[str, _Surfaces]) -> None:

@@ -290,14 +290,18 @@ def test_a_range_of_changes_has_one_head_and_no_level(name: str) -> None:
     [
         (
             "better",
-            r"Pass rate on billing: v2 is 45 points higher than production, shown better: luck alone would do this [\d.]+% of "
-            r"the time, on at least one of 3 comparisons\.",
+            r"v2 shown better than production on billing; likely better on tone, not shown\. Pass rate 40% → 85% on billing "
+            r"\(luck [\d.]+%\) · ",
         ),
         (
             "better",
-            r"Pass rate on tone: v2 is 30 points higher than production, likely better, not shown: luck alone would",
+            r" · 40% → 70% on tone \(luck [\d.]+%\)\.",
         ),
-        ("worse", r"Pass rate on billing: v2 is 55 points lower than production, shown worse: luck alone would"),
+        (
+            "worse",
+            r"v2 shown worse than production on billing; likely worse on tone, not shown\. Pass rate 70% → 15% on billing "
+            r"\(luck [\d.]+%\)",
+        ),
         ("billed", r"Pass rate: v2 is 45 points higher than production, shown better: luck alone would do this"),
     ],
 )

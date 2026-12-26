@@ -236,7 +236,19 @@ def _block(block: ReportBlock, *, prefix: str = "", heading: str | None = None) 
 
 
 def _disclosure(block: DisclosureBlock) -> list[str]:
-    """Something code had to say: the verdict and what warns in bold, every other line plain."""
+    """Something code had to say: the verdict and what warns in bold, every other line plain. A verdict of several lines,
+    one for each version, is a paragraph a line, its decisions alone in bold, so they are what a reader scans."""
+    if block.source == "verdict" and block.emphasis and len(block.text.splitlines()) > 1:
+        lines = [""]
+        for piece, bold in block.emphasis_pieces():
+            for index, part in enumerate(piece.split("\n")):
+                lines += ["", ""] if index else []
+                if bold:
+                    lines[-1] += f"**{escaped(part)}**"
+                elif part:
+                    # A line may open on a version's name, which must open no list or heading.
+                    lines[-1] += escaped(part) if lines[-1] else inert(part)
+        return lines
     if block.source == "verdict" or (block.section in ("header", "warnings") and block.source in _WARNING_SOURCES):
         return [f"**{escaped(one_line(block.text))}**"]
     return [inert(one_line(block.text))]

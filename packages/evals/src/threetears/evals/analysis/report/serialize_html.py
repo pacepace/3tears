@@ -728,7 +728,13 @@ def _verdict_markup(block: DisclosureBlock) -> str:
         out.append(f"<strong>{said}</strong>" if bold else said)
     if block.term is not None and (phrase is None or not linked):
         out.append(" " + term_link(block.term, f"({escape(block.term)})", css="term"))
-    return "".join(out)
+    markup = "".join(out)
+    if "\n" not in markup or any("\n" in phrase for phrase in block.emphasis):
+        return markup
+    # A lead of several lines, one for each version: each is set on its own, as its text has it, and no line ends between
+    # a rate and the one it moved to.
+    held = markup.replace(" → ", "\N{NO-BREAK SPACE}→\N{NO-BREAK SPACE}")
+    return "".join(f'<span class="said">{line}</span>' for line in held.split("\n"))
 
 
 #: Elements HTML never closes, which hold nothing.

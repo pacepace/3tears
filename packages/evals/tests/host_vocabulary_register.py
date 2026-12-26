@@ -213,6 +213,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "analysis/report/campaign/common.py": {},
     "analysis/report/campaign/depth_blocks.py": {},
     "analysis/report/campaign/answer_blocks.py": {},
+    "analysis/report/campaign/lead.py": {},
     "analysis/report/campaign/measure_kinds.py": {},
     "analysis/report/campaign/names.py": {},
     "analysis/report/campaign/page.py": {},

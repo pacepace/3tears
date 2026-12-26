@@ -626,12 +626,13 @@ def test_a_choice_every_arm_ties_on_leads_on_the_plain_conclusion_never_its_pair
 
 
 def test_a_pass_rate_one_arm_differs_on_keeps_the_pass_rate_lead() -> None:
-    """A rate that differs in any arm can separate them, so the lead reads it as before."""
+    """A rate that differs in any arm can separate them, so the lead speaks of the rate and never passes to another
+    grader's reading, as it does where every arm ties."""
     shape = _three_arms((2, 2, 0), control=True, question="")
 
     (lead,) = _warned(shape.page().blocks, "verdict")
 
-    assert lead.startswith("Pass rate: R-ground is level with C, no clear difference: luck alone would do this ")
+    assert lead == "No version is shown better or worse than C; see the table."
 
 
 def test_a_tie_a_margin_settles_is_no_tie() -> None:

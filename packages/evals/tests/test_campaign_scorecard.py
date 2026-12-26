@@ -271,8 +271,11 @@ async def test_a_choice_shows_an_arm_ahead_on_one_aspect_and_no_separation_on_an
     # The scorecard after the first screen; no control-based table.
     markdown = campaign_report_markdown(page)
     assert "<summary>By aspect, pair by pair</summary>" in said and "▸" not in said
-    assert "alpha shown better than beta (luck under 0.1%)" in markdown
-    assert "no clear difference between alpha and beta (luck 50% or more)" in markdown
+    assert (
+        "**alpha shown better than beta on tone**. Pass rate 30% → 95% against beta on tone (luck under 0.1%)."
+        in markdown
+    )
+    assert "| billing | alpha | beta |" in markdown and "\nNothing else is shown; see the table.\n" in markdown
 
 
 async def test_a_choice_with_nothing_separated_says_so_on_every_pair() -> None:

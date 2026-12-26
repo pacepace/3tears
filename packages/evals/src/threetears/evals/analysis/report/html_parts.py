@@ -67,6 +67,8 @@ article > header > h1 { max-width: var(--col); font-size: var(--t-lg); line-heig
 .question { font-size: var(--t-base); line-height: 1.45; color: var(--ink-2); }
 .arms { font-size: var(--t-sm); color: var(--muted); }
 .verdict { font-size: var(--t-base); line-height: 1.45; padding: .15rem 0 .15rem .9rem; border-left: 3px solid var(--base); }
+.verdict .said { display: block; }
+.verdict .said + .said { margin-top: .4rem; }
 .verdict[data-tone="decided"] { border-left-color: var(--accent); }
 .verdict[data-tone="open"] { border-left-color: var(--warn); }
 .verdict[data-tone="failed"] { border-left-color: var(--bad); }

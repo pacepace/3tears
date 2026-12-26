@@ -643,26 +643,25 @@ def _bold_and_regular(page: str) -> tuple[list[str], str]:
 
 def test_the_campaign_lead_sets_its_decisions_in_bold_in_its_rows_and_pairs_forms() -> None:
     """The campaign lead leads on an aspect's pass-rate rows where no contrast is read on a lead measure, and on its
-    pairs for a choice: each decision bold, the figures after it regular (rung 3's contrast form is held in
+    pairs for a choice, a line for each version: each decision bold, the figures after it regular (rung 3's contrast form is held in
     ``test_presentation_one_reading``)."""
     rows = s1_change()
     bold, regular = _bold_and_regular(
         campaign_report_html(build_campaign_report(rows.campaign, rows.readings, rows.reports))
     )
-    assert bold[:2] == [
-        "Pass rate on billing: v2 is 60 points lower than production, shown worse",
-        "Pass rate on billing: v3 is 5 points lower than production, but only 1 of 20 cases came out differently, too few to tell",
-    ]
-    assert len(bold) == 9 and ": luck alone would do this often" in regular, (bold, regular)
+    assert bold == [
+        "v2 shown worse than production on billing; no more than 10 points worse on tone and refunds, the most you accept"
+    ], bold
+    assert "Pass rate 90%\N{NO-BREAK SPACE}→\N{NO-BREAK SPACE}30% on billing (luck 2%)" in regular, regular
     pairs = s2_choice()
     bold, regular = _bold_and_regular(
         campaign_report_html(build_campaign_report(pairs.campaign, pairs.readings, pairs.reports))
     )
     assert bold == [
-        "alpha likely better than beta, not shown (luck 6%); alpha shown better than gamma (luck 1%); beta likely better than "
-        "gamma, not shown (luck 6%)"
+        "alpha shown better than gamma; likely better than beta, not shown",
+        "beta likely better than gamma, not shown",
     ], bold
-    assert regular.strip() == ".", regular
+    assert "88% against gamma (luck 1%)" in regular and "88% against beta (luck 6%)" in regular, regular
 
 
 # =============================================================================

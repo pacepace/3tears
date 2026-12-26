@@ -696,6 +696,7 @@ def ungraded_sentences(
     *,
     ahead: Sequence[tuple[str, str]] = (),
     headings: Mapping[str, str] | None = None,
+    counted: bool = True,
 ) -> str:
     """For each arm of a comparison with trials nothing graded, that its figures are over its graded trials and how
     many were not (``a's figures are over its graded trials: 3 of 10 were not graded.``), or that it has none, then
@@ -710,6 +711,8 @@ def ungraded_sentences(
     :param ahead: On a choice, whose pairs no comparison of the bundle holds, each arm a pair puts ahead and the other, by
         variant key.
     :param headings: What the page calls each reading, by its measure, where its comparison is of one.
+    :param counted: Whether to count each arm's and say which they are; False where the caller counts them over more than
+        this aspect, and only what an arm's rate would be had they failed, or that it has none, is left to say.
     :return: The sentences, each with a leading space and its closing stop, or empty.
     """
     counts = {board.variant_key: pass_count(bundle, board) for board in bundle.scoreboard}
@@ -718,7 +721,7 @@ def ungraded_sentences(
     said = ""
     for board in bundle.scoreboard:
         count = counts[board.variant_key]
-        if count.ungraded:
+        if count.ungraded and (counted or board.variant_key in leads or not count.graded):
             lost = count.ungraded
             said += (
                 f" {leads[board.variant_key]}"
@@ -730,7 +733,8 @@ def ungraded_sentences(
                     else f" {arm(board.variant_key)} has no graded trial."
                 )
             )
-            said += ungraded_sentence(count, case_name, arm=arm(board.variant_key))
+            if counted or not count.graded:
+                said += ungraded_sentence(count, case_name, arm=arm(board.variant_key))
     return said
 
 
@@ -898,7 +902,7 @@ def led_sentences(
         (:func:`~threetears.evals.analysis.report.aspect.contrasts.contrast_lead`); None says its own words.
     :return: One decision per arm, each with its closing stop and its figures after it.
     """
-    led = _led_verdicts(bundle, verdicts, order)
+    led = led_verdicts(bundle, verdicts, order)
     said = []
     for index, verdict in enumerate(led):
         came_to = verdict.words if words is None else words(verdict)
@@ -924,7 +928,7 @@ def graded_contrast(bundle: AnalysisContextBundle, verdict: Verdict) -> bool:
     )
 
 
-def _led_verdicts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], order: Sequence[str]) -> list[Verdict]:
+def led_verdicts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], order: Sequence[str]) -> list[Verdict]:
     """The contrast verdicts on the measure a result leads on (:func:`_lead_measure`)."""
     contrasts = [verdict for verdict in verdicts if verdict.kind == "contrast" and verdict.reading != "trial"]
     lead = _lead_measure(bundle, (verdict.name for verdict in contrasts), order)
@@ -933,7 +937,7 @@ def _led_verdicts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], or
 
 def advised_verdicts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], order: Sequence[str]) -> list[Verdict]:
     """The contrast verdicts the advice reads: those on the reading fixed in advance (:func:`_first_listed`), whatever
-    the lead passes over as tied. Every surface that advises reads these, never :func:`_led_verdicts`."""
+    the lead passes over as tied. Every surface that advises reads these, never :func:`led_verdicts`."""
     contrasts = [verdict for verdict in verdicts if verdict.kind == "contrast" and verdict.reading != "trial"]
     fixed = _first_listed(bundle, (verdict.name for verdict in contrasts), order)
     return [verdict for verdict in contrasts if verdict.name == fixed]
@@ -1026,7 +1030,7 @@ def verdict_line(
     opening = (advice(advised) if advice is not None and advised else None) or Advised("")
     advised_said = opening.said
     if verdicts:
-        if led := _led_verdicts(bundle, verdicts, order):
+        if led := led_verdicts(bundle, verdicts, order):
             others = _also(bundle, verdicts, {verdict.heading for verdict in led})
             led_as = partial(led_sentences, bundle, verdicts, order, asked=declared_question, words=words)
             result = " ".join(led_as(evidence=evidence))
@@ -1834,6 +1838,7 @@ __all__ = [
     "Advised",
     "breach_said",
     "graded_contrast",
+    "led_verdicts",
     "FAIL_CAUSE_WORDS",
     "GUARDRAIL_SAID",
     "ACCOUNT_REFUSED_REMEDY",

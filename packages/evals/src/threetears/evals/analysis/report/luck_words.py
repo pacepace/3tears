@@ -747,7 +747,7 @@ def says_luck(line: str) -> bool:
     :return: Whether it does.
     """
     likely = [luck_way("likely", way).partition(",")[0] for way in ("better", "worse", "higher", "lower")]
-    return any(said in line for said in (_LUCK_DOES, LUCK_TAGS["chance"], LUCK_TAGS["likely"], *likely))
+    return any(said in line for said in (_LUCK_DOES, "(luck ", LUCK_TAGS["chance"], LUCK_TAGS["likely"], *likely))
 
 
 def accepted_words(margin: str, *, worse: bool, points: bool = True, than: str = "", ahead: bool = False) -> str:

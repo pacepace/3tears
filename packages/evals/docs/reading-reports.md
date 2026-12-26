@@ -69,7 +69,7 @@ the title:
 | | A change (control and candidates) | A choice (arms, no control) | A measurement (one arm) |
 |---|---|---|---|
 | 1 | title and question | title and question | title and question |
-| 1a | the lead: one sentence per candidate on the first grader's measure (the question's measure, where one is declared; the next one listed where every arm ties on it, or plainly that nothing tells the arms apart), naming both arms | the lead: each pair's pass-rate reading | the lead: the arm's pass rate as its count |
+| 1a | the lead: one sentence for one candidate on one aspect, on the first grader's measure (the question's measure, where one is declared; the next one listed where every arm ties on it, or plainly that nothing tells the arms apart), naming both arms; [a line for each candidate](#a-line-for-each-version) where there are more readings | the lead: the pair's pass-rate reading, or a line for each arm that is ahead of another | the lead: the arm's pass rate as its count |
 | 2 | the report the page stands in for, where it stands in for one | the report the page stands in for, where it stands in for one | the report the page stands in for, where it stands in for one |
 | 3 | what warns: each arm missing a bar, each candidate breaking a floor, each arm a guardrail leaves unsafe | each arm missing a bar or left unsafe by a guardrail | the arm missing a bar |
 | 4 | each report-wide caveat, once | each report-wide caveat, once | each report-wide caveat, once |
@@ -77,6 +77,22 @@ the title:
 
 Then, each under its heading: code's readings, under **Scorecard** ([below](#the-campaigns-scorecard));
 **Design & provenance**; then one fold per aspect.
+
+#### A line for each version
+
+A page that compares several versions, or one on several aspects, opens on a line for each version that something is
+shown of: what it is shown to be and on which aspects, in bold, then the figures that rests on, the control's rate first.
+
+- A gap that is **likely, not shown** has its line too, after the lines of what is shown, and says how many cases would
+  settle it.
+- `Nothing else is shown; see the table.` closes the lines where a reading is neither. Where nothing at all is shown, the
+  one line is `No version is shown better or worse than production; see the table.`
+- A version that is not judged is named with the reason, and what to do about it.
+- What would settle a reading that is open against its margin is in the scorecard's **To settle** table.
+- Trials nothing graded are counted once for the page. **Trials**, under each aspect, lists them with the reason.
+- How many comparisons the luck covers is said once, in the line that explains luck.
+
+A quick comparison of several versions keeps the sentences its print says, a line each.
 
 A comparison that asks no question says what it is in the question's place, once: `Exploratory comparison.`, the word
 linked to the glossary; its first line calls a gap as any other page's does. A measurement that asks none goes straight
@@ -134,7 +150,7 @@ A change of two aspects, one regressing past its floor and one improving, with n
 
 production vs v2 · billing, tone
 
-**Pass rate on billing: v2 is 60 points lower than production, shown worse: luck alone would do this 0.2% of the time, on at least one of 2 comparisons. production passed 90% and v2 30%. Pass rate on tone: v2 is 40 points higher than production, shown better: luck alone would do this 2% of the time, on at least one of 2 comparisons. production passed 50% and v2 90%.**
+**v2 shown worse than production on billing, shown better on tone. Pass rate 90% → 30% on billing (luck 0.2%) · 50% → 90% on tone (luck 2%).**
 
 “Luck” is how often two identical versions would differ at least this much on any of the campaign's 2 deciding comparisons, counting every time it may be read. At 5% or less, a gap is shown. Over 5% and up to 10% it is likely better or worse, but not shown. Over 10% it could be chance.
 
