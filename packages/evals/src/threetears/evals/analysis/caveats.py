@@ -1129,7 +1129,8 @@ def _aspect_held(report_input: ReportInput, aspect: Aspect) -> list[str]:
         *(
             f"{aspect.id}/{check.get('name')}"
             for check in report_input.guardrails
-            if check.get("aspect") == aspect.id and check.get("decision") == "held"
+            # One that must never get worse is a count, whose bound no further look loosens.
+            if check.get("aspect") == aspect.id and check.get("decision") == "held" and not check.get("count")
         ),
     ):
         if reading not in found:

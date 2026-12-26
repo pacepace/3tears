@@ -88,3 +88,19 @@ it in the reader's words.
   - A switch ahead of a call keeps its clause: "Advice on Right score alone: switch to v2, though the gap could still be
     luck."
   - The campaign page's own warning under the lead still names the breach and its aspect.
+- 2026-12-26, Chunk 02 built. `guard=0` is a count (`_never_check` in the bundle, `cases_worse` and `unseen_share` in the
+  statistics), kept on the check as `GuardrailCount` and worded by one function for the print, the pages, the gate and the
+  exit line. Settled while building:
+  - A case counts as worse only where its unread trials, at whichever end of the range, leave it worse, as every other
+    guardrail is decided. A trial the setup lost is out of the case's figure, as it is everywhere, and keeps a hold back.
+  - The case named is the one the version fell furthest on, ties by id.
+  - "Too few cases in common" is under two, the floor a guardrail already had.
+  - The bound pays nothing for looks: it is wrong only where every case up to one fixed count came out clear, so a plan of
+    looks moves no count, and the caveat on looks past the plan leaves a counted hold out.
+  - "The control itself fails" is counted in cases: those it fell short of the reading's best on, any trial. A score with no
+    declared range has no best, so its breach always says luck could make it.
+  - A declared 0 reads the same on a host's own guardrail measure (`materiality_threshold` 0). None declared is unchanged.
+  - The refusal on a judged dimension is said by `Judge(guard=)` and by a campaign's `GuardrailMargin` alike.
+- 2026-12-26, tests, all on the pool. Chunk 01: 20,590 passed, 20 skipped. Chunk 02: the first run found one fault, a guide
+  showing prints no replay makes, which was reworded; the run after it passed 19,823, with 20 skipped. No golden moved, and
+  no claim of the statistics certificate reads a guardrail.

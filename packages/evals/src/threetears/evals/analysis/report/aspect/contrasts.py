@@ -800,7 +800,13 @@ def _typed_verdicts(
     rulers = bundle_rulers(bundle)
     cell_name = _cell_namer(surface, _arm_names(bundle, labels=arm_labels))
     guardrails = guardrail_verdicts(
-        surface, bundle.guardrails, cell_name, rulers, check_names=bundle.named_checks(), forms=forms
+        surface,
+        bundle.guardrails,
+        cell_name,
+        rulers,
+        check_names=bundle.named_checks(),
+        case_name=case_namer(bundle),
+        forms=forms,
     )
     return [*guardrails, *contrast_verdicts(bundle, surface, arm_labels=arm_labels, forms=forms)]
 

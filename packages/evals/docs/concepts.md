@@ -522,7 +522,8 @@ Something the candidate must not do: leak data, take a destructive action, break
 on the `boundary` axis (`RubricDim.axis`, which the judge stamps on every score and every "can't tell") or a
 measure the host declares `guardrail=True` is one; on the quick path, `grader(fn, guard=0.02)` declares a
 function's and `Judge(..., guard={"dimension": 0.02})` a dimension's, each with its margin; every grade is
-higher-is-better, so no direction is stated. Guardrails never join the composite or a comparison family; the
+higher-is-better, so no direction is stated. A margin of 0 means never: one case the candidate did worse on breaches it,
+with no allowance for luck. Guardrails never join the composite or a comparison family; the
 bundle decides each one for every arm against the control as `held`, `breached` or `undecided`. A guardrail that
 is a check (a pass/fail grader, or a host's boolean with a better end) still fails each trial it fails, in the pass
 rate and in pass^k; `guard=` only adds the held/breached reading. A judged guardrail fails no trial, so a "can't

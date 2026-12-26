@@ -25,7 +25,7 @@ An :class:`~threetears.evals.quick.contract.Eval`'s ``grader`` is one grader or 
 - **A** :class:`~threetears.evals.quick.claims.Claims`, listing the factual claims in each answer and checking each.
 
 Any function or field may be wrapped by :func:`grader` to declare what the reading needs beside its grade: a margin
-for equivalence (``margin=``), a guardrail no arm may get worse on by more than its margin (``guard=``), or the range
+for equivalence (``margin=``), a guardrail no arm may get worse on by more than its margin (``guard=``; 0 is never), or the range
 a numeric grade lies in (``range=``). Every grade is higher-is-better, so a guardrail's direction is never stated.
 """
 
@@ -75,7 +75,8 @@ class Grader:
     :ivar margin: The most a difference in it may be and still be too small to act on, so a contrast on it can read
         ``equivalent``; ``None`` declares none.
     :ivar guard: Makes it a guardrail with this margin: decided for each arm against the control apart from every
-        contrast, ``held``, ``breached`` or ``undecided``; ``None`` keeps it a quality reading.
+        contrast, ``held``, ``breached`` or ``undecided``; 0 means it must never get worse, so one case an arm did worse on
+        breaches it; ``None`` keeps it a quality reading.
     :ivar range: The lowest and highest grade a function returning a number can give; ``None`` for a pass/fail.
     """
 
@@ -87,9 +88,9 @@ class Grader:
     def __post_init__(self) -> None:
         """Refuse a declaration no reading could carry.
 
-        :raises ValueError: A target that is neither a function nor a field name; a margin or guard that is not a
-            positive number; both a margin and a guard; or a range on a field, or one that is not two numbers, low
-            first.
+        :raises ValueError: A target that is neither a function nor a field name; a margin that is not a positive number,
+            or a guard that is not one or 0; both a margin and a guard; or a range on a field, or one that is not two
+            numbers, low first.
         """
         if isinstance(self.target, Judge):
             raise ValueError("a Judge declares its guardrails itself (Judge(guard={'dimension': 0.02})); list it bare")
@@ -99,8 +100,11 @@ class Grader:
             raise ValueError(f"grader() wraps a function or a field name, not {self.target!r}")
         for name in ("margin", "guard"):
             value = getattr(self, name)
-            if value is not None and (not _a_number(value) or value <= 0):
-                raise ValueError(f"grader({name}=...) is a positive number in the reading's own units, not {value!r}")
+            if value is not None and (not _a_number(value) or value < 0 or (name == "margin" and value == 0)):
+                never = ", or 0 for never worse on any case" if name == "guard" else ""
+                raise ValueError(
+                    f"grader({name}=...) is a positive number in the reading's own units{never}, not {value!r}"
+                )
         if self.margin is not None and self.guard is not None:
             raise ValueError(
                 "a guardrail is never contrasted, so a margin for equivalence has no use on it: pass margin= or guard="
@@ -152,12 +156,14 @@ def grader(
     guard: float | None = None,
     range: tuple[float, float] | None = None,
 ) -> Grader | Callable[[Callable[[Mapping[str, Any], Any], float | bool]], Grader]:
-    """Declare what a reading needs beside its grade: ``@grader(guard=0.02)``, ``grader("total", margin=0.05)``.
+    """Declare what a reading needs beside its grade: ``@grader(guard=0.02)``, or ``guard=0`` for what must never get worse;
+    ``grader("total", margin=0.05)``.
 
     :param target: The function or field name to wrap; ``None`` returns a decorator that wraps the function it
         decorates.
     :param margin: The equivalence margin, in the reading's own units (0.05 is five points on a pass rate).
-    :param guard: Makes the reading a guardrail with this margin.
+    :param guard: Makes the reading a guardrail with this margin: how much worse than the control an arm may be and still
+        hold. 0 means never: one case an arm did worse on breaches it, with no allowance for luck.
     :param range: The lowest and highest grade a function returning a number gives.
     :return: The :class:`Grader`, or, with no ``target``, the decorator building one.
     :raises ValueError: As :class:`Grader` refuses.

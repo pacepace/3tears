@@ -6,7 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
-### evals: a broken guardrail is said before "switch"
+### evals: a broken guardrail is said before "switch", and a guardrail of 0 means never
+
+**Added.** Owner ruling, 2026-12-26. `grader(guard=0)`, which was refused, means the version must never do worse, and is a
+count of cases with no allowance for luck. One case it did worse on than the control breaches it, and the page says how many
+and names one. It is held where every case was read on both sides, with no trial lost or unread, and none was worse; beside
+that stands how many cases like these could still be worse, at 95% confidence: up to 5% after 60 clear cases. Anything not
+read leaves it undecided, which fails the default gate. Where the control fell short itself, a breach says that two versions
+exactly alike could make one by luck. The print, every page, the gate and `Result.guardrails()` (`count`) all carry it. A
+judged dimension keeps a margin above 0, and the refusal says why.
+
+**Changed for a host.** A guardrail measure that declares `materiality_threshold` as 0 now reads the same way. It was read at
+zero change, by its interval, as one that declares none still is.
 
 **Changed.** Owner ruling, 2026-12-26. Where the version an advice line says to switch to has breached a guardrail, the
 line opens on the breach and says what the advice rests on: "v2 breaches the Safe score guardrail. Advice on Right score

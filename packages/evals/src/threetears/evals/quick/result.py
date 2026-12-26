@@ -743,14 +743,20 @@ class Result:
 
     def _guardrail_said(self, arm: str) -> dict[str, str]:
         """What this comparison came to on each guardrail for ``arm``, by measure name, as its measure line says it:
-        ``guardrail undecided against v1``; the control's, that the other arms are decided against it."""
+        ``guardrail undecided against v1``, and of one that must never get worse what was counted, ``guardrail breached
+        against v1: worse on 3 of 60 cases, double-charge among them``; the control's, that the other arms are decided
+        against it."""
         if arm == self.control:
             return {
                 check.name: "the guardrail the other arms are decided against"
                 for check in self.guardrail_readings.checks
             }
         control = _shown_arm_name(self.control)
-        return {row["measure_id"]: f"guardrail {row['outcome']} against {control}" for row in self.guardrails(arm)}
+        return {
+            row["measure_id"]: f"guardrail {row['outcome']} against {control}"
+            + ("" if row["count"] is None else str(row["decision"]).removeprefix(row["outcome"]))
+            for row in self.guardrails(arm)
+        }
 
     def _measure_texts(self, forms: PageForms, summary: EvalSummary, arm: str) -> list[str]:
         """Each measure's line, the classifier's ``match`` under its field's name and its matrix's count left out.
@@ -1200,7 +1206,8 @@ class Result:
 
         A guardrail (``grader(guard=...)``, ``Judge(guard=...)``) is decided on its own for each arm against the
         control, never in the contrasts: ``held`` when the arm is shown no worse than the control by more than the
-        margin, ``breached`` when it is shown worse by more, and ``undecided`` otherwise, which is never safe.
+        margin, ``breached`` when it is shown worse by more, and ``undecided`` otherwise, which is never safe. One declared
+        at 0 must never get worse: a single case the arm did worse on breaches it.
 
         :param arm: Only this arm's rows, by its key in :attr:`arms`; ``None`` keeps every arm's.
         :return: One row per guardrail and arm, keyed ``arm`` (the arm checked, by its key in :attr:`arms`),
@@ -1208,7 +1215,10 @@ class Result:
             ``breached`` or ``undecided``), ``contrast`` (the arm, as the report names it), and the table's other
             columns: ``guardrail`` (as the report heads it), ``control_mean`` and ``arm_mean``, ``cases``,
             ``delta`` (arm minus control), ``interval`` (on the delta), ``margin`` and ``decision`` (the outcome in
-            words, with why when undecided); empty when no reading is a guardrail or no control resolved.
+            words, with why when undecided). ``count`` is what a guardrail declared at 0 is decided on, as
+            :class:`~threetears.evals.kernel.surface.GuardrailCount` holds it (``cases``, ``worse``, ``worse_case``,
+            ``could_be_worse``, ``control_short``), and None on every other. Empty when no reading is a guardrail or no
+            control resolved.
         :raises ValueError: ``arm`` names no arm.
         """
         if arm is not None:
@@ -1230,6 +1240,7 @@ class Result:
                 "outcome": check.decision,
                 "contrast": row["arm"],
                 **{key: value for key, value in row.items() if key != "arm"},
+                "count": None if check.count is None else check.count.model_dump(),
             }
             for check, row in zip(checks, rows, strict=True)
             if arm is None or arm_of_variant.get(check.contrast.variant_key) == arm

@@ -256,8 +256,8 @@ outcome `--fail-on` names occurred:
 | `regressed` | a contrast shown worse than the control |
 | `strong-evidence-worse` | a score the advice rests on, not decided, where the advice is to keep the control and the page calls the evidence that the arm is worse strong: 10 or more for each comparison tested together, 20 on a score with no question or one set after the results |
 | `not-separated`, `untested` | a contrast the evidence could not decide |
-| `breached` | a guardrail shown worse than the control by more than its margin |
-| `undecided-guardrail` | a guardrail neither shown held nor breached |
+| `breached` | a guardrail shown worse than the control by more than its margin; one declared at 0, worse on any case |
+| `undecided-guardrail` | a guardrail neither shown held nor breached; one declared at 0, with something not read |
 | `missed`, `undecided-bar` | a bar a cell is shown to miss, or not shown to clear or miss |
 
 The default is `--fail-on regressed,strong-evidence-worse,breached,undecided-guardrail`: a regression and a breach must

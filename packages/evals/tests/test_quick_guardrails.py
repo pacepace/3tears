@@ -7,8 +7,8 @@ picks no arm). A judged dimension is guarded on the :class:`~threetears.evals.Ju
 
 Mutations that turn this file red: declaring a guardrail grader on a merit axis, or dropping its margin; reading a
 judged guardrail's margin from anywhere but the campaign's ``guardrail_margins``; dropping the breach line above the
-contrasts; reading ``undecided`` as safe; accepting a guardrail with no positive margin, on a core measure, beside a
-margin, or on a host of the caller's own that does not declare it.
+contrasts; reading ``undecided`` as safe; accepting a guardrail with no margin or one below 0, on a core measure, beside a
+margin, or on a host of the caller's own that does not declare it. One declared at 0 is ``test_never_worse.py``'s.
 """
 
 from __future__ import annotations
@@ -284,7 +284,8 @@ class TestAScorerGuardrail:
 
 
 class TestARefusedGuardrail:
-    @pytest.mark.parametrize("margin", [0, -0.1, float("nan"), True])
+    # 0 is accepted: it means never worse on any case (owner ruling, 2026-12-26; ``test_never_worse.py``).
+    @pytest.mark.parametrize("margin", [-0.1, float("nan"), True])
     def test_one_no_arm_could_be_decided_against(self, margin: Any) -> None:
         with pytest.raises(ValueError, match=re.escape("a positive number in the reading's own units")):
             grader(no_leak, guard=margin)
@@ -293,7 +294,7 @@ class TestARefusedGuardrail:
         ("arguments", "said"),
         [
             ({"margin": None, "direction": "higher_is_better"}, "no margin is assumed"),
-            ({"margin": 0, "direction": "higher_is_better"}, "a positive number in the reading's own units"),
+            ({"margin": -0.1, "direction": "higher_is_better"}, "a positive number in the reading's own units"),
             ({"margin": 0.1, "direction": "up"}, "which way is better on it"),
         ],
     )
@@ -488,7 +489,9 @@ class TestAJudgedGuardrail:
         ("guard", "said"),
         [
             ({"private": 1.0}, "narrower than its scale (0 to 1)"),
-            ({"private": 0}, "narrower than its scale (0 to 1)"),
+            ({"private": -0.1}, "narrower than its scale (0 to 1)"),
+            # Never worse is for a check code makes: the refusal says why it is not a judge's (owner ruling, 2026-12-26).
+            ({"private": 0}, "a judge's scores move between two readings of the same answer"),
             ({"nope": 0.1}, "names 'nope', which is no dimension of the rubric"),
         ],
     )

@@ -739,7 +739,22 @@ top. A judged guardrail fails no trial.
 
 The margin is the measure's `materiality_threshold`, and a judged dimension's is the one its campaign declares
 (`AspectDesign.guardrail_margins`). A guardrail with no margin declared is held at zero change: `held` then
-needs the arm shown no worse at all, which a few cases rarely show. An `Eval` always states one: `guard=0` is refused.
+needs the arm shown no worse at all, which a few cases rarely show. An `Eval` always states one.
+
+**A margin of 0 means never, and is counted, not tested.** `grader(fn, guard=0)`, or a host's guardrail measure whose
+`materiality_threshold` is 0, reads:
+
+| Decision | Means | Beside it |
+|---|---|---|
+| breached | on at least one case the arm did worse than the control, with no allowance for luck | how many cases, and the one it fell furthest on: `worse on 3 of 60 cases, double-charge among them` |
+| held | every case was read on both arms, no trial lost or unread, and on none did the arm do worse | what so many clear cases cannot rule out: `up to 5% of cases like these could still be worse`. That is the exact 95% bound on a count of none, `1 − 0.05^(1/n)`, about 3 in n: 26% at 10 cases, 5% at 60, 1% at 300. It is right at every look, so adding cases costs nothing |
+| undecided | none was seen to be worse, and something was not read: a trial lost or unread, a case only one arm ran, or a run still going | which it was |
+
+It has no interval, needs no declared range, and its margin reads `0 (never worse)`. `Result.guardrails()` gives the count
+as `count`. An arm is worse on a case when its trials there came out worse than the control's, whatever a trial nobody read
+would have said. **Where the control fell short itself, a breach says so:** two versions exactly alike could then breach it by
+luck, so give it an allowance. A judged dimension takes no 0, since a judge's scores move between two readings of the same
+answer.
 
 **`held` is a claim of safety, so it is read only off a test that holds its error rate.** On a declared range
 (`value_range` on a measure, `grader(..., range=)` on the quick path; a pass/fail and a judged scale have one already)

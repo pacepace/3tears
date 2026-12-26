@@ -400,7 +400,13 @@ def _page(
     cell_name = _cell_namer(surface, names)
     charts = _ChartLedger(bundle, arm)
     guardrails_read = guardrail_verdicts(
-        surface, bundle.guardrails, cell_name, rulers, check_names=bundle.named_checks(), forms=forms
+        surface,
+        bundle.guardrails,
+        cell_name,
+        rulers,
+        check_names=bundle.named_checks(),
+        case_name=case_namer(bundle),
+        forms=forms,
     )
     bars_read = bar_verdicts(surface, cell_name, check_names=bundle.named_checks())
     contrasts_read = contrast_verdicts(bundle, surface, arm_labels=arm_labels, forms=forms)

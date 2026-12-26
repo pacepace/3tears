@@ -1348,6 +1348,15 @@ def test_a_call_is_named_only_where_its_level_is_not_shown_over_the_looks(
     assert f"{_ASPECT}/field_accuracy" not in paid.readings and not paid.false_separation
 
 
+def test_a_guardrail_held_on_a_count_is_loosened_by_no_look(kept: ReportInput) -> None:
+    """One that must never get worse makes no test: its bound is right at every look (``unseen_share``)."""
+    held = {"aspect": _ASPECT, "arm": "v2", "decision": "held"}
+    guarded = [{**held, "name": "tested"}, {**held, "name": "counted", "count": {"cases": 60, "worse": 0}}]
+    read = kept.model_copy(update={"guardrails": guarded})
+    (looks,) = _looks_caveats(_restated(read, planned=None, taken=3, tests=["bounded"]))
+    assert f"{_ASPECT}/tested" in looks.readings and f"{_ASPECT}/counted" not in looks.readings
+
+
 def test_an_aspect_read_by_both_tests_quotes_each_its_own_row(kept: ReportInput) -> None:
     (looks,) = _looks_caveats(_restated(kept, planned=None, taken=3, tests=["bounded", "t"]))
     assert looks.false_separation == [_quoted("bounded", None, 3), _quoted("t", None, 3)]

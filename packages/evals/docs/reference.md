@@ -43,7 +43,7 @@ The eval engine: templates, cases, runs and results; the trial loop, its judge a
 
 **Functions**
 
-- **`grader`** · *host contract* · function · Declare what a reading needs beside its grade: `@grader(guard=0.02)`, `grader("total", margin=0.05)`.
+- **`grader`** · *host contract* · function · Declare what a reading needs beside its grade: `@grader(guard=0.02)`, or `guard=0` for what must never get worse; `grader("total", margin=0.05)`.
   <br>`grader(target: Callable[[Mapping[str, Any], Any], float | bool] | str | None = None, /, *, margin: float | None = None, guard: float | None = None, range: tuple[float, float] | None = None) -> Grader | Callable[[Callable[[Mapping[str, Any], Any], float | bool]], Grader]`
 - **`surface_tier`** · *host contract* · function · A public name's stability tier in the installed build, by `root.name`.
   <br>`surface_tier(qualified_name: str) -> Literal['host-contract', 'stable', 'provisional']`

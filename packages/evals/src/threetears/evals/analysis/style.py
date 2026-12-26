@@ -725,6 +725,32 @@ COUNTED_SINCE = (
 ADDITIONS_UNTIMED = "when each comparison was added is not recorded"
 
 
+def cases_unread_said(
+    control: str, arm: str, *, unread: tuple[int, int], lost: tuple[int, int], ran: tuple[int, int], apart: int
+) -> str:
+    """Why a guardrail that must never get worse is not held where no case read was worse: which trials, or which cases,
+    nothing says that of.
+
+    :param control: What the sentence calls the control.
+    :param arm: What it calls the arm.
+    :param unread: The control's trials not read on it, and the arm's.
+    :param lost: Those the test setup lost, in the same order.
+    :param ran: The trials each ran.
+    :param apart: The cases read on one of the two alone. Said where no trial's want explains it.
+    :return: The clauses, with no closing stop.
+    """
+
+    def said(counts: tuple[int, int], what: str) -> str:
+        sides = [(arm, counts[1], ran[1]), (control, counts[0], ran[0])]
+        named = " and ".join(f"{count} of {name}'s {of} trials" for name, count, of in sides if count)
+        return f"{named} {'was' if sum(counts) == 1 else 'were'} {what}" if named else ""
+
+    clauses = [said(lost, "lost to the test setup"), said(unread, "not read on it")]
+    if not any(clauses):
+        clauses = [f"{apart} case{' was' if apart == 1 else 's were'} read on one of the two alone"]
+    return " and ".join(filter(None, clauses))
+
+
 def unread_trials_said(both_ends: int, left_out: int = 0, failed: int = 0, *, on: str = "it") -> str:
     """What a claim on a measure makes of the trials not read on it, those the candidate failed first among them: how many
     its interval counts at both ends of the measure's range, or how many it leaves out, since a measure that declares no
@@ -1181,6 +1207,7 @@ __all__ = [
     "UNDECIDED_PHRASE",
     "NO_CLEAR_DIFFERENCE",
     "NO_DIFFERENCE_SHOWN",
+    "cases_unread_said",
     "unread_trials_said",
     "quick_waits_on_said",
     "unknown_passes_said",

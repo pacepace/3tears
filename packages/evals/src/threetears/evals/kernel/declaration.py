@@ -269,6 +269,13 @@ class BarOverride(EvalDocumentModel, CoreShapeModel):
     )
 
 
+#: Why a judged guardrail takes no margin of 0, which on a check of code's own means never worse on any case.
+JUDGED_NEVER_REFUSED = (
+    "0 would mean never worse on any case, and a judge's scores move between two readings of the same answer, so luck alone "
+    "would break it. Give the dimension an allowance above 0, or hold a check that code makes to never"
+)
+
+
 class GuardrailMargin(EvalDocumentModel, CoreShapeModel):
     """How much worse than the control an arm may be on one judged guardrail, and still hold it.
 
@@ -294,6 +301,14 @@ class GuardrailMargin(EvalDocumentModel, CoreShapeModel):
             "of a pass/fail one): positive, and narrower than the scale."
         ),
     )
+
+    @field_validator("margin", mode="before")
+    @classmethod
+    def _no_judge_is_held_to_never(cls, margin: object) -> object:
+        """Say why 0 is refused, where the bound alone would say only that it is."""
+        if isinstance(margin, int | float) and not isinstance(margin, bool) and margin == 0:
+            raise ValueError(JUDGED_NEVER_REFUSED)
+        return margin
 
 
 class RateDrop(EvalDocumentModel, CoreShapeModel):
@@ -2462,6 +2477,7 @@ __all__ = [
     "DecisionClause",
     "Floor",
     "GuardrailMargin",
+    "JUDGED_NEVER_REFUSED",
     "OverriddenBar",
     "RateDrop",
     "ResolvedControl",
