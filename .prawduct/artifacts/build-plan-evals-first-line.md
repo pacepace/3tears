@@ -61,10 +61,13 @@ Not in it: the aspect's own page, the quick print, a written report's page, any 
   failed | user can veto]`
 - `[DECISION, the builder's: on a page of one aspect where every version ties on the pass rate, the sentence that says so
   stays | it is one short sentence, and the print says the same | user can veto]`
-- `[DECISION, the builder's: where a line says nothing, or nothing else, is shown, a reading beyond the one an aspect leads
-  on that is shown or likely, such as cost, has a line beside it, its figures left to the aspect's table | the claim would be
-  false, or hide a version likely worse, and a cost is never what a page leads on; a page that makes no such claim says
-  nothing of it, as before | user can veto]`
+- `[DECISION, the builder's: a reading beyond the one an aspect leads on that is shown or likely, such as cost, has a line,
+  its figures left to the aspect's table, wherever a line on the page speaks for it: one that says nothing, or nothing else,
+  is shown, or an aspect's own sentence, which speaks for all its readings and may name one version of several | the claim
+  would be false, or hide a version likely worse, and a cost is never what a page leads on; a page that makes no such claim
+  says nothing of it, as before | user can veto]`
+- `[DECISION, the builder's: a version that came late, or whose run is still going, is said to be not judged for that before it
+  is said to have too few cases | more cases would not get it judged, and the tables under the lead say it so | user can veto]`
 - `[DECISION, the builder's: in Markdown a lead of one line stays bold throughout, figures and all | every verdict of one
   line is, on every page, and a host may read it so; in HTML its decision alone is bold | user can veto]`
 - `[DECISION, the builder's: the line that nothing is shown names no reading; where a cost is shown beside it, it says "on any

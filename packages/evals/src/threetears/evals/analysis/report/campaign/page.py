@@ -52,6 +52,7 @@ from threetears.evals.analysis.report.campaign.lead import (
     aspect_line,
     compares_several,
     leads_on,
+    linked_term,
     not_graded,
     version_lead,
 )
@@ -123,7 +124,7 @@ from threetears.evals.analysis.report.verdict import (
     ungraded_sentence,
 )
 from threetears.evals.analysis.report.words import heading_case
-from threetears.evals.analysis.style import EVIDENCE_TERM, LUCK_TERM, UNDECIDED_TERM, as_sentence
+from threetears.evals.analysis.style import as_sentence
 from threetears.evals.analysis.completeness import bundle_has_no_verdict, unplaced_runs_said
 from threetears.evals.analysis.report_input import DispositionRead
 
@@ -304,7 +305,7 @@ def build_campaign_report_in_aspect_forms(
                 readings,
                 aspect.label,
                 bundle=reports[aspect.label].bundle,
-                # A change whose arms tie on the pass rate shows what its verdict line decides, as the lead does.
+                # A change whose arms tie on the pass rate shows what its verdict line decides.
                 line=(
                     aspect_line(aspect, readings, reports[aspect.label], aspect_forms)
                     if arms_tie_on_pass_rate(reports[aspect.label].bundle)
@@ -473,6 +474,12 @@ def _lead_blocks(
             led_luck.append(verdict.luck is not None and not graded)
             return figures(verdict)
 
+        leads = leads_on(aspect, readings, report)
+        if leads == "setup failed":
+            # No verdict, so no advice and no figure of it either: its line says what was lost, and what to do.
+            failed = aspect_line(aspect, readings, report, aspect_forms).lead
+            sentences.append(f"On {names(aspect.label)}: {failed}" if several else failed)
+            continue
         # What to do first, as the aspect's own page and the print say it, read off the reading fixed in advance
         # whatever the lead below passes over as tied.
         if fixed := advised_verdicts(report.bundle, report.verdicts, order):
@@ -486,7 +493,6 @@ def _lead_blocks(
             asked=asked,
             words=contrast_lead(report.bundle, forms=aspect_forms.get(aspect.label)),
         )
-        leads = leads_on(aspect, readings, report)
         if leads == "contrasts":
             sentences += led_as(evidence=evidence)
             undecided = undecided or any(led_undecided)
@@ -609,7 +615,7 @@ def _lead_blocks(
         sentences.append(ASK_AGAIN)
     text = " ".join(sentences)
     # The lead links the one definition of the word its decisions turn on, at its first use.
-    term = LUCK_TERM if by_luck else UNDECIDED_TERM if undecided else EVIDENCE_TERM if graded_lead else None
+    term = linked_term(by_luck=by_luck, undecided=undecided, graded=graded_lead)
     # Code's own decisions: bold falls away where a host's name would cut a code span, never refusing the page.
     emphasis = DisclosureBlock.code_emphasis(text, decisions)
     return [DisclosureBlock(section="answer", source="verdict", text=text, tone=tone, term=term, emphasis=emphasis)]

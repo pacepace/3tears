@@ -636,12 +636,19 @@ _LEADS: dict[str, tuple[dict[str, Any], tuple[int, int]]] = {
 }
 
 
-def _billing_in(state: str, leads: str) -> Moment:
+def _billing_in(state: str, leads: str, **asked: Any) -> Moment:
     """Three versions on billing, where v2 is late, its run is going, or the plan is spent, and on tone, read as usual."""
     options, (v2, v3) = _LEADS[leads]
-    kept: dict[str, Any] = {"its own line": {"checked": False}}.get(leads, {})
+    own = leads == "its own line"
+    # Under the five cases a rate needs, every version passes some and fails some.
+    cases, base = (4, 1) if state == "late on few cases" else (20, 8)
     billing = [
-        Launch(arm, raised(by), scores=_scores(0.0, 20) if leads in ("a listed score", "its own line") else (), **kept)
+        Launch(
+            arm,
+            raised(by, base=base, cases=cases),
+            scores=_scores(0.0, cases) if own or leads == "a listed score" else (),
+            checked=not own,
+        )
         for arm, by in ((CONTROL, 0), ("v2", v2), ("v3", v3))
     ]
     tone = [Launch(arm, raised(by), "tone") for arm, by in ((CONTROL, 0), ("v2", 2), ("v3", 1))]
@@ -649,12 +656,12 @@ def _billing_in(state: str, leads: str) -> Moment:
     if state == "spent":
         billing += [replace(one, at=200.0, starts=20) for one in billing]
         options = {**options, "planned": 1}
-    elif state == "late":
+    elif state.startswith("late"):
         billing, tone = ([replace(one, at=30.0) if one.arm == "v2" else one for one in ran] for ran in (billing, tone))
         arms, options = {**arms, "v2": 20.0}, {**options, "planned": 2}
     else:
         billing[1] = replace(billing[1], status="running", landed=10)
-    return campaign_at([*billing, *tone], arms=arms, **options, **_TWO)
+    return campaign_at([*billing, *tone], arms=arms, **options, **asked, **_TWO)
 
 
 @pytest.mark.parametrize("leads", list(_LEADS))
@@ -668,6 +675,11 @@ def _billing_in(state: str, leads: str) -> Moment:
         ),
         (
             "late",
+            "v2 not judged on billing and tone (added after the first results).",
+            "production against v2 and v2 against v3 not judged on billing and tone (added after the first results).",
+        ),
+        (
+            "late on few cases",
             "v2 not judged on billing and tone (added after the first results).",
             "production against v2 and v2 against v3 not judged on billing and tone (added after the first results).",
         ),
@@ -687,6 +699,36 @@ def test_whatever_an_aspect_leads_on_a_version_not_judged_there_is_named_with_th
     assert "undecided" not in lines[-1] and not any("levels unavailable" in line for line in lines), lines
 
 
+@pytest.mark.parametrize(
+    ("state", "why"),
+    [
+        (
+            "spent",
+            "v2 and v3 not judged on billing: this is read 2 of a plan of 1. Ask the question again in a new campaign.",
+        ),
+        ("late", "v2 not judged on billing and tone (added after the first results)."),
+    ],
+)
+def test_a_version_not_judged_is_named_where_no_reading_of_its_aspect_is_compared(state: str, why: str) -> None:
+    """With no question asked, a score alone decides nothing, so the aspect has no comparison to take the version from."""
+    lines = _lines(_billing_in(state, "its own line", question=""))
+    assert why in lines, lines
+
+
+@pytest.mark.parametrize("asked", [{}, {"primary": [ACCURACY], "listed": [ACCURACY]}])
+def test_a_late_version_on_one_case_is_said_to_be_late_and_not_short_of_cases(asked: dict[str, Any]) -> None:
+    """No test read it, so no luck of its own says what holds it back, and more cases would not get it judged."""
+    ran = [
+        Launch(CONTROL, raised(0), scores=_scores(0.0, 20)),
+        Launch("v3", raised(1), scores=_scores(0.0, 20)),
+        Launch("v2", [1], at=30.0, scores=[0.9]),
+    ]
+    arms = {CONTROL: BEFORE, "v3": BEFORE, "v2": 20.0}
+    lines = _lines(campaign_at(ran, arms=arms, planned=2, **asked))
+    assert "v2 not judged (added after the first results)." in lines, lines
+    assert not [line for line in lines if "v2 not tested" in line], lines
+
+
 @pytest.mark.parametrize("listed", [True, False])
 def test_an_aspect_whose_test_setup_failed_shows_nothing_of_its_graders_readings(listed: bool) -> None:
     """The score says v2 is far worse on what was not lost, and the aspect has no verdict: a second line that said so
@@ -701,10 +743,27 @@ def test_an_aspect_whose_test_setup_failed_shows_nothing_of_its_graders_readings
     led: dict[str, Any] = {"primary": [ACCURACY], "listed": [ACCURACY]} if listed else {}
     sound = "\n".join(_lines(campaign_at([*billing, *tone], **led, **_TWO)))
     assert "v2 shown worse than production" in sound
-    lines = _lines(campaign_at([*billing, tone[0], replace(tone[1], lost=range(14))], **led, **_TWO))
+    lost = [tone[0], replace(tone[1], lost=range(14))]
+    lines = _lines(campaign_at([*billing, *lost], **led, **_TWO))
     assert lines[0].startswith("v2 is shown neither better nor worse than production; see ")
     assert lines[1].startswith("On tone: The test setup failed: ")
     assert not [line for line in lines if "shown worse" in line or "likely" in line], lines
+    # Its line has counted the trials lost, and nothing is said of the rest.
+    assert len(lines) == 2, lines
+
+
+def test_a_page_of_one_version_whose_test_setup_failed_says_that_alone() -> None:
+    """Advice to keep or switch beside it would act on what the line says is no verdict."""
+    ran = [
+        Launch(arm, raised(40, base=0, cases=40), scores=_scores(dropped, 40))
+        for arm, dropped in ((CONTROL, 0.0), ("v2", 0.7))
+    ]
+    led: dict[str, Any] = {"primary": [ACCURACY], "listed": [ACCURACY]}
+    sound = _lead(campaign_at(ran, **led)).text
+    assert sound.startswith("Decide by what is proven: ") and "v2 shown worse than production" in sound, sound
+    failed = _lead(campaign_at([ran[0], replace(ran[1], lost=range(14))], **led))
+    assert failed.text.startswith("The test setup failed: ") and not failed.emphasis
+    assert "Decide by" not in failed.text and "shown worse" not in failed.text, failed.text
 
 
 def test_a_cost_on_too_few_cases_adds_nothing_to_the_version_s_own_reason() -> None:
@@ -725,6 +784,46 @@ def test_each_version_likely_worse_is_said_where_an_aspect_s_own_line_names_only
     lines = _lines(campaign_at([*billing, *scored], arms=dict.fromkeys(drops, BEFORE), **_TWO))
     assert lines[1].startswith("On tone: No difference is shown") and "v2 likely worse than production" in lines[1]
     assert lines[2:] == ["Field accuracy: v3 likely worse than production on tone, not shown."]
+
+
+def test_a_version_likely_worse_is_said_beside_one_shown_better_elsewhere() -> None:
+    """No aspect ties and each has its own say, so nothing else on the page would warn a reader about to choose v3."""
+    drops = {CONTROL: 0.0, "v2": 0.4, "v3": 0.36}
+    scored = [Launch(arm, raised(20), "tone", scores=_scores(drop, 20), checked=False) for arm, drop in drops.items()]
+    billing = [Launch(arm, raised(12 if drop else 0)) for arm, drop in drops.items()]
+    lines = _lines(campaign_at([*billing, *scored], arms=dict.fromkeys(drops, BEFORE), **_TWO))
+    assert lines[0].startswith("v2 shown better ") and lines[1].startswith("v3 shown better "), lines
+    assert "Field accuracy: v3 likely worse than production on tone, not shown." in lines, lines
+
+
+@pytest.mark.parametrize("checked", [True, False])
+@pytest.mark.parametrize(("dropped", "said"), [(0.6, "shown worse"), (0.36, "likely worse")])
+def test_on_one_aspect_a_version_its_own_line_leaves_out_is_said_beside_it(
+    dropped: float, said: str, checked: bool
+) -> None:
+    """Where every version passes as many cases, and where nothing on the aspect passes or fails."""
+    drops = {CONTROL: 0.0, "v2": dropped, "v3": 0.34}
+    scored = [Launch(arm, raised(0), scores=_scores(drop, 20), checked=checked) for arm, drop in drops.items()]
+    first, second, *_ = _lines(campaign_at(scored, arms=dict.fromkeys(drops, BEFORE), primary=["passed", ACCURACY]))
+    assert first.count(said) == 1 and re.fullmatch(
+        r"Field accuracy: .+ likely worse than production, not shown\.", second
+    ), (first, second)
+
+
+def test_a_finding_is_said_once_where_a_run_was_archived_since() -> None:
+    """More looks may then have been taken than are known, which each reading's own words on the page say."""
+    scored = [
+        Launch(arm, raised(20), "tone", scores=_scores(drop, 20), checked=False)
+        for arm, drop in ((CONTROL, 0.0), ("v2", 0.6))
+    ]
+    gone = replace(scored[1], at=120.0, starts=60, archived=True)
+    billing = [Launch(arm, raised(by)) for arm, by in ((CONTROL, 0), ("v2", 1))]
+    moment = campaign_at([*billing, *scored, gone], **_TWO)
+    looks = moment.bundles["tone"].reading_scope.looks
+    assert looks is not None and looks.lower_bound
+    assert [line for line in _lines(moment) if "Field accuracy" in line] == [
+        "On tone: Field accuracy: v2 shown worse than production."
+    ]
 
 
 def test_the_lead_says_where_to_find_what_it_leaves_out_on_each_aspect() -> None:

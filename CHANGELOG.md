@@ -13,8 +13,8 @@ every reading in turn. It now opens on a line for each version that something is
 which aspects, in bold, then its rates with the control's first, and the luck. A likely gap has its line too, said to be not
 shown. "Nothing else is shown; see the table." closes the lines where a reading is neither, and where nothing is shown one
 line says that. Where an aspect leads on a reading the table does not hold, that line names the aspect's contrasts instead.
-Beside either, a reading the page does not lead on, such as cost, has a line where it is shown or likely. A version that is
-not judged, or not tested, is named with the reason, and an aspect that leads on its graders' scores says where its test
+Beside either, or beside an aspect's own sentence that leaves it out, a reading the page does not lead on, such as cost, has
+a line where it is shown or likely. A version that is not judged, or not tested, is named with the reason, and an aspect that leads on its graders' scores says where its test
 setup failed. With no control, a version's rates are over the cases both versions ran, as the gap between them is. How many
 comparisons the luck covers is said once. A page of one version on one aspect keeps its sentence, and no verdict, gate or
 stored value changes.
@@ -26,6 +26,8 @@ before. A host that shows the page as served needs no change. One that matches t
 
 **Fixed.** A grader's error whose message runs over several lines is said on one, on every page and in the print. The page of
 a campaign that names no control is laid out where one aspect's plan is spent and another's is not; it raised a `KeyError`.
+The page of one version on one aspect that leads on its graders' scores gives no advice where its test setup failed: it says
+that alone, as the print does.
 
 ### evals: a broken guardrail is said before "switch", and a guardrail of 0 means never
 

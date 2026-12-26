@@ -177,6 +177,7 @@ __all__ = [
     "CHOICE_NOTE",
     "MARGIN_UNCLEAR",
     "ASK_AGAIN",
+    "arms_withheld",
     "READING_WORDS",
     "aspect_shows",
     "bar_blocks",
@@ -195,7 +196,6 @@ __all__ = [
     "measured_figure",
     "next_steps",
     "pair_blocks",
-    "pair_held",
     "pair_levels",
     "pair_luck",
     "pair_lucks",
@@ -348,16 +348,17 @@ ASK_AGAIN = "Ask the question again in a new campaign."
 _NEW_CAMPAIGN = "in a new campaign that plans one look"
 
 
-def arms_held(bundle: AnalysisContextBundle, first: str, second: str) -> Withheld | None:
-    """That nothing is claimed of two versions on an aspect whatever is read of them, and why: its plan is spent, one came
-    late, or one's run has not finished. None where they are judged.
+def arms_withheld(bundle: AnalysisContextBundle, first: str, second: str) -> str | None:
+    """Why nothing is claimed of two versions on an aspect whatever is read of them: its plan is spent, one came late, or
+    one's run has not finished; else why their pass rate is not judged.
 
     :param bundle: The aspect's evidence.
     :param first: The control's variant key, or with none the first version's.
     :param second: The other's.
-    :return: The words (:func:`~threetears.evals.analysis.report.luck_words.not_judged`).
+    :return: The reason, whose words are :func:`~threetears.evals.analysis.report.luck_words.not_judged`'s; None where they
+        are judged.
     """
-    return not_judged("spent" if read_past_plan(bundle) else pass_rate_withheld(bundle, first, second))
+    return "spent" if read_past_plan(bundle) else pass_rate_withheld(bundle, first, second)
 
 
 def next_steps(
@@ -2172,7 +2173,7 @@ def pair_luck(
     """
     decided = pair.p_holm is not None
     luck = pair.p_holm if decided else pair.p
-    if luck is None or pair_held(pair, bundle) is not None or (bundle is not None and open_on_unread(pair, bundle)):
+    if luck is None or _pair_held(pair, bundle) is not None or (bundle is not None and open_on_unread(pair, bundle)):
         return None
     return ChangeLuck(
         luck=luck,
@@ -2208,9 +2209,9 @@ def _pair_sides(pair: PairReading) -> tuple[str, str]:
     return (pair.first_label, pair.second_label) if pair.change >= 0 else (pair.second_label, pair.first_label)
 
 
-def pair_held(pair: PairReading, bundle: AnalysisContextBundle | None) -> Withheld | None:
+def _pair_held(pair: PairReading, bundle: AnalysisContextBundle | None) -> Withheld | None:
     """That nothing is claimed of a pair, and why, as :func:`row_held` says it of a row; None for one that is judged."""
-    return None if bundle is None else arms_held(bundle, pair.first, pair.second)
+    return None if bundle is None else not_judged(arms_withheld(bundle, pair.first, pair.second))
 
 
 def pair_levels(
@@ -2247,7 +2248,7 @@ def pair_levels(
 def _pair_words(pair: PairReading, readings: CampaignReadings, bundle: AnalysisContextBundle | None) -> str:
     """A pair as a sentence says it: ``alpha shown better than beta (luck 0.9%)``, ``the evidence leaves alpha and beta
     undecided``, ``alpha and beta not judged (added after the first results)``."""
-    if (held := pair_held(pair, bundle)) is not None:
+    if (held := _pair_held(pair, bundle)) is not None:
         return f"{pair.first_label} and {pair.second_label} {held.aside}"
     if (luck := pair_luck(pair, readings, bundle)) is None:
         return left_undecided([pair.first_label], pair.second_label)
@@ -2309,7 +2310,7 @@ def pair_blocks(
     for pair in readings.pairs:
         change = _rate_change(forms, pair.change)
         bundle = reports[pair.aspect].bundle if pair.aspect in reports else None
-        held = pair_held(pair, bundle)
+        held = _pair_held(pair, bundle)
         luck = pair_luck(pair, readings, bundle)
         said = UNDECIDED if luck is None else luck.verdict(_pair_sides(pair)[0])
         cells = table_row(

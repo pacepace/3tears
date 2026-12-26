@@ -460,6 +460,8 @@ class VerdictLine:
         which ``text`` then leaves to it.
     :ivar states: The contrasts ``lead`` states, each with what it came to, so that a page saying more beside the line
         neither repeats one nor leaves one out.
+    :ivar compares: The versions ``text`` reads against the control, by variant key, each by the name it prints, so that a
+        page saying why one is not judged names it as the line does; none where the line compares nothing.
     """
 
     rule: VerdictRule
@@ -471,6 +473,7 @@ class VerdictLine:
     by_luck: bool = False
     advice: str = ""
     states: tuple[Verdict, ...] = ()
+    compares: tuple[tuple[str, str], ...] = ()
 
     @property
     def advised(self) -> str:
@@ -947,6 +950,11 @@ def is_pass_rate(bundle: AnalysisContextBundle, verdict: Verdict) -> bool:
     return found is not None and (found.reading == "trial" or found.whole_pass)
 
 
+def _contrast_of(verdict: Verdict) -> tuple[str | None, ...]:
+    """Which comparison a contrast verdict is of. Two copies of one may differ in what a page has added since."""
+    return verdict.aspect, verdict.reading, verdict.name, verdict.variant_key, verdict.apparatus_class_id
+
+
 def besides_verdicts(
     bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], led: Sequence[Verdict]
 ) -> list[Verdict]:
@@ -959,10 +967,13 @@ def besides_verdicts(
     :return: Each of them, whatever it came to.
     """
     # By the comparison and not its measure: a line may say one version's on it and leave out another's.
+    said = {_contrast_of(verdict) for verdict in led}
     found = [
         verdict
         for verdict in verdicts
-        if verdict.kind == "contrast" and verdict not in led and (led or not is_pass_rate(bundle, verdict))
+        if verdict.kind == "contrast"
+        and _contrast_of(verdict) not in said
+        and (said or not is_pass_rate(bundle, verdict))
     ]
     return sorted(found, key=lambda verdict: is_cost(verdict.name, bundle))
 
@@ -1055,13 +1066,15 @@ def verdict_line(
             for verdict in verdicts
             if verdict.variant_key not in silent and (control not in silent or verdict.kind == "bar")
         ]
+    read = _read_against_control(bundle)
+    compares = tuple((key, arm(key)) for key in read)
     if any(board.usable_cases < MIN_CASES for board in boards):
         lead = "" if declared_question else "Exploratory: "
         # A breach is decided on however few cases, so it is said before the difference that is not.
         breaches = [breach_said(bundle, board.variant_key, arm(board.variant_key)) for board in boards]
         broken = "".join(f"{breach}. " for breach in breaches if breach is not None)
         few = lead + _too_small(bundle, arm)
-        return VerdictLine(rule="too_small", text=broken + few + ungraded, lead=few)
+        return VerdictLine(rule="too_small", text=broken + few + ungraded, lead=few, compares=compares)
     rule: VerdictRule = "declared" if declared_question else "exploratory"
     prefix = "" if declared_question else "Exploratory: "
     # The advice reads the reading fixed in advance, whatever the lead below passes over as tied.
@@ -1092,11 +1105,11 @@ def verdict_line(
                 by_luck=any(verdict.luck is not None and not graded_contrast(bundle, verdict) for verdict in led),
                 advice=advised_said,
                 states=tuple(led),
+                compares=compares,
             )
     apart = _told_apart(bundle, verdicts, asked=declared_question)
     said = _in_words(apart) if verdicts else _separated(bundle, arm, asked=declared_question)
     costs_only = bool(apart) and all(is_cost(verdict.name, bundle) for verdict in apart)
-    read = _read_against_control(bundle)
     not_compared = _not_compared_sentences(bundle, arm)
     # Whether the line says no reading tells any arm apart from the control (:func:`_undecided`).
     undecided = True
@@ -1142,6 +1155,7 @@ def verdict_line(
         by_luck=undecided and _least_lucky(bundle, verdicts) is not None,
         advice=advised_said,
         states=(*([closest] if closest is not None else ()), *apart),
+        compares=compares,
     )
 
 
