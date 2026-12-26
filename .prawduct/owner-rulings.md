@@ -6,6 +6,20 @@
      earlier one is a new entry naming the one it replaces, by its date and subject, never by
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
+**2026-12-26 (the last review of the line-a-version build may be forced past the version check).** The budget of six full
+review rounds was spent, and the follow-up review, which reads only the last fixes, refuses while the family version check
+is red, as it is on the base too. Asked whether it may be run with `--force` over `9a157b7ea..c5e42bba3`, the owner: "Yes to
+forcing the follow up". Built under `build-plan-evals-first-line.md` (#1696). Not covered: a larger review budget, a version
+bump, or forcing anything else.
+
+**2026-12-26 (a line for each version is approved, and merges into evals/main).** Shown six pictures of rendered pages, told
+that the review had found five blocking faults, by then fixed, and asked "Are you happy with how the pages read?", which kept
+the line for a cost or other score that is shown or likely, and "If the review passes, may I push the branch and merge it into
+`evals/main`?", each with yes recommended, the owner: "Yep, looks great. Ship when ready. Ship meaning merge it into evals/main,
+not develop." Built under `build-plan-evals-first-line.md` (#1696). The session reads "when ready" as a full suite red on
+nothing but the version check, which the base fails too, and a review with nothing blocking. Not covered: `develop`, `main`,
+the merge of any pull request, a tag, a release, or a consumer's pin.
+
 **2026-12-26 (the guardrail build merges into evals/main; the nightly test fix joins #1692 after a review).** Asked two
 questions, each with yes recommended: "May I push the guardrail work and merge it into `evals/main`, then delete its branch
 and worktree?" and "May I add the nightly database test fix to #1692 once it passes an independent review?", the owner:

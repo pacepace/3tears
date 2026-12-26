@@ -6,6 +6,32 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a campaign page of several versions or aspects opens on a line for each version
+
+**Changed.** A campaign page that compares several versions, or one on several aspects, opened on one bold paragraph of
+every reading in turn. It now opens on a line for each version that something is shown of: what it is shown to be and on
+which aspects, in bold, then its rates with the control's first, and the luck. A likely gap has its line too, said to be not
+shown. "Nothing else is shown; see the table." closes the lines where a reading is neither, and where nothing is shown one
+line says that. Where an aspect leads on a reading the table does not hold, that line names the aspect's contrasts instead.
+Beside either, or beside an aspect's own sentence that leaves it out, a reading the page does not lead on, such as cost, has
+a line where it is shown or likely. A version that is not judged, or not tested, is named with the reason, and an aspect
+that leads on its graders' scores says where its test setup failed. With no control, a version's rates are over the cases
+both versions ran, as the gap between them is. How many comparisons the luck covers is said once. A page of one version on
+one aspect keeps its sentence, and no verdict, gate or stored value changes.
+
+**Changed for a host.** The verdict block of such a page holds several lines: its `text` has a newline between them, and its
+`emphasis` a decision a line. The HTML sets each in a `<span class="said">` inside the one `<p class="verdict">`, and the
+Markdown gives each its own paragraph with only the decision in bold; a lead of one line is bold throughout there, as
+before. A host that shows the page as served needs no change. One that matches the first line's words does.
+
+**Fixed.** A grader's error whose message runs over several lines is said on one, on every page and in the print. The page of
+a campaign that names no control is laid out where one aspect's plan is spent and another's is not; it raised a `KeyError`.
+The page of one version on one aspect that leads on its graders' scores gives no advice where its test setup failed: it says
+that alone, as the print does. Where a version ran under several test setups, each setup's own figures stand beside its
+verdict, in the page's first lines, on an aspect's page and in the print; the last setup's stood beside them all. The first
+line of a quick comparison of two versions whose bet has called the gap no longer ends on a stray `(luck)` link: its sentence
+says the evidence, and never luck.
+
 ### evals: a broken guardrail is said before "switch", and a guardrail of 0 means never
 
 **Added.** Owner ruling, 2026-12-26. `grader(guard=0)`, which was refused, means the version must never do worse, and is a

@@ -253,7 +253,7 @@ def test_kairo_s_runs_all_finished_and_its_page_opens_with_its_verdict() -> None
     bundle = kairo_bundle()
     assert all(bundle_stopped_short(aspect) is None for aspect in bundle.aspects)
     (source, text), *_ = opening(kairo_page())
-    assert source == "verdict" and text.startswith("Pass rate: ") and "no verdict" not in text
+    assert source == "verdict" and text.startswith("qwen3.8-flash shown worse than ") and "no verdict" not in text
 
 
 @pytest.mark.parametrize("status", sorted(ENDINGS))

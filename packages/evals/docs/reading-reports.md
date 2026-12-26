@@ -69,7 +69,7 @@ the title:
 | | A change (control and candidates) | A choice (arms, no control) | A measurement (one arm) |
 |---|---|---|---|
 | 1 | title and question | title and question | title and question |
-| 1a | the lead: one sentence per candidate on the first grader's measure (the question's measure, where one is declared; the next one listed where every arm ties on it, or plainly that nothing tells the arms apart), naming both arms | the lead: each pair's pass-rate reading | the lead: the arm's pass rate as its count |
+| 1a | the lead: one sentence for one candidate on one aspect, on the first grader's measure (the question's measure, where one is declared; the next one listed where every arm ties on it, or plainly that nothing tells the arms apart), naming both arms; [a line for each candidate](#a-line-for-each-version) where there are more readings | the lead: the pair's pass-rate reading, or a line for each arm that is ahead of another | the lead: the arm's pass rate as its count |
 | 2 | the report the page stands in for, where it stands in for one | the report the page stands in for, where it stands in for one | the report the page stands in for, where it stands in for one |
 | 3 | what warns: each arm missing a bar, each candidate breaking a floor, each arm a guardrail leaves unsafe | each arm missing a bar or left unsafe by a guardrail | the arm missing a bar |
 | 4 | each report-wide caveat, once | each report-wide caveat, once | each report-wide caveat, once |
@@ -78,14 +78,42 @@ the title:
 Then, each under its heading: code's readings, under **Scorecard** ([below](#the-campaigns-scorecard));
 **Design & provenance**; then one fold per aspect.
 
+#### A line for each version
+
+A page that compares several versions, or one on several aspects, opens on a line for each version that something is
+shown of: what it is shown to be and on which aspects, in bold, then the figures that rests on, the control's rate first.
+In Markdown a lead of one line is bold throughout, as every verdict of one line is.
+
+- A gap that is **likely, not shown** has its line too, after the lines of what is shown. For a candidate's pass rate
+  against the control's, with no margin declared, a line says how many cases would settle it.
+- `Nothing else is shown; see the table.` closes the lines where a reading is neither. Where nothing at all is shown, the
+  one line is `No version is shown better or worse than production; see the table.` The table has the pass rate alone, so
+  where an aspect leads on a score or another check, the line names that aspect's own: `see Contrasts under billing.`
+- Beside either of those two, a reading the page does not lead on, such as cost, has a line where it is shown or likely:
+  `Production cost: v2 shown worse than production on billing.` The line that nothing is shown then says `on any reading but
+  cost`. An aspect with no pass or fail has its own sentence, and a version that sentence leaves out has a line in the same
+  way. A reading that changed by the same amount on every case, which no test can set against luck, has a line too.
+- A version that is not judged, or not tested, is named with the reason (`v2 not tested on tone (3 cases, under the 5 a rate
+  needs).`), and what to do where its plan is spent. One that came late, or whose run is still going, is said to be not
+  judged for that, however few cases it has. An aspect that leads on its graders' scores and whose test setup failed says
+  that and how to fix it, and nothing else. One that leads on its pass rate keeps its versions' rates, which leave the lost
+  trials out and count them, and says nothing of its other readings.
+- With no control, a version's rates are over the cases both versions ran, and the line says so where one of them ran more.
+- What would settle a reading held to a margin is in the scorecard's **To settle** table.
+- Trials nothing graded are counted once for the page. **Trials**, under each aspect, lists them with the reason.
+- How many comparisons the luck covers is said once, in the line that explains luck.
+
+A quick comparison of several versions keeps the sentences its print says, its advice first, a line each. One
+whose first grader returns a number with no declared range has no running evidence to say, and takes the lines above.
+
 A comparison that asks no question says what it is in the question's place, once: `Exploratory comparison.`, the word
 linked to the glossary; its first line calls a gap as any other page's does. A measurement that asks none goes straight
 to its lead, its pass rate as a count: `reply passed 40 of 40 trials on 20 cases.` An eval that declares its question
 (`Eval(question=...)`) has it quoted there instead, and its readings read as answers; a reading it does not ask about is
 marked ", a lead". The report the page stands in for takes one line, where it stands in for one: an analysis this
-version no longer reads or a retired writer wrote, or a report document read by its id that no longer reads. A rate on
-the first screen carries the count it is computed over, here and in the scorecard's matrix (`100 (40 of 40 trials, 20
-cases)`).
+version no longer reads or a retired writer wrote, or a report document read by its id that no longer reads. A rate in the
+scorecard's matrix carries the count it is computed over (`100 (40 of 40 trials, 20 cases)`), and so does one in a
+sentence of its own; a line for a version gives its rates alone, their counts in the matrix.
 
 What warns is one bold line per arm and kind, under the answer and never above the title (in HTML each a
 `<p class="flag warning">`, never announced with `role="alert"`), saying what it means for the arm (`Adopting v2
@@ -134,7 +162,7 @@ A change of two aspects, one regressing past its floor and one improving, with n
 
 production vs v2 · billing, tone
 
-**Pass rate on billing: v2 is 60 points lower than production, shown worse: luck alone would do this 0.2% of the time, on at least one of 2 comparisons. production passed 90% and v2 30%. Pass rate on tone: v2 is 40 points higher than production, shown better: luck alone would do this 2% of the time, on at least one of 2 comparisons. production passed 50% and v2 90%.**
+**v2 shown worse than production on billing, shown better on tone. Pass rate 90% → 30% on billing (luck 0.2%) · 50% → 90% on tone (luck 2%).**
 
 “Luck” is how often two identical versions would differ at least this much on any of the campaign's 2 deciding comparisons, counting every time it may be read. At 5% or less, a gap is shown. Over 5% and up to 10% it is likely better or worse, but not shown. Over 10% it could be chance.
 
@@ -292,8 +320,7 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   date, then the design (`30 cases × 3 repeats`). After that an arm is its given label (`production`), the control
   marked `▸` in a table. Only the arms line and the verdict name a model.
 - **Verdict**, written by code and never by a model, result first: one sentence for the result, a second only for
-  a guardrail. It is the campaign page's lead sentence, the quick print's first line and the exit line's opening, word
-  for word. The first rule that fires: the test setup lost too much (`The test setup failed: it measured the setup
+  a guardrail. It is the quick print's first line and the exit line's opening, word for word. The first rule that fires: the test setup lost too much (`The test setup failed: it measured the setup
   instead of the models.`, the arm, the cause, the fix; `The test setup failed or the provider declined every
   call, so every trial was lost.` when every arm's run failed having measured nothing); one arm (`triage passed 70 of
   90 trials on 30 cases. Cases that failed a trial: double-charge, …`, each case by the name its author gave it, else
@@ -454,8 +481,8 @@ header over three words, and the declared question only on its own quoted line. 
 identifier passes on its way to a reader. Those rules hold the text code writes. The analyst's words are printed as
 written: code checks code, through the report's invariants (every number a figure key, no internal id above the
 appendix), and a model's prose is measured by a model, the editor and the writer's own eval, calibrated by people,
-in whatever language the report is written. No floor rewrites a report's recommendation: a floor only warns, and the
-page's first line is the warning.
+in whatever language the report is written. No floor rewrites a report's recommendation: a floor only
+warns, in a line under the page's verdict.
 
 ### The marks
 

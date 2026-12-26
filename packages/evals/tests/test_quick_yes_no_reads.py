@@ -25,11 +25,8 @@ from pydantic import BaseModel, Field
 from threetears.evals import Eval, Result, World, grader
 from threetears.evals.analysis import (
     AnalysisContextBundle,
-    CampaignReport,
     FamilyComparison,
     TableBlock,
-    campaign_report,
-    create_campaign,
 )
 from threetears.evals.analysis.bundle.trials import committed_order
 from threetears.evals.analysis.campaign_readings import held_open
@@ -50,13 +47,13 @@ from threetears.evals.analysis.report_input import CaveatEntry
 from threetears.evals.analysis.service import assemble_campaign_bundle
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, direction_bet
 from threetears.evals.analysis.style import as_sentence
-from threetears.evals.kernel.candidate_kind import QUICK_PATH_FILER
 from threetears.evals.kernel.seeded_draw import SeededDraw
 from threetears.evals.providers import ProviderError
 from threetears.evals.quick import measure
 from threetears.evals.storage import InMemoryDocumentStore
 
 from packages.evals.tests.campaign_moment_support import called_columns
+from packages.evals.tests.campaign_page_support import joined_comparisons
 from packages.evals.tests.null_newcomers import stored
 from packages.evals.tests.off_loop import off_loop
 
@@ -113,27 +110,6 @@ async def _compared(
     bank = [{"id": f"c{index:03d}", "n": index} for index in range(cases)]
     compared = Eval(bank, dict(arms), list(graders), **{"name": "yes no", "question": _QUESTION, **said})
     return await compared.run(store=store)
-
-
-def _joined(results: Mapping[str, Result]) -> CampaignReport:
-    """One page of several quick comparisons of ``v1`` and ``v2`` kept in one store, each an aspect of it under its name,
-    with what each asked and when."""
-    held = list(results.values())
-    host, scope_id = held[0].host, held[0].scope_id
-    arms = [
-        {"label": arm, "role": role, "from_run_ids": [result.arms[arm].run_id for result in held]}
-        for arm, role in (("v1", "control"), ("v2", "candidate"))
-    ]
-    adopted = [{"campaign_id": result.campaign_id, "label": name} for name, result in results.items()]
-    campaign = create_campaign(
-        host.storage,
-        {"name": "both", "subject_id": "both", "behavior": "both", "arms": arms},
-        aspects_from=adopted,
-        scope_id=scope_id,
-        created_by=QUICK_PATH_FILER,
-        profile=host.profile,
-    )
-    return campaign_report(host, campaign.id, scope_id)
 
 
 def _rows(result: Result) -> list[FamilyComparison]:
@@ -1268,7 +1244,8 @@ async def test_two_versions_that_read_alike_are_ahead_of_each_other_nowhere(aske
     result = await _compared(arms, 20, k=1, question=asked)
     pending = "; proof pending" if asked else ""
     for said in (str(result), campaign_report_markdown(result.page)):
-        assert f"Passed score: no clear difference between v3 and v1{pending}. " in said
+        # The page sets the decision in bold, on a line of its own.
+        assert f"Passed score: no clear difference between v3 and v1{pending}. " in said.replace("**", "")
         assert "v3 level with v1" not in said and "v3 ahead" not in said and "v3 behind" not in said
     assert "| 40% · 0 pts (no clear difference) |" in campaign_report_markdown(result.page)
 
@@ -1377,7 +1354,7 @@ async def test_a_page_names_the_aspect_whose_luck_is_no_ceiling() -> None:
         "billing": await _compared(arms, 20, [_passed, scored], k=1, store=store),
         "tone": await _compared(arms, 20, [scored, _passed], k=1, store=store),
     }
-    page = off_loop(_joined, asked)
+    page = off_loop(joined_comparisons, asked)
     ceiling = quick_luck().removesuffix(".")
     assert (
         f"{how_to_read_luck(None)} {ceiling}, except on tone, where it counts one read and the evidence is what shows a gap."

@@ -144,6 +144,12 @@ class Launch:
         reads it.
     :ivar cost: What every attempt costs, in dollars.
     :ivar billed: Whether each trial carries what its document cost too, a second reading on cost.
+    :ivar scores: What every attempt scores on each case (:data:`ACCURACY`), whatever it passes; empty where nothing
+        scores it so.
+    :ivar checked: Whether a check reads its trials; with none, nothing on them passes or fails.
+    :ivar raises: Whether the version failed on every case without answering.
+    :ivar served: The models that answered, turn by turn over the cases; empty where its own did.
+    :ivar rig: The test setup its trials ran under, by the reviewer pool the toy host records as one; empty for its default.
     """
 
     arm: str
@@ -165,12 +171,18 @@ class Launch:
     replicate: int = 1
     cost: float = 0.002
     billed: bool = False
+    scores: Sequence[float] = ()
+    checked: bool = True
+    raises: bool = False
+    served: Sequence[str] = ()
+    rig: str = ""
 
     @property
     def run_id(self) -> str:
         """Its id, which its aspect, version, launch time and set-up make."""
         again = f"-again{self.replicate}" if self.replicate > 1 else ""
-        return f"run-{self.aspect}-{self.arm}-{self.at:g}-{self.starts}{again}"
+        on = f"-{self.rig}" if self.rig else ""
+        return f"run-{self.aspect}-{self.arm}-{self.at:g}-{self.starts}{again}{on}"
 
     def lands(self, index: int) -> float | None:
         """When its ``index``-th case lands; None where it has not."""
@@ -266,6 +278,7 @@ def _run(launch: Launch) -> EvalRun:
         completeness=None if launch.deleted is None else _delivered(launch),
         **({"rubric_scales": {GUARDED: "pass_fail"}} if launch.safe else {}),
         **({"apparatus_settings": {REPLICATE: launch.replicate}} if launch.replicate > 1 else {}),
+        **({"host_payload": {"toyhost": {"reviewer_pool": launch.rig}}} if launch.rig else {}),
     )
 
 
@@ -303,11 +316,14 @@ def _results(run: EvalRun, launch: Launch, *, two_checks: bool, billed: bool, sc
                     goal_state_outcomes=[
                         GoalStateOutcome(expression=CHECK, passed=attempt <= passing),
                         *([GoalStateOutcome(expression=ALWAYS, passed=True)] if two_checks else []),
-                    ],
+                    ]
+                    if launch.checked and not launch.raises
+                    else [],
                     cost_usd=launch.cost,
                     host_measures={
                         **({"cost_per_document_usd": 0.004} if billed or launch.billed else {}),
                         **({ACCURACY: float(attempt <= passing)} if scored else {}),
+                        **({ACCURACY: launch.scores[index]} if launch.scores else {}),
                     },
                     usage=[
                         RoleUsage(
@@ -315,7 +331,7 @@ def _results(run: EvalRun, launch: Launch, *, two_checks: bool, billed: bool, sc
                             model=launch.arm,
                             cost_usd=launch.cost,
                             call_count=1,
-                            served_model=launch.arm,
+                            served_model=launch.served[index % len(launch.served)] if launch.served else launch.arm,
                         )
                     ],
                     rubric_scores=[
@@ -323,6 +339,7 @@ def _results(run: EvalRun, launch: Launch, *, two_checks: bool, billed: bool, sc
                         for score in launch.safe[index : index + 1]
                     ],
                     **({"infra_error": "the service was unreachable"} if index in launch.lost else {}),
+                    **({"candidate_error": "RuntimeError: down"} if launch.raises else {}),
                 )
             )
     return results
@@ -391,6 +408,7 @@ def campaign_at(
     margin: float | None = None,
     floors: Sequence[DecisionClause] = (),
     primary: Sequence[str] = (),
+    listed: Sequence[str] = (),
     choice: bool = False,
     question: str = QUESTION,
     two_checks: bool = False,
@@ -411,6 +429,8 @@ def campaign_at(
     :param margin: The drop each aspect accepts, in points.
     :param floors: What no version may fall below, on every aspect.
     :param primary: The readings each aspect's design declares primary; empty declares none.
+    :param listed: Its graders' measures in the order each aspect's design lists them, the first of which its lead is on;
+        empty lists none, so the pass rate leads.
     :param choice: Whether it names no control, and asks which version is ahead.
     :param question: The question it asks; empty for a campaign that asks none.
     :param two_checks: Whether every trial is graded on a second check too, which it passes: the pass rate is then no one
@@ -455,7 +475,10 @@ def campaign_at(
             label=label,
             run_ids=[launch.run_id for launch in here if launch.left is None],
             design=minimal_aspect_design(
-                merit_axes=list(asks) if question else None, planned_looks=planned, primary_readings=list(primary)
+                merit_axes=list(asks) if question else None,
+                planned_looks=planned,
+                primary_readings=list(primary),
+                measure_order=list(listed),
             ),
             question=question,
             asked_at=minutes(declared) if question else None,

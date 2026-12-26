@@ -38,6 +38,7 @@ from threetears.evals.analysis.report.keys.grammar import figure_key_grammar
 from threetears.evals.analysis.report.keys.luck import ChangeLuck, change_luck, contrast_luck, contrast_said
 from threetears.evals.analysis.report.keys.resolve import resolve
 from threetears.evals.analysis.report.luck_words import LUCK_WITHHELD
+from threetears.evals.analysis.report.model import DisclosureBlock
 from threetears.evals.analysis.luck import LUCK_EDGE
 from threetears.evals.analysis.report.parts.full_results import LaidTable, every_table, laid_out
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown, report_markdown
@@ -210,6 +211,8 @@ def test_the_word_the_range_the_verdict_and_the_token_agree(build: Callable[[], 
 #: What a surface comes to on a comparison, by its words: the first of these they hold.
 _COMES_TO = (
     ("worse, inside", r"worse.*within the (?:\S+-\w+ )?margin"),
+    # A lead of lines says of a reading that is neither only that it is left to the table.
+    ("open", r"^Nothing else is shown; see the table|^\w+ is shown neither better nor worse than \w+; see the table"),
     ("inside", r"no worse than the margin|no more than \S+ \S+ worse(?: than \S+)?, the most you accept"),
     ("not judged", r"not judged|there is no verdict"),
     ("open", r"not shown|no clear difference|too few to tell|no separation|undecided|unclear|no call|not measured"),
@@ -283,19 +286,34 @@ def _written(report_input: ReportInput, contrast: Contrast) -> dict[str, str]:
     return said
 
 
+def _first_said(moment: Moment, aspect: str, arm: str) -> str:
+    """What the page's first lines say of one comparison: its clause of the version's line, or the line that leaves it to
+    the table; the whole sentence on a page of one comparison."""
+    (lead,) = [
+        block.text
+        for block in moment.report.blocks
+        if isinstance(block, DisclosureBlock) and block.source == "verdict" and "there is no verdict" not in block.text
+    ] or [next(line for line in moment.page().splitlines() if line.startswith("**"))]
+    if len(moment.written_from.aspects) == 1 and len(moment.readings.arm_labels()) == 2:
+        return lead
+    several = len(moment.written_from.aspects) > 1
+    own = [line for line in lead.split("\n") if re.match(rf"{arm}\b", line)]
+    for line in own:
+        for clause in re.split(r"; (?!see )|, (?=shown |likely )", line.partition(". ")[0]):
+            if not several or re.search(rf"\bon (?:[\w, ]+ and )?{aspect}\b|\bon {aspect}\b", clause):
+                # "no more than N points worse on tone, the most you accept" reads whole without the aspect.
+                return clause.replace(f" on {aspect}", "")
+    (left,) = [line for line in lead.split("\n") if line.endswith("; see the table.")]
+    return left
+
+
 def _paged(moment: Moment, aspect: str, arm: str) -> dict[str, str]:
     """What the code-only pages come to on one comparison: the campaign's, and its aspect's."""
     tables = {block.name: block for block in _tables(moment)}
     (row,) = [one for one in tables["aspects"].rows if (one["aspect"].text, one["arm"].text) == (aspect, arm)]
     (column,) = [one.key for one in tables["scorecard"].columns if one.header.startswith(arm)]
     (cell,) = [one[column].text for one in tables["scorecard"].rows if one["aspect"].text == aspect]
-    lead = next(line for line in moment.page().splitlines() if line.startswith("**"))
-    (first,) = [
-        said
-        for said in re.split(r"(?=Pass rate(?: on \w+)?: |On \w+: )", lead.removeprefix("**"))
-        if re.search(rf"\b{arm}\b", said)
-        and re.match(rf"(?:Pass rate )?on {aspect}: |(?!.*?(?<!graded )\bon \w+: )", said, re.I)
-    ]
+    first = _first_said(moment, aspect, arm)
     (page,) = [one for one in moment.report.aspects if one.aspect == aspect]
     (compared,) = [one for one in page.report.blocks if isinstance(one, TableBlock) and one.name == "comparisons"]
     (its,) = [
@@ -387,7 +405,11 @@ def test_a_choice_says_the_same_of_a_pair_everywhere(
     moment = _at(launches, choice=True, arms=named, planned=planned)
     report_input = moment.written_from
     tables = {block.name: block for block in _tables(moment)}
-    lead = next(line for line in moment.page().splitlines() if line.startswith("**"))
+    (lead,) = [
+        block.text for block in moment.report.blocks if isinstance(block, DisclosureBlock) and block.source == "verdict"
+    ]
+    # Two versions are one sentence; of three, each has a line of what it is shown better than.
+    of_arm = {line.split(" ")[0]: line for line in lead.split("\n")}
     (matrix,) = [row for row in tables["scorecard"].rows if row["aspect"].text == "billing"]
     of = {one.header.split(" ")[0]: matrix[one.key].text for one in tables["scorecard"].columns if one.key in matrix}
 
@@ -420,10 +442,15 @@ def test_a_choice_says_the_same_of_a_pair_everywhere(
         from_it = change_luck(report_input, higher, lower, "passed", abs(pair.change), aspect=held.id, kind="trial")
         assert from_it is not None and fold["ahead"].text == from_it.verdict(higher)
         assert fold["luck"].text == from_it.figure
-        assert from_it.beside(from_it.clause(higher, lower, figure=False)) in lead.replace("**No clear", "**no clear")
+        if len(passed) == 2:
+            assert from_it.beside(from_it.clause(higher, lower, figure=False)) in lead
         if pair.ahead is None:
             assert not luck.shown and _comes_to(luck.verdict()) == "open"
             assert not beats(first, second) and not beats(second, first)
+            likely = f"likely better than {lower}, not shown" in of_arm.get(higher, "")
+            assert likely == (from_it.band == "likely")
+            assert likely or lead.endswith("Nothing else is shown; see the table.")
+            assert not re.search(rf"shown better than (\w+ and )?{lower}\b", of_arm.get(higher, ""))
             assert pair.why == (
                 f"no separation: every case read the same on {first} and {second}"
                 if pair.interval is None
@@ -437,7 +464,14 @@ def test_a_choice_says_the_same_of_a_pair_everywhere(
             )
             assert pair.ahead == higher
             assert _comes_to(luck.verdict()) == ("better" if higher == contrast.arm else "worse")
-            assert f"{higher} shown better than {lower} (luck " in lead and beats(higher, lower)
+            assert beats(higher, lower)
+            if len(passed) == 2:
+                assert f"{higher} shown better than {lower} (luck " in lead
+            else:
+                assert re.match(rf"{higher} shown better than (\w+ and )?{lower}\b", of_arm[higher])
+                assert re.search(
+                    rf"\d% → \d+% against {lower} \(luck {re.escape(from_it.figure.split(' of ')[0])}\)", lead
+                )
     # The figure in the first sentence is explained under it, among as many as were read together.
     assert (f"on any of the campaign's {len(pairs)} deciding comparisons" in moment.page()) == (len(pairs) > 1)
     assert "at most 1 campaign in 20 would show any gap" in moment.page()
@@ -481,10 +515,12 @@ def test_a_choice_past_its_plan_judges_no_pair_and_says_so_once() -> None:
 def test_a_choice_says_which_pair_it_calls_beside_the_ones_that_wait(status: EvalRunStatus) -> None:
     """A run of one version that did not finish holds back the pairs it is in, and no other."""
     moment = _at(_beside(status), choice=True, arms={CONTROL: BEFORE, "v2": BEFORE, "v3": BEFORE})
-    first, *_ = [line for line in moment.page().splitlines() if line.startswith("**")]
-    assert "no verdict" not in first
-    assert f"{CONTROL} shown better than v2 (luck " in first
-    assert [first.count(f"{one} and v3 not judged yet (a run has not finished)") for one in (CONTROL, "v2")] == [1, 1]
+    (first,) = [
+        block.text for block in moment.report.blocks if isinstance(block, DisclosureBlock) and block.source == "verdict"
+    ]
+    called, waits = first.split("\n")
+    assert called.startswith(f"{CONTROL} shown better than v2. Pass rate 25% → 70% against v2 (luck ")
+    assert waits == f"{CONTROL} against v3 and v2 against v3 not judged yet (a run has not finished)."
 
 
 def test_where_no_version_is_judged_the_first_sentence_is_what_stopped_it() -> None:
@@ -493,7 +529,7 @@ def test_where_no_version_is_judged_the_first_sentence_is_what_stopped_it() -> N
     moment = _at([*waits, *_pair("tone", _dropped(9), base=14)], aspects=_TWO, planned=1)
     page = moment.page()
     assert "On billing: v2's run failed, so there is no verdict" in page
-    assert "Pass rate on tone: v2 is 45 points lower than production, shown worse" in page
+    assert "v2 shown worse than production on tone. Pass rate 70% → 25% on tone (luck " in page
     alone = _at([replace(waits[0], status="running", landed=14), replace(waits[1], status="completed", landed=None)])
     assert "production's run has not finished, so there is no verdict" in alone.page()
 
@@ -1109,8 +1145,8 @@ def _settling(page: str) -> str:
 
 
 def test_a_spent_plan_s_margin_is_settled_in_a_new_campaign_as_its_gap_is() -> None:
-    """The one look planned is taken, so cases added here are judged on neither aspect. The first line sends both runs to a
-    new campaign, and so does the note under To settle: neither says the cases can be this campaign's."""
+    """The one look planned is taken, so cases added here are judged on neither aspect. The first lines send the likely gap's
+    run to a new campaign, and the note under To settle the margin's: neither says the cases can be this campaign's."""
     page = shape_of(
         "a likely gap beside an open margin",
         [
@@ -1125,13 +1161,14 @@ def test_a_spent_plan_s_margin_is_settled_in_a_new_campaign_as_its_gap_is() -> N
         planned=1,
     ).page()
     said = campaign_report_markdown(page)
-    first = next(line for line in said.splitlines() if line.startswith("**"))
+    first = said[: said.index("## Scorecard")]
+    # The likely gap says its cases in the first lines; the margin's are the table's.
     assert re.findall(r"To show v2 (.+?) four times in five takes about \d+ cases (in .+?) \(", first) == [
         ("worse on billing", "in a new campaign that plans one look"),
-        ("at most 10 points worse on tone", "in a new campaign that plans one look"),
     ]
     assert "cases in all" not in first
-    assert not [one for one in lint_prose(first) if one.text.startswith("To show")], "each is one plain sentence"
+    (step,) = [line for line in first.splitlines() if line.startswith("To show")]
+    assert not lint_prose(step), "it is one plain sentence"
     assert _settling(said).startswith(
         "the cases a run needs in a new campaign that plans one look, since this one can no longer settle the margin. Four "
         "runs in five of that "
@@ -1172,8 +1209,8 @@ def test_a_margin_the_next_look_can_settle_counts_this_campaign_s_cases() -> Non
 
 
 def test_a_spent_plan_is_named_for_what_it_is_with_what_to_do_next_said_once() -> None:
-    """Two aspects read twice on a plan of one: neither is judged, each says which read this is and of how many, and what to
-    do about it stands once, last."""
+    """Two aspects read twice on a plan of one: neither is judged, which read this is and of how many is said of both, and
+    what to do about it stands once, last."""
     twice = [
         replace(one, at=200.0 * look, starts=20 * look)
         for look in range(2)
@@ -1183,20 +1220,25 @@ def test_a_spent_plan_is_named_for_what_it_is_with_what_to_do_next_said_once() -
     moment = campaign_at(twice, aspects=_TWO, planned=1)
     first = _first(moment)
     assert "Its design planned one look and this is look 2, so " in moment.page()
-    assert first.count("not judged: this is read 2 of a plan of 1") == 2
+    assert first.startswith("**v2 not judged on billing and tone: this is read 2 of a plan of 1. ")
     assert first.endswith("Ask the question again in a new campaign.**")
     assert first.count("new campaign") == 1 and "luck" not in first
 
 
-def test_what_would_settle_an_open_margin_follows_every_aspect_s_result() -> None:
-    """The first line gives each aspect's result before it says what would settle one, and beside a size that would, says on
-    which aspect no number of cases would: nobody pays for a run that cannot settle it."""
+def test_what_would_settle_open_margins_of_several_aspects_is_the_table_s_to_say() -> None:
+    """The first line says that neither aspect is shown to be anything, the margin among it, and points at the table. What
+    would settle each is under To settle, which says on which aspect no number of cases would: nobody pays for a run that
+    cannot settle it."""
     launches = [*_pair("billing", _dropped(5), base=14), *_pair("tone", _dropped(1), base=14)]
-    first = _first(campaign_at(launches, aspects=_TWO, planned=1, margin=20.0))
-    results, _, steps = first.partition("To show v2 at most 20 points worse on tone four times in five takes about ")
-    assert "Pass rate on billing: " in results and "Pass rate on tone: " in results and "takes" not in results
-    assert re.match(r"\d+ cases in a new campaign that plans one look\b.*, if it differs as here\. ", steps)
-    assert steps.endswith("On billing no number of cases would: v2 is already past the 20 points.**")
+    moment = campaign_at(launches, aspects=_TWO, planned=1, margin=20.0)
+    assert _first(moment) == (
+        "**v2 is shown neither better nor worse than production, nor within the margin you accept; see the table.**"
+    )
+    (settle,) = [block for block in _tables(moment) if block.name == "to_settle"]
+    within = {
+        row["aspect"].text: row["observed"].text for row in settle.rows if row["shows"].text.startswith("no worse")
+    }
+    assert within["billing"] == "none would" and re.match(r"\d+ cases\b", within["tone"]), within
 
 
 @pytest.mark.parametrize(

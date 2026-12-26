@@ -173,7 +173,7 @@ FLAGGED_CAVEATS: frozenset[str] = frozenset({"caveat-late", CHANGED_SINCE_ANCHOR
 #: scoreboard that changes how the verdict is read, in normal weight: the case floor, an arm's label that its own row
 #: contradicts. ``basis``: the question declared, quoted whole under the title. ``timing``: under it, each criterion
 #: set after the readings it judges were visible, with when, or that its time is not recorded. ``floor``: on the first
-#: screen, a broken floor's warning, the page's first line; in the Decision section, the lines under the floors table
+#: screen, a broken floor's warning; in the Decision section, the lines under the floors table
 #: saying a floor warns and never decides, and how the cases that would settle one were counted. ``verdict``: the
 #: verdict line. ``design``, ``charts`` and ``cost``: how the run was laid out, what was not charted and where a cost
 #: is a floor, in the methods; ``cost`` is also the detail saying each cost figure is its runs' provider routing's. ``memo``: where the campaign's report is, where it has one. ``runs``: member runs left out, unfinished or short. ``measurement``: how and when the runs
@@ -1523,7 +1523,13 @@ class DisclosureBlock(_Block):
 
     kind: Literal["disclosure"] = Field(default="disclosure", description="Which kind of block this is.")
     source: DisclosureSource = Field(description="What the disclosure speaks for.")
-    text: str = Field(min_length=1, description="The disclosure, one sentence or a few.")
+    text: str = Field(
+        min_length=1,
+        description=(
+            "The disclosure, one sentence or a few. On the verdict line a newline starts a line of its own, as a campaign "
+            "page of several versions has one for each."
+        ),
+    )
     term: str | None = Field(
         default=None, description="The glossary term the line links to, where it uses one; None for none."
     )
@@ -1608,6 +1614,22 @@ class DisclosureBlock(_Block):
             pieces += [(self.text[at:found], False), (phrase, True)]
             at = end
         return [piece for piece in [*pieces, (self.text[at:], False)] if piece[0]]
+
+    def verdict_lines(self) -> list[list[tuple[str, bool]]]:
+        """The verdict's lines, each as its own pieces of :meth:`emphasis_pieces`: every page that lays a verdict out
+        takes its lines from here, so none decides for itself where one starts.
+
+        :return: A list of pieces for each line of ``text``, a blank one left out.
+        :raises ValueError: as :meth:`emphasis_pieces` refuses the phrases.
+        """
+        lines: list[list[tuple[str, bool]]] = [[]]
+        for piece, bold in self.emphasis_pieces():
+            for index, part in enumerate(piece.split("\n")):
+                if index:
+                    lines.append([])
+                if part:
+                    lines[-1].append((part, bold))
+        return [line for line in lines if line]
 
     @model_validator(mode="after")
     def _each_emphasis_is_said_in_order(self) -> Self:

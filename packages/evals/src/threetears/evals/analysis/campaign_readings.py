@@ -795,14 +795,14 @@ class CampaignReadings(EvalDocumentModel):
         return labels
 
     def missed_bars(self) -> list[BarStatus]:
-        """Every bar an arm misses, in order: what the page opens with, as it does a broken floor.
+        """Every bar an arm misses, in order: what the page's first screen warns of, as it does of a broken floor.
 
         :return: The missed statuses.
         """
         return [status for status in self.bars if status.status == "missed"]
 
     def broken_floors(self) -> list[FloorStatus]:
-        """Every floor a candidate breaks, in order: what the page opens with.
+        """Every floor a candidate breaks, in order: what the page's first screen warns of.
 
         :return: The broken statuses.
         """

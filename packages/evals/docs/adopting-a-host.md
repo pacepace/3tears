@@ -2143,7 +2143,7 @@ definition = {
   text, a pass/fail judged dimension by its name, or a check measure by its key) or `{kind: "cost_lower"}` (a
   `CostLower`: the candidate costs less per reply). A reading the aspect does not measure is refused when the
   campaign is declared, listing the ones it does. A floor reads `broken`, `held` or `unclear` on its own interval
-  ([Reading reports](reading-reports.md#the-rest-of-the-page)); a broken one is the page's first line. **A floor
+  ([Reading reports](reading-reports.md#the-rest-of-the-page)); a broken one has a line under the page's verdict. **A floor
   only warns**: it never blocks, never writes the verdict, and never rewrites what the writer recommends.
 - **The declaration is frozen once any aspect holds a run.** To ask again, create a campaign that adopts the aspects
   it keeps (`aspects_from`, each a campaign id, or `{campaign_id, label}` to relabel a campaign's one aspect): each

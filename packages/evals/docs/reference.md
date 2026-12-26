@@ -1214,7 +1214,7 @@ Something code must tell the reader that no author wrote — one idea.
 | `fold` | `str \| None` | `None` | The closed fold the block sits in (`Evidence`, `Disclosures`); consecutive blocks naming one fold share it. None for a block shown open. |
 | `kind` | `Literal['disclosure']` | `'disclosure'` | Which kind of block this is. |
 | `source` | `DisclosureSource` | required | What the disclosure speaks for. |
-| `text` | `str` | required | The disclosure, one sentence or a few. |
+| `text` | `str` | required | The disclosure, one sentence or a few. On the verdict line a newline starts a line of its own, as a campaign page of several versions has one for each. |
 | `term` | `str \| None` | `None` | The glossary term the line links to, where it uses one; None for none. |
 | `tone` | `Literal['decided', 'open', 'failed', 'summary'] \| None` | `None` | On the verdict line, what kind of verdict it is — decided, open, failed (the test setup) or summary (one arm) — which HTML sets the line apart by. |
 | `emphasis` | `list[str]` | `[]` | The phrases of `text` a page sets in bold, in the order `text` says them, none empty and none cutting a code span: on the verdict line, each decision, its figures and guardrails left regular. |

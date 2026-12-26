@@ -114,6 +114,8 @@ from threetears.evals.analysis.report.verdict import (
     answered_nothing,
     arms_tie_on,
     breach_said,
+    comparison_finder,
+    under_the_floor,
     verdict_line,
 )
 from threetears.evals.analysis.report.words import (
@@ -217,17 +219,6 @@ _CALLED_ON = CALLED_INTERVAL[0].lower() + CALLED_INTERVAL[1:]
 MARGIN_DRAWN = "Where a row draws a margin, its line is the interval the margin is read on, not its likely range."
 
 
-def _tested(
-    bundle: AnalysisContextBundle,
-) -> dict[tuple[str, str, str, str | None], tuple[FamilyComparison, ComparisonFamily]]:
-    """Each contrast the bundle tested with its family, by its arm, reading and aspect, as a verdict names it."""
-    return {
-        (comparison.contrast.variant_key, comparison.name, comparison.reading, family.aspect): (comparison, family)
-        for family in bundle.multiple_comparisons.families
-        for comparison in family.comparisons
-    }
-
-
 def contrast_lead(bundle: AnalysisContextBundle, *, forms: PageForms | None = None) -> Callable[[Verdict], str]:
     """What a page's first lines say each contrast verdict over ``bundle`` came to: its own words, with the margin's size
     where the margin is what it came to, since no column beside a sentence holds it: ``v2 shown worse than v1, within the
@@ -241,24 +232,16 @@ def contrast_lead(bundle: AnalysisContextBundle, *, forms: PageForms | None = No
     page = forms if forms is not None else PageForms.of_bundle(bundle)
     if page.bundle is not bundle:
         raise ValueError("an aspect page's forms were handed in beside a bundle they were not built from")
-    rulers, tested = bundle_rulers(bundle), _tested(bundle)
+    rulers, tested = bundle_rulers(bundle), comparison_finder(bundle)
 
     def words(verdict: Verdict) -> str:
-        found = tested.get((verdict.variant_key, verdict.name, verdict.reading, verdict.aspect))
-        if found is None or verdict.outcome != "equivalent" or verdict.control is None or verdict.margin is None:
+        found = tested(verdict)
+        if found is None or verdict.outcome != "equivalent" or verdict.control is None:
             return verdict.words
         comparison, _ = found
-        if accepted_drop(bundle, comparison) is None or PageForms.small_n(comparison) is not None:
-            return verdict.words
         ruler = rulers.of(comparison.name, comparison.reading)
-        # The margin as it was declared: a whole one keeps no decimal the changes beside it take.
-        size = page.in_unit(
-            verdict.margin * ruler.factor,
-            delta_unit(ruler.unit),
-            role="declared",
-            measure=comparison.name,
-            kind=comparison.reading,
-        ).digits
+        if not (size := _accepted_size(bundle, verdict, comparison, ruler, page)):
+            return verdict.words
         said = accepted_words(
             size, worse=verdict.shown_worse, points=ruler.unit == PERCENT, than=f" than {verdict.control}"
         )
@@ -289,10 +272,10 @@ def contrast_evidence(
         raise ValueError("an aspect page's forms were handed in beside a bundle they were not built from")
     surface = bundle_decision_surface(bundle)
     rulers = bundle_rulers(bundle)
-    tested = _tested(bundle)
+    tested = comparison_finder(bundle)
 
     def figures(verdict: Verdict) -> str | None:
-        found = tested.get((verdict.variant_key, verdict.name, verdict.reading, verdict.aspect))
+        found = tested(verdict)
         if found is None:
             return None
         comparison, family = found
@@ -402,6 +385,99 @@ def contrast_evidence(
     return figures
 
 
+class ContrastStanding(NamedTuple):
+    """What a contrast came to in parts, for a page whose first lines say several a line
+    (:mod:`~threetears.evals.analysis.report.campaign.lead`) and so none in a sentence of its own.
+
+    :ivar levels: The control's figure and the arm's, as the contrasts table prints them; None where either has none.
+    :ivar luck: The luck of its change; None where it holds none.
+    :ivar withheld: Why nothing is claimed of it (``Contrast.luck_withheld``); None where it is judged.
+    :ivar margin: The size of the margin its arm is shown inside, as declared, where the campaign accepts that drop; empty
+        where it accepts none.
+    :ivar in_points: Whether that margin is in points.
+    :ivar added: What its words add to the decision, the margin left out, opening on its own space or stop
+        (`` (3 trials left out)``); empty for nothing.
+    """
+
+    levels: tuple[str, str] | None
+    luck: ChangeLuck | None
+    withheld: str | None
+    margin: str
+    in_points: bool
+    added: str
+
+
+def contrast_standing(
+    bundle: AnalysisContextBundle, *, forms: PageForms | None = None
+) -> Callable[[Verdict], ContrastStanding]:
+    """What each contrast verdict over ``bundle`` came to, in parts, each figure at the contrasts table's precision.
+
+    :param bundle: The aspect's evidence.
+    :param forms: The aspect page's forms, built once for the page; None builds the bundle's own.
+    :return: A contrast verdict's standing.
+    :raises ValueError: ``forms`` were built from another bundle.
+    """
+    page = forms if forms is not None else PageForms.of_bundle(bundle)
+    if page.bundle is not bundle:
+        raise ValueError("an aspect page's forms were handed in beside a bundle they were not built from")
+    surface, rulers, tested = bundle_decision_surface(bundle), bundle_rulers(bundle), comparison_finder(bundle)
+
+    def standing(verdict: Verdict) -> ContrastStanding:
+        found = tested(verdict)
+        if found is None:
+            return ContrastStanding(None, None, None, "", False, "")
+        comparison, _ = found
+        ruler = rulers.of(comparison.name, comparison.reading)
+        levels = None
+        if comparison.control.mean is not None and comparison.contrast.mean is not None:
+            places = page.contrast_places(comparison.name, comparison.reading)
+            control, arm = (
+                _side_reading(bundle, surface, comparison, side, ruler, page, places)[0]
+                for side in (comparison.control, comparison.contrast)
+            )
+            levels = (control, arm)
+        luck = comparison_change(bundle, comparison)
+        inside = verdict.outcome == "equivalent"
+        added = _added_words(
+            comparison,
+            None if inside else _contrast_margin(bundle, comparison),
+            verdict.heading,
+            ruler,
+            page,
+            by_luck=luck is not None,
+        )
+        return ContrastStanding(
+            levels=levels,
+            luck=luck,
+            withheld=luck_withheld(bundle, comparison) if luck is None else None,
+            margin=_accepted_size(bundle, verdict, comparison, ruler, page) if inside else "",
+            in_points=ruler.unit == PERCENT,
+            added=added,
+        )
+
+    return standing
+
+
+def _accepted_size(
+    bundle: AnalysisContextBundle,
+    verdict: Verdict,
+    comparison: FamilyComparison,
+    ruler: MeasureRuler,
+    page: PageForms,
+) -> str:
+    """The size of the margin a contrast is shown inside, as it was declared: a whole one keeps no decimal the changes
+    beside it take. Empty where the campaign accepts no drop on its reading, or it has too few cases to be called."""
+    if verdict.margin is None or accepted_drop(bundle, comparison) is None or PageForms.small_n(comparison) is not None:
+        return ""
+    return page.in_unit(
+        verdict.margin * ruler.factor,
+        delta_unit(ruler.unit),
+        role="declared",
+        measure=comparison.name,
+        kind=comparison.reading,
+    ).digits
+
+
 def contrast_advice(
     bundle: AnalysisContextBundle, *, forms: PageForms | None = None, on: str = ""
 ) -> Callable[[Sequence[Verdict]], Advised | None]:
@@ -437,7 +513,7 @@ def contrast_advice(
     if page.bundle is not bundle:
         raise ValueError("an aspect page's forms were handed in beside a bundle they were not built from")
     rulers = bundle_rulers(bundle)
-    tested = _tested(bundle)
+    tested = comparison_finder(bundle)
 
     def size(comparison: FamilyComparison, change: float, *, whole: bool = False) -> str:
         ruler = rulers.of(comparison.name, comparison.reading)
@@ -449,10 +525,7 @@ def contrast_advice(
 
     def advise(led: Sequence[Verdict]) -> Advised | None:
         found = [
-            (verdict, *hit)
-            for verdict in led
-            if verdict.control is not None
-            and (hit := tested.get((verdict.variant_key, verdict.name, verdict.reading, verdict.aspect))) is not None
+            (verdict, *hit) for verdict in led if verdict.control is not None and (hit := tested(verdict)) is not None
         ]
         read = [(verdict, comparison, family) for verdict, comparison, family in found if comparison.advice is not None]
         if not read:
@@ -1212,7 +1285,7 @@ def contrast_verdicts(
                 words = f"not tested ({nothing})"
             elif small is not None:
                 reason = "too_few_cases"
-                detail = f"{small} case{'' if small == 1 else 's'}, under the {MIN_CASES} a rate needs"
+                detail = under_the_floor(small)
                 words = f"not tested (n={small})"
             else:
                 primary = comparison.name == family.primary and comparison.reading != "trial"
@@ -2252,6 +2325,8 @@ __all__ = [
     "contrast_advice",
     "contrast_evidence",
     "contrast_lead",
+    "contrast_standing",
+    "ContrastStanding",
     "contrast_rows",
     "contrast_verdicts",
     "report_cell_labels",

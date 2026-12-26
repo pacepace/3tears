@@ -337,8 +337,8 @@ def analysis_lead(analysis: EvalAnalysis, *, bundle: CampaignBundle | None = Non
         unfinished = {aspect.aspect for aspect in stopped}
         finished = [aspect.label for aspect in analysis.aspects if aspect.label not in unfinished]
         held = {aspect.aspect: aspect for aspect in campaign.aspects}
-        # An aspect whose arms tie on the pass rate is listed by what its own verdict line decides, as its fold and the
-        # campaign's lead say it, never by its tied rows; read over its graders' order and its page's forms.
+        # An aspect whose arms tie on the pass rate is listed by what its own verdict line decides, as its fold says it,
+        # never by its tied rows; read over its graders' order and its page's forms.
         tied = [label for label in finished if arms_tie_on_pass_rate(held[label])]
         orders = {
             declared.label: declared.design.measure_order if declared.design is not None else []
