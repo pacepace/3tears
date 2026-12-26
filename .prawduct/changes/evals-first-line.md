@@ -18,3 +18,19 @@ A grader's error whose message runs over several lines is said on one, on every 
 ## Consumer note
 
 The verdict block of such a page holds several lines: its `text` has a newline between them, and its `emphasis` a decision a line. The HTML sets each in a `<span class="said">` inside the one `<p class="verdict">`, and the Markdown gives each its own paragraph with only the decision in bold. A lead of one line is bold throughout in Markdown, as before. A host that shows the page as served needs no change; one that matches the first line's words does. No field of the page's JSON moved, so its shape stays at 7.
+
+## What the reviews left
+
+Every finding was fixed but the one below that the base has too. `prawduct-hook render-dispositions --scope evals-first-line` lists them all, and closes: "49 findings (30 blocking, 19 warning) — accepted: 18, fixed: 2, undispositioned: 22, waived-inherited: 7". Of those words:
+
+- The 22 blocking findings it calls undispositioned were fixed in the branch's own commits. Later reviews read the whole branch again, and the merge gate counts none unresolved.
+- The 18 warnings it calls accepted were marked so when the budget of review rounds ran out. They were fixed too.
+- The 7 waived are one failing test seen by seven reviews: the family version check, which fails on `evals/main` as well and passes once the version is raised at a release.
+
+Of the observations accepted and left as they are, these are the ones to know:
+
+- With no control, a version that never answered counts as passing no trial, in its tables and so in the first lines.
+- Past 500 lost or failed trials on one aspect, "listed under Trials" is not wholly true: that table says it lists only some. The count in the first lines stays right.
+- An aspect's own sentence is said word for word as its page and the print say it, though a line of the campaign's would word it otherwise.
+- In one rare case the glossary links a different term. No word, figure or verdict differs.
+- An index of an aspect's contrasts is rebuilt where it is needed, not passed around. An aspect holds tens of them.

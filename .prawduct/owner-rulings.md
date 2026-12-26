@@ -6,6 +6,12 @@
      earlier one is a new entry naming the one it replaces, by its date and subject, never by
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
+**2026-12-26 (the last review of the line-a-version build may be forced past the version check).** The budget of six full
+review rounds was spent, and the follow-up review, which reads only the last fixes, refuses while the family version check
+is red, as it is on the base too. Asked whether it may be run with `--force` over `9a157b7ea..c5e42bba3`, the owner: "Yes to
+forcing the follow up". Built under `build-plan-evals-first-line.md` (#1696). Not covered: a larger review budget, a version
+bump, or forcing anything else.
+
 **2026-12-26 (a line for each version is approved, and merges into evals/main).** Shown six pictures of rendered pages, told
 that the review had found five blocking faults, by then fixed, and asked "Are you happy with how the pages read?", which kept
 the line for a cost or other score that is shown or likely, and "If the review passes, may I push the branch and merge it into
