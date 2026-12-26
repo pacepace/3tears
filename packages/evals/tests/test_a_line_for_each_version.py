@@ -160,7 +160,7 @@ def test_a_drop_shown_worse_within_the_margin_keeps_its_luck() -> None:
 
 
 def test_what_is_not_judged_is_said_once_with_what_to_do_next() -> None:
-    spent = {"planned": 1, "reads": 2}
+    spent: dict[str, Any] = {"planned": 1, "reads": 2}
     assert _lines(_moment(_MIXED, **spent)) == [
         "v2, v3 and v4 not judged on billing, tone and refunds: this is read 2 of a plan of 1. Ask the question again in a "
         "new campaign."
