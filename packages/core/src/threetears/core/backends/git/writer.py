@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Final
 
 from threetears.core.backends.git.errors import ForwardTooLargeError
 from threetears.core.coordination import HeldLease, KVLease, LeaseLossReason, LeaseUnavailable
+from threetears.nats.errors import PayloadTooLargeError, RequestError
 from threetears.nats.forward import ForwardHandler, forward, serve_owner
 from threetears.observe import get_logger, spawn_background
 
@@ -191,20 +192,26 @@ class WriterRole:
         :rtype: bytes
         :raises NoOwnerError: when no process serves it now
         :raises ForwardedHandlerError: when the handler raised
-        :raises ForwardTooLargeError: when the sealed request is over the broker's ``max_payload``; nothing was sent
+        :raises ForwardTooLargeError: when the sealed request and its headers are over the broker's ``max_payload``;
+            nothing was sent
+        :raises RequestError: on any other transport failure
         """
         sealed = self._envelope.seal(name, payload)
-        limit = self._nats.max_payload
-        if limit is not None and len(sealed) > limit:
-            # refused here rather than by the client, whose refusal would read as the writer being unreachable
-            raise ForwardTooLargeError(len(sealed), limit, self.lease_key)
-        return await forward(
-            self._nats,
-            self.subject_key(name),
-            sealed,
-            timeout=self._forward_timeout,
-            family=FORWARD_FAMILY,
-        )
+        try:
+            return await forward(
+                self._nats,
+                self.subject_key(name),
+                sealed,
+                timeout=self._forward_timeout,
+                family=FORWARD_FAMILY,
+            )
+        except RequestError as exc:
+            # the client measures the request, headers included, and refuses it unsent. Left as a RequestError it
+            # would read as the writer being unreachable
+            refused = exc.__cause__
+            if isinstance(refused, PayloadTooLargeError) and refused.max_payload is not None:
+                raise ForwardTooLargeError(len(sealed), refused.max_payload, self.lease_key) from exc
+            raise
 
     async def claim(self) -> bool:
         """try once to become the writer; on winning, run takeover and start serving.

@@ -124,6 +124,7 @@ from threetears.nats.failure_answer import (
 )
 from threetears.nats._nats_py_internals import (
     UNJOINED_FROM_BYTES,
+    HeaderCountingClient,
     force_reconnect,
     install_csprng_nuid,
     publish_unjoined,
@@ -4246,7 +4247,10 @@ class NatsClient:
 
     @property
     def max_payload(self) -> int | None:
-        """the largest single publish this broker will accept, in bytes.
+        """the largest single publish this broker will accept, in bytes, its headers included.
+
+        Every request carries a header of its own, and so does a guarded or expiring KV write, so a payload built
+        to exactly this size fits only a publish without headers.
 
         ``None`` until the server's INFO has been seen, and ``None`` again while
         disconnected. **That is the point of the property, not a gap in it.**
@@ -5472,6 +5476,27 @@ class NatsClient:
                 },
             )
 
+    def _request_failure_cause(self, *, subject: str, size_bytes: int, exc: Exception) -> Exception:
+        """what a failed request's :class:`RequestError` names as its cause: a refusal for size is typed.
+
+        A caller tells a request that is too large (the same one is refused every time) from an unreachable
+        broker by this cause's type, and reads the size and the limit from it.
+
+        :param subject: subject the request targeted
+        :ptype subject: str
+        :param size_bytes: size of the request's payload
+        :ptype size_bytes: int
+        :param exc: the exception the underlying request raised
+        :ptype exc: Exception
+        :return: a :class:`PayloadTooLargeError` caused by ``exc`` when it was refused for its size, else ``exc``
+        :rtype: Exception
+        """
+        too_large = as_payload_too_large(subject=subject, size_bytes=size_bytes, max_payload=self.max_payload, exc=exc)
+        if too_large is None:
+            return exc
+        too_large.__cause__ = exc
+        return too_large
+
     def _publish_failure(self, *, subject: str, size_bytes: int, exc: Exception, label: str) -> PublishError:
         """classify a raised publish failure into the wrapper's typed error.
 
@@ -6310,7 +6335,8 @@ class NatsClient:
                 raise NoRespondersError(f"no responders for subject: subject={sub.path}") from exc
             except Exception as exc:
                 self._note_if_outbound_overflow(exc)  # resilience-task-03
-                raise RequestError(f"request failed: subject={sub.path}: {exc}") from exc
+                cause = self._request_failure_cause(subject=sub.path, size_bytes=len(pos_payload), exc=exc)
+                raise RequestError(f"request failed: subject={sub.path}: {cause}") from cause
             self._note_publish_success()  # resilience-task-03
             failed = failure_answer_error(subject=sub.path, headers=msg.headers)
             if failed is not None:
@@ -6366,7 +6392,8 @@ class NatsClient:
         :rtype: bytes
         :raises RequestBusyError: the responder ran out of a resource it waits for; the step that needed it did not run
         :raises RequestFailedError: the responder's handler failed; part of it may have run
-        :raises RequestError: on timeout, no responders, transport failure
+        :raises RequestError: on timeout, no responders, transport failure, or a request too large to send (its
+            cause is then a :class:`PayloadTooLargeError`)
         """
         seconds = timeout.total_seconds()
         try:
@@ -6383,7 +6410,8 @@ class NatsClient:
             raise RequestError(f"NATS connection closed during request: subject={subject.path}") from exc
         except Exception as exc:
             self._note_if_outbound_overflow(exc)  # resilience-task-03
-            raise RequestError(f"request failed: subject={subject.path}: {exc}") from exc
+            cause = self._request_failure_cause(subject=subject.path, size_bytes=len(payload), exc=exc)
+            raise RequestError(f"request failed: subject={subject.path}: {cause}") from cause
         self._note_publish_success()  # resilience-task-03
         failed = failure_answer_error(subject=subject.path, headers=msg.headers)
         if failed is not None:
@@ -7750,7 +7778,7 @@ async def _establish_connection(
     :rtype: nats.aio.client.Client
     :raises NatsClientError: if connection fails
     """
-    nc = _NatsPyClient()
+    nc = HeaderCountingClient()
     # every inbox, request token and ephemeral consumer this connection names is drawn from a
     # CSPRNG: nats-py's own NUID is sequential, so one reply subject a peer sees would predict the
     # next, and any client in the account can get bytes delivered onto a subject it can name.
