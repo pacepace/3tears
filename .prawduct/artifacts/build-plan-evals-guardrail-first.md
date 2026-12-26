@@ -80,3 +80,11 @@ it in the reader's words.
 
 - 2026-12-26: plan written from the two rulings. The count rule, its two disclosures and the refusal on a judged dimension
   are the session's decisions, told to the owner as such.
+- 2026-12-26, Chunk 01 built. The print, the aspect's page and the campaign page open on the breach where the version
+  advised breached a guardrail; the verdict after it drops that version's breach only. Settled while building:
+  - A version that breached several guardrails names them all in the one opening ("breaches the A and B guardrails").
+  - On a campaign of several aspects both sentences name the aspect: "v2 breaches the Safe score guardrail on billing.
+    Advice on Right score on billing alone: switch to v2."
+  - A switch ahead of a call keeps its clause: "Advice on Right score alone: switch to v2, though the gap could still be
+    luck."
+  - The campaign page's own warning under the lead still names the breach and its aspect.

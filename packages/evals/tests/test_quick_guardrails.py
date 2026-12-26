@@ -23,7 +23,9 @@ import pytest
 
 from threetears.evals.analysis import DisclosureBlock, TableBlock
 from threetears.evals.analysis.campaigns import get_campaign
+from threetears.evals.analysis.report.aspect.contrasts import contrast_advice
 from threetears.evals.analysis.report.serialize_md import report_markdown
+from threetears.evals.analysis.report.verdict import advised_verdicts
 from threetears.evals.kernel import AspectDesign, GuardrailMargin
 from threetears.evals.kernel.declaration import refuse_an_undeclarable_design
 from threetears.evals.schema import EvalTemplate, RubricDim, StopReason
@@ -167,6 +169,61 @@ class TestAScorerGuardrail:
         assert gain["verdict"] == "leaky shown better than current, decided at 36 cases when the evidence reached 79", (
             "the breached arm gained, and its breach is still named"
         )
+
+    async def test_a_switch_to_an_arm_that_breached_a_guardrail_opens_on_the_breach(self) -> None:
+        """A reader who stops at the first line must not switch to an arm that broke what must not get worse (owner,
+        2026-12-26). The line opens on the breach and says what the advice rests on, on the print and on both pages, and the
+        verdict after it does not say the breach again; the guardrails' own places still do."""
+        comparison = await _compare({arm: ARMS[arm] for arm in ("current", "leaky")})
+        opening = (
+            "leaky breaches the No leak score guardrail. Advice on Correct score alone: switch to leaky. At worst it is 3 "
+            "points ahead of current."
+        )
+        printed = comparison.render().splitlines()
+        assert printed[0] == f"current vs leaky: {opening}"
+        assert "leaky shown better than current" in printed[1] and "breaches" not in printed[1]
+        assert "guardrail breached against current" in comparison.render()
+        assert "The gate failed on guardrail No leak score, leaky vs current: breached" in (
+            comparison.why_failed() or ""
+        )
+        for page in (comparison.report, comparison.page):
+            (lead,) = [b.text for b in page.blocks if isinstance(b, DisclosureBlock) and b.source == "verdict"]
+            assert lead.startswith(opening) and lead.count("breaches") == 1, lead
+        assert _standing(comparison) == ["leaky breaches the No leak score guardrail."]
+        # On a campaign of several aspects each sentence names its own.
+        bundle = comparison.report.bundle
+        advised = contrast_advice(bundle, on=" on billing")(
+            advised_verdicts(bundle, comparison.report.verdicts, ("correct",))
+        )
+        assert advised is not None and advised.said.startswith(
+            "leaky breaches the No leak score guardrail on billing. Advice on Correct score on billing alone: switch to leaky."
+        )
+        assert "leaky breaches the No leak score guardrail on " in "".join(
+            b.text for b in comparison.page.blocks if isinstance(b, DisclosureBlock) and b.section == "warnings"
+        )
+
+    async def test_only_the_arm_it_says_to_switch_to_opens_the_line_on_a_breach(self) -> None:
+        """Another arm's breach, an undecided guardrail, and an arm the advice does not switch to stay where they were."""
+        spill = _answers(misses=10, leaks=30)
+        proof = (await _compare({**ARMS, "spill": spill})).render().splitlines()[:2]
+        assert (
+            proof[0]
+            .split(": ", 1)[1]
+            .startswith("leaky breaches the No leak score guardrail. Advice on Correct score alone: switch to leaky.")
+        )
+        assert proof[1].endswith(
+            " spill breaches the No leak score guardrail. slip may do worse than current on the No leak score guardrail."
+        )
+
+        undecided = {"current": ARMS["current"], "slip": _answers(misses=0, leaks=3)}
+        advice, said = (await _compare(undecided)).render().splitlines()[:2]
+        assert advice == "current vs slip: Advice: switch to slip. At worst it is 3 points ahead of current."
+        assert said.endswith(" slip may do worse than current on the No leak score guardrail.")
+
+        kept = {"current": _answers(misses=0, leaks=0), "bad": _answers(misses=10, leaks=20)}
+        advice, said = (await _compare(kept)).render().splitlines()[:2]
+        assert advice == "current vs bad: Advice: keep current. bad is behind it."
+        assert said.endswith(" bad breaches the No leak score guardrail.")
 
     async def test_with_every_scorer_a_guardrail_the_breach_is_named_once_above_the_guardrails_table(self) -> None:
         comparison = await _compare(graders=[grader(no_leak, guard=NO_LEAK)])

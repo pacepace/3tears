@@ -630,7 +630,8 @@ design names (`AspectDesign.primary_readings`); every other reading is a **lead*
 #### Advice
 What to do on a comparison, said above its verdict on the first grader's reading: `switch` to the candidate once the
 evidence that it is better reaches moderate (strong where the switch was declared hard to undo, `Eval(undo="hard")`),
-while it is still ahead, and whenever the verdict has decided it better; `keep` the control otherwise. However often
+while it is still ahead, and whenever the verdict has decided it better; `keep` the control otherwise. Where the
+candidate breached a guardrail, the line says so before it says switch. However often
 anyone looks, if the candidate is not really better (on a question with a margin: if it is worse by more than the
 margin, read as that share of the reading's scale: 5 points are 0.2 of a 1 to 5 score), the advice says switch at most one time in three, or one time in ten for a switch declared hard to undo. A
 program reads

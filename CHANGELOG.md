@@ -6,6 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a broken guardrail is said before "switch"
+
+**Changed.** Owner ruling, 2026-12-26. Where the version an advice line says to switch to has breached a guardrail, the
+line opens on the breach and says what the advice rests on: "v2 breaches the Safe score guardrail. Advice on Right score
+alone: switch to v2. At worst it is 47 points ahead of v1." It said "Advice: switch to v2." and named the breach after the
+figures of the next line. The print, the aspect's page and the campaign page all say it, once in their opening. An advice
+to keep the control, an undecided guardrail, every verdict, the gate and every stored value are as they were.
+
 ### evals: better or worse means more than luck, over the whole campaign
 
 **Changed.** Owner rulings, 2026-12-24 and 2026-12-25. What a host does first:

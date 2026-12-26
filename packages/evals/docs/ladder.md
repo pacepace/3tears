@@ -379,7 +379,8 @@ and the warning on its page:
 ```
 
 **The lesson: undecided is not safe, and the advice does not know that.** The advice reads the question alone, so it says
-switch while the gate fails. Read the guardrail before you act on it.
+switch while the gate fails. Read the guardrail before you act on it. Had v2 broken the guardrail, the advice would open on
+that: `v2 breaches the No invented total score guardrail. Advice on Whole invoice score alone: switch to v2.`
 
 **Most of your cases may have nothing to say about it.** Only 7 of these 30 invoices print no total, and the other 23
 pass whatever the model does. So 99% flatters both prompts: each invented a total once in the 21 tries where it could.

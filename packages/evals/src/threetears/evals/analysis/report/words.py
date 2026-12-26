@@ -354,19 +354,28 @@ _COULD_BE_LUCK = ", though the gap could still be luck"
 
 
 def advice_words(
-    advice: Literal["switch", "keep"], arm: str, control: str, *, on: str = "", uncalled: bool = False
+    advice: Literal["switch", "keep"],
+    arm: str,
+    control: str,
+    *,
+    on: str = "",
+    uncalled: bool = False,
+    alone: str | None = None,
 ) -> str:
     """The advice line's action, the one owner of it: ``Advice: switch to v2.`` or ``Advice: keep v1.``; on a page of
     several aspects, ``Advice on billing: switch to v2.``; ahead of a call, ``Advice: switch to v2, though the gap could still
-    be luck.``
+    be luck.``; after a breach the arm is said to have made, ``Advice on Right score alone: switch to v2.``
 
     :param advice: What the advice says.
     :param arm: The arm it advises switching to, as the page names it.
     :param control: The control it advises keeping, as the page names it.
     :param on: The aspect it is about, opening on its space (`` on billing``); empty on a page of one aspect.
     :param uncalled: Whether it switches on a gap not called better, on a question with no margin.
+    :param alone: The reading the advice rests on, as the page heads it, where the arm broke a guardrail that reading does
+        not hold: the advice is said to be on it alone. None elsewhere.
     :return: The sentence, with its closing stop.
     """
+    on = on if alone is None else f" on {alone}{on} alone"
     said = _ADVICE_ACTIONS[advice].format(arm=arm, control=control, on=on)
     return f"{said.removesuffix('.')}{_COULD_BE_LUCK}." if uncalled else said
 

@@ -12,6 +12,7 @@ Read a comparison's page from the top and stop when you can decide:
 | You see | It means | So |
 |---|---|---|
 | `Advice: switch to v2` | On the question you asked, the evidence for v2 is good enough to act on. It reads the question alone. `though the gap could still be luck` after it says you would act before the gap is proven. | Read the guardrails next, then switch if you could switch back. |
+| `v2 breaches the Safe score guardrail. Advice on Right score alone: switch to v2.` | v2 is better on the question and worse, by more than you allow, on something you said must not get worse. | Do not switch. Fix the breach, then run it again. |
 | `Advice: keep v1` | v2 has not shown enough. It does not say v1 is better. | Keep v1, or add cases. |
 | a guardrail `breached` or `undecided` | v2 is worse there than you allow, or might be. No gain pays for it. | Do not ship on it. `undecided` needs more cases that could fail it. |
 | `luck 2%` | Two identical versions would differ this much 2% of the time. | A pass/fail gap is shown better or worse at 5% or less. From 5 to 10% it is `likely better, not shown`, over 10% it could be chance. |
@@ -309,7 +310,8 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   evidence tells apart; with no question, `Exploratory:` (linked to the glossary) and the same, or `no difference is
   shown on any reading. The closest to shown is …`, never "the same". A guardrail an
   arm is not shown safe on is the last sentence, what it means for the decision: `v2 may do worse than v1 on the No
-  invented total score guardrail.` No floor writes this line.
+  invented total score guardrail.` A breach the advice above the verdict opens on is not said again here. No floor writes
+  this line.
 - **A broken floor**, where one is: one bold line per candidate under the verdict, never above the title (in HTML a
   `<p class="flag warning">`, never `role="alert"`): `Adopting v2 overrides the 5-point floor it breaks on routing.` The
   rate that broke it and its interval are the Floors section's. A floor warns and never decides: the verdict above
@@ -518,6 +520,10 @@ reading, asked or not, fixed before anything runs:
 - **Switch** once the evidence that v2 is better has reached 3, while v2 is still ahead. Where the switch would be hard to
   undo, declare it before anything runs (`Eval(..., undo="hard")`) and it takes 10.
 - **Keep** otherwise. A tie keeps the control: it costs nothing, and it is right whenever the candidate is not better.
+- **A guardrail the version breached is said before the switch:** `v2 breaches the Safe score guardrail. Advice on Right
+  score alone: switch to v2. At worst it is 47 points ahead of v1.` The evidence is what it was, and the gate still
+  fails. An `undecided` guardrail stays the last sentence of the verdict, and one breached by a version the advice does
+  not switch to is said there too.
 - **A switch can come before the gap is shown**, since it takes less evidence, and the same sentence says so: `though the
   gap could still be luck`. Once the gap is shown the advice follows it: better reads switch, worse reads keep.
 - **On a question with a margin** (`Eval(..., margin=0.05)`, is v2 no worse?) the evidence is that v2 is no worse than
