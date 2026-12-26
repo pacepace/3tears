@@ -1,0 +1,82 @@
+---
+artifact: build-plan
+version: 1
+scope: evals-guardrail-first
+branch: evals/guardrail-first
+base: evals/main
+last_validated: 2026-12-26
+governed_by:
+  - artifact: owner-rulings
+    dispositions:
+      - "2026-12-26, a broken guardrail comes before switch; a guardrail of 0 means never -> this plan builds it"
+      - "2026-12-25, one word for a gap that is called -> conforms: no such word moves"
+      - "2026-10-23, good intent: a check that only forces a costly rerun becomes a disclosure -> conforms: a flaky control is said, never refused"
+      - "rendered pages go to the owner before a merge -> conforms"
+  - artifact: project-preferences
+    dispositions:
+      - "an evals-only branch runs packages/evals and tests/enforcement -> conforms"
+partition: "Two chunks, one builder, serial: both word the same lines."
+---
+
+# Build plan: a broken guardrail is said before "switch", and a guardrail of 0 means never
+
+## Why
+
+A version can win its question and break a guardrail. The first line then says "Advice: switch to v2." and the breach comes
+at the end of the second line, after five figures. A reader who stops at the first line switches to a version that broke
+the one thing the author said must not get worse.
+
+An author who wants "never" cannot say it: `grader(guard=0)` is refused.
+
+## Chunk 01: the breach comes first
+
+Where the version an advice line says to switch to has breached a guardrail, the line opens on the breach and says what the
+advice rests on. In the example that showed it (`right` is the question, `safe` the guardrail):
+
+    v2 breaches the Safe score guardrail. Advice on Right score alone: switch to v2. At worst it is 47 points ahead of v1.
+
+- Everywhere that line is printed: the quick print, the aspect page, the campaign page's lead for each aspect. One owner
+  (`contrast_advice` and `advice_words`), never a second copy of the rule.
+- The breach is said once in that opening: the verdict line under it drops its own sentence for the same version and
+  guardrail. Every other place that states a breach keeps it (the table, the gate, the exit line, the warnings).
+- An advice to keep the control does not move. Nor does a guardrail that is undecided: the ruling is about one that is
+  broken.
+- No verdict, gate or stored value moves.
+
+**Done when** the example prints as above on all three surfaces, a version that breaches and is not advised changes
+nothing, and an undecided guardrail changes nothing.
+
+## Chunk 02: `guard=0` means never
+
+Read as the test every other guardrail takes, an allowance of 0 would hold only where the version is shown better, so one
+exactly as good would read undecided and fail every build. "Never" is a count, not a test:
+
+- **breached:** on at least one case the version did worse than the control did. No allowance for luck: that is what 0 says.
+  The words name how many cases, and one of them.
+- **held:** every case was read on both sides, with no trial lost or unread, and on none did the version do worse.
+- **undecided:** none was seen to be worse, and something was not read: lost or unread trials, a run still going, or two
+  arms with too few cases in common to say. The reason says which.
+
+What it says beside each, so that no reader takes a record for a proof:
+
+- `held` says over how many cases, and how many cases like these could still be worse: the one-sided 95% bound on a count
+  of none in n (about 3 in n), computed exactly.
+- `breached` where the control itself fails some of its trials on the reading says so, and that two versions exactly alike
+  would then breach it by luck: give it an allowance. A disclosure, not a refusal.
+
+Scope: `grader(guard=0)` on the quick path, and whatever carries it from there (the stored design, a campaign launched from
+the eval, the gate, every page, `Result.guardrails()`). A judged dimension's margin stays above 0: a judge's scores move
+between two readings of the same answer, so "never" would breach by luck every time, and the refusal says so. A campaign
+guardrail that declares no margin keeps its reading at zero change.
+
+The rules that already withhold `held` (a version that came late, a plan of looks that is spent) apply to it unchanged.
+
+**Done when** each of the three readings is held by a test, the bound is checked against its exact figure, two versions
+exactly alike on a check neither ever fails read `held` and pass the default gate, one worse case fails it, and the guides
+(`ladder.md` rung 3c, `reading-reports.md` "Reading the guardrails", `reference.md`, `MIGRATIONS.toml`, `CHANGELOG.md`) say
+it in the reader's words.
+
+## Record
+
+- 2026-12-26: plan written from the two rulings. The count rule, its two disclosures and the refusal on a judged dimension
+  are the session's decisions, told to the owner as such.

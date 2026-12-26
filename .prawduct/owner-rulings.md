@@ -6,6 +6,17 @@
      earlier one is a new entry naming the one it replaces, by its date and subject, never by
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
+**2026-12-26 (a broken guardrail comes before "switch"; a guardrail of 0 means never).** Asked "When a version wins but
+breaks a guardrail, should the page's first line say so before it says "switch"?" and "Should setting a guardrail to 0 mean
+"never get worse"?", each with yes recommended, the owner: "2. Yes 3. Yes". Built under
+`build-plan-evals-guardrail-first.md`. The rule that reads a 0 (any case on which the version did worse breaches it, with
+no allowance for luck) is the session's own, and so are the words both print. Not covered: a push, a merge into
+`evals/main`, `develop` or `main`, or a tag.
+
+**2026-12-26 (where a test runs).** Asked whether to stop running even single test files on this machine while the pool is
+up, the owner: "Use judgment. If a single test is light snd fast, sure, if heavy, use the pool. If it's too complex to
+decide that, pool always is better".
+
 **2026-12-25 (one word for a gap that is called: "shown"; a range's head gives no percentage).** Shown a page whose Billing
 row read "Likely worse" at 2% luck, which counts as shown worse, and asked two questions, the owner: "1. Yes 2. Yes". So,
 in the session's wording: (1) every gap the campaign calls, at 5% luck or less, reads "shown better" or "shown worse", in
