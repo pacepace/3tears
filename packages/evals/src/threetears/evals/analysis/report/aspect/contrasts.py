@@ -404,7 +404,8 @@ class ContrastStanding(NamedTuple):
     :ivar margin: The size of the margin its arm is shown inside, as declared, where the campaign accepts that drop; empty
         where it accepts none.
     :ivar in_points: Whether that margin is in points.
-    :ivar added: What its words add to the decision, the margin left out (``(3 trials left out)``); empty for nothing.
+    :ivar added: What its words add to the decision, the margin left out, opening on its own space or stop
+        (`` (3 trials left out)``); empty for nothing.
     """
 
     levels: tuple[str, str] | None
@@ -460,7 +461,7 @@ def contrast_standing(
             withheld=luck_withheld(bundle, comparison) if luck is None else None,
             margin=_accepted_size(bundle, verdict, comparison, ruler, page) if inside else "",
             in_points=ruler.unit == PERCENT,
-            added=added.strip(),
+            added=added,
         )
 
     return standing

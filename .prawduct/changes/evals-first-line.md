@@ -9,9 +9,11 @@ closes: [pacepace/3tears#1696]
 
 A campaign page that compares several versions, or one on several aspects, opened on one bold paragraph with every reading in turn. Three versions on three aspects took 489 words to the first heading; the same page now takes 157. Each version that something is shown of has a line: what it is shown to be and on which aspects, in bold, then its rates with the control's first, and the luck. `Nothing else is shown; see the table.` closes the lines where a reading is neither shown nor likely, and where nothing is shown one line says that.
 
-A likely gap has its line too, said to be not shown, with how many cases would settle it. A version that is not judged is named with the reason. How many comparisons the luck covers is said once, by the line that explains luck. The cases that would settle a reading open against its margin are in the "To settle" table alone, and trials nothing graded are counted once for the page and listed under "Trials".
+A likely gap has its line too, said to be not shown, with how many cases would settle it where no margin is declared. Where the page says that nothing, or nothing else, is shown, a reading it does not lead on that is shown, such as cost, has a line beside it. A version that is not judged, or not tested, is named with the reason. How many comparisons the luck covers is said once, by the line that explains luck. The cases that would settle a reading held to a margin are in the "To settle" table alone, and trials nothing graded are counted once for the page and listed under "Trials".
 
-A page of one version on one aspect keeps its sentence, and a quick comparison of several versions keeps the sentences its print says, a line each. No verdict, gate, stored value or figure changes.
+A page of one version on one aspect keeps its sentence. A quick comparison of several versions keeps the sentences its print says, its advice first, a line each. No verdict, gate, stored value or figure changes.
+
+A grader's error whose message runs over several lines is said on one, on every page and in the print.
 
 ## Consumer note
 

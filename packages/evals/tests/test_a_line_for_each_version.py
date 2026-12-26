@@ -9,17 +9,37 @@ from __future__ import annotations
 
 import html
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
 import pytest
 
+from threetears.evals import Eval
 from threetears.evals.analysis import campaign_report_html
-from threetears.evals.analysis.report.model import DisclosureBlock
+from threetears.evals.analysis.report.model import CampaignReport, DisclosureBlock
+from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 
-from packages.evals.tests.campaign_moment_support import BEFORE, CONTROL, Launch, Moment, campaign_at, raised
+from packages.evals.tests.campaign_moment_support import (
+    ACCURACY,
+    BEFORE,
+    CHECK,
+    CONTROL,
+    Launch,
+    Moment,
+    campaign_at,
+    raised,
+)
 from packages.evals.tests.campaign_page_support import first_screen_markdown
+from packages.evals.tests.pass_checks_support import (
+    BRISK,
+    CITED,
+    FILED,
+    asked_campaign,
+    campaign_of,
+    code_page,
+    read_alike,
+)
 
 #: How many more of 20 cases each version passes than the control's 8, by aspect.
 _Moved = Mapping[str, Mapping[str, int]]
@@ -70,15 +90,34 @@ def _moment(moved: _Moved, *, lost: Sequence[int] = (), reads: int = 1, **option
     )
 
 
-def _lead(moment: Moment) -> DisclosureBlock:
-    (lead,) = [
-        block for block in moment.report.blocks if isinstance(block, DisclosureBlock) and block.source == "verdict"
-    ]
+def _lead_of(page: CampaignReport) -> DisclosureBlock:
+    (lead,) = [block for block in page.blocks if isinstance(block, DisclosureBlock) and block.source == "verdict"]
     return lead
+
+
+def _lead(moment: Moment) -> DisclosureBlock:
+    return _lead_of(moment.report)
 
 
 def _lines(moment: Moment) -> list[str]:
     return _lead(moment).text.split("\n")
+
+
+async def _quick(
+    versions: Mapping[str, Callable[[int], object]], grade: Callable[..., Any], *, cases: int = 20, **options: Any
+) -> CampaignReport:
+    """The campaign page of a quick comparison: each version answers a case by its number."""
+
+    def runner(answer: Callable[[int], object]) -> Callable[..., Any]:
+        async def run(case: Mapping[str, Any]) -> object:
+            return answer(case["n"])
+
+        return run
+
+    held = [{"id": f"c{number}", "n": number} for number in range(cases)]
+    arms = {arm: runner(answer) for arm, answer in versions.items()}
+    result = await Eval(held, arms, [grade], k=1, name="versions", **options).run(store=":memory:")
+    return result.page
 
 
 @pytest.mark.parametrize(
@@ -213,3 +252,174 @@ def test_a_line_that_opens_on_a_version_s_name_opens_no_heading_or_list() -> Non
     moment = campaign_at([*_launches({"v2": {"billing": 12}}), late], arms={CONTROL: BEFORE, "v2": BEFORE}, planned=1)
     said = moment.page().split("\n## ", 1)[0].splitlines()
     assert "\\# 2 not judged (added after the first results)." in said, said
+
+
+def _right(case: Mapping[str, Any], out: Any) -> bool:
+    return bool(out)
+
+
+def _nearness(case: Mapping[str, Any], out: Any) -> float:
+    """A number whose range nobody declared, so no bet reads it."""
+    return float(out)
+
+
+async def test_three_versions_that_tie_still_open_on_what_to_do() -> None:
+    page = await _quick({arm: lambda n: n < 10 for arm in ("v1", "v2", "v3")}, _right)
+    assert _lead_of(page).text.split("\n") == [
+        "Advice: keep v1.",
+        "No clear difference from v1 for v2 or v3 on any reading.",
+    ]
+
+
+async def test_a_reading_that_was_not_tested_is_never_said_to_be_shown() -> None:
+    """Four cases that agree set a test's outcome, and the page's own table still calls them not tested."""
+    versions: dict[str, Callable[[int], object]] = {
+        "v1": lambda n: 1.0 + n % 2 / 10,
+        "v2": lambda n: 5.0 + n % 3 / 10,
+        "v3": lambda n: 5.0 + n % 3 / 10,
+    }
+    few = await _quick(versions, _nearness, cases=4)
+    assert [verdict.outcome for verdict in few.verdicts if verdict.kind == "contrast"] == ["improved", "improved"]
+    assert _lead_of(few).text == "v2 and v3 not tested (4 cases, under the 5 a rate needs)."
+
+    asked = await _quick(versions, _nearness, question="Is v2 or v3 nearer?")
+    (line,) = _lead_of(asked).text.split("\n")
+    assert line.startswith("v2 and v3 not tested (") and "range=(low, high)" in line, "the reason holds the remedy"
+
+
+async def test_versions_compared_on_numbers_alone_have_a_line_each() -> None:
+    """None has a row on the pass rate, by which the page once counted its versions."""
+    versions: dict[str, Callable[[int], object]] = {
+        "v1": lambda n: 1.0 + n % 2 / 10,
+        "v2": lambda n: 5.0 + n % 3 / 10,
+        "v3": lambda n: 1.0 + n % 3 / 10,
+    }
+    assert _lead_of(await _quick(versions, _nearness)).text.split("\n") == [
+        "v2 shown better than v1. Nearness score 1.050 → 5.095 (luck under 0.1%).",
+        "v3 likely better than v1, not shown. Nearness score 1.050 → 1.095 (luck 8%).",
+    ]
+
+
+async def test_how_many_cases_a_version_answered_is_said_where_its_share_is_not_shown() -> None:
+    def crashing(number: int) -> float:
+        if number in (3, 4):
+            raise RuntimeError("down")
+        return 1.0
+
+    page = await _quick({"v1": lambda n: 1.0, "v2": crashing, "v3": lambda n: 1.0}, _nearness)
+    assert _lead_of(page).text.split("\n") == [
+        "No version is shown better or worse than v1; see the table.",
+        "v2 answered 18 of 20 cases.",
+    ]
+
+
+def test_versions_on_one_aspect_led_by_a_listed_check_have_a_line_each() -> None:
+    """A campaign whose design lists its graders leads on the first, and took a sentence for each version there."""
+    check = f"goal_state:{CHECK}"
+    moved: _Moved = {"v2": {"billing": 12}, "v3": {"billing": 2}, "v4": {"billing": 1}}
+    assert _lines(_moment(moved, listed=[check], primary=[check])) == [
+        "Decide by what is proven: this comparison is tested at a set number of cases.",
+        "v2 shown better than production. Reply total check 40% → 100% (luck 0.3%).",
+        "Nothing else is shown; see the table.",
+    ]
+
+
+def _costing(moved: _Moved, costs: Mapping[tuple[str, str], float]) -> Moment:
+    """The campaign decided on cost too, each version's higher on its later cases, as a cost alike on all is not judged."""
+    later = [
+        replace(one, at=100.0 * half, starts=20 * half, cost=costs.get((one.arm, one.aspect), 0.002) * (1 + half / 2))
+        if one.arm != CONTROL
+        else replace(one, at=100.0 * half, starts=20 * half)
+        for half in (0, 1)
+        for one in _launches(moved)
+    ]
+    return campaign_at(
+        later,
+        aspects=dict.fromkeys(next(iter(moved.values())), BEFORE),
+        arms=dict.fromkeys((CONTROL, *moved), BEFORE),
+        asks=["cost"],
+        billed=True,
+    )
+
+
+def test_what_is_shown_on_cost_is_said_wherever_the_lead_says_what_is_not_shown() -> None:
+    """A reader told that nothing is shown would adopt a version the campaign showed to cost more."""
+    costs = {("v2", "billing"): 0.004, ("v2", "tone"): 0.004, ("v3", "billing"): 0.001}
+    cost = (
+        "Production cost: v2 shown worse than production on billing and tone; v3 shown better than production on billing, "
+        "shown worse on tone."
+    )
+    level: _Moved = {"v2": {"billing": 1, "tone": 2}, "v3": {"billing": 2, "tone": 0}}
+    assert _lines(_costing(level, costs)) == [
+        "Pass rate: no version is shown better or worse than production; see the table.",
+        cost,
+    ]
+    better: _Moved = {"v2": {"billing": 6, "tone": 2}, "v3": {"billing": 2, "tone": 0}}
+    assert _lines(_costing(better, costs)) == [
+        "v2 shown better than production on billing. Pass rate 40% → 70% on billing (luck 2%).",
+        cost,
+        "Nothing else is shown; see the table.",
+    ]
+    assert _lines(_costing({"v2": level["v2"]}, costs)) == [
+        "Pass rate: v2 is shown neither better nor worse than production; see the table.",
+        "Production cost: v2 shown worse than production on billing and tone.",
+    ]
+
+
+def test_a_margin_a_measure_declares_is_not_said_to_be_one_the_reader_accepts() -> None:
+    led: dict[str, Any] = {"listed": [ACCURACY], "primary": [ACCURACY]}
+    level: _Moved = {"v2": {"billing": 1, "tone": 2}, "v3": {"billing": 2, "tone": 0}}
+    assert _lines(_moment(level, scored=0.05, **led)) == [
+        "No version is shown better or worse than production; see the table."
+    ]
+    # One shown worse inside it says both, in the words the table has.
+    (line, *_) = _lines(_moment({"v2": {"billing": -8, "tone": 0}}, scored=0.9, planned=1, **led))
+    assert line.startswith(
+        "v2 shown worse than production on billing, within the margin; no worse than the margin on tone. "
+    )
+
+
+def test_a_likely_gap_held_to_a_margin_leaves_its_cases_to_the_to_settle_table() -> None:
+    """They are the cases the margin's test takes, which show the version is no worse and not that it is."""
+    moment = _moment({"v2": {"billing": -6}, "v3": {"billing": 12}}, margin=10.0, billed=True)
+    lines = _lines(moment)
+    assert lines[1].startswith("v2 likely worse than production, not shown. ") and len(lines) == 2, lines
+
+
+def test_a_lead_with_nothing_decided_has_its_lines_in_both_forms() -> None:
+    moment = _moment(_MIXED, lost=[19], planned=1, reads=2)
+    held, ungraded = _lines(moment)
+    assert _lead(moment).emphasis == []
+    markdown = moment.page().splitlines()
+    at = markdown.index(held)
+    assert markdown[at + 1 : at + 3] == ["", ungraded]
+    (said,) = re.findall(r'<p class="verdict"[^>]*>(.*?)</p>', campaign_report_html(moment.report), re.S)
+    assert [html.unescape(line) for line in re.findall(r'<span class="said">(.*?)</span>', said)] == [held, ungraded]
+
+
+@pytest.mark.expect_contained(ValueError, why="the grader raises on one case on purpose: its case is not graded")
+async def test_a_grader_s_error_of_several_lines_stays_in_one_code_span() -> None:
+    def broken(case: Mapping[str, Any], out: Any) -> bool:
+        if case["n"] == 3:
+            raise ValueError("1 error for Reply\ntotal\n  Field required")
+        return bool(out)
+
+    page = await _quick({"v1": lambda n: n < 5, "v2": lambda n: n < 18}, broken)
+    error = "the grader broken raised ValueError: 1 error for Reply total Field required"
+    assert f"`{error}`" in campaign_report_markdown(page)
+    (said,) = re.findall(r'<p class="verdict"[^>]*>(.*?)</p>', campaign_report_html(page), re.S)
+    assert f"<code>{error}</code>" in said and "<span" not in said
+
+
+def test_trials_nobody_read_are_said_of_the_aspect_they_leave_open() -> None:
+    """A version shown better on one aspect and likely better on another says which of the two its unread trials change."""
+    asked = [
+        asked_campaign((FILED, CITED), asked=True, label=label, trials=trials)
+        for label, trials in (
+            ("billing", read_alike(40, short=BRISK, share=0, seed=7, rates=(0.3, 0.9))),
+            ("tone", read_alike(40, short=BRISK, share=0.15, seed=7, rates=(0.3, 0.6))),
+        )
+    ]
+    (line,) = [line for line in code_page(*campaign_of(*asked)).splitlines() if line.startswith("**brisk ")]
+    assert line.startswith("**brisk shown better than steady on billing; likely better on tone, not shown**. ")
+    assert line.endswith(" On tone: 2 of brisk's 40 trials were not read on every check, enough to change this.")

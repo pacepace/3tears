@@ -83,16 +83,19 @@ Then, each under its heading: code's readings, under **Scorecard** ([below](#the
 A page that compares several versions, or one on several aspects, opens on a line for each version that something is
 shown of: what it is shown to be and on which aspects, in bold, then the figures that rests on, the control's rate first.
 
-- A gap that is **likely, not shown** has its line too, after the lines of what is shown, and says how many cases would
-  settle it.
+- A gap that is **likely, not shown** has its line too, after the lines of what is shown. For a candidate's pass rate
+  against the control's, with no margin declared, a line says how many cases would settle it.
 - `Nothing else is shown; see the table.` closes the lines where a reading is neither. Where nothing at all is shown, the
   one line is `No version is shown better or worse than production; see the table.`
-- A version that is not judged is named with the reason, and what to do about it.
-- What would settle a reading that is open against its margin is in the scorecard's **To settle** table.
+- Beside either of those two, a reading the page does not lead on, such as cost, has a line where it is shown:
+  `Production cost: v2 shown worse than production on billing.`
+- A version that is not judged, or not tested, is named with the reason, and what to do about it.
+- What would settle a reading held to a margin is in the scorecard's **To settle** table.
 - Trials nothing graded are counted once for the page. **Trials**, under each aspect, lists them with the reason.
 - How many comparisons the luck covers is said once, in the line that explains luck.
 
-A quick comparison of several versions keeps the sentences its print says, a line each.
+A quick comparison of several versions keeps the sentences its print says, its advice first, a line each. One
+whose first grader returns a number with no declared range has no running evidence to say, and takes the lines above.
 
 A comparison that asks no question says what it is in the question's place, once: `Exploratory comparison.`, the word
 linked to the glossary; its first line calls a gap as any other page's does. A measurement that asks none goes straight
@@ -308,8 +311,7 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   date, then the design (`30 cases × 3 repeats`). After that an arm is its given label (`production`), the control
   marked `▸` in a table. Only the arms line and the verdict name a model.
 - **Verdict**, written by code and never by a model, result first: one sentence for the result, a second only for
-  a guardrail. It is the campaign page's lead sentence, the quick print's first line and the exit line's opening, word
-  for word. The first rule that fires: the test setup lost too much (`The test setup failed: it measured the setup
+  a guardrail. It is the quick print's first line and the exit line's opening, word for word. The first rule that fires: the test setup lost too much (`The test setup failed: it measured the setup
   instead of the models.`, the arm, the cause, the fix; `The test setup failed or the provider declined every
   call, so every trial was lost.` when every arm's run failed having measured nothing); one arm (`triage passed 70 of
   90 trials on 30 cases. Cases that failed a trial: double-charge, …`, each case by the name its author gave it, else

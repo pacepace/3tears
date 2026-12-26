@@ -656,7 +656,8 @@ def ungraded_sentence(count: PassCount, case_name: Callable[[str], str], *, arm:
     elif count.ungraded_error is not None:
         grader_s = count.ungraded_role == "test setup" and count.ungraded_error.startswith("the grader ")
         whose = "" if grader_s else f"{_FAILED_ROLE_WORDS.get(count.ungraded_role or '', 'it failed')}: "
-        why = f"{whose}`{count.ungraded_error}`"
+        # An error's message may run over several lines, and a line of the verdict is a line of the page.
+        why = f"{whose}`{' '.join(count.ungraded_error.split())}`"
     elif count.ungraded_causes:
         why = f"because {loss_words(count.ungraded_causes[0]).words}"
     else:
@@ -926,6 +927,31 @@ def graded_contrast(bundle: AnalysisContextBundle, verdict: Verdict) -> bool:
         and comparison.name == verdict.name
         and comparison.reading == verdict.reading
     )
+
+
+def shown_besides(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], led: Sequence[Verdict]) -> list[Verdict]:
+    """The contrast verdicts that show something on a reading other than the one a result leads on, a cost after every
+    other: what a page must say, or not claim that nothing else is shown.
+
+    :param bundle: The aspect's evidence.
+    :param verdicts: The aspect's typed verdicts.
+    :param led: Those the result leads on; empty where it leads on the pass rate.
+    :return: Each shown better, worse or inside its margin.
+    """
+    on = {(verdict.name, verdict.reading) for verdict in led} or {
+        (comparison.name, comparison.reading)
+        for family in bundle.multiple_comparisons.families
+        for comparison in family.comparisons
+        if comparison.reading == "trial" or comparison.whole_pass
+    }
+    found = [
+        verdict
+        for verdict in verdicts
+        if verdict.kind == "contrast"
+        and verdict.reason in ("separated", "inside_margin")
+        and (verdict.name, verdict.reading) not in on
+    ]
+    return sorted(found, key=lambda verdict: _is_cost(verdict.name, bundle))
 
 
 def led_verdicts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], order: Sequence[str]) -> list[Verdict]:

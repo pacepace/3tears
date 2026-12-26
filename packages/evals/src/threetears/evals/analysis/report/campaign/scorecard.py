@@ -356,8 +356,7 @@ def next_steps(
 ) -> list[str]:
     """What the page's lead says to do about its rows left open, after all of them: the cases that would show one open
     against its margin inside it, or a likely gap with no margin, four times in five, in this campaign or in a new one,
-    with the price; then, beside an arm's size, each aspect where no number of cases would do, so nobody pays for a run
-    that cannot settle it. The To settle table has the rest.
+    with the price. The To settle table has the rest, and says where no number of cases would do.
 
     :param rows: The rows the lead states, each with its luck, its aspect's evidence, and what the page calls the aspect
         after ``on``, opening on its space (`` on tone``); empty on a page of one aspect.
@@ -366,7 +365,6 @@ def next_steps(
     :return: The sentences.
     """
     said: dict[str, list[str]] = {}
-    never: dict[str, list[str]] = {}
 
     def sized(arm: str, shown: str, cases: int, cost: float | None, *, anew: bool, least: bool, if_so: str) -> None:
         priced = "" if cost is None else f" ({forms.money_in(cost).text})"
@@ -404,10 +402,7 @@ def next_steps(
             cost, anew = projection.cost(need), projection.new_campaign
             # Two words shorter than a gap's, which leaves room for the points and the aspect in one plain sentence.
             sized(row.arm_label, shown, need.cases, cost, anew=anew, least=need.least, if_so="if it differs as here")
-        elif need.kind == "never" and on:
-            why = f"{row.arm_label} is already {'past' if -row.change > row.margin else 'at'} the {points}"
-            never.setdefault(row.arm_label, []).append(f"On{on.removeprefix(' on')} no number of cases would: {why}.")
-    return [line for arm, lines in said.items() for line in (*lines, *never.get(arm, ()))]
+    return [line for lines in said.values() for line in lines]
 
 
 def _rows_held(readings: CampaignReadings, reports: Mapping[str, Report]) -> Mapping[tuple[str, str], Withheld | None]:

@@ -572,6 +572,10 @@ def rules_nothing_out(ceiling: float) -> bool:
     return ceiling >= _ALWAYS
 
 
+#: What a figure in a bracket opens on (:func:`luck_beside`), which :func:`says_luck` knows it by.
+_FIGURE: Final = "luck "
+
+
 def luck_aside(luck: float, *, over: int | None = None) -> str:
     """The figure as a bracket states it, beside words that say what it is.
 
@@ -747,7 +751,7 @@ def says_luck(line: str) -> bool:
     :return: Whether it does.
     """
     likely = [luck_way("likely", way).partition(",")[0] for way in ("better", "worse", "higher", "lower")]
-    return any(said in line for said in (_LUCK_DOES, "(luck ", LUCK_TAGS["chance"], LUCK_TAGS["likely"], *likely))
+    return any(said in line for said in (_LUCK_DOES, f"({_FIGURE}", LUCK_TAGS["chance"], LUCK_TAGS["likely"], *likely))
 
 
 def accepted_words(margin: str, *, worse: bool, points: bool = True, than: str = "", ahead: bool = False) -> str:
@@ -886,7 +890,7 @@ def luck_beside(said: str, luck: float, *, over: int | None = None, in_brackets:
     :return: ``shown worse (luck 3%)``; ``costs 27% more (shown, luck 3%)`` for ``costs 27% more (shown)``; ``shown
         worse, luck 3%`` in brackets.
     """
-    figure = f"luck {luck_aside(luck, over=over)}"
+    figure = f"{_FIGURE}{luck_aside(luck, over=over)}"
     for tag in LUCK_TAGS.values():
         if f" ({tag})" in said:
             return said.replace(f" ({tag})", f" ({tag}, {figure})")

@@ -33,7 +33,7 @@ from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
-from threetears.evals.analysis.bundle.trials import holds_a_check, pass_count
+from threetears.evals.analysis.bundle.trials import pass_count
 from threetears.evals.analysis.campaign_readings import AspectReading, CampaignReadings
 from threetears.evals.analysis.campaign_title import arms_line, title_arm_names
 from threetears.evals.analysis.depth_reading import PAIRING_METHOD
@@ -48,7 +48,13 @@ from threetears.evals.analysis.report.campaign.answer_blocks import (
     unread_analysis_blocks,
 )
 from threetears.evals.analysis.report.campaign.common import ANSWERED_WORDS, rate_words
-from threetears.evals.analysis.report.campaign.lead import aspect_line, compares_several, version_lead
+from threetears.evals.analysis.report.campaign.lead import (
+    aspect_line,
+    compares_several,
+    leads_on,
+    not_graded,
+    version_lead,
+)
 from threetears.evals.analysis.report.campaign.names import AspectNames
 from threetears.evals.analysis.report.campaign.provenance import (
     caveat_blocks,
@@ -115,7 +121,6 @@ from threetears.evals.analysis.report.verdict import (
     arms_tie_on_pass_rate,
     unfinished_line,
     ungraded_sentence,
-    ungraded_sentences,
 )
 from threetears.evals.analysis.report.words import heading_case
 from threetears.evals.analysis.style import EVIDENCE_TERM, LUCK_TERM, UNDECIDED_TERM, as_sentence
@@ -392,8 +397,8 @@ def _lead_blocks(
     """The page's lead, its verdict line, on every page where its caller states no answer of its own: one sentence naming
     the reading and both arms; for one arm measured, the arm's pass rate with its count on each aspect. Never a cost
     reading, and never a guardrail's, whose warning follows it. A page that compares more than one reading, on several
-    aspects or of several versions, takes a line for each version instead (:func:`~.lead.version_lead`), on the reading
-    each aspect leads on by these same rules.
+    aspects or of several versions, takes a line for each version instead (:func:`~.lead.version_lead`). What each aspect
+    leads on is one choice whichever form words it (:func:`~.lead.leads_on`).
 
     Where the aspect's design lists its graders' measures (``AspectDesign.measure_order``, which an eval files in the
     order it lists its graders), the lead is the first of them a contrast tested that is no cost, in the aspect page's
@@ -410,19 +415,18 @@ def _lead_blocks(
     (:func:`~threetears.evals.analysis.report.verdict.arms_tie_on_pass_rate`), the aspect's own verdict line leads, on
     the first reading that does separate the arms (``Reply cites policy check: Bad shown worse than C.``), or where none does
     on the plain conclusion that the evidence leaves them undecided, never listing what was compared; a choice,
-    which reads its arms on the pass rate alone, leads on that plain conclusion (``The evidence leaves C,
-    R-ground and Bad undecided.``). The tied rows and pairs stay in the scorecard as data. Each aspect's advice
-    opens its sentence of the lead (``Advice: switch to v2.``; on a page of several, ``Advice on billing: switch to
-    v2.``), at its own family's bar, read off the reading fixed in advance whatever the lead passes over
+    which reads its arms on the pass rate alone, leads on that plain conclusion. The tied rows and pairs stay in the
+    scorecard as data. The advice opens its sentence (``Advice: switch to v2.``), at its own family's bar, read off the
+    reading fixed in advance whatever the lead passes over
     (:func:`~threetears.evals.analysis.report.verdict.advised_verdicts`). A reading
     the question does not ask is marked a lead, unless the campaign asks none, which its first line says once
-    (``Exploratory comparison.``). A choice leads on each aspect's pairs. One arm measured leads on its pass rate, as
+    (``Exploratory comparison.``). A choice leads on its pair. One arm measured leads on its pass rate, as
     its count (``reply passed 40 of 40 trials on 20 cases.``), its percent and interval in the scorecard under it. An aspect with none of these says what its fold heads it with. The tone is decided where every aspect
     is asked a question, else open."""
     bundles = [reports[aspect.label].bundle for aspect in campaign.aspects]
     rule = "declared" if bundles and all(bundle.question_declared for bundle in bundles) else "exploratory"
     tone = DisclosureBlock.verdict_tone(rule)
-    if compares_several(campaign, readings):
+    if compares_several(readings, reports):
         return version_lead(campaign, readings, reports, names=names, forms=forms, aspect_forms=aspect_forms, tone=tone)
     # One version read on one aspect, or one arm measured on each: only the second has several aspects to name.
     several = len(campaign.aspects) > 1
@@ -482,17 +486,14 @@ def _lead_blocks(
             asked=asked,
             words=contrast_lead(report.bundle, forms=aspect_forms.get(aspect.label)),
         )
-        if led := led_as(evidence=evidence):
+        leads = leads_on(aspect, readings, report)
+        if leads == "contrasts":
+            sentences += led_as(evidence=evidence)
             undecided = undecided or any(led_undecided)
             graded_lead = graded_lead or any(led_graded)
             by_luck = by_luck or any(led_luck)
-            sentences += led
             decisions += [decision.removesuffix(".") for decision in led_as()]
-        elif (
-            not holds_a_check(report.bundle)
-            and not readings.on_aspect(aspect.label)
-            and not any(pair.aspect == aspect.label for pair in readings.pairs)
-        ):
+        elif leads == "own line":
             # Nothing the aspect grades can fail a trial and no row compares how often the arms answered, so it has no
             # rate to lead on: its own verdict line, as its page and the quick print say it, nothing decided, so
             # nothing set in bold.
@@ -504,7 +505,7 @@ def _lead_blocks(
             if not line.lead:
                 # The whole line says the trials nothing graded already.
                 continue
-        elif (tied := arms_tie_on_pass_rate(report.bundle)) and readings.kind == "choice":
+        elif leads == "tie" and readings.kind == "choice":
             # Every arm passed the same count of the same trials, so no pair on the pass rate can separate them, and a
             # choice reads its arms on nothing else: the lead says there is no clear difference between them, once, as the
             # aspect's fold says it, never each tied pair.
@@ -513,7 +514,7 @@ def _lead_blocks(
             spent = spent or pairs_past_plan(report.bundle) is not None
             sentences.append(f"{decision}.")
             decisions.append(decision)
-        elif tied:
+        elif leads == "tie":
             # The pass rate cannot lead: the aspect's own verdict line does, as its page and the quick print say it,
             # on the first reading that separates the arms, or plainly that none does.
             line = aspect_line(aspect, readings, report, aspect_forms)
@@ -524,12 +525,12 @@ def _lead_blocks(
             decisions += [
                 as_sentence(decision) if index == 0 else decision for index, decision in enumerate(line.decisions)
             ]
-        elif rows := readings.on_aspect(aspect.label):
+        elif leads == "rows":
             undecided = undecided or reads_undecided(readings, aspect.label)
             # Where nothing graded can fail a trial, the row is the share answered and is named so.
             words = rate_words([report.bundle])
             answered_said = words is ANSWERED_WORDS
-            for row in rows:
+            for row in readings.on_aspect(aspect.label):
                 luck = row_luck(row, report.bundle, readings.control)
                 held = row_held(row, report.bundle, readings.control)
                 past_plan = row_past_plan(row, report.bundle, readings.control)
@@ -570,7 +571,7 @@ def _lead_blocks(
                 )
                 sentences.append(f"{closed} {figures_said}".rstrip())
                 decisions.append(decision)
-        elif paired := pairs_words(readings, aspect.label, report.bundle):
+        elif leads == "pairs" and (paired := pairs_words(readings, aspect.label, report.bundle)):
             undecided = undecided or reads_undecided(readings, aspect.label)
             by_luck = by_luck or aspect.label in lucks
             spent = spent or pairs_past_plan(report.bundle) is not None
@@ -592,19 +593,11 @@ def _lead_blocks(
             decisions.append(decision)
         # Every count above is over the graded trials: an arm with trials nothing graded says so beside them, as the
         # quick print's comparison line does (one owner, :func:`~threetears.evals.analysis.report.verdict.passed_clause`).
-        labels = readings.arm_labels()
-        ahead = [
-            (pair.ahead, pair.second if pair.ahead == pair.first else pair.first)
-            for pair in readings.pairs
-            if pair.aspect == aspect.label and pair.ahead is not None
-        ]
-        ungraded = ungraded_sentences(
-            report.bundle, lambda key: labels.get(key, key), case_namer(report.bundle), ahead=ahead
-        )
-        if ungraded:
-            sentences.append(ungraded.strip())
+        if ungraded := not_graded(readings, report.bundle, aspect.label):
+            sentences.append(ungraded)
         # Where nothing graded can fail a trial, an arm that failed to answer some says how many it answered, so the
         # lead never reads as every case answered.
+        labels = readings.arm_labels()
         if not answered_said and (answered := answered_sentences(report.bundle, lambda key: labels.get(key, key))):
             sentences.append(answered.strip())
 

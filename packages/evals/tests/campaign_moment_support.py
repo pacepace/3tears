@@ -391,6 +391,7 @@ def campaign_at(
     margin: float | None = None,
     floors: Sequence[DecisionClause] = (),
     primary: Sequence[str] = (),
+    listed: Sequence[str] = (),
     choice: bool = False,
     question: str = QUESTION,
     two_checks: bool = False,
@@ -411,6 +412,8 @@ def campaign_at(
     :param margin: The drop each aspect accepts, in points.
     :param floors: What no version may fall below, on every aspect.
     :param primary: The readings each aspect's design declares primary; empty declares none.
+    :param listed: Its graders' measures in the order each aspect's design lists them, the first of which its lead is on;
+        empty lists none, so the pass rate leads.
     :param choice: Whether it names no control, and asks which version is ahead.
     :param question: The question it asks; empty for a campaign that asks none.
     :param two_checks: Whether every trial is graded on a second check too, which it passes: the pass rate is then no one
@@ -455,7 +458,10 @@ def campaign_at(
             label=label,
             run_ids=[launch.run_id for launch in here if launch.left is None],
             design=minimal_aspect_design(
-                merit_axes=list(asks) if question else None, planned_looks=planned, primary_readings=list(primary)
+                merit_axes=list(asks) if question else None,
+                planned_looks=planned,
+                primary_readings=list(primary),
+                measure_order=list(listed),
             ),
             question=question,
             asked_at=minutes(declared) if question else None,
