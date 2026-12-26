@@ -124,6 +124,7 @@ from threetears.nats.failure_answer import (
 )
 from threetears.nats._nats_py_internals import (
     UNJOINED_FROM_BYTES,
+    HeaderCountingClient,
     force_reconnect,
     install_csprng_nuid,
     publish_unjoined,
@@ -4246,7 +4247,10 @@ class NatsClient:
 
     @property
     def max_payload(self) -> int | None:
-        """the largest single publish this broker will accept, in bytes.
+        """the largest single publish this broker will accept, in bytes, its headers included.
+
+        Every request carries a header of its own, and so does a guarded or expiring KV write, so a payload built
+        to exactly this size fits only a publish without headers.
 
         ``None`` until the server's INFO has been seen, and ``None`` again while
         disconnected. **That is the point of the property, not a gap in it.**
@@ -7750,7 +7754,7 @@ async def _establish_connection(
     :rtype: nats.aio.client.Client
     :raises NatsClientError: if connection fails
     """
-    nc = _NatsPyClient()
+    nc = HeaderCountingClient()
     # every inbox, request token and ephemeral consumer this connection names is drawn from a
     # CSPRNG: nats-py's own NUID is sequential, so one reply subject a peer sees would predict the
     # next, and any client in the account can get bytes delivered onto a subject it can name.

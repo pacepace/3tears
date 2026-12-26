@@ -114,9 +114,9 @@ class PublishTimeoutError(PublishError):
 class PayloadTooLargeError(PublishError):
     """raised when a publish is bigger than the broker will accept.
 
-    ``nats-py`` refuses an oversized publish **client-side**, before anything
-    leaves the process, by comparing the payload against the ``max_payload`` the
-    server advertised in its INFO -- 1 MB on an untuned broker. That refusal
+    An oversized publish is refused **client-side**, before anything leaves the
+    process, by comparing the payload and its headers against the ``max_payload``
+    the server advertised in its INFO -- 1 MB on an untuned broker. That refusal
     arrived here as a generic :class:`PublishError` carrying a stringified
     cause, which is the one classification a caller most needs to tell apart:
     "the frame we built is too big" is a bug in what we built, and "the broker
@@ -159,6 +159,8 @@ class PayloadTooLargeError(PublishError):
         :rtype: None
         """
         limit = f"{max_payload} bytes" if max_payload is not None else "unknown (not connected)"
+        if max_payload is not None and size_bytes <= max_payload:
+            limit += ", which the message's headers count toward"
         super().__init__(
             f"publish refused as too large: subject={subject}: "
             f"payload is {size_bytes} bytes, broker max_payload is {limit}"

@@ -1,0 +1,23 @@
+---
+schema: 1
+type: fix
+scope: nats-header-size
+date: 2026-12-26
+title: A message whose headers take it past the server's limit is refused, not sent
+---
+
+A NATS server measures a message's headers and payload together against `max_payload`, and closes the connection over one
+that passes it. The client measured the payload alone. So a message within a header block of the limit (42 bytes for a
+request) was sent, every subscription and request in flight on that connection was lost, and the caller waited out its
+whole timeout. A client that sends such a message is now told at once that it is too large, and the connection stays up.
+
+It covers every send that carries headers: requests, JetStream publishes, change-log appends, and KV writes that expect a
+revision or expire. nats-py's own `publish` has the same gap, so `NatsClient` connects with a client whose `publish`
+counts the headers first (`HeaderCountingClient`). A live test sends exactly the limit, which the server takes, and one
+byte more, which is refused with the connection untouched. Closes #1450.
+
+## Consumer note
+
+A payload within a header block of the server's limit now raises what a larger one always did: `RequestError`,
+`PayloadTooLargeError` or `KvValueTooLargeError`. Before, it raised a timeout and dropped the connection. Size a payload a
+little under `NatsClient.max_payload`, not to it.
