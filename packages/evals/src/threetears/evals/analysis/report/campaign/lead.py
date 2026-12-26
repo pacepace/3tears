@@ -73,10 +73,10 @@ from threetears.evals.analysis.style import EVIDENCE_TERM, LUCK_TERM, UNDECIDED_
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import Aspect
 
-__all__ = ["NOTHING_ELSE", "aspect_line", "compares_several", "version_lead"]
+__all__ = ["aspect_line", "compares_several", "version_lead"]
 
 #: What closes the lines where some reading is not shown.
-NOTHING_ELSE: Final = "Nothing else is shown; see the table."
+_NOTHING_ELSE: Final = "Nothing else is shown; see the table."
 
 
 @dataclass(frozen=True)
@@ -520,7 +520,7 @@ def _laid(lines: _Lines, readings: CampaignReadings, forms: PageForms) -> list[t
     laid += _version_lines(told, choice=readings.kind == "choice")
     laid += lines.kept
     if rest and (some_shown or lines.kept):
-        laid.append((NOTHING_ELSE, []))
+        laid.append((_NOTHING_ELSE, []))
     waits = _held_lines(lines.held)
     if lines.spent:
         waits[-1] += f" {ASK_AGAIN}"
