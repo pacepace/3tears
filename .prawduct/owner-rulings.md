@@ -6,6 +6,16 @@
      earlier one is a new entry naming the one it replaces, by its date and subject, never by
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
+**2026-12-26 (one subject a cell, which may be a group; no host's specifics in the engine).** Asked "Should the engine keep to
+one subject per test, where the subject may be a pair?", with yes recommended and nothing built until a host has a real case,
+the owner: "Yes to all", and then "A subject may be a group, not just a pair. But it's the same thing". On evals of two
+agents in one conversation, relayed by the Discodon session the same day: both are wanted, as separate campaigns (one agent
+with a given partner, and the pair as one subject), and "I really hope none of those requires special case work in 3tears,
+or 3tears knowing anything at all about our scenarios. It's ok if we need new features from 3tears [but] they must not leak
+the specifics of discodon". Landed in `architecture.md` § Direction. The same "Yes to all" covered deleting the merged branch
+`evals/first-line-1696` and filing two issues. Not covered: building any of it, a push of this entry into `evals/main`, or a
+consumer's pin.
+
 **2026-12-26 (the last review of the line-a-version build may be forced past the version check).** The budget of six full
 review rounds was spent, and the follow-up review, which reads only the last fixes, refuses while the family version check
 is red, as it is on the base too. Asked whether it may be run with `--force` over `9a157b7ea..c5e42bba3`, the owner: "Yes to
