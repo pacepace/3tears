@@ -224,7 +224,12 @@ class L3Backend(Protocol):
     async def execute_batch(
         self, queries: list[dict[str, Any]], *, namespace: str | None = None, transaction: bool = True
     ) -> list[Any]:
-        """Run a batch of ``{operation, query, params}`` dicts, atomically when ``transaction``."""
+        """Run a batch of ``{operation, query, params}`` dicts, atomically when ``transaction``.
+
+        Without a transaction each statement commits as it runs, so a batch refused part way raises
+        :class:`~threetears.core.exceptions.DataLayerUnavailableError` for a conflict or a deadlock, never
+        ``asyncpg.SerializationError`` or ``asyncpg.DeadlockDetectedError``: those say nothing landed, run it again.
+        """
         ...
 
     def acquire(self) -> Any:
@@ -984,6 +989,8 @@ class LoadingStore(Protocol):
         :ptype write_version: int | None
         :return: the rows written, every file's and each file's
         :rtype: LoadResult
+        :raises DataLayerUnavailableError: when the database refuses one of the load's transactions with a conflict or a
+            deadlock: those before it stay committed, so never the error that asks for the load to be run again
         """
         ...
 

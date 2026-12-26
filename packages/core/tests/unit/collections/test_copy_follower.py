@@ -1054,7 +1054,11 @@ async def test_a_large_commits_noted_keys_reach_a_copy_as_one_arrow_batch_a_page
     assert len(batches) == notes.pages > 1, "one batch a page"
     assert all(isinstance(batch, pa.Table) and epoch is None for batch, epoch in batches)
     heard = pa.concat_tables([batch for batch, _ in batches])
-    assert sorted(zip(*(heard.column(at).to_pylist() for at in range(2)), strict=True)) == sorted(keys)
+    # 25,000 keys made Python and sorted, twice, on a thread: the test's check, never a turn of its loop
+    named = await asyncio.to_thread(
+        lambda: sorted(zip(*(heard.column(at).to_pylist() for at in range(2)), strict=True)) == sorted(keys)
+    )
+    assert named, "the batches name every key the notes do, once each"
 
 
 async def test_notes_that_cannot_name_a_large_commit_leave_the_copy_behind_until_the_log_is_put_back(

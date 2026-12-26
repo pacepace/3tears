@@ -1182,7 +1182,7 @@ def test_an_arrow_read_answers_the_rows_and_hashes_the_dict_read_does(conn: duck
     conn.execute("INSERT INTO results VALUES ('PA', 900, NULL, NULL, NULL, NULL, NULL, NULL)")
 
     as_dicts = _changed(InlineDuckDB(conn), held)
-    as_arrow = _changed_on_a_loop(InlineDuckDB(conn), held, types=_ARROW_TYPES)
+    as_arrow = _changed(InlineDuckDB(conn), held, types=_ARROW_TYPES)
 
     assert as_arrow.rows == []
     assert as_arrow.table.schema.names == [*_COLUMNS, ROW_HASH_COLUMN]
@@ -1204,7 +1204,7 @@ class _CountedArrow(_Counted):
 
 
 def _changed_on_a_loop(db: Any, held: Mapping[tuple[Any, ...], str], **options: Any) -> ChangedRows:
-    """:func:`_changed` on an event loop: an Arrow read stamps its rows' hashes on a thread."""
+    """:func:`_changed` awaited on an event loop, as a pod's read is: an Arrow read stamps its rows' hashes on a thread."""
     return asyncio.run(
         read_changed(
             db,
@@ -1235,6 +1235,33 @@ def test_an_arrow_read_asks_the_statements_and_reply_bytes_of_the_dict_read(conn
     assert as_arrow.bytes == as_dicts.bytes
     assert sorted(table.to_pylist(), key=lambda row: row["geo"]) == sorted(rows, key=lambda row: row["geo"])
     assert table.num_rows == 4 and None not in table.column(ROW_HASH_COLUMN).to_pylist()
+
+
+async def test_an_arrow_read_driven_inline_on_a_loop_s_thread_does_its_work_there(
+    conn: duckdb.DuckDBPyConnection,
+) -> None:
+    """Flips if read_changed given types hands a thread its rows to stamp, or an all-NULL key's rows to make a table,
+    while ``run_inline`` drives it: nothing resumes it, so it is refused, with a loop running on the thread (here) as
+    with none (the test above). It handed both over once."""
+    held = _held(conn, "PA")
+    conn.execute("UPDATE results SET votes = votes + 1 WHERE geo = 3")
+    changed = _changed(InlineDuckDB(conn), held, types=_ARROW_TYPES)
+    assert changed.table.column("geo").to_pylist() == [3]
+
+    conn.execute("CREATE TABLE loose (k VARCHAR, v VARCHAR)")
+    conn.execute("INSERT INTO loose VALUES (NULL, 'x')")
+    nulled = run_inline(
+        read_changed(
+            InlineDuckDB(conn),
+            "loose",
+            key=["k"],
+            columns=["k", "v"],
+            held={},
+            hash_columns=(HashColumn("k"), HashColumn("v")),
+            types={"k": pa.string(), "v": pa.string()},
+        )
+    )
+    assert nulled.table.select(["k", "v"]).to_pylist() == [{"k": None, "v": "x"}]
 
 
 def test_an_arrow_read_of_no_change_is_an_empty_table(conn: duckdb.DuckDBPyConnection) -> None:

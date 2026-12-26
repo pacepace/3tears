@@ -7,6 +7,12 @@
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
 
+**2026-12-24 (a loop hold of a few milliseconds is judged by the best of three; relayed).** Relayed by the coordinating
+session, not heard directly in the session that recorded it. Asked whether a test that bounds a loop hold of a few
+milliseconds may pass if any one of three runs of the same work is under the limit, the owner: "yes, again as a PR to
+open but not merge". No limit changes: a hold the code makes is in all three. Landed in `own_hold()`
+(`packages/core/tests/own_hold_support.py`) and `docs/testing.md`.
+
 **2026-12-23 (YugabyteDB runs on a merge, not on every push to a pull request).** Every push to a non-draft pull
 request into develop or main started a whole YugabyteDB run on the shared pool, and four were competing for it for four
 hours. Asked (the session's wording) whether to stop pull-request pushes from starting a YugabyteDB run, the owner:

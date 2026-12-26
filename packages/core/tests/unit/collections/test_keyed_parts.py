@@ -736,8 +736,13 @@ class TestEveryWriterMarksOrder:
         parts, each proven marked: the marking is still proven across several parts of one scope."""
         backend = _runs_backend(store, PartRule("runs", _RUN_KEY, scope_column="state"))
         try:
-            held = pa.concat_tables([_run_rows(state, run, rows) for state in states for run in range(1, runs + 1)])
-            await backend.apply([ChangePage(ROWS, "runs", _shuffled(held))])
+
+            def shuffled() -> pa.Table:
+                held = [_run_rows(state, run, rows) for state in states for run in range(1, runs + 1)]
+                return _shuffled(pa.concat_tables(held))
+
+            # made on a thread: the second case's 270,000 rows are the test's setup, never a turn of its loop
+            await backend.apply([ChangePage(ROWS, "runs", await asyncio.to_thread(shuffled))])
             assert set(_marks(store, "runs")) == set(states)
             backend.use_rules({"runs": BY_RUN})
             merged = await backend.merge()

@@ -29,7 +29,9 @@ from threetears.core.backends.protocol import L3AnswerCutError
 from threetears.core.exceptions import DataLayerUnavailableError
 from threetears.core.keyset import read_keyset_pages
 from threetears.core.testing.host_factor import HostFactor, limit_for
-from threetears.core.testing.loop_lateness import CouldNotMeasure, Gap, cpu_gaps_while, longest_hold
+from threetears.core.testing.loop_lateness import CouldNotMeasure, Gap, cpu_gaps_while
+
+from packages.core.tests.own_hold_support import own_hold
 
 #: the 11-03 state that held the loop: 33,786 rows
 _REAL = 33_786
@@ -323,8 +325,9 @@ class TestTheLoopRunsWhileARealSizeKeyedReadIsRead:
         # same steps took 522.9 ms against 190-215 ms, ~2.5x) read 6.0 ms. So the bound is 5 ms x this host's factor
         # (capped at 4x); on the reference host it stays 5 ms
         reference = 0.005
-        wall, held = longest_hold(await _read_gaps(hub, kept))
         bound = limit_for(reference, await asyncio.to_thread(HostFactor().reading))
+        # the read's own: a moment of the host's, charged to one window's gap, is not (own_hold)
+        wall, held = await own_hold(lambda: _read_gaps(hub, kept), bound=bound.seconds)
         assert kept and all(len(read.rows) == _REAL for read in kept)
         said = (
             f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while "
