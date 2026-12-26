@@ -4,6 +4,7 @@ type: fix
 scope: nats-header-size
 date: 2026-12-26
 title: A message whose headers take it past the server's limit is refused, not sent
+closes: [pacepace/3tears#1450]
 ---
 
 A NATS server measures a message's headers and payload together against `max_payload`, and closes the connection over one
@@ -30,3 +31,6 @@ A payload within a header block of the server's limit now raises what a larger o
 `PayloadTooLargeError` or `KvValueTooLargeError`. Before, it raised a timeout and dropped the connection. Size a payload a
 little under `NatsClient.max_payload`, not to it. The cause of a `RequestError` for a request that is too large is now a
 `PayloadTooLargeError`, whose own cause is nats-py's `MaxPayloadError`.
+
+It ships in a minor release, not a patch: the git store in `3tears` reads that cause, so it needs the `3tears-nats` of the
+same release. Beside an older one, a change too large to forward reads as an unreachable writer.
