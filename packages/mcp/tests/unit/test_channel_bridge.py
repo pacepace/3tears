@@ -292,3 +292,14 @@ async def test_the_bridge_follows_a_redirect_to_the_slashed_stream_with_its_key(
         async with client.stream("GET", "http://app.test/stream", headers={"Authorization": "Bearer k"}) as r:
             assert r.status_code == 200
     assert seen == [("/stream", "Bearer k"), ("/stream/", "Bearer k")]
+
+
+def test_the_bridge_is_installed_as_the_threetears_mcp_command():
+    """A consumer's MCP config starts the bridge as ``threetears-mcp channel``: a merge once dropped the script from
+    the package, and every channel session failed to start ("Connection closed")."""
+    from importlib.metadata import entry_points
+
+    from threetears.mcp import cli
+
+    (ep,) = [e for e in entry_points(group="console_scripts") if e.name == "threetears-mcp"]
+    assert ep.load() is cli.main

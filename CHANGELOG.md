@@ -6,6 +6,12 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### mcp: `threetears-mcp` is installed again
+
+**Fixed.** The `threetears-mcp` command (the stdio channel bridge, `threetears-mcp channel`) was lost from 3tears-mcp's
+`[project.scripts]` in a merge, so a Claude Code session whose MCP config starts it failed with "Connection closed".
+The script is declared again, and a test checks it is installed. Nothing for a consumer to do but upgrade.
+
 ### models: a VoyageAI embedding's async calls go through the proxy the environment names
 
 **Fixed:** `create_voyageai_embedding`'s `aembed_documents` and `aembed_query` ignored `HTTPS_PROXY`, `HTTP_PROXY`
