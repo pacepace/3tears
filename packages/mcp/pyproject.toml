@@ -48,6 +48,10 @@ grants = [
     "uuid-utils",  # uuid7 ids (mcp.rbac)
 ]
 
+[project.scripts]
+# the stdio Claude Code channel bridge (threetears.mcp.channel): an app's request stream into a session
+threetears-mcp = "threetears.mcp.cli:main"
+
 [project.urls]
 Repository = "https://github.com/pacepace/3tears"
 

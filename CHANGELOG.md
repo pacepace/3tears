@@ -8,6 +8,12 @@ packages (bumped in lock-step).
 
 ## v0.102.0 -- 2026-12-24
 
+### mcp: `threetears-mcp` is installed again
+
+**Fixed.** The `threetears-mcp` command (the stdio channel bridge, `threetears-mcp channel`) was lost from 3tears-mcp's
+`[project.scripts]` in a merge, so a Claude Code session whose MCP config starts it failed with "Connection closed".
+The script is declared again, and a test checks it is installed. Nothing for a consumer to do but upgrade.
+
 ### evals: an action's parameters refuse the argument combinations its operation refuses
 
 **Fixed:** an eval action's parameter model admitted a combination of arguments that its handler, or the operation it
