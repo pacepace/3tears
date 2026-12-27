@@ -15,6 +15,9 @@ the unit suite's results can be reused; testament estimates 88% with steps 4 to 
 
 - **Cut from develop, not the release branch**, so the pull request shows its own files alone. It is checked merged with
   `release/0.102.0` too, where the loop guard judges the pool's unit suite.
+- **Every changed test passes on both clocks**, the pool's pinned one and the real one (`docs/testing.md`, "The pinned
+  clock"). The constant #1705 gives for three files holds on both in two of them; `test_gone_markers_by_copy.py` commits
+  in a real transaction, which refuses an old epoch, so it draws its own inside each test.
 - **Tests only.** No file under `src/` changes, and no assertion changes.
 - **Not here:** step 1 (merges, the maintainer's), step 3 (a census of develop, after those merges) and step 6 (the shared
   Arrow store's piece server, whose design is item (c) of #1409).

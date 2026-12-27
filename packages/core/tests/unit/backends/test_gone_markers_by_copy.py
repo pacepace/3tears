@@ -32,14 +32,11 @@ from threetears.core.backends.nats_proxy import NatsProxyL3Backend
 from threetears.core.backends.sql import SLOW_GONE_STATEMENT, SqlL3Backend
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.schema_backed import INT_TYPE, JSONB_TYPE, STRING_TYPE, Column, TableSchema
-from threetears.core.ddl.row_epoch import EPOCH_COLUMN, GONE_COLUMN, UntouchedScopesError, row_versions
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN, GONE_COLUMN, UntouchedScopesError, row_versions, wall_clock_ms
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.nats import Subject
 
 _TX_ID = str(uuid.UUID("00000000-0000-4000-8000-000000000968"))
-#: a row epoch (``wall_ms << 15 | logical``), a constant: a clock read at import is outside any test, and testament then
-#: reuses no result of any test in the process
-_STAMP = (1_798_000_000_000 << 15) + 5
 
 _PROJECTIONS = TableSchema(
     name="projections",
@@ -96,14 +93,27 @@ class _Hub:
         )
 
 
+def _stamp() -> int:
+    """a row epoch of now, as a transaction's clock draws one. Drawn when the test runs: a commit refuses an epoch over
+    five minutes old, so a constant fails on the real clock, and a clock read at import is outside any test, so testament
+    then reuses no result of any test in the process."""
+    return (wall_clock_ms() << 15) + 5
+
+
 async def _marked(
-    hub: _Hub, keys: list[tuple[Any, ...]], *, max_rows: int = 10, table: TableSchema = _PROJECTIONS
+    hub: _Hub,
+    keys: list[tuple[Any, ...]],
+    *,
+    max_rows: int = 10,
+    table: TableSchema = _PROJECTIONS,
+    epoch: int | None = None,
 ) -> int:
+    stamp = _stamp() if epoch is None else epoch
     proxy = hub.proxy()
     store = SqlL3Backend(proxy)
     store.register_schema(table.name, table)
     async with proxy.acquire() as conn, CallerTransaction(conn):
-        marked: int = await store.mark_gone(table.name, keys, epoch=_STAMP, scope=None, max_rows=max_rows, conn=conn)
+        marked: int = await store.mark_gone(table.name, keys, epoch=stamp, scope=None, max_rows=max_rows, conn=conn)
     return marked
 
 
@@ -118,14 +128,15 @@ def _inserts(hub: _Hub, table: str) -> list[dict[str, Any]]:
 async def test_gone_markers_go_as_a_copy_that_appends_and_never_as_an_insert() -> None:
     hub = _Hub(door=True)
     keys = [("NC", 1, f"g{n}") for n in range(25)]
-    assert await _marked(hub, keys) == 25
+    stamp = _stamp()
+    assert await _marked(hub, keys, epoch=stamp) == 25
     inserts = [body for _subject, body, _rows in hub.sent if "INSERT INTO projections" in body.get("query", "")]
     assert inserts == []
     copies = [(body, rows) for subject, body, rows in hub.sent if subject.endswith("tx.copy")]
     assert [rows.num_rows for _body, rows in copies] == [10, 10, 5]
     for body, rows in copies:
         assert body[APPEND_FIELD] is True
-        assert (body[STAMPS_EPOCH_FIELD], body[STAMP_S_MIN_FIELD]) == (True, _STAMP)
+        assert (body[STAMPS_EPOCH_FIELD], body[STAMP_S_MIN_FIELD]) == (True, stamp)
         assert set(rows.column_names) >= {"join_state_code", "run_id", "geo_id", EPOCH_COLUMN, GONE_COLUMN}
         assert rows.column(GONE_COLUMN).to_pylist() == [True] * rows.num_rows
     sent = [key for _body, rows in copies for key in rows.column("geo_id").to_pylist()]
@@ -178,7 +189,7 @@ async def test_gone_markers_handed_no_transaction_are_refused_before_anything_is
     store = SqlL3Backend(hub.proxy())
     store.register_schema(_PROJECTIONS.name, _PROJECTIONS)
     with pytest.raises(UntouchedScopesError):
-        await store.mark_gone("projections", [("NC", 1, "a")], epoch=_STAMP, scope=None, max_rows=10, conn=None)
+        await store.mark_gone("projections", [("NC", 1, "a")], epoch=_stamp(), scope=None, max_rows=10, conn=None)
     assert hub.sent == []
 
 
@@ -222,14 +233,15 @@ async def test_gone_markers_past_one_request_are_halved_through_the_door_in_orde
     keys = [("NC", 1, f"g{n:04d}-" + "x" * 40) for n in range(400)]
     # the markers' Arrow as mark_gone builds it: the key, the epoch and gone true
     names = ["join_state_code", "run_id", "geo_id", EPOCH_COLUMN, GONE_COLUMN]
-    records = [(*key, _STAMP, True) for key in keys]
+    stamp = _stamp()
+    records = [(*key, stamp, True) for key in keys]
     whole = len(copy_rows_arrow(names, records).ipc)
     half = max(len(copy_rows_arrow(names, part).ipc) for part in (records[:200], records[200:]))
     assert half < whole
     hub = _Hub(door=True, json_vector=True)
     hub.begin["max_request_bytes"] = 64 * 1024 + half
     before = _slow()
-    assert await _marked(hub, keys, max_rows=1000, table=_PROJECTIONS) == 400
+    assert await _marked(hub, keys, max_rows=1000, table=_PROJECTIONS, epoch=stamp) == 400
     copies = _copies(hub)
     assert _inserts(hub, "projections") == []
     assert all(rows is not None for _body, rows in copies)
