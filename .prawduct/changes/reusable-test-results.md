@@ -25,3 +25,7 @@ could not explain. Its statements run on a thread now (`ThreadedDuckDB`), and th
 was the cause is likely, not proven: the failure's text was not kept.
 
 Left on #1705: the merges of step 1, the census of step 3, and step 6 (the shared Arrow store's piece server).
+
+## Consumer note
+
+none: only tests, their fixtures and this record change; nothing a consumer installs differs.
