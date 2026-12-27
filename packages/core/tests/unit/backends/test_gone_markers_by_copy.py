@@ -32,12 +32,14 @@ from threetears.core.backends.nats_proxy import NatsProxyL3Backend
 from threetears.core.backends.sql import SLOW_GONE_STATEMENT, SqlL3Backend
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.schema_backed import INT_TYPE, JSONB_TYPE, STRING_TYPE, Column, TableSchema
-from threetears.core.ddl.row_epoch import EPOCH_COLUMN, GONE_COLUMN, UntouchedScopesError, row_versions, wall_clock_ms
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN, GONE_COLUMN, UntouchedScopesError, row_versions
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.nats import Subject
 
 _TX_ID = str(uuid.UUID("00000000-0000-4000-8000-000000000968"))
-_STAMP = (wall_clock_ms() << 15) + 5
+#: a row epoch (``wall_ms << 15 | logical``), a constant: a clock read at import is outside any test, and testament then
+#: reuses no result of any test in the process
+_STAMP = (1_798_000_000_000 << 15) + 5
 
 _PROJECTIONS = TableSchema(
     name="projections",

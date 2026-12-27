@@ -200,7 +200,12 @@ def pytest_collection_finish(session: pytest.Session) -> None:
         pyarrow.compute.sum(pyarrow.array([1]))
     trafilatura = sys.modules.get("trafilatura")
     if trafilatura is not None:
-        trafilatura.extract(_FIRST_PAGE)
+        # the latest day a date is looked for is given: with none, trafilatura reads today's date, which testament
+        # counts against every test of the process as a clock read in a hook
+        trafilatura.extract(
+            _FIRST_PAGE,
+            date_extraction_params={"original_date": True, "extensive_search": False, "max_date": "2026-01-01"},
+        )
 
 
 @pytest.fixture(autouse=True)
