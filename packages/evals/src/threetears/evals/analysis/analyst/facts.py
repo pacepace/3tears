@@ -74,6 +74,7 @@ from threetears.evals.analysis.report.call import (
 from threetears.evals.analysis.report_input import (
     Aspect,
     BarRead,
+    Contrast,
     Disclosure,
     Example,
     FloorRead,
@@ -1276,9 +1277,21 @@ def readings_list(
 # --- contrasts_list -------------------------------------------------------------------------------------------------
 
 
+#: Why a pair of arms a campaign with no control is decided on is claimed nothing of.
+_PAIR_HELD = frozenset({"late", "unfinished", "spent"})
+
+
+def _pair_decides(contrast: Contrast) -> bool:
+    """Whether this is a pair of arms' pass rates that a campaign with no control is decided on, held back or not. The
+    input lists it beside the leads, since it is in no family against a control."""
+    if contrast.kind != "trial" or contrast.lead:
+        return False
+    return contrast.luck_over is not None or contrast.luck_withheld in _PAIR_HELD
+
+
 class ContrastRow(_Fact):
-    """One contrast of an arm against the control: corrected, or exploratory; in a campaign with none, against another
-    arm, and untested."""
+    """One contrast of an arm against the control, or in a campaign with none, against another arm: one the question is
+    decided on, or a lead."""
 
     standing: Literal["corrected", "exploratory", "descriptive"] = Field(
         description="corrected: one the question is decided on. exploratory: every other measure on the aspect, a lead. "
@@ -1289,13 +1302,14 @@ class ContrastRow(_Fact):
     against: CitedFigure | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="In a campaign with no control, the arm it is compared with, and no test ran: a lead, never a finding.",
+        description="In a campaign with no control, the arm it is compared with. Such a campaign is decided on the pass "
+        "rate of every two arms (standing: corrected); any other comparison in it is a lead.",
     )
     measure: str = Field(description="The measure or judged dimension, by key.")
     aspect: str | None = Field(description="The aspect it is read on, where it names one.")
     confounds: list[str] = Field(description="Its confounds, by caveat id (caveats_list says what each touches).")
     figures: list[CitedFigure] = Field(
-        description="Its delta, interval, verdict (what the delta comes to by its luck: `likely worse`), adjusted p, "
+        description="Its delta, interval, verdict (what the delta comes to: `shown worse`), adjusted p, "
         "luck (how often two identical arms would differ this much; its key takes `|said` and `|tag`), range (how big "
         "the delta could be by the same reading), level, "
         "materiality, why, and where the input states them, "
@@ -1362,13 +1376,15 @@ def contrasts_list(
     :return: The page.
     :raises RefusedInput: A filter names an arm, measure or aspect the snapshot does not hold.
     """
-    corrected = len(report_input.contrasts)
-    contrasts = report_input.every_contrast
-    described = corrected + len(report_input.exploratory)
-    standing: dict[int, Literal["corrected", "exploratory", "descriptive"]] = {
-        id(contrast): "corrected" if place < corrected else "exploratory" if place < described else "descriptive"
-        for place, contrast in enumerate(contrasts)
-    }
+    pairs = [contrast for contrast in report_input.exploratory if _pair_decides(contrast)]
+    leads = [contrast for contrast in report_input.exploratory if not _pair_decides(contrast)]
+    groups: tuple[tuple[Literal["corrected", "exploratory", "descriptive"], list[Contrast]], ...] = (
+        ("corrected", [*report_input.contrasts, *pairs]),
+        ("exploratory", leads),
+        ("descriptive", report_input.descriptive),
+    )
+    contrasts = [contrast for _, held in groups for contrast in held]
+    standing = {id(contrast): name for name, held in groups for contrast in held}
     _known(arm_filter, _arm_ids(report_input), "arm_filter")
     measures = [*report_input.measures, *report_input.judged, *(c.measure for c in contrasts)]
     _known(measure_filter, measures, "measure_filter")

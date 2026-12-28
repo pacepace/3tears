@@ -84,7 +84,7 @@ def _two_aspects(**parts: Any) -> ReportInput:
     stratum: dict[str, Any] = {"id": "short", "n_cases": 10}
     figures = {"base": {"m": {"mean": 0.8}}, "a": {"m": {"mean": 0.7}}}
     base: dict[str, Any] = {
-        "schema": "report-input/1",
+        "schema": "report-input/2",
         "meta": {"campaign": "Two", "kind": "change"},
         "arms": [{"id": "base", "role": "control", "settings": {}}, {"id": "a", "role": "challenger", "settings": {}}],
         "aspects": [{"id": "one", "asked": True, "readings": []}, {"id": "two", "readings": []}],

@@ -91,6 +91,7 @@ from threetears.evals.analysis.report.cost_unit import REPLIES, per_count, per_n
 from threetears.evals.analysis.report.keys.figure import Figure
 from threetears.evals.analysis.report.keys.names import input_check_name, reader_name, known_capitals
 from threetears.evals.analysis.report.keys.resolve import figure_unit, held_kind, resolve
+from threetears.evals.analysis.report.luck_words import RangeRead
 from threetears.evals.analysis.report.parts.look import ArmLook, PageLook, Quantity, quantity, series_token
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.style import judged_name
@@ -249,10 +250,12 @@ class Drawn:
 
     :ivar block: The chart, carrying the kit's data, or a table.
     :ivar notes: Code's captions, in order.
+    :ivar read: How the ranges it draws of its changes are read, where they are not the changes' likely ranges.
     """
 
     block: ChartBlock | TableBlock
     notes: tuple[str, ...] = field(default=())
+    read: tuple[RangeRead, ...] = field(default=())
 
 
 #: A chart kind's resolver: the context in, the drawn chart out.

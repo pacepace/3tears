@@ -28,17 +28,6 @@
   ]
  },
  "built:scaled": {
-  "called": [
-   "candidate-a"
-  ],
-  "immaterial": [],
-  "implied": [
-   [
-    "best_of_n",
-    "best_of_n",
-    "report"
-   ]
-  ],
   "stated": [
    [
     "judge_uncalibrated",
@@ -105,7 +94,16 @@
     "unreported",
     "method"
    ]
-  ]
+  ],
+  "implied": [
+   [
+    "best_of_n",
+    "best_of_n",
+    "report"
+   ]
+  ],
+  "immaterial": [],
+  "called": []
  },
  "built:scaled_two_aspects": {
   "called": [],
@@ -924,17 +922,6 @@
   ]
  },
  "case:hot-path-scaled": {
-  "called": [
-   "candidate-a"
-  ],
-  "immaterial": [],
-  "implied": [
-   [
-    "best_of_n",
-    "best_of_n",
-    "report"
-   ]
-  ],
   "stated": [
    [
     "judge_uncalibrated",
@@ -1001,7 +988,16 @@
     "unreported",
     "method"
    ]
-  ]
+  ],
+  "implied": [
+   [
+    "best_of_n",
+    "best_of_n",
+    "report"
+   ]
+  ],
+  "immaterial": [],
+  "called": []
  },
  "case:kairo-round-2": {
   "called": [

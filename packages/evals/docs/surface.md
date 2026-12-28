@@ -17,7 +17,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 
 ### [Rung 3: two prompts, compared](ladder.md#rung-3a-two-prompts-compared) (adds 1)
 
-- `grader`: Declare what a reading needs beside its grade: `@grader(guard=0.02)`, `grader("total", margin=0.05)`.
+- `grader`: Declare what a reading needs beside its grade: `@grader(guard=0.02)`, or `guard=0` for what must never get worse; `grader("total", margin=0.05)`.
 
 ### [Rung 4: an agent, graded on the world it leaves](ladder.md#rung-4a-an-agent-graded-on-the-world-it-leaves) (adds 3)
 

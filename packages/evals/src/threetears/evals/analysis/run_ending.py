@@ -103,15 +103,17 @@ class StoppedShort:
 
     endings: tuple[RunEnding, ...]
 
-    def sentences(self, who: Callable[[RunEnding], str]) -> list[str]:
+    def sentences(self, who: Callable[[RunEnding], str], on: Callable[[RunEnding], str] = lambda _: "") -> list[str]:
         """What stopped each run, one sentence each, without a closing stop: ``<who> failed, so there is no verdict:
         <reason>``, the reason on one line and left off where the run's record gives none.
 
         :param who: Names a run as the surface names it (``the run``, an arm's name).
+        :param on: What the run leaves with no verdict, after a space (`` on v3``), where the reading judges the rest;
+            empty where nothing is judged.
         :return: The sentences, in the endings' order.
         """
         return [
-            f"{who(ending)} {ending.how}, so there is no verdict"
+            f"{who(ending)} {ending.how}, so there is no verdict{on(ending)}"
             + (f": {one_line(ending.reason)}" if ending.reason and ending.reason.strip() else "")
             for ending in self.endings
         ]

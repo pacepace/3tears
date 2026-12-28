@@ -14,7 +14,7 @@ import pytest
 import re
 from html import escape
 
-from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK
+from threetears.evals.analysis.report.luck_words import how_to_read_luck, shown_means
 from threetears.evals.analysis import build_code_only_report, campaign_report_html
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
@@ -53,14 +53,10 @@ _ARMS = "production vs v2 · billing, tone"
 #: The line a change's first screen warns of billing's broken floor in.
 _FLOOR_WARNING = "Adopting v2 overrides the 10-point floor it breaks on billing."
 
-#: The lead a change over billing and tone opens on, on every page: each aspect's reading on its first measure, what
-#: what Accuracy was on each arm and what the interval allows.
+#: The lead a change over billing and tone opens on, on every page: what v2 is shown to be on each, then the rates.
 _CHANGE_LEAD = (
-    "Accuracy on billing: v2 worse than production. The stricter test calls it; luck alone would do this under "
-    "0.1% of the time. Of 60 trials each, Accuracy was right on 54 for production and "
-    "18 for v2. Over 20 paired cases, the likely range puts v2 between 40 and 80 points worse. Accuracy on tone: v2 "
-    "better than production. The stricter test calls it; luck alone would do this under 0.1% of the time. Of 60 trials each, Accuracy was right on 18 for production and 57 for v2. Over 20 "
-    "paired cases, the likely range puts v2 between 45 and 83 points better."
+    "v2 shown worse than production on billing, shown better on tone. Accuracy 90% → 30% on billing (luck under 0.1%) · "
+    "30% → 95% on tone (luck under 0.1%)."
 )
 
 #: A change's first screen in Markdown, in order, each marker by the chunk that lays its part out. With no call
@@ -118,9 +114,14 @@ async def test_the_first_screen_runs_title_question_lead_warning(screen: str, ma
         whole, warning, table = campaign_report_html(page), '<p class="flag warning">', _SCORECARD["change"][2]
     assert whole.index(warning) < whole.index(table)
     assert page.basis == "code_only"
-    # The lead, and the line that explains its luck, are all the page says besides its question and its warning: no line on a report it lacks, no call line
-    # before a call, and the cost's routing is a Design & provenance row, not a first-screen line.
-    assert opening(page) == [("verdict", _CHANGE_LEAD), ("comparisons", HOW_TO_READ_LUCK)]
+    # The lead, the line that explains its luck and what "shown" promises are all the page says besides its question and its
+    # warning: no line on a report it lacks, no call line before a call, and the cost's routing is a Design & provenance row,
+    # not a first-screen line.
+    assert opening(page) == [
+        ("verdict", _CHANGE_LEAD),
+        ("comparisons", how_to_read_luck(2, rereads=True)),
+        ("comparisons", shown_means(0.05, fewest=20)),
+    ]
 
 
 async def test_a_code_only_page_has_no_summary_and_leads_before_the_table() -> None:

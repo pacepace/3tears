@@ -94,12 +94,29 @@ bounded_difference_interval`), which is wider than a standard error explains and
 first: read as a standard error and scaled so, a reading of 20 cases asked for 219 where its case differences support
 about 100.
 
-**The cases the strict test needs** (:func:`_bounded_cases_to_separate`). A rerun of a reading is judged as the reading
-was: by the bounded test, whose interval must sit wholly on one side of the line. That test needs more cases than a
+**The cases a call of better or worse needs** (:func:`_sign_flip_cases_to_call`). A pass rate over the same cases is
+called better or worse by the sign-flip (:mod:`~threetears.evals.analysis.shown`), at the part of the 1 in 20 its read may
+spend over the rows its campaign is decided on (:func:`rerun_read`). The size is a paired t test's at that level, from
+the spread of one case's change and today's gap, times :data:`_SIGN_FLIP_LOSS`, what the sign-flip loses to it on shares of a few
+tries. **Not a normal test's size**: the sign-flip reads the gap against how far the cases stray from zero, the gap
+itself among it, as a t test does, so where a large gap takes few cases a normal size falls far short. Over 90
+simulated designs (gaps of 10 to 50 points, one to six tries, levels from 5% to 5% over sixty) today's gap was called
+in 74% to 93% of runs of the size where it is twenty cases or more; 1.1 times the normal size gave 15% to 86%. Under
+twenty cases that size falls short as often as not (68% on average, and as low as 12%, over 60 designs with gaps of 20 to
+85 points), so a four-in-five size there is two cases more, up to twenty: over 221 such designs it was called in 52% to
+100% of runs, 89% on average, and in under 70% on 13 of them, each a gap of 60 points or more read once a case.
+**An even chance's size is given from thirty cases up.** There it was called in 29% to 57% of runs, 46% on average, over 266
+designs of one to six tries; under thirty, in anywhere from 2% to every one of them, so no size there could be called an
+even chance, and the refusal names the four-in-five one.
+No size is under the fewest cases at which every one falling the same way would be called.
+:func:`shown_gap` reads it the other way: the smallest gap a run of a given size is called on that often.
+
+**The cases the strict test needs** (:func:`_bounded_cases_to_separate`). A claim against a margin or a floor is judged by
+the bounded test, whose interval must sit wholly on one side of the line. That test needs more cases than a
 normal interval at the same level, by about a half at a hundred cases and far more at a few: at 95% it cannot call
-a gap of ``d`` points of a rate in under about ``400 / d`` cases, however alike the cases read. So a reading's size is the size for
-that test, never the smaller one a plain paired test would need: a size the page's own verdict would not honour is a
-promise the rerun breaks. It is computed from a model of the test, not a formula on its interval: the test bets on
+a gap of ``d`` points of a rate in under about ``400 / d`` cases, however alike the cases read. So a size against a line is
+the size for that test, never the smaller one a call of better or worse needs: a size the page's own verdict would not
+honour is a promise the rerun breaks. It is computed from a model of the test, not a formula on its interval: the test bets on
 each case in turn, and the model follows the log of its capital over a rerun whose case changes have today's mean
 and spread (each stake as the test sets it, from the variance it has seen so far and capped; the growth each case
 adds in expectation, and its variance), then reads the chance the capital ever reaches the test's line (a walk with
@@ -143,9 +160,10 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from statistics import NormalDist
-from typing import Literal
+from typing import Literal, NamedTuple
 
-from threetears.evals.analysis.significance import looks_confidence
+from threetears.evals.analysis.significance import look_parts, looks_confidence, read_share
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, paired_detectable_difference, paired_t_power
 from threetears.evals.kernel.numbers import round_half_even, spell_count
 
 __all__ = [
@@ -153,15 +171,20 @@ __all__ = [
     "EveryCaseAlike",
     "NoSpread",
     "PastAnyPlan",
+    "RerunRead",
     "Spread",
     "cases_to_separate",
     "difference_spread",
     "independent_difference",
     "level_share",
     "line_cases_to_settle",
+    "margin_rerun_parts",
     "reading_cases_to_settle",
     "reading_detectable_gap",
     "reading_rerun_level",
+    "rerun_read",
+    "row_level",
+    "shown_gap",
     "spread_interval",
     "stat_spread",
     "wrong_side_share",
@@ -198,6 +221,18 @@ _MODEL_MARGIN = 0.02
 #: growth (Siegmund's correction for a walk of steps). An unpaired arm's bet crosses in a few dozen large steps, where
 #: leaving it out sized reruns that were called in 71% where 80% was asked.
 _OVERSHOOT = 0.5826
+
+#: How many times a paired t test's cases the sign-flip needs to call the same gap as often, on shares of one to six
+#: tries: they move in steps, so its luck lands on or under a level less often than a t test's.
+_SIGN_FLIP_LOSS = 1.1
+
+#: Under how many cases a four-in-five size of better or worse is given more, and how many more: over so few the sign-flip's
+#: luck moves in steps too wide to land near a level, and a t test's size takes a case's spread for better known than it is.
+_FEW_CASES, _FEW_MORE = 20, 2
+
+#: Under how many cases no size of better or worse is given for an even chance: the same steps put it anywhere from nearly
+#: never to always.
+_EVEN_CASES = 30
 
 #: The runs of cases an unpaired arm's stakes are followed in, each at its middle case's stake: stakes settle as the
 #: variance is learned, so a size in the thousands is read as fast as one in the dozens.
@@ -767,6 +802,114 @@ def _bounded_detectable_gap(
 _CHANGE_RANGE = (-100.0, 100.0)
 
 
+class RerunRead(NamedTuple):
+    """The read a size against no change is for, and how strictly it judges.
+
+    :ivar level: The level the row is called at then, as a share: its test calls it exactly where its interval at it
+        leaves zero out.
+    :ivar fresh: Whether it is the one look of a new campaign, every case new. Else it is this campaign's next look, whose
+        cases are today's with the ones added.
+    """
+
+    level: float
+    fresh: bool
+
+
+def row_level(share: float, rows: int) -> float:
+    """The level one of a campaign's rows is called at while no other is: one minus its even part of what the read may
+    spend of the 1 in 20 (:mod:`~threetears.evals.analysis.shown`).
+
+    :param share: The part of the 1 in 20 the read may spend (:func:`~threetears.evals.analysis.significance.read_share`).
+    :param rows: The rows the campaign is decided on; none reads as one.
+    :return: The level, as a share.
+    """
+    return 1.0 - SIGNIFICANCE_ALPHA * share / max(rows, 1)
+
+
+def rerun_read(planned: int | None, taken: int | None, rows: int, *, fresh: bool = False) -> RerunRead:
+    """The read that would judge a rerun of a row: the campaign's next look, or, where its plan is spent, the one look
+    of a new campaign that declares one.
+
+    :param planned: The looks the plan in force allows; None where none is.
+    :param taken: The looks taken; None where they were never recorded, which reads as one.
+    :param rows: The rows the campaign is decided on, which a new one is taken to be decided on too.
+    :param fresh: Whether only a new campaign can answer, whatever this one has left: a question or a pick set on its results.
+    :return: It.
+    """
+    share = 0.0 if fresh else read_share(planned, (taken or 1) + 1)
+    return RerunRead(row_level(share or read_share(1, 1), rows), fresh=not share)
+
+
+def _fewest_flips(alpha: float) -> int:
+    """The fewest cases at which the sign-flip calls a row at ``alpha`` with every one of them falling the same way."""
+    cases = 1
+    while 2.0 ** (1 - cases) > alpha:
+        cases += 1
+    return cases
+
+
+@functools.lru_cache(maxsize=4096)
+def _sign_flip_cases_to_call(per_case: float, change: float, alpha: float, power: float) -> int:
+    """The cases at which the sign-flip calls a change at ``alpha``, two-sided, in the share ``power`` of runs, if the
+    truth is today's change and one case's spread (this module's The cases a call of better or worse needs).
+
+    :raises NoSpread: The change is none, or the spread is not a number.
+    :raises EveryCaseAlike: One case carries no spread.
+    :raises PastAnyPlan: It needs more than :data:`_SIZE_CAP` cases.
+    :raises NoSpread: An even chance's size is asked for, and it is under :data:`_EVEN_CASES` cases.
+    """
+    gap = abs(change)
+    if gap <= 1e-9 * (_CHANGE_RANGE[1] - _CHANGE_RANGE[0]) or not math.isfinite(gap):
+        raise NoSpread(
+            "the estimate sits exactly on its line, so no finite number of cases settles it at today's estimate: a "
+            "run of any size centred on the line lands on either side alike"
+        )
+    if per_case < 0 or not math.isfinite(per_case):
+        raise NoSpread("one case's spread is not a number to plan from")
+    fewest = _fewest_flips(alpha)
+    if per_case == 0:
+        raise EveryCaseAlike(fewest)
+    # A normal test's size is under a t test's, by a few cases, so the search starts there.
+    normal = ((_z_two_sided(1.0 - alpha) + _NORMAL.inv_cdf(power)) * per_case / gap) ** 2
+    if normal * _SIGN_FLIP_LOSS > _SIZE_CAP:
+        raise PastAnyPlan(
+            f"the test needs more than {spell_count(_SIZE_CAP)} cases to call a change this small against its spread, "
+            "which is no size to plan"
+        )
+    cases = max(math.ceil(normal), 2)
+    while paired_t_power(cases, gap, per_case, alpha=alpha) < power:
+        cases += 1
+    size = max(math.ceil(_SIGN_FLIP_LOSS * cases - 1e-9), fewest)
+    if power <= 0.5 and size < _EVEN_CASES:
+        raise NoSpread(
+            f"under {spell_count(_EVEN_CASES)} cases the test's luck moves in steps too wide to say which size calls the "
+            "change half the time; plan on the size that calls it four times in five"
+        )
+    return size if size >= _FEW_CASES else min(size + _FEW_MORE, _FEW_CASES)
+
+
+def shown_gap(per_case: float, cases: int, level: float, *, power: float) -> float | None:
+    """The smallest true change in a pass rate, in points, that a run of ``cases`` paired cases is called better or worse on
+    in the share ``power`` of runs: the size a call needs (:func:`reading_cases_to_settle`), read the other way.
+
+    :param per_case: The spread of one case's change, in points.
+    :param cases: The cases both arms run.
+    :param level: The level the row is called at, as a share (:func:`row_level`).
+    :param power: The share of runs called.
+    :return: The gap; None where so few cases can call none.
+    :raises NoSpread: One case carries no spread to plan from.
+    """
+    if per_case <= 0 or not math.isfinite(per_case):
+        raise NoSpread("one case's spread is not a number to plan from")
+    alpha = 1.0 - level
+    sized = cases if cases >= _FEW_CASES or power <= 0.5 else cases - _FEW_MORE
+    pairs = int(sized / _SIGN_FLIP_LOSS + 1e-9)
+    if pairs < 2 or sized < _fewest_flips(alpha):
+        return None
+    gap = paired_detectable_difference(pairs, per_case, alpha=alpha, power=power)
+    return gap if gap <= _CHANGE_RANGE[1] else None
+
+
 def reading_cases_to_settle(
     per_case: float | None,
     change: float,
@@ -776,30 +919,39 @@ def reading_cases_to_settle(
     sided: Literal[1, 2],
     power: float,
     rate: float | None = None,
+    test: Literal["bounded", "sign_flip"] = "bounded",
 ) -> int:
     """The cases each arm runs for a rerun of a reading (a candidate's change in pass rate from the control, in
-    points) to be called against ``line`` by the rule that decides a reading, in the share ``power`` of reruns.
+    points) to be called against ``line`` by the rule that decides the claim, in the share ``power`` of reruns.
 
-    **The one place that says which rule sizes a reading.** Today a reading is decided by the bounded test: on the
-    case differences where the two arms pair by case (:func:`_bounded_cases_to_separate`, on the change's range), and
-    on each arm's own cases where they share too few to pair (:func:`_unpaired_cases_to_separate`, from the two arms'
-    rates). Every size a page prints for a pass rate read between two arms, and the plan
-    of a step that adds cases to one, is read here, so a change of the deciding rule changes them together. The
-    size is the whole of one run read once at ``level``, the level of the family the reading sits in: a top-up of
-    the same campaign is a further read, judged at whatever level that read is given, and its total is sized at
-    that level.
+    **The one place that says which rule sizes a reading.** Better or worse, a pass rate over the same cases is called
+    by the sign-flip (``test="sign_flip"``, :func:`_sign_flip_cases_to_call`). Against a margin or a floor, and on a share
+    that is no yes or no, the bounded test decides: on the case differences where the two arms pair by case
+    (:func:`_bounded_cases_to_separate`, on the change's range), and on each arm's own cases where they share too few to
+    pair (:func:`_unpaired_cases_to_separate`, from the two arms' rates), which is also how two such arms are called
+    better or worse. Every size a page prints for a pass rate read between two arms, and the plan of a step that adds
+    cases to one, is read here, so a change of the deciding rule changes them together. The size is the whole of one
+    run read once at ``level``: for a further look at the same campaign, its total, today's cases among it.
 
     :param per_case: The spread of one case's change, in points; None where nothing pairs the two arms' cases.
     :param change: Today's change, in points.
     :param line: The line it is read against, in points (zero for no change; minus the margin for a margin).
-    :param level: The level the reading is read at in its family, as a share.
+    :param level: The level the claim is read at, as a share.
     :param sided: 2 for the two-sided interval a reading is read on; 1 for a one-sided bound at ``level``.
     :param power: The share of reruns called (0.5: the coin-toss size).
     :param rate: The pass rate the change is from, in points, which sizes a change no case spread is stated for.
+    :param test: The test that calls it where the arms pair by case. ``sign_flip`` is two-sided and reads no line but zero.
     :return: The cases each arm runs; unpaired, of its own and at most, where a case ran more than one try.
     :raises NoSpread: As the rule that sizes it (:class:`EveryCaseAlike`, which states the fewest cases that could,
         and :class:`PastAnyPlan` among them), or neither a case spread nor a rate is given.
+    :raises ValueError: The sign-flip is asked of a line but zero, or of one side.
     """
+    if test == "sign_flip" and (line != 0.0 or sided != 2):
+        raise ValueError(
+            f"the sign-flip calls a change from none, either way; it was asked of the line {line}, {sided}-sided"
+        )
+    if per_case is not None and test == "sign_flip":
+        return _sign_flip_cases_to_call(per_case, change, 1.0 - level, power)
     if per_case is not None:
         return _bounded_cases_to_separate(
             per_case, change, line, level, value_range=_CHANGE_RANGE, sided=sided, power=power
@@ -809,40 +961,53 @@ def reading_cases_to_settle(
     return _unpaired_cases_to_separate(rate / 100, change / 100, line / 100, level, sided=sided, power=power)
 
 
+def margin_rerun_parts(planned: int | None, taken: int | None) -> int:
+    """Into how many parts a rerun's look cuts the error of a claim that a pass rate stays inside the margin its aspect
+    accepts (:func:`~threetears.evals.analysis.significance.look_parts`): the campaign's next look's with no plan, and
+    under one the parts every look it plans shares.
+
+    :param planned: The looks the plan in force allows; None where none is.
+    :param taken: The looks taken; None where they were never recorded, which reads as one.
+    :return: The parts.
+    """
+    return planned or look_parts(None, (taken or 1) + 1) or 1
+
+
 def reading_rerun_level(
-    stated: float | None, *, change: float, line: float | None, planned_looks: int | None = None
+    stated: float | None, *, change: float, line: float, planned_looks: int | None = None, taken: int | None = None
 ) -> float:
-    """What test, at what level, will read a rerun of a reading: the one rule for every size a page prints for it,
-    two-sided.
+    """At what level the bounded test will read a rerun of a reading against its margin's or its floor's line, two-sided:
+    the one rule for every such size a page prints for it. (Against no change, :func:`rerun_read`.)
 
-    A rerun is read as the reading was (:mod:`~threetears.evals.analysis.campaign_readings`), by the bounded test:
-
-    - **Inside a margin** (the change above the margin's or floor's line): the claim is "no worse than the margin", a
-      claim of safety read on the nominal interval with no correction over aspects (:data:`DEFAULT_LEVEL`), and under
-      a plan of looks at the tighter level every look's claim of safety is read at
-      (:func:`~threetears.evals.analysis.significance.looks_confidence`).
-    - **Past a margin, or against no change**: the claim is shown worse (or better), read at the level the reading's
-      family read it at, a correction over the candidate's aspects: the level its interval states, the one family
-      level a reading states. Where it states none the nominal one is read.
+    - **Inside the line**: the claim is "no worse than the margin", a claim of safety read with no correction over
+      aspects. An aspect's margin (``taken``) pays for its looks, planned or not (:func:`margin_rerun_parts`). A floor is
+      read at the nominal level (:data:`DEFAULT_LEVEL`), and under a plan of looks at the tighter one every look's claim of
+      safety is read at (:func:`~threetears.evals.analysis.significance.looks_confidence`).
+    - **Past it**: the claim is a drop past the margin, read at the level the reading's interval states. Where it states
+      none the nominal one is read.
 
     :param stated: The level the reading's interval states, as a share; None where it states none.
     :param change: Today's change, in points.
-    :param line: The margin's or floor's line the rerun is read against, in points; None against no change.
+    :param line: The margin's or floor's line the rerun is read against, in points.
     :param planned_looks: The looks the aspect's design declares; None where it declares none.
+    :param taken: The looks the aspect has had, where the line is its margin's; None for a floor's.
     :return: The level, as a share.
     """
-    if line is not None and change > line:
-        return looks_confidence(DEFAULT_LEVEL, planned_looks)
+    if change > line:
+        return looks_confidence(
+            DEFAULT_LEVEL, planned_looks if taken is None else margin_rerun_parts(planned_looks, taken)
+        )
     return DEFAULT_LEVEL if stated is None else stated
 
 
 def reading_detectable_gap(per_case: float, cases: int, level: float, *, power: float) -> float | None:
-    """The smallest true change in pass rate, in points, that the rule deciding a reading calls in the share ``power``
-    of runs of ``cases`` cases each arm: :func:`reading_cases_to_settle` read the other way, by the same rule.
+    """The smallest true change in pass rate, in points, that the bounded test, which decides a margin and a floor, calls
+    in the share ``power`` of runs of ``cases`` cases each arm: :func:`reading_cases_to_settle` read the other way, by
+    the same test. (What a call of better or worse finds: :func:`shown_gap`.)
 
     :param per_case: The spread of one case's change, in points.
     :param cases: The cases each arm runs.
-    :param level: The level the reading is read at in its family, as a share.
+    :param level: The level the claim is read at, as a share.
     :param power: The share of runs called.
     :return: The gap, in points; None where the rule calls no gap on so few cases.
     :raises NoSpread: As :func:`_bounded_detectable_gap`.

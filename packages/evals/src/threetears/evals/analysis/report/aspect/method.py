@@ -32,6 +32,7 @@ from threetears.evals.analysis.report.aspect.common import (
     _namer,
     _readings_table,
 )
+from threetears.evals.analysis.report.aspect.contrasts import accepted_drop
 from threetears.evals.analysis.report.campaign.provenance import calibration_blocks, setup_disclosure
 from threetears.evals.analysis.report.cost_unit import PRICED_TRIALS_TEMPLATE, money_ruler
 from threetears.evals.analysis.report.forms import PageForms
@@ -207,7 +208,10 @@ def _no_margin_blocks(bundle: AnalysisContextBundle) -> list[ReportBlock]:
             tested.name
             for family in bundle.multiple_comparisons.stated_families()
             for tested in family.comparisons
-            if tested.name in catalog and tested.reading == "measure" and tested.margin_source is None
+            if tested.name in catalog
+            and tested.reading == "measure"
+            and tested.margin_source is None
+            and accepted_drop(bundle, tested) is None
         )
     )
     if not names:

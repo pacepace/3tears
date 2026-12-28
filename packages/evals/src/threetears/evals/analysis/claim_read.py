@@ -29,9 +29,9 @@ The shapes are :mod:`threetears.evals.schema.claim_read`. Three steps:
 each stratum to its population. An arm's figures, and the lean test across arms, stand for how the instrument behaves
 on the arm, of which the campaign's claims are one draw: their bootstrap gives every cell one weight for all its items
 (two claims of one cell are never read as two independent ones) and holds no stratum to its population.
-``tests/stats_certificate.py`` certifies kappa's interval, one arm's recall's interval and the lean test's level, on
-arms alike and on arms whose verdict mixes, base rates and cell sizes differ sharply, and the test's power; the unit
-suite keeps a fast seeded case of each (``tests/test_simulated_claim_read.py``). An answer left unanswered is taken as
+``tests/stats_certificate.py`` certifies kappa's interval, one arm's recall's interval and the lean test's level, on two
+arms alike and on four whose verdict mixes, base rates and cell sizes differ sharply; the unit suite keeps a fast seeded
+case of each, and of the test's power (``tests/test_simulated_claim_read.py``). An answer left unanswered is taken as
 missing at random within its stratum.
 A model's answer is never a person's: it is counted and read in no figure.
 

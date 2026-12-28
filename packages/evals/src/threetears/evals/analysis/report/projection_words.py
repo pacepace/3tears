@@ -33,7 +33,7 @@ AT_LEAST: Final = (
 
 def projected_cell(projection: SampleProjection, need: CasesNeeded, *, forms: PageForms) -> str:
     """One side of a projection as a table cell says it, with its cost: ``107 cases, $2.70``, ``at least 26 cases``,
-    ``this run's 12 cases``, ``re-run the lost trials``, ``record the checks``, ``more than 10000 cases`` or ``none would``.
+    ``this run's 12 cases``, ``re-run the lost trials``, ``record the checks``, ``a new comparison``, ``more than 10000 cases`` or ``none would``.
     The page's ``forms`` state the count and the cost
     (:meth:`~threetears.evals.analysis.report.forms.PageForms.projected_money`).
     """
@@ -43,6 +43,8 @@ def projected_cell(projection: SampleProjection, need: CasesNeeded, *, forms: Pa
         return "re-run the lost trials"
     if need.kind == "unread":
         return "record the checks"
+    if need.kind == "disagree":
+        return "a new comparison"
     if need.kind == "enough":
         return f"this run's {projection.cases} cases"
     if need.kind == "beyond":

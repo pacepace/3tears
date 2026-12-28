@@ -278,7 +278,8 @@ def analyst_facts_actions() -> tuple[Action, ...]:
                 "confounds by caveat id (caveats_list says what each touches). A contrast whose arm and measure the "
                 "snapshot holds on more than one aspect is keyed by its aspect. Luck is how often two identical arms "
                 "would differ this much, and the verdict says the direction as strongly as it supports; the interval, "
-                "a stricter test's, may reach zero beside a low luck, and says how big the difference could be. Without a limit a page holds as many "
+                "which allows for every comparison and look, may reach zero beside a low luck, and says how big the difference "
+                "could be. Without a limit a page holds as many "
                 f"contrasts as fit one result, up to {CONTRASTS_LIMIT}."
             ),
         ),

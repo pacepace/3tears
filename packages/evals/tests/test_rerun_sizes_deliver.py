@@ -8,6 +8,10 @@ chance and neither saying which.
 Contracts held here (``test_rerun_size.py`` holds the paired reading's size and the level each rerun is read at, and
 ``test_quick_claims.py`` the quick print's estimate, whose test is read after every case):
 
+- **better or worse over the same cases** is sized for the rule that calls it, the campaign's: at its next look's part
+  of the 1 in 20 over every row it is decided on, or, where its plan is spent, a new campaign's one look, and the row
+  says which. A rerun of the size calls today's gap in 75% to 85% of simulated reruns. A size said to call it half the
+  time does, and none is given under thirty cases, where none would;
 - **two arms nothing pairs** are sized for the strict test as it reads them, each arm's rate bounded on its own cases:
   about four reruns in five are called at the size that says so, at one try a case and never fewer at several;
 - **a floor on another rate** than the aspect's is sized from the change in that rate, case by case, at the level a
@@ -39,8 +43,10 @@ from packages.evals.tests.simulation_support import SeededDraws
 from threetears.evals.analysis import stats
 from threetears.evals.analysis.analyst.snapshot import analyst_input
 from threetears.evals.analysis.campaign_bundle import CampaignBundle, build_campaign_bundle
+from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.errors import UnstatedFigure
 from threetears.evals.analysis.floors import project_sample
+from threetears.evals.analysis.luck import paired_luck
 from threetears.evals.analysis.report.figure_keys import format_figure, resolve
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.model import TableBlock
@@ -52,8 +58,11 @@ from threetears.evals.analysis.separation import (
     cases_to_separate,
     reading_cases_to_settle,
     reading_detectable_gap,
+    shown_gap,
 )
 from threetears.evals.analysis.service import assemble_campaign_bundle
+from threetears.evals.analysis.shown import Row, call_rows
+from threetears.evals.analysis.significance import read_share
 from threetears.evals.kernel.declaration import RateDrop
 
 #: The share of simulated reruns a four-in-five size may deliver and still be about that, and an even chance's.
@@ -153,6 +162,190 @@ def test_two_arms_nothing_pairs_need_the_rate_the_change_is_from() -> None:
     assert kept == given
     with pytest.raises(NoSpread, match="more than 100,000 cases"):
         reading_cases_to_settle(None, 0.1, 0.0, 0.95, sided=2, power=POWER, rate=50.0)
+
+
+# --- better or worse, by the test that calls it ----------------------------------------------------------------------
+
+#: The share of simulated reruns a four-in-five size of better or worse may deliver: 75% to 85%, and the simulation's own
+#: luck, two standard errors of 600 reruns at four in five.
+_CALLED = (0.717, 0.883)
+
+
+def _asked_apart(
+    rates: tuple[float, float], tries: int, *, cases: int = 20, rows: int = 1, looks: Looks | None = None
+) -> tuple[ReportInput, str]:
+    """An input whose one candidate reading states a known truth, the change from the control and the spread one case's
+    change has where each of its ``tries`` falls on its own, in a campaign decided on ``rows`` rows and read as ``looks``
+    says; and the prefix of the keys that settle the two arms apart."""
+    held = budget_inputs()["s1"]
+    aspect = held.aspects[0]
+    control = next(arm.id for arm in held.arms if arm.role == "control")
+    read = aspect.readings[0]
+    assert read.precision is not None
+    known = read.model_copy(
+        update={
+            "change": 100 * (rates[1] - rates[0]),
+            "cases": [cases, cases],
+            "precision": read.precision.model_copy(
+                update={"case_spread": 100 * math.sqrt(sum(rate * (1 - rate) for rate in rates) / tries)}
+            ),
+        }
+    )
+    aspects = [aspect.model_copy(update={"readings": [known], "looks": looks})]
+    families = [family.model_copy(update={"family_size": rows}) for family in held.contrast_families]
+    told = held.model_copy(update={"aspects": aspects, "contrast_families": families})
+    return told, f"settle.passed.{aspect.id}.{read.arm}.{control}"
+
+
+def _shown(seed: int, cases: int, rates: tuple[float, float], tries: int, *, rows: int, share: float) -> float:
+    """The share of 600 simulated reads of ``cases`` cases on which the campaign's own rule calls the row, beside
+    ``rows`` less one others that claim nothing, where the read may spend ``share`` of the 1 in 20."""
+    draws, called = SeededDraws(seed), 0
+    others = [Row(1.0, share)] * (rows - 1)
+    for _ in range(600):
+        control, contrast = (_shares(draws, cases, rate, tries, 0.0) for rate in rates)
+        luck = paired_luck((control, contrast), trials=None).p
+        assert luck is not None
+        called += call_rows([Row(luck, share), *others])[0].shown
+    return called / 600
+
+
+def _number_at(held: ReportInput, key: str) -> float:
+    value = resolve(key, held).value
+    assert isinstance(value, float)
+    return value
+
+
+@pytest.mark.parametrize(
+    ("rates", "tries", "rows", "looks", "halved"),
+    [
+        # No plan: the next look may spend a sixth of the 1 in 20. Its even-chance size is under 30 cases, so none is given.
+        ((0.60, 0.36), 6, 9, None, False),
+        ((0.26, 0.16), 6, 3, Looks(planned=3, taken=1), True),  # the second look of three
+        ((0.90, 0.80), 3, 1, Looks(planned=2, taken=1), True),
+        ((0.60, 0.40), 3, 18, Looks(planned=1, taken=1), True),  # the plan is spent: a new campaign, one look declared
+        ((0.70, 0.45), 1, 2, Looks(planned=2, taken=5), True),
+    ],
+)
+def test_a_rerun_of_the_printed_size_calls_todays_gap_four_times_in_five_by_the_rule_that_judges_it(
+    rates: tuple[float, float], tries: int, rows: int, looks: Looks | None, halved: bool
+) -> None:
+    """The printed size is the total its next look reads, or a new campaign's where no look is left, and the campaign's
+    rule on that many cases, at that look's part of the 1 in 20 over every row, calls today's gap. Sized for the strict
+    test a margin is read by, a gap was called in nearly every such rerun, on up to twice the cases."""
+    held, prefix = _asked_apart(rates, tries, rows=rows, looks=looks)
+    planned, taken = (None, 1) if looks is None else (looks.planned, looks.taken or 1)
+    share = read_share(planned, taken + 1) or read_share(1, 1)
+    low, high = _CALLED
+    four_in_five = int(_number_at(held, f"{prefix}.cases_needed_80"))
+    assert low <= _shown(20261230, four_in_five, rates, tries, rows=rows, share=share) <= high
+    if not halved:
+        with pytest.raises(UnstatedFigure, match="under 30 cases"):
+            resolve(f"{prefix}.cases_needed", held)
+        return
+    even = int(_number_at(held, f"{prefix}.cases_needed"))
+    assert _EVEN[0] <= _shown(20261231, even, rates, tries, rows=rows, share=share) <= _EVEN[1]
+
+
+@pytest.mark.parametrize(
+    ("rates", "tries", "rows"), [((0.95, 0.55), 6, 18), ((0.90, 0.30), 3, 6), ((0.90, 0.20), 1, 6)]
+)
+def test_a_size_under_twenty_cases_is_not_an_even_chance_in_disguise(
+    rates: tuple[float, float], tries: int, rows: int
+) -> None:
+    """A big gap takes few cases, over which the test's luck moves in wide steps: the size a t test gives was called in
+    about half of these reruns, under a line that says four in five. Two cases more call it in at least two of three."""
+    held, prefix = _asked_apart(rates, tries, rows=rows, looks=Looks(planned=1, taken=1))
+    size = int(_number_at(held, f"{prefix}.cases_needed_80"))
+    assert size < 20
+    assert _shown(20270215, size, rates, tries, rows=rows, share=1.0) >= 0.66
+    assert _shown(20270216, size - 2, rates, tries, rows=rows, share=1.0) < 0.62
+
+
+@pytest.mark.parametrize(
+    ("rates", "tries", "rows"),
+    [((0.90, 0.20), 1, 6), ((1.00, 0.80), 1, 1), ((0.90, 0.30), 3, 6), ((0.80, 0.40), 6, 3), ((0.70, 0.30), 2, 1)],
+)
+def test_no_even_chance_s_size_is_given_where_few_cases_would_make_it_false(
+    rates: tuple[float, float], tries: int, rows: int
+) -> None:
+    """90% against 20% over six rows, each case run once: the 8 cases a t test calls an even chance called it in 7% of
+    reruns, and a control that never fails 20 cases later in 20%. Over so few cases the test's luck moves in steps no
+    size lands between, so the row states the four-in-five size alone and says why."""
+    held, prefix = _asked_apart(rates, tries, rows=rows, looks=Looks(planned=1, taken=1))
+    assert _number_at(held, f"{prefix}.cases_needed_80") >= 5
+    with pytest.raises(UnstatedFigure, match="under 30 cases .* four times in five"):
+        resolve(f"{prefix}.cases_needed", held)
+
+
+@pytest.mark.parametrize(
+    ("rates", "tries", "rows"),
+    [((0.90, 0.65), 1, 3), ((1.00, 0.80), 1, 6), ((0.80, 0.50), 1, 9), ((0.70, 0.48), 2, 3), ((0.90, 0.75), 3, 9)],
+)
+def test_an_even_chance_s_size_is_about_that_wherever_it_is_given(
+    rates: tuple[float, float], tries: int, rows: int
+) -> None:
+    held, prefix = _asked_apart(rates, tries, rows=rows, looks=Looks(planned=1, taken=1))
+    size = int(_number_at(held, f"{prefix}.cases_needed"))
+    assert 30 <= size <= 70
+    assert _EVEN[0] <= _shown(20270215, size, rates, tries, rows=rows, share=1.0) <= _EVEN[1]
+
+
+def test_a_size_says_which_read_it_is_for() -> None:
+    """A campaign that can be read again is told the total for its next look, and one whose plan is spent the size of a
+    new campaign with one look declared: more of its own cases would be read at nothing."""
+    going, prefix = _asked_apart((0.60, 0.36), 6, rows=9, looks=Looks(planned=3, taken=1))
+    spent, _ = _asked_apart((0.60, 0.36), 6, rows=9, looks=Looks(planned=3, taken=3))
+    said, anew = (str(resolve(f"{prefix}.basis", held).value) for held in (going, spent))
+    assert "this campaign's next look" in said and "that many cases in all" in said and "new campaign" not in said
+    assert "a new campaign" in anew and "one look declared" in anew and "next look" not in anew
+    assert _number_at(going, f"{prefix}.level") == pytest.approx(1 - 0.05 / 3 / 9)
+    assert _number_at(spent, f"{prefix}.level") == pytest.approx(1 - 0.05 / 9)
+    assert _number_at(spent, f"{prefix}.cases_needed_80") < _number_at(going, f"{prefix}.cases_needed_80")
+
+
+def test_a_choice_s_sizes_count_every_pair_on_every_aspect_among_the_rows_it_is_decided_on() -> None:
+    """With no control a campaign states no families of contrasts, and every pair of arms on every aspect is a row."""
+    choice = analyst_input(shape_bundle("s2"))
+    pairs = [pair for aspect in choice.aspects for pair in aspect.pairs]
+    assert len(pairs) == 3 and not choice.contrast_families, "the control: three arms, one aspect"
+    first, second = pairs[0].arms
+    level = _number_at(choice, f"settle.passed.{choice.aspects[0].id}.{first}.{second}.level")
+    assert level == pytest.approx(1 - 0.05 / 6 / 3), "the second look of a campaign with no plan"
+
+
+@pytest.mark.parametrize(("rates", "tries", "rows"), [((0.60, 0.36), 6, 9), ((0.70, 0.45), 3, 1)])
+def test_the_gap_a_row_says_today_s_size_shows_is_called_four_times_in_five(
+    rates: tuple[float, float], tries: int, rows: int
+) -> None:
+    """It is this look's reach among every row the campaign is decided on. A plain paired test at 95% was printed in its
+    place: with nine rows a gap of the size it named was called in about 40% of runs."""
+    cases = 40
+    held, prefix = _asked_apart(rates, tries, cases=cases, rows=rows, looks=Looks(planned=1, taken=1))
+    gap = _number_at(held, f"{prefix}.detectable_gap") / 100
+    # Two rates that gap apart whose cases vary as the reading's do, so the size's own premise holds.
+    middle = sum(rates) / 2
+    sizes = [(middle + gap / 2, middle - gap / 2)]
+    spread = math.sqrt(sum(rate * (1 - rate) for rate in rates))
+    assert math.sqrt(sum(rate * (1 - rate) for rate in sizes[0])) == pytest.approx(spread, rel=0.05), "the control"
+    low, high = _CALLED
+    assert low <= _shown(20270101, cases, sizes[0], tries, rows=rows, share=1.0) <= high
+
+
+def test_the_fewest_cases_a_call_of_better_or_worse_takes_are_those_its_test_could_make_one_on() -> None:
+    """Where every case moved alike no size can be promised, and the refusal states the fewest that could be called:
+    the sign-flip on that many cases falling one way is called at the level, and on one fewer is not."""
+    for level in (0.95, 1 - 0.05 / 9, 1 - 0.05 / 60):
+        with pytest.raises(EveryCaseAlike) as alike:
+            reading_cases_to_settle(0.0, -20.0, 0.0, level, sided=2, power=POWER, test="sign_flip")
+        for cases, called in ((alike.value.fewest, True), (alike.value.fewest - 1, False)):
+            luck = paired_luck(([1.0] * cases, [0.8] * cases), trials=None).p
+            assert luck is not None and (luck <= 1 - level) is called, (level, cases)
+        assert reading_cases_to_settle(1.0, -90.0, 0.0, level, sided=2, power=POWER, test="sign_flip") >= (
+            alike.value.fewest
+        ), "a gap however large takes as many"
+    with pytest.raises(ValueError, match="calls a change from none, either way"):
+        reading_cases_to_settle(25.0, -20.0, -10.0, 0.95, sided=2, power=POWER, test="sign_flip")
 
 
 # --- a floor on another rate than the aspect's -----------------------------------------------------------------------
@@ -386,8 +579,12 @@ def test_a_reading_rests_on_the_cases_both_arms_ran_not_on_the_smaller_arm_s_own
     prefix = f"settle.passed.{aspect.id}.new.old"
     assert resolve(f"{prefix}.cases", held).value == resolve(f"settle.margin.{aspect.id}.new.cases", held).value == 10
     plain, strict = (resolve(f"{prefix}.detectable_gap{which}", held).value for which in ("", "_strict"))
-    assert plain == pytest.approx(stats.paired_detectable_difference(10, spread, alpha=0.05))
-    level = float(reading.gain_confidence or 0)
+    # What this look calls the campaign's one row at, with no plan of looks: half the 1 in 20.
+    assert plain == pytest.approx(shown_gap(spread, 10, 1 - 0.05 / 2, power=POWER))
+    # The strict test's reach is at the level a margin is read at, the claim it decides (owner ruling, 2026-12-24), which
+    # pays for this look as a call does.
+    level = float(reading.within_level or 0)
+    assert level == pytest.approx(1 - 0.05 / 2)
     supported, overstated = (reading_detectable_gap(spread, cases, level, power=POWER) for cases in (10, 15))
     assert supported is not None and overstated is not None
     assert strict == pytest.approx(supported) and supported > 1.2 * overstated

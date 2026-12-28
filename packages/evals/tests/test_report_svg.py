@@ -305,7 +305,9 @@ def _cases(n: int) -> list[dict[str, str]]:
 
 
 async def test_a_campaign_with_enough_cases_draws_its_contrast_s_interval_in_the_row() -> None:
-    ev = Eval(_cases(MIN_CASES + 3), {"never": _never, "classify": _classify}, ["label"], name="never vs classify")
+    # One case both arms label right, so the cases do not all move alike, which draws no interval on a yes/no reading.
+    cases = [*_cases(MIN_CASES + 2), {"text": "a crash", "label": "bug"}]
+    ev = Eval(cases, {"never": _never, "classify": _classify}, ["label"], name="never vs classify")
     comparison = await ev.run(store=":memory:")
     charts = [block for block in comparison.report.blocks if isinstance(block, ChartBlock)]
     assert [block.chart for block in charts] == ["outcome_bar"], "the outcome bar is the page's one chart"

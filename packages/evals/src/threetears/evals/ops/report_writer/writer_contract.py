@@ -17,6 +17,7 @@ key, and which skill versions a launch may run. Everything else is the same for 
 - :func:`writer_scoring_rubric`, the rubric a writer template's judge scores, and
   :func:`refuse_undeliverable_writer_template`, a template asking for what a writer cannot honour or giving its judge
   nothing to score;
+- :func:`gated_readings`, the readings a writer campaign is decided on, and
 - :func:`refuse_unfixed_scoring_judge`, a campaign whose arms were not scored by one judge on one rubric.
 
 **The skill lever is the skill's content digest, defaults included.** An arm naming no skill runs the shipped one, and
@@ -54,6 +55,7 @@ from typing import Annotated, Final, Literal, get_args
 from pydantic import BaseModel, ConfigDict, Field
 
 from threetears.evals.analysis.analyst.skill import AnalystSkill, load_skill
+from threetears.evals.kernel.declaration import PASS_RATE_READING
 from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.kernel.host.kinds import KindContract, Ordinal
 from threetears.evals.kernel.metrics import MeritAxis, MetricDescriptor
@@ -408,6 +410,21 @@ def refuse_undeliverable_writer_template(template: EvalTemplate) -> None:
         )
 
 
+def gated_readings(rubric: Sequence[RubricDim]) -> list[str]:
+    """The readings a writer campaign is decided on, as its design declares them (``AspectDesign.primary_readings``):
+    the pass rate, each of the writer's own measures with a better end and a merit axis, and each dimension the page is
+    judged on. They are what a promotion is held back by when one is shown worse; declared, since a campaign that
+    declares none is decided on its pass rate alone.
+
+    :param rubric: The writer template's rubric.
+    :return: The readings, by name.
+    """
+    measures = [
+        one.name for one in WRITER_KIND_MEASURES if one.merit_axis is not None and one.higher_is_better is not None
+    ]
+    return [PASS_RATE_READING, *measures, *(dim.name for dim in rubric if dim.axis == "capability")]
+
+
 def _judged_by(run: EvalRun) -> tuple[str, ...]:
     """The judge a run's scores were asked of, as one level: its pin, its configs and its temperature."""
     configs = ", ".join(f"{dim}={config}" for dim, config in sorted((run.judge_config_ids or {}).items()))
@@ -474,6 +491,7 @@ __all__ = [
     "WriterModels",
     "WriterOverlays",
     "WriterRole",
+    "gated_readings",
     "refuse_undeliverable_writer_template",
     "refuse_unfixed_scoring_judge",
     "uncompared_readings",

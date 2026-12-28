@@ -197,7 +197,7 @@ def test_the_lines_stand_under_the_headline_in_every_form() -> None:
     # The plain forms say them between the headline and the table.
     for form in plain:
         assert "299 cases" in form and form.index("Keep September") < form.index(page.tests_title)
-        assert form.index(page.tests_title) < form.index(_LINE["text"]) < form.index("Luck alone")
+        assert form.index(page.tests_title) < form.index(_LINE["text"]) < form.index("Luck alone would do this |")
 
 
 def test_a_line_says_how_many_checks_a_pass_takes_counted_off_the_rule() -> None:

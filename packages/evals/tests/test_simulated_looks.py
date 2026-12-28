@@ -64,8 +64,8 @@ and plan, the largest over each row's settings, and :func:`test_the_table_the_ca
 them to the rows here.
 
 The rule each row reads is the engine's: a mean's verdict is the family rule
-(:func:`~packages.evals.tests.simulation_support.family_verdicts`, which ``test_simulated_multiple_comparisons.py`` pins
-to the bundle) at the level :func:`~threetears.evals.analysis.significance.looks_alpha` gives; a rate's separation
+(:func:`~packages.evals.tests.simulation_support.family_verdicts`, on one row the rule a campaign is called by, which
+``test_simulated_multiple_comparisons.py`` pins to the bundle) at the level :func:`~threetears.evals.analysis.significance.looks_alpha` gives; a rate's separation
 needs its adjusted p under that level and its bounded interval at ``1 − level`` clear of zero, the bundle's rule for a
 rate, and the campaign row's rule (the planner-sized and fixed 20-to-80 rows) its bounded interval clear of zero; a
 floor's ``held`` is :func:`~threetears.evals.analysis.floors.read_floor` over a rate carrying the plan, or over cost
@@ -76,6 +76,7 @@ family at α/L, and its floors under the plan, is held in ``test_looks.py``.
 from __future__ import annotations
 
 import functools
+import math
 import random
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from statistics import fmean, stdev
@@ -84,6 +85,7 @@ import pytest
 
 from threetears.evals.analysis.depth import case_spread
 from threetears.evals.analysis.floors import FloorReadings, RateReading, read_floor
+from threetears.evals.analysis.luck import luck_p
 from threetears.evals.analysis.separation import POWER, NoSpread, cases_to_separate, reading_cases_to_settle
 from threetears.evals.analysis.significance import (
     FALSE_SEPARATION,
@@ -91,6 +93,7 @@ from threetears.evals.analysis.significance import (
     looks_confidence,
     measured_upper_bound,
     plan_kept,
+    read_share,
 )
 from threetears.evals.analysis.stats import (
     INTERVAL_LEVEL,
@@ -801,6 +804,168 @@ def test_a_cost_floor_at_its_margin_under_planner_sized_extends(planned: int | N
         assert rates[-1] > at_most(ONE_TAIL, EXTEND_REPLICATES), ("the uncorrected reading should fail its tail", rates)
 
 
+# --- what a campaign calls better or worse: each look spends its part of alpha --------------------------------------
+
+#: How many looks each row of this section measures: the first and three more.
+_CALL_LOOKS = 4
+#: Cases a fixed batch adds at each look after the first 20.
+_CALL_BATCH = 20
+#: Replicates of a row here. A plan of 2 with a planner-sized second look errs nearest 5%, so its rows run more: at
+#: 4,000 a rate of 4.4% has an upper bound past it.
+CALL_REPLICATES = 4000
+
+#: One setting's paired per-case values for so many cases, no true difference.
+type _DrawCases = Callable[[Draws, int], tuple[list[float], list[float]]]
+#: Whether one look calls the two sides apart at a two-sided level.
+type _Calls = Callable[[Sequence[float], Sequence[float], float], bool]
+
+
+def _flip_calls(control: Sequence[float], candidate: Sequence[float], level: float) -> bool:
+    """Whether the paired sign-flip calls a pass rate at ``level``: its luck at or under it.
+
+    The luck is counted only where a normal curve on the same differences puts it under six times the level
+    (:func:`test_the_flip_shortcut_never_changes_a_call` holds it): counting every one exactly is most of the run."""
+    gaps = [round(_TRIALS * (b - a)) for a, b in zip(control, candidate, strict=True)]
+    spread = math.sqrt(sum(gap * gap for gap in gaps))
+    if not spread or math.erfc(abs(sum(gaps)) / spread / math.sqrt(2.0)) > 6 * level:
+        return False
+    luck = luck_p(control, candidate, paired=True)
+    return luck is not None and luck <= level
+
+
+def _t_calls(control: Sequence[float], candidate: Sequence[float], level: float) -> bool:
+    p = separation_p(control, candidate, paired=True)
+    return p is not None and p <= level
+
+
+def _passes_at(p: float) -> _DrawCases:
+    return lambda rng, n: (_rate_shares(rng, n, p=p), _rate_shares(rng, n, p=p))
+
+
+#: By the test a row is called by, and the per-trial pass rate where it is a rate: its values, how a look calls it, and
+#: what sizes a data-sized extend.
+_CALL_SETTINGS: Mapping[tuple[str, float | None], tuple[_DrawCases, _Calls, Planner]] = {
+    ("sign_flip", 0.8): (_passes_at(0.8), _flip_calls, rate_planner),
+    ("sign_flip", 0.5): (_passes_at(0.5), _flip_calls, rate_planner),
+    ("bounded", 0.8): (_passes_at(0.8), _rate_row_separates, rate_planner),
+    ("bounded", 0.5): (_passes_at(0.5), _rate_row_separates, rate_planner),
+    ("t", None): (_paired_normal, _t_calls, interval_planner),
+}
+
+
+def test_the_flip_shortcut_never_changes_a_call() -> None:
+    """Wherever the shortcut skips the exact luck, that luck is over the level: drawn near a call, so both occur, at the
+    sizes and levels the rows below read."""
+    rng = random.Random("flip-shortcut")
+    skipped = called = 0
+    for _ in range(400):
+        n, share = rng.choice([20, 40, 80, 140]), rng.choice([1.0, 1 / 2, 1 / 3, 1 / 6, 1 / 12, 1 / 20])
+        control, candidate = _rate_shares(rng, n, p=0.6), _rate_shares(rng, n, p=rng.choice([0.6, 0.7, 0.8]))
+        level = SIGNIFICANCE_ALPHA * share
+        luck = luck_p(control, candidate, paired=True)
+        assert luck is not None
+        assert _flip_calls(control, candidate, level) is (luck <= level), (n, level, luck)
+        called += luck <= level
+        skipped += luck > level
+    assert called > 50 and skipped > 50, (called, skipped)
+
+
+def called_rates(
+    setting: tuple[str, float | None], *, launched: int, planned: int | None, sized: bool, seed: str, replicates: int
+) -> list[float]:
+    """How often versions with no true difference have been called apart by each look, each look read at the part of α it
+    may spend (:func:`~threetears.evals.analysis.significance.read_share`) and the looks stopped at the first call. Looks
+    after the first add the cases the planner sizes from the one before (``sized``), or 20. A plan's rates stop at its
+    last look, since nothing is called past it."""
+    draw, calls, planner = _CALL_SETTINGS[setting]
+    rng = SeededDraws(seed)
+    levels = [SIGNIFICANCE_ALPHA * read_share(planned, look) for look in range(1, (planned or _CALL_LOOKS) + 1)]
+    hits = [0] * len(levels)
+    for _ in range(replicates):
+        control, candidate = draw(rng, launched)
+        for look, level in enumerate(levels):
+            if calls(control, candidate, level):
+                for later in range(look, len(hits)):
+                    hits[later] += 1
+                break
+            if look == len(levels) - 1:
+                break
+            added = planner(control, candidate, 1.0 - levels[look + 1]) if sized else _CALL_BATCH
+            if added is None:
+                break
+            more_control, more_candidate = draw(rng, min(added, EXTEND_CAP))
+            control += more_control
+            candidate += more_candidate
+    return [count / replicates for count in hits]
+
+
+#: What each row measured, by the test, the per-trial pass rate, the cases launched, the looks planned and whether the
+#: later looks were sized from the data: how often it was called by each look.
+_CALLED: Mapping[tuple[str, float | None, int, int | None, bool], tuple[float, ...]] = {
+    ("sign_flip", 0.8, 20, None, False): (0.0115, 0.01425, 0.01525, 0.01575),
+    ("sign_flip", 0.8, 20, None, True): (0.01425, 0.02, 0.022, 0.0225),
+    ("sign_flip", 0.8, 40, None, True): (0.01625, 0.022, 0.024, 0.0245),
+    ("sign_flip", 0.5, 20, None, False): (0.0175, 0.02175, 0.023, 0.024),
+    ("sign_flip", 0.5, 20, None, True): (0.013, 0.02125, 0.024, 0.02525),
+    ("sign_flip", 0.5, 40, None, True): (0.0165, 0.021, 0.025, 0.02675),
+    ("sign_flip", 0.8, 20, 2, False): (0.011, 0.0265),
+    ("sign_flip", 0.8, 20, 2, True): (0.0134, 0.0298),
+    ("sign_flip", 0.8, 40, 2, True): (0.0153, 0.0324),
+    ("sign_flip", 0.5, 20, 2, False): (0.013, 0.027),
+    ("sign_flip", 0.5, 20, 2, True): (0.0156, 0.0345),
+    ("sign_flip", 0.5, 40, 2, True): (0.017, 0.0348),
+    ("sign_flip", 0.8, 20, 3, False): (0.00775, 0.019, 0.027),
+    ("sign_flip", 0.8, 20, 3, True): (0.00775, 0.01925, 0.02975),
+    ("sign_flip", 0.8, 40, 3, True): (0.0115, 0.02675, 0.03625),
+    ("sign_flip", 0.5, 20, 3, False): (0.01275, 0.02175, 0.02975),
+    ("sign_flip", 0.5, 20, 3, True): (0.00875, 0.025, 0.0355),
+    ("sign_flip", 0.5, 40, 3, True): (0.01225, 0.02275, 0.03325),
+    ("bounded", 0.8, 20, None, False): (0.0, 0.0, 0.00025, 0.00025),
+    ("bounded", 0.8, 20, None, True): (0.0, 0.00475, 0.0075, 0.008),
+    ("bounded", 0.8, 40, None, True): (0.00275, 0.007, 0.0085, 0.00925),
+    ("bounded", 0.5, 20, None, False): (0.0, 0.001, 0.00175, 0.00225),
+    ("bounded", 0.5, 20, None, True): (0.0, 0.00475, 0.007, 0.00775),
+    ("bounded", 0.5, 40, None, True): (0.0075, 0.01075, 0.0135, 0.01425),
+    ("t", None, 20, None, False): (0.0285, 0.03375, 0.0365, 0.03725),
+    ("t", None, 20, None, True): (0.0205, 0.026, 0.0285, 0.03025),
+    ("t", None, 40, None, True): (0.02525, 0.03425, 0.03575, 0.03625),
+}
+
+
+def _call_replicates(planned: int | None, sized: bool) -> int:
+    return EXTEND_REPLICATES if planned == 2 and sized else CALL_REPLICATES
+
+
+@pytest.mark.parametrize(
+    ("test", "p", "launched", "planned", "sized"),
+    [
+        (test, p, launched, planned, sized)
+        for test, p in _CALL_SETTINGS
+        for planned in ((None, 2, 3) if test == "sign_flip" else (None,))
+        for launched, sized in ((20, False), (20, True), (40, True))
+    ],
+)
+def test_spending_a_part_of_alpha_at_each_look_holds_it(
+    test: str, p: float | None, launched: int, planned: int | None, sized: bool
+) -> None:
+    """The rule a campaign calls better or worse by, over its looks: each row pinned within four standard errors of what
+    was measured, and shown at or under 5% by its last look, planned or not, in fixed batches or sized from the data."""
+    replicates = _call_replicates(planned, sized)
+    rates = called_rates(
+        (test, p),
+        launched=launched,
+        planned=planned,
+        sized=sized,
+        seed=f"called-{test}-{p}-{launched}-{planned}-{sized}",
+        replicates=replicates,
+    )
+    measured = _CALLED.get((test, p, launched, planned, sized))
+    assert measured is not None and all(
+        within(rate, pinned, replicates) for rate, pinned in zip(rates, measured, strict=True)
+    ), ("measured", (test, p, launched, planned, sized), rates)
+    assert _shown_at_or_under(rates[-1], replicates, SIGNIFICANCE_ALPHA), rates
+
+
 # --- the table the caveat quotes -------------------------------------------------------------------------------------
 
 
@@ -813,58 +978,82 @@ def test_the_table_the_caveat_quotes_is_the_measured_one() -> None:
     """``FALSE_SEPARATION`` states, row by row (test, procedure, plan), the rates measured here and the replicates
     behind them: the fixed batches of a mean on t (undeclared, and past a plan of 2 or 3), a pass rate's fixed batches,
     and the planner-sized rows of each, the largest over their settings. Each row is named for what it is."""
-    measured: dict[tuple[str, str, int | None], tuple[tuple[float, ...], int]] = {
-        ("t", "fixed_batches", None): (
+    measured: dict[tuple[str, str, int | None, bool], tuple[tuple[float, ...], int]] = {
+        ("t", "fixed_batches", None, False): (
             tuple(UNPLANNED_FALSE_SEPARATION[taken] for taken in sorted(UNPLANNED_FALSE_SEPARATION)),
             REPLICATES,
         ),
         **{
-            ("t", "fixed_batches", planned): (tuple(row[taken] for taken in sorted(row)), PAST_PLAN_REPLICATES[planned])
+            ("t", "fixed_batches", planned, False): (
+                tuple(row[taken] for taken in sorted(row)),
+                PAST_PLAN_REPLICATES[planned],
+            )
             for planned, row in _PAST_PLAN.items()
         },
         **{
-            ("t", "planner_extends", planned): (
+            ("t", "planner_extends", planned, False): (
                 _largest(rates for (_, plan), rates in _MEAN_PLANNER.items() if plan == planned),
                 EXTEND_REPLICATES,
             )
             for planned in (None, 2, 3)
         },
         **{
-            ("bounded", "fixed_batches", planned): (
+            ("bounded", "fixed_batches", planned, False): (
                 _largest(rates for (_, plan), rates in _RATE_FIXED.items() if plan == planned),
                 EXTEND_REPLICATES,
             )
             for planned in (None, 2, 3)
         },
         **{
-            ("bounded", "planner_extends", planned): (
+            ("bounded", "planner_extends", planned, False): (
                 _largest(rates for (_, _, plan), rates in _PLANNER_EXTENDS.items() if plan == planned),
                 EXTEND_REPLICATES,
             )
             for planned in (None, 2, 3)
         },
+        **{
+            (test, "planner_extends" if sized else "fixed_batches", planned, planned is None): (
+                _largest(
+                    rates
+                    for (each, _, _, plan, by_data), rates in _CALLED.items()
+                    if (each, plan, by_data) == (test, planned, sized)
+                ),
+                _call_replicates(planned, sized),
+            )
+            for test, planned, sized in {(test, planned, sized) for test, _, _, planned, sized in _CALLED}
+        },
     }
-    stated = {(row.test, row.procedure, row.planned): (row.rates, row.replicates) for row in FALSE_SEPARATION.values()}
+    stated = {
+        (row.test, row.procedure, row.planned, row.paid): (row.rates, row.replicates)
+        for row in FALSE_SEPARATION.values()
+    }
     assert stated == measured
     assert len(FALSE_SEPARATION) == len(measured)
     # The sizes each row's setting states are the ones simulated here: what a campaign's own sizes are checked against.
-    simulated_sizes: dict[tuple[str, str, int | None], tuple[tuple[int, ...], int]] = {
-        ("t", "fixed_batches", None): ((_sizes(2)[0],), _sizes(2)[1] - _sizes(2)[0]),
-        **{("t", "fixed_batches", planned): ((20,), 20) for planned in _PAST_PLAN},
+    simulated_sizes: dict[tuple[str, str, int | None, bool], tuple[tuple[int, ...], int]] = {
+        ("t", "fixed_batches", None, False): ((_sizes(2)[0],), _sizes(2)[1] - _sizes(2)[0]),
+        **{("t", "fixed_batches", planned, False): ((20,), 20) for planned in _PAST_PLAN},
         **{
-            (test, "planner_extends", planned): ((20, 40), EXTEND_CAP)
+            (test, "planner_extends", planned, False): ((20, 40), EXTEND_CAP)
             for test in ("t", "bounded")
             for planned in (None, 2, 3)
         },
         **{
-            ("bounded", "fixed_batches", planned): ((_RATE_BATCHES[0],), _RATE_BATCHES[1] - _RATE_BATCHES[0])
+            ("bounded", "fixed_batches", planned, False): ((_RATE_BATCHES[0],), _RATE_BATCHES[1] - _RATE_BATCHES[0])
             for planned in (None, 2, 3)
+        },
+        **{
+            (test, "planner_extends" if sized else "fixed_batches", planned, planned is None): (
+                ((20, 40), EXTEND_CAP) if sized else ((20,), _CALL_BATCH)
+            )
+            for test, _, _, planned, sized in _CALLED
         },
     }
     assert {
-        (row.test, row.procedure, row.planned): (row.launched, row.largest_step) for row in FALSE_SEPARATION.values()
+        (row.test, row.procedure, row.planned, row.paid): (row.launched, row.largest_step)
+        for row in FALSE_SEPARATION.values()
     } == simulated_sizes
     for name, row in FALSE_SEPARATION.items():
         procedure = "fixed batches" if row.procedure == "fixed_batches" else "planner-sized"
-        plan = "no plan" if row.planned is None else f"plan of {row.planned}"
+        plan = f"plan of {row.planned}" if row.planned else "paid by look" if row.paid else "no plan"
         assert name == f"{row.test}, {procedure}, {plan}", name

@@ -83,6 +83,9 @@ BATCH: Final = 3
 
 SCOPE: Final = "batched"
 
+#: What the run says its readings after each batch cost: seven cases, three at a time, are three batches.
+_PLANNED: Final = "The campaign planned 3 looks, one a batch, so each look may spend 1/3 of the 5%."
+
 
 @pytest.fixture
 def offline(monkeypatch: pytest.MonkeyPatch) -> list[Connect]:
@@ -200,6 +203,15 @@ async def _runs(result: WriterResult) -> list[str]:
     return list(campaign.run_ids)
 
 
+async def _looks_planned(result: WriterResult) -> int | None:
+    """How many looks the design of the result's campaign plans."""
+    campaign = await asyncio.to_thread(result.host.storage.load_campaign, result.campaign_id, result.scope_id)
+    assert campaign is not None
+    (aspect,) = campaign.aspects
+    assert aspect.design is not None
+    return aspect.design.planned_looks
+
+
 async def test_a_landslide_stops_launching_at_the_first_batch_whose_preference_separates(
     tmp_path: Path, offline: list[Connect]
 ) -> None:
@@ -234,8 +246,8 @@ async def test_a_landslide_stops_launching_at_the_first_batch_whose_preference_s
     assert result.decisions == {CANDIDATE: "keep"}
     said = (
         f"Read on 6 cases: the arms ran 6 of the {CASES} held-out cases, {BATCH} at a time in the bet's order, and "
-        "stopped once every candidate's preference had separated, so the gated readings and guardrails were read once, "
-        "on those 6."
+        "stopped once every candidate's preference had separated, so the gated readings and guardrails were read on "
+        f"those 6. {_PLANNED}"
     )
     assert said in result.disclosures
     # The pass asked the six cases up to the stop, each in both orders, once.
@@ -263,6 +275,8 @@ async def test_a_close_run_goes_to_the_cap_and_reads_what_one_batch_of_every_cas
     assert stepped.stopping.stopped_at is None and stepped.stopping.cases_found == CASES
     assert stepped.whole.verdict.outcome == "not_separated"
     assert len(await _runs(batched)) == 3 * len(arms) and len(await _runs(whole)) == len(arms)
+    # The campaign's readings show after each batch, so each batch it may launch is a look its design plans.
+    assert (await _looks_planned(batched), await _looks_planned(whole)) == (3, 1)
     assert stepped.whole.model_dump() == at_once.whole.model_dump()
     assert stepped.finished_only.model_dump() == at_once.finished_only.model_dump()
     # Each store mints its own case ids, in the same order, so the cases and looks are compared by everything else.
@@ -279,7 +293,7 @@ async def test_a_close_run_goes_to_the_cap_and_reads_what_one_batch_of_every_cas
     assert {arm: summary.n_cases for arm, summary in batched.arms.items()} == {CONTROL: CASES, CANDIDATE: CASES}
     said = (
         f"The arms ran every held-out case, {BATCH} at a time in the bet's order, so the gated readings and "
-        "guardrails were read once, on every case."
+        f"guardrails were read on every case. {_PLANNED}"
     )
     assert said in batched.disclosures
     assert batched.decisions == whole.decisions
@@ -300,7 +314,8 @@ async def test_an_improved_stop_whose_guardrails_are_not_shown_held_goes_on_to_t
     cases = _lay(tmp_path, arms)
     # The scope's template, made by a first run, then given a guardrail as a host may: its first judged dimension
     # read on the boundary axis, so it is decided on its own, held only when its interval clears no change.
-    await _eval(tmp_path, cases, arms, stop_when="never").run()
+    at_once = await _eval(tmp_path, cases, arms, stop_when="never").run()
+    assert await _looks_planned(at_once) == 1, "every case launched at once is one look, which spends the whole 5%"
     await asyncio.to_thread(_guarded, tmp_path / "evals.sqlite")
 
     result = await _eval(tmp_path, cases, arms, judge=FakeMarkedJudge(marked=True)).run()
@@ -317,7 +332,7 @@ async def test_an_improved_stop_whose_guardrails_are_not_shown_held_goes_on_to_t
     assert {arm: summary.n_cases for arm, summary in result.arms.items()} == {CONTROL: CASES, CANDIDATE: CASES}
     said = (
         f"The arms ran every held-out case, {BATCH} at a time in the bet's order, so the gated readings and "
-        "guardrails were read on every case."
+        f"guardrails were read on every case. {_PLANNED}"
     )
     assert said in result.disclosures
     assert f"pairwise pass of {CANDIDATE}: {stopping.line}" in result.render()
@@ -438,8 +453,8 @@ async def test_three_arms_each_candidate_stops_at_its_own_stop_and_its_readings_
     assert result.decisions[CANDIDATE] == "keep"
     said = (
         f"The arms ran every held-out case, {BATCH} at a time in the bet's order, and each candidate stopped "
-        f"launching at its own stop, so its gated readings and guardrails were read once, on the cases launched by "
-        f"then: 6 for {CANDIDATE}, 7 for twin."
+        f"launching at its own stop, so its gated readings and guardrails were read on the cases launched by "
+        f"then: 6 for {CANDIDATE}, 7 for twin. {_PLANNED}"
     )
     assert said in result.disclosures
     # Every pair was asked once: six of the stopped candidate's, seven of the twin's, each in both orders.
@@ -544,7 +559,8 @@ async def test_a_spend_cap_that_admits_two_batches_stops_the_run_there_and_says_
     launch = [line for line in result.disclosures if line.startswith("Read on 4 cases")]
     assert launch == [
         "Read on 4 cases: the arms ran 4 of the 7 held-out cases, 2 at a time in the bet's order, until the spend cap "
-        "stopped it (the pass's line says where), so the gated readings and guardrails were read once, on those 4."
+        "stopped it (the pass's line says where), so the gated readings and guardrails were read on those 4. "
+        "The campaign planned 4 looks, one a batch, so each look may spend 1/4 of the 5%."
     ]
     assert result.pairwise_unread == {}
     assert_no_connects(offline)
@@ -851,6 +867,17 @@ def _witnessed(storage: EvalStorage, run_id: str) -> None:
     storage.save_eval_run(run.model_copy(update={"apparatus_provenance": "witnessed"}))
 
 
+def _less_its_looks(
+    verdicts: list[tuple[str, str, float | None]], *, launches: int
+) -> list[tuple[str, str, float | None]]:
+    """Each contrast's chance of missing with what its looks cost taken out: the campaign plans a look for each batch it
+    may launch, and each spends an even share of the 5% (owner ruling, 2026-12-24)."""
+    return [
+        (kind, name, round((1 - level) * launches, 9) if kind == "contrast" and level else level)
+        for kind, name, level in verdicts
+    ]
+
+
 async def _verdicts(result: WriterResult) -> list[tuple[str, str, float | None]]:
     """The candidate's gated readings, as its promotion read reads them: each one's kind, name and level."""
     status = await job_poll(OpsHost.reading(result.host), result.pairwise[CANDIDATE].job_id, SCOPE)
@@ -908,7 +935,7 @@ async def test_a_batch_that_stored_no_page_on_either_arm_joins_its_arms_setup_an
     assert result.disclosures.count(said) == 1
     assert (
         "The arms ran every held-out case, 1 at a time in the bet's order, so the gated readings and guardrails were "
-        "read once, on every case."
+        "read on every case. The campaign planned 11 looks, one a batch, so each look may spend 1/11 of the 5%."
     ) in result.disclosures
     assert {arm: summary.n_cases for arm, summary in result.arms.items()} == {CONTROL: 11, CANDIDATE: 11}
     with_them, without = await _verdicts(result), await _verdicts(alone)
@@ -916,11 +943,11 @@ async def test_a_batch_that_stored_no_page_on_either_arm_joins_its_arms_setup_an
     assert len(with_them) == len({name for _, name, _ in with_them})
     # Only the readings an unwritten report carries a value on move: whether the report was finished, and the
     # submissions sent back on the way to writing none. Every other reading, each judged one among them, reads at the
-    # level it reads without the four cases.
+    # level it reads without the four cases, but for what the four more launches' looks cost it.
     moved = {FINISHED_MEASURE, BOUNCES_MEASURE}
-    assert [verdict for verdict in with_them if verdict[1] not in moved] == [
-        verdict for verdict in without if verdict[1] not in moved
-    ]
+    assert [
+        verdict for verdict in _less_its_looks(with_them, launches=CASES + len(UNJUDGED)) if verdict[1] not in moved
+    ] == [verdict for verdict in _less_its_looks(without, launches=CASES) if verdict[1] not in moved]
     assert moved <= {name for _, name, _ in with_them}
     finished = await _finished(result)
     assert finished.delta == pytest.approx(0.0), "both arms left the same four reports unwritten"

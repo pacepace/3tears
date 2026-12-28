@@ -38,7 +38,7 @@ FIGURES = {"base": {"m": {"mean": 0.8}}, "a": {"m": {"mean": 0.7}}}
 def _input(**parts: Any) -> ReportInput:
     """A control and one candidate on two aspects, a judged dimension and a stratum held on each aspect."""
     base: dict[str, Any] = {
-        "schema": "report-input/1",
+        "schema": "report-input/2",
         "meta": {"campaign": "Names", "kind": "change"},
         "arms": [{"id": "base", "role": "control", "settings": {}}, {"id": "a", "role": "challenger", "settings": {}}],
         "aspects": [{"id": "reply_tone", "asked": True, "readings": []}, {"id": "billing.v2", "readings": []}],

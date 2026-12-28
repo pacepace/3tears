@@ -43,6 +43,7 @@ from packages.evals.tests.pass_checks_support import (
 )
 from packages.evals.tests.report_doc_support import converted_doc, snapshot_of
 from threetears.evals.analysis import build_code_only_report, campaign_readings, gate_verdicts
+from threetears.evals.analysis.bundle.deciding import DecidedOn
 from threetears.evals.analysis.bundle.comparisons import identical_arms_family, identical_arms_readings
 from threetears.evals.analysis.campaign_bundle import CampaignBundle, build_campaign_bundle
 from threetears.evals.analysis.caveats import caveat_list
@@ -162,7 +163,7 @@ def test_a_draw_of_two_like_arms_is_not_called_for_the_one_read_more(short: str,
 def test_a_check_recorded_only_where_the_arm_acts_makes_no_worse_arm_better(declared: tuple[str, ...]) -> None:
     """``brisk`` files on four cases in ten and cites whenever it does; ``steady`` files on all and cites on three in
     four. Whether it cited is recorded only on a reply that filed. Losing each trial without it left ``brisk`` its passes
-    alone, "clearly better" at 40% against 75%."""
+    alone, called better at 40% against 75%."""
     _, _, held, contrast = _asked(cited_where_filed(160, brisk=0.4, steady=0.75, seed=7), *declared)
 
     assert held.scoreboard[STEADY].passed == 120 and held.scoreboard[BRISK].passed == 64
@@ -248,6 +249,7 @@ def test_an_arm_set_up_twice_is_not_told_from_itself_by_the_trials_nobody_read()
             pass_checks=frozenset(declared),
             case_checks=case_pass_checks([*first, *again], catalog=bundle.measure_catalog, pass_checks=declared),
         ),
+        deciding=DecidedOn("pass_rate", asked=True),
     )
     (corrected,) = identical_arms_family([tested])
     (passed,) = (one for one in corrected if one.reading == "trial")

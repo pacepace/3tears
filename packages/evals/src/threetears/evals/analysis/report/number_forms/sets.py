@@ -367,17 +367,16 @@ def _stated(page: str, widths: Iterable[_Gathered]) -> list[_Width]:
 
 def _reading_widths(
     within: tuple[float, float] | None,
-    gain: tuple[float, float] | None,
-    drop: tuple[float, float] | None,
+    called: tuple[float, float] | None,
     precision: float | None,
 ) -> list[float | None]:
     """A pass-rate reading's half-widths as shares (it is held in points), on the code page and on the written page
-    alike: its nominal interval's (the half-width its precision states, ``precision``, where it holds none), its
-    gain's and its drop's."""
+    alike: its nominal interval's (the half-width its precision states, ``precision``, where it holds none) and
+    that of the interval it is called on."""
     nominal = _half_width(within, 100.0)
     if nominal is None and precision is not None:
         nominal = float(precision) / 100.0
-    return [nominal, _half_width(gain, 100.0), _half_width(drop, 100.0)]
+    return [nominal, _half_width(called, 100.0)]
 
 
 def _readings_stated(readings: CampaignReadings) -> list[_Width]:
@@ -391,8 +390,7 @@ def _readings_stated(readings: CampaignReadings) -> list[_Width]:
             (_PASS_RATE, width, "change")
             for width in _reading_widths(
                 row.within_interval,
-                row.gain_interval,
-                row.drop_interval,
+                row.interval,
                 row.precision.half_width if row.precision is not None else None,
             )
         ]

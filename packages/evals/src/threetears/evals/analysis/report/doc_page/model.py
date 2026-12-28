@@ -122,6 +122,9 @@ class DocRange(EvalDocumentModel):
     high: float = Field(description="The high end.")
     change: float = Field(description="The change itself, which the range is drawn around.")
     text: str = Field(description="The two ends as printed: `-10 to +11 pts`.")
+    adjusted: int | None = Field(
+        default=None, description="How many comparisons it is adjusted for; none where it is read alone."
+    )
     title: str = Field(description="What the drawing says to a reader who cannot see it: the change, then the range.")
 
 
@@ -144,8 +147,13 @@ class DocCompareRow(EvalDocumentModel):
         description="How often luck alone would give the gap, in words; empty where an arm has no figure."
     )
     so: str = Field(description="What the gap comes to, in words.")
-    strength: Literal["clear", "likely", "chance", "none"] = Field(
-        description="The luck's band, which sets how strongly the words are set and nothing else; none with no luck."
+    strength: Literal["shown", "likely", "chance", "lead", "none"] = Field(
+        description="How strongly the gap is said, which sets how strongly the words are set and nothing else; lead for a gap the "
+        "campaign is not decided on; none with no luck."
+    )
+    shown: bool = Field(
+        default=False,
+        description="Whether the campaign is decided on the gap and it is more than luck: called better or worse.",
     )
     way: Literal["better", "worse", "higher", "lower", ""] = Field(
         default="",
@@ -195,7 +203,7 @@ class DocCompare(EvalDocumentModel):
     several: bool = Field(description="Whether it compares more than one arm, so each row names its own.")
     controlled: bool = Field(
         description="Whether the arm it reads the others against is the control, so a change is what switching brings; "
-        "False for a reference arm, against which every reading is a lead."
+        "False for a reference arm."
     )
     token: str = Field(description="The colour of the arm it reads the others against, a kit token.")
     groups: list[DocCompareGroup] = Field(description="The rows by measure, in the document's order of measures.")
@@ -206,12 +214,12 @@ class DocCompare(EvalDocumentModel):
         "what was not read; what the arms it leaves out came to."
     )
     sure: str = Field(
-        description="How sure the call is, counted from its rows' bands, its strong words between `**`; empty where no "
+        description="How sure the call is, counted from its rows, its strong words between `**`; empty where no "
         "row holds a luck figure."
     )
     missed: str = Field(
         default="",
-        description="How big a real gap may not show on it as likely or clear, first under the table; empty where nothing "
+        description="How big a real gap may read on it as no clear difference, first under the table; empty where nothing "
         "supplies it.",
     )
     aside: str = Field(

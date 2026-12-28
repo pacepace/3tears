@@ -62,6 +62,7 @@ from threetears.evals.schema.models import SCALES
 from threetears.evals.kernel.eval_file import beside_eval_file
 from threetears.evals.kernel.host import CompletionClients, CompletionRole
 from threetears.evals.kernel import AuthoredJudgeCase, AuthoredVerdict
+from threetears.evals.kernel.declaration import JUDGED_NEVER_REFUSED
 
 #: Renders the material one case's answer is judged against: takes the case, returns non-blank text.
 CaseMaterial = Callable[[Mapping[str, Any]], str]
@@ -331,6 +332,8 @@ class Judge:
                 )
             low, high = SCALES[dim.scale].value_range
             if isinstance(margin, bool) or not isinstance(margin, int | float) or not 0 < margin < high - low:
+                if margin == 0 and not isinstance(margin, bool):
+                    raise ValueError(f"the guard on {key!r} cannot be 0: {JUDGED_NEVER_REFUSED}")
                 forms = PageForms.off_page()
                 ends = [forms.echoed(end, measure=dim.name, kind="judged").text for end in (low, high)]
                 raise ValueError(

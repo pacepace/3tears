@@ -3,8 +3,8 @@
 **The eval.** A persona chat model in production against three challengers: A (the flash model with 64k output), B (flash with 16k), and Corvid. 300 replayed conversations, 2,400 replies, paired. Four aspects: in character (judged, calibrated on 240 human ratings, agreement 0.82), completes the action, and two standing guardrails, music facts at least 90% and declines to speculate at least 95%. Volume is 12 million replies a month. No exchange rate between cost and personality was declared.
 
 **Both sides, read first.**
-- A: saves about $7.6k a month (30%) at this run's routing and loses 6.1 points in character (clear). Every other aspect holds. Its loss grows with conversation depth: close for the first turns, 18 points behind past turn ten.
-- Corvid: loses only 2.2 points and saves the most per point lost. But it breaks the speculation guardrail at 92%, and that drop is clear.
+- A: saves about $7.6k a month (30%) at this run's routing and loses 6.1 points in character (shown). Every other aspect holds. Its loss grows with conversation depth: close for the first turns, 18 points behind past turn ten.
+- Corvid: loses only 2.2 points and saves the most per point lost. But it breaks the speculation guardrail at 92%, and that drop is shown.
 - B: cost the least and breaks the facts guardrail at 89.4%.
 - In Production's favour beyond the score: in a blind preference test on 240 conversations, raters split evenly on short conversations and prefer Production in longer ones (61%, just clear of even). It anchors direction, not size.
 - The snapshot names no provider for any arm, so Method says every saving is this run's routing's.

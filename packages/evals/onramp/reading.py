@@ -15,9 +15,9 @@ one-sided, toward the candidate; the other checks are leads, read with no questi
 pooled: rows of more than one tier are read tier by tier.
 
 The error rate this reading holds under the on-ramp's null (apps as cases, three trials, an arm-by-app spread) is the
-package's certified claim (``small-n.once.onramp`` and ``small-n.continued.onramp.*`` in
-``packages/evals/tests/stats_certificate.py``); ``tests/test_onramp_reading.py`` guards that this replay
-hands the package apps as cases, not trials. :func:`simulated_rows` draws stored-shaped rows under that model, for
+package's certified claim (``small-n.planned.onramp.separates`` in ``packages/evals/tests/stats_certificate.py``, the
+shape of the held-out plans); ``tests/test_onramp_reading.py`` guards that this replay hands the package apps as cases,
+not trials. :func:`simulated_rows` draws stored-shaped rows under that model, for
 the guard and for ``--power``, which says how often a plan of a given size separates an effect.
 """
 

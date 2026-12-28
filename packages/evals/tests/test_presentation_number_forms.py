@@ -102,14 +102,16 @@ def scaled() -> CampaignReport:
 
 
 def _with_intervals(blocks: Iterable[object]) -> TableBlock:
-    """The first contrasts table of some blocks, each row with the stricter test's interval its statistics fold holds."""
+    """The first contrasts table of some blocks with the leads' rows under it, each row with the interval its statistics
+    fold holds, or a lead's own range, the one range a lead prints."""
     held = {block.name: block for block in reversed(list(blocks)) if isinstance(block, TableBlock)}
-    table, statistics = held["comparisons"], held["comparison_statistics"]
     rows = [
-        {**row, "interval": stats.get("interval", row.get("interval"))}
-        for row, stats in zip(table.rows, statistics.rows, strict=True)
+        {**row, "interval": stats.get("interval", row.get("interval", row.get("range")))}
+        for stem in ("", "exploratory_")
+        if f"{stem}comparisons" in held
+        for row, stats in zip(held[f"{stem}comparisons"].rows, held[f"{stem}comparison_statistics"].rows, strict=True)
     ]
-    return table.model_copy(update={"rows": rows})
+    return held["comparisons"].model_copy(update={"rows": rows})
 
 
 def _comparisons(page: CampaignReport) -> TableBlock:
@@ -142,16 +144,14 @@ def test_a_change_in_points_reads_signed_at_its_rate_s_places_and_its_interval_s
     """Field accuracy's candidate-b change of -6.0 points printed ``-6 pts`` beside ``+3.6``'s ``3.6 pts``, and Refund
     amount check's interval ``[-6.9, 11] pts``. Every change reads signed at its rate's places, which its narrowest
     interval sets (Field accuracy's tenth, Refund amount check's tenth), both ends of its interval alike and
-    signed, the unit once; the pass rate's ``-0.03046`` end reads ``-0.03``, never ``-0`` or ``0``. Refund amount
-    check's narrowest interval is 6 points wide, so it reads to a tenth at two significant figures of that width."""
+    signed, the unit once, and no end off zero reads as ``0``. Refund amount check's narrowest interval is 6 points
+    wide, so it reads to a tenth at two significant figures of that width."""
     table = _comparisons(scaled)
     field = {row["contrast"]: row for row in _rows(table, "Field accuracy")}
     assert field["candidate-b"]["change"] == "-6.0 pts"
     assert field["candidate-a"]["change"] == "+3.6 pts"
     refund = {row["contrast"]: row for row in _rows(table, "Refund amount check")}
-    assert refund["candidate-a"]["interval"] == "-6.9 to +11.0 pts"
-    passes = {row["contrast"]: row for row in _rows(table, "Pass rate")}
-    assert passes["candidate-b"]["interval"] == "-15 to -0.03 pts"
+    assert refund["candidate-a"]["interval"] == "-3.1 to +6.5 pts"
     for row in table.rows:
         text = row["interval"].text
         if text.endswith(" pts"):
@@ -216,7 +216,7 @@ def test_the_corrected_comparisons_read_each_figure_at_its_measure_s_one_precisi
     kairo_tables: dict[str, TableBlock],
 ) -> None:
     """Kairo's Full results printed ``-6 pts`` beside ``-7.6 pts``, ``-0.2129 | -0.3065 to -0.1194`` for a judged score
-    with no scale, ``-0.00223 notices | -0.006919 notices to +0.00246 notices`` and a level of ``99.69%``."""
+    with no scale, ``-0.00223 notices | -0.006919 notices to +0.00246 notices`` and a level of ``99.69%`` with no word for why."""
     rows = [{key: cell.text for key, cell in row.items()} for row in kairo_tables["contrasts"].rows]
     said = {(row["arm"], row["measure"]): row for row in rows}
     held = said["qwen3.8-flash", "Persona holds character"]
@@ -228,7 +228,7 @@ def test_the_corrected_comparisons_read_each_figure_at_its_measure_s_one_precisi
     assert (outcome["change"], outcome["interval"]) == ("-0.21", "-0.31 to -0.12")
     notices = said["1017", "Failed-reply notices"]
     assert (notices["change"], notices["interval"]) == ("-0.0022 notices", "-0.0069 to +0.0025 notices")
-    assert {row["level"] for row in rows} == {"95% (adjusted for 16 comparisons)"}
+    assert {row["level"] for row in rows} == {"99.69% (adjusted for 16 comparisons)"}
 
 
 def test_a_change_of_float_residue_leaves_its_measure_s_other_changes_at_their_precision() -> None:
@@ -582,9 +582,8 @@ def test_a_figure_under_a_millionth_reads_as_its_bound_and_asks_for_no_decimals(
 
 
 def test_a_family_level_under_100_never_reads_100() -> None:
-    """A corrected level of 99.95% read ``100%``, which no interval holds at. Its heading now states the guarantee the
-    family holds at, and the level itself, where it is printed, reads its distance from 100% to two significant
-    figures, which keeps 99.95% off 100%."""
+    """A corrected level of 99.95% read ``100%``, which no interval holds at. It reads its distance from 100% to two
+    significant figures, which keeps 99.95% off 100%, and says what it was adjusted for."""
     held = ReportInput.model_validate(snapshot_of("prototype5/kairo").report_input)
     held = held.model_copy(
         update={
@@ -594,7 +593,7 @@ def test_a_family_level_under_100_never_reads_100() -> None:
     )
     look: PageLook = block_look(held, fact_arms(held))
     (contrasts,) = [table for table in every_table(held, look, forms=PageForms.of(held)) if table.name == "contrasts"]
-    assert {row["level"].text for row in contrasts.rows} == {"95% (adjusted for 16 comparisons)"}
+    assert {row["level"].text for row in contrasts.rows} == {"99.95% (adjusted for 16 comparisons)"}
     assert PageForms.of(held).confidence("99.95%").text == "99.95%"
 
 

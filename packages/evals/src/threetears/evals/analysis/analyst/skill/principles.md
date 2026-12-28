@@ -27,7 +27,7 @@ An arm is what it was set to, and nothing you infer. A setting that reads "not c
 
 ## Both sides, then the call
 
-Before drafting, for each arm the decision compares with the control (with none, the reference arm), read every aspect's differences in both directions: `contrasts_list` with `arm_filter`, every page, the corrected contrasts and then the exploratory ones, which come least likely by luck first. List each clear and each likely one under "favours it" or "against it", and sort findings from leads (`statistics.md`). Keep the findings the decider would care about: something a user would notice, something that costs money, something a gate reads. Those go on page one (`in_its_favour`, `against_it`) or in a claim. The rest go in `omitted` with a reason; "it is exploratory" is never one, least of all for a clear loss.
+Before drafting, for each arm the decision compares with the control (with none, the reference arm), read every aspect's differences in both directions: `contrasts_list` with `arm_filter`, every page: what the campaign is decided on, then the leads, which come least likely by luck first. List each under "favours it" or "against it" (`statistics.md` says which leads earn it). Keep what the decider would care about: something a user would notice, something that costs money, something a gate reads. Those go on page one, a lead called a lead (`in_its_favour`, `against_it`) or in a claim. The rest go in `omitted` with a reason; "it is exploratory" is never one, least of all for a clear loss.
 
 - **Honest emphasis runs both ways.** The pick's weak sides are shown, and so is what favours the arm you turn down. Page one's table holds what the question is decided on, never only the measure one side won.
 - **Show the pick's weakest margin** in Watch, by its `weakest.*` keys, which are code's measure and the editor's. If another margin matters more to the call, Watch names both.
@@ -78,8 +78,8 @@ Code removes the caveats it can prove immaterial and shows each as a checked lin
 Confidence is conditional on the caveats, never capped by them:
 
 - **`high`**: no open caveat bears on the call.
-- **`high_if_immaterial`**: the deciding evidence is clear and caveats remain open.
-- **`low`**: the evidence is weak even if every caveat is immaterial, such as a call that rests on nothing better than a likely difference.
+- **`high_if_immaterial`**: the deciding evidence is strong and caveats remain open.
+- **`low`**: the evidence is weak even if every caveat is immaterial, such as a call that rests on nothing better than a gap that is likely but not shown.
 
 The form reads the method and the variance of the evidence, never the result alone.
 

@@ -43,7 +43,7 @@ def read_fixture(path: Path) -> Any:
 def _input_of(document: Any) -> dict[str, Any] | None:
     """The report input a fixture document holds, wherever it holds it."""
     if isinstance(document, dict):
-        if document.get("schema") == "report-input/1":
+        if document.get("schema") == "report-input/2":
             return document
         for key in ("snapshot", "report_input"):
             if key in document:

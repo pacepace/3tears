@@ -180,15 +180,14 @@ def _doc_page(name: str) -> DocPage:
 
 
 def test_a_written_report_states_its_main_level_once_across_its_claims() -> None:
-    """s2's written report draws three charts at 95%: the first states it, the others are drawn without a head. s1's
-    draws its adjusted level four times and 95% three: the adjusted level heads its first chart alone, and each 95%
-    chart keeps its own head, the mark of a level other than the main one."""
+    """s2's written report draws three charts of its arms' own figures at 95%: the first states it, the others are drawn
+    without a head. s1's draws two of them beside five of changes, which are headed by what their ranges are and no level
+    (owner ruling, 2026-12-25): both of its own figures then state their 95%, since a head left empty would read as the range
+    of the chart before it."""
     plain = _drawn_heads(doc_page_html(_doc_page("prototype2/s2"), static=True))
     assert plain == ["$ per 1,000 replies · 95% intervals"] * 3, plain
     mixed = _drawn_heads(doc_page_html(_doc_page("prototype2/s1"), static=True))
-    adjusted = "95% intervals (adjusted for 11 comparisons)"
-    own = ["95% intervals"] * 3
-    assert mixed == [adjusted] * 3 + own + ["$ per 1,000 replies · 95% intervals"] * 3 + own, mixed
+    assert mixed == ["$ per 1,000 replies · 95% intervals"] * 3 + ["95% intervals"] * 3, mixed
 
 
 def _own_heads(page: DocPage) -> list[str]:
@@ -206,6 +205,8 @@ def test_the_written_reports_draw_the_levels_the_test_reads() -> None:
     ]
     s1 = [head for head in _own_heads(_doc_page("prototype2/s1")) if head]
     assert (
-        s1.count("95% intervals (adjusted for 11 comparisons)") == 4
-        and sum(head.endswith("95% intervals") for head in s1) == 3
-    )
+        s1.count("Range the margin is read on (adjusted for 18 comparisons)") == 3
+        and s1.count("Range the margin is read on") == 1
+        and s1.count("Interval it is called on (adjusted for 18 comparisons)") == 1
+        and sum(head.endswith("95% intervals") for head in s1) == 2
+    ), s1

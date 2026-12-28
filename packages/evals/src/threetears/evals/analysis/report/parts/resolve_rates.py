@@ -46,7 +46,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from threetears.evals.analysis.quantities import MONEY
 from threetears.evals.analysis.report.keys.names import arms_shown
@@ -66,6 +66,7 @@ from threetears.evals.analysis.report.charts import (
     ScatterPanel,
     ScatterPoint,
 )
+from threetears.evals.analysis.report.luck_words import RangeRead
 from threetears.evals.analysis.report.parts import resolve_changes
 from threetears.evals.analysis.report.parts.charting import (
     STORED_SPAN_REFUSAL,
@@ -229,7 +230,21 @@ def _dot(
     return _Dot(id=row_id, label=label, arm=arm, value=value, interval=interval, tip=tip, note=note)
 
 
-def _change_strips(context: ChartContext) -> tuple[list[_Strip], str, tuple[str, ...], bool, str | None]:
+class _Strips(NamedTuple):
+    """What a dot strip draws and its head says: the strips, the level, code's captions and whether its axis is centred
+    on no change; and, where it draws changes, what heads their ranges, how those are read and whether the axis is
+    fitted to them in place of the one the chart asks for."""
+
+    strips: list[_Strip]
+    level: str
+    notes: tuple[str, ...]
+    centred: bool
+    range_name: str | None = None
+    read: tuple[RangeRead, ...] = ()
+    fitted: bool = False
+
+
+def _change_strips(context: ChartContext) -> _Strips:
     """readings, contrasts, two arms compared or lever effects: the diverging chart's rows as dots, a strip per group (a
     measure, where several, and the aspect too where a measure's contrasts sit on several; a setting), each naming its
     zero and which way is better as the diverging chart does, a row with no interval an open mark, its note (the level
@@ -278,7 +293,16 @@ def _change_strips(context: ChartContext) -> tuple[list[_Strip], str, tuple[str,
         for title, dots in grouped.items()
     ]
     # The level as the diverging chart states it: a family's corrected level in its plain form, as the head prints it.
-    return strips, data.level or "", drawn.notes, True, data.range_name
+    asked = context.spec.domain
+    return _Strips(
+        strips=strips,
+        level=data.level or "",
+        notes=drawn.notes,
+        centred=True,
+        range_name=data.range_name,
+        read=drawn.read,
+        fitted=bool(asked) and list(data.domain or ()) != list(asked),
+    )
 
 
 def _figure_strips(context: ChartContext) -> tuple[list[_Strip], str, tuple[str, ...], bool]:
@@ -566,29 +590,29 @@ def _dot_interval(context: ChartContext) -> Drawn:
     refusal = unit_refusal(context.spec.kind, context.query, context.report_input)
     if refusal:
         raise context.refuse(refusal)
-    range_name: str | None = None
     if source in ("readings", "contrasts", "compare", "levers"):
-        strips, level, notes, centred, range_name = _change_strips(context)
+        found = _change_strips(context)
     elif source == "bar_reads":
-        strips, level, notes, centred = _bar_read_strips(context)
+        found = _Strips(*_bar_read_strips(context))
     elif source in ("measures", "judged"):
-        strips, level, notes, centred = _figure_strips(context)
+        found = _Strips(*_figure_strips(context))
     elif source in ("tasks", "strata"):
-        strips, level, notes, centred = _slice_strips(context)
+        found = _Strips(*_slice_strips(context))
     elif source == "floors":
-        strips, level, notes, centred = _floor_strips(context)
+        found = _Strips(*_floor_strips(context))
     else:
         raise context.refuse(
             "a dot strip draws readings, contrasts, measures, judged, floors, tasks, strata, bar reads, two arms "
             "compared or lever effects"
         )
-    strips = [strip for strip in strips if strip.dots]
+    strips = [strip for strip in found.strips if strip.dots]
+    level, notes, range_name, read = found.level, found.notes, found.range_name, found.read
     if not strips:
         raise context.refuse("it selects no figure to draw")
     if not any(dot.interval is not None for strip in strips for dot in strip.dots):
         # A level nothing on the chart is drawn at heads nothing.
         level = ""
-    spans = _strip_spans(context, strips, centred, fitted=range_name is not None)
+    spans = _strip_spans(context, strips, found.centred, fitted=found.fitted)
     several = len(spans) > 1
     if several and context.spec.domain:
         raise context.refuse(STORED_SPAN_REFUSAL)
@@ -610,7 +634,8 @@ def _dot_interval(context: ChartContext) -> Drawn:
             better=strip.better,
             emphasis=context.emphasis,
         )
-        return money_drawn(context, data, notes, money=_strip_money(strips), read_at=read_at, table_unit=table_unit)
+        made = money_drawn(context, data, notes, money=_strip_money(strips), read_at=read_at, table_unit=table_unit)
+        return dataclasses.replace(made, read=read)
     panels = []
     for strip in strips:
         look = context.look.arm(strip.arm) if strip.arm in context.look.arms else None
@@ -636,7 +661,8 @@ def _dot_interval(context: ChartContext) -> Drawn:
         emphasis=context.emphasis,
         panels=panels,
     )
-    return money_drawn(context, data, notes, money=_strip_money(strips), read_at=read_at, table_unit=table_unit)
+    made = money_drawn(context, data, notes, money=_strip_money(strips), read_at=read_at, table_unit=table_unit)
+    return dataclasses.replace(made, read=read)
 
 
 def _strip_money(strips: Sequence[_Strip]) -> list[tuple[str, Quantity]]:

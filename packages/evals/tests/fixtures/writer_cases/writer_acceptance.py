@@ -45,8 +45,8 @@ Commands::
 **The stopping rule.** ``--stop-when separated`` declares, before any arm launches, that the pairwise judge stops at
 the first case after which its preference separates, either way, over a bet fixed for the held-out cases as declared.
 The arms launch ``--batch-size`` cases at a time (4 unless told), in the bet's order, and stop launching once the
-preference separates, so the gated readings and guardrails are read once, on the cases launched; an improved stop
-whose guardrails are not shown held goes on to every case and says so. ``never``, the default, launches and reads
+preference separates, so the gated readings and guardrails are read on the cases launched; an improved stop whose
+guardrails are not shown held goes on to every case and says so. ``never``, the default, launches and reads
 every case, as before. The rule is in the pass's record and ``acceptance.json``; the readout says what happened in
 one sentence, and where the run stopped and what the stop saved against running every case in another. Before a live
 launch the script prints the resolution floor: the smallest preference, held on every case, the held-out cases can

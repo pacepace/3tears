@@ -33,7 +33,7 @@ def _example_input() -> ReportInput:
     rate = {"base": (0.912, 897), "fast.v2": (0.874, 895)}
     return ReportInput.model_validate(
         {
-            "schema": "report-input/1",
+            "schema": "report-input/2",
             "meta": {
                 "campaign": "Example",
                 "kind": "change",
@@ -68,8 +68,8 @@ def _example_input() -> ReportInput:
                             "reading": "within_margin",
                             "change": -4.26,
                             "within_interval": [-7.1, -1.4],
-                            "gain_interval": [-7.6, -0.9],
-                            "gain_confidence": 0.975,
+                            "interval": [-7.6, 0.4],
+                            "confidence": 0.975,
                             "cases": [300, 300],
                             "precision": {"case_spread": 27.0},
                         }

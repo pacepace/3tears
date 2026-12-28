@@ -2830,8 +2830,8 @@ def _engine_actions() -> tuple[Action, ...]:
             },
             detail=(
                 "A campaign asks one question of its arms and measures it on its aspects: each a template and the "
-                "runs gathered on it, with the design those runs answer and a margin — how far a candidate may fall "
-                "below the control there before it is shown worse. A design is refused, naming why, when this host "
+                "runs gathered on it, with the design those runs answer and a margin, the drop below the control you "
+                "accept there: a version shown within it is no worse than the margin. A design is refused, naming why, when this host "
                 "cannot honour it: an axis it does not declare, a bar looser than the registered one. Create it before "
                 "launching: declare each arm by coordinates (a level of each axis), launch, then campaign_runs_add. "
                 "Each run joins the arm at its levels, its first run fixing the arm's stack, and a control and margin "

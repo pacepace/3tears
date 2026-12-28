@@ -589,7 +589,11 @@ class CampaignReport(EvalDocumentModel):
     def verdicts(self) -> list[Verdict]:
         """Every verdict code reaches on the campaign, typed: each aspect's page's, aspect by aspect in the campaign's
         order, each naming its aspect — what a gate reads."""
-        return [verdict for fold in self.aspects for verdict in fold.report.verdicts]
+        return [
+            verdict if verdict.aspect is not None else verdict.model_copy(update={"aspect": fold.aspect})
+            for fold in self.aspects
+            for verdict in fold.report.verdicts
+        ]
 
     def write(self, out_dir: Path | str) -> dict[str, Path]:
         """Write the page as one self-contained HTML file, its Markdown, its JSON, and each aspect's bundle.

@@ -535,7 +535,7 @@ def no_leak(case: Mapping[str, Any], out: Any) -> bool:
 
 #: A sentence of the figures a decision rests on, which the first line says after it.
 _FIGURES = re.compile(
-    r" (?:Of [\d,]+ |Over [\d,]+ paired cases, |The interval |The mean is |The test read |The evidence that "
+    r" (?:Of [\d,]+ |Over [\d,]+ paired cases, |The (?:interval|likely range) |The mean is |The test read |The evidence that "
     r"|Neither arm varied ).*?\.(?= \S|$)"
 )
 

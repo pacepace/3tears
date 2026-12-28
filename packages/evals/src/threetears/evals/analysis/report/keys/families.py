@@ -205,6 +205,9 @@ from threetears.evals.analysis.report.keys.reads import (
     _uplift,
     _uplift_range,
 )
+from threetears.evals.analysis.luck import LUCK_EDGE
+from threetears.evals.analysis.report.number_forms.fixed import FixedForms
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 from threetears.evals.analysis.report.keys.separation import _asked_reading_arms, _aspects, _named_reading_arms
 from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_FAMILY
 from threetears.evals.analysis.report.keys.multiples import cost_multiples, multiplied_arms, multiplied_measures
@@ -270,9 +273,11 @@ _FAMILIES: tuple[_Family, ...] = (
         _Ids("<measure>", _contrasted),
         _Statistic(_CONTRAST_STATISTICS),
         what="a corrected contrast of an arm against the control on a measure or judged dimension; `luck` is how often "
-        "two identical arms would differ this much, `verdict` what the delta comes to by it (`likely worse`), and `range` how big "
-        "the delta could be by the same reading, holding zero exactly where luck is over 10% (`interval` is the stricter "
-        "test's, which gates and margins are read on); "
+        "two identical arms would differ this much, `verdict` what the delta comes to (`shown worse`), and `range` how big "
+        "the delta could be, leaving out zero exactly where luck is "
+        f"{FixedForms().share(SIGNIFICANCE_ALPHA).text} or less ({FixedForms().share(LUCK_EDGE).text} in a quick "
+        "comparison's luck of one read; `interval` is the one it is "
+        "called better or worse on, over every comparison and look, which gates read); "
         "`aa_delta` and `aa_luck` are how far two copies of one arm read apart on it, where one was run twice",
         resolve=_contrast,
         scaled_with=lambda ri, values: money_set(ri, values[1]),

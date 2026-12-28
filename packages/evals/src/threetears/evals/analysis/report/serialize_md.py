@@ -45,7 +45,7 @@ from threetears.evals.analysis.report.md_parts import (
 )
 from threetears.evals.analysis.report.doc_page.markdown import doc_page_markdown
 from threetears.evals.analysis.report.html_parts import check_anchor
-from threetears.evals.analysis.style import GLOSSARY, check_definition
+from threetears.evals.analysis.style import GLOSSARY, as_sentence, check_definition
 from threetears.evals.analysis.report.verdict import cause_short
 
 if TYPE_CHECKING:
@@ -128,8 +128,9 @@ def _fold_lines(report: CampaignReport) -> list[str]:
 
 def _opened(shows: str) -> str:
     """What code read on an aspect as the line opening its fold: a sentence, its first word capitalized where it is
-    an article (``The evidence leaves…``); a line opening on a name keeps the name as given."""
-    return shows[:1].upper() + shows[1:] if shows.startswith("the ") else shows
+    an article or opens words of code's own (``The evidence leaves…``, ``No clear difference…``); a line opening on a
+    name keeps the name as given."""
+    return shows[:1].upper() + shows[1:] if shows.startswith("the ") else as_sentence(shows)
 
 
 def _section_lines(
@@ -235,7 +236,18 @@ def _block(block: ReportBlock, *, prefix: str = "", heading: str | None = None) 
 
 
 def _disclosure(block: DisclosureBlock) -> list[str]:
-    """Something code had to say: the verdict and what warns in bold, every other line plain."""
+    """Something code had to say: the verdict and what warns in bold, every other line plain. A verdict of several lines,
+    one for each version, is a paragraph a line, its decisions alone in bold, so they are what a reader scans."""
+    if block.source == "verdict" and len(lines := block.verdict_lines()) > 1:
+        said: list[str] = []
+        for line in lines:
+            # A line may open on a version's name, which must open no list or heading.
+            laid = [
+                f"**{escaped(piece)}**" if bold else escaped(piece) if index else inert(piece)
+                for index, (piece, bold) in enumerate(line)
+            ]
+            said += [*([""] if said else []), "".join(laid)]
+        return said
     if block.source == "verdict" or (block.section in ("header", "warnings") and block.source in _WARNING_SOURCES):
         return [f"**{escaped(one_line(block.text))}**"]
     return [inert(one_line(block.text))]

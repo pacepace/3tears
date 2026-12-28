@@ -961,16 +961,19 @@ def _spell(value: float, figure: Figure, spelling: str, absolute: bool, forms: P
 
 
 def _luck_text(figure: Figure, value: float, filters: tuple[str, ...]) -> str:
-    """A luck figure's text (:attr:`Figure.luck`): its share, or by ``said`` or ``tag`` its phrase or its band; every
-    other filter is refused, since each would print it as something its band does not say."""
+    """A luck figure's text (:attr:`Figure.luck`): its share, or by ``said`` its phrase, or by ``tag`` what its gap comes to;
+    every other filter is refused, since each would print it as something else."""
     refused = [name for name in filters if name not in ("pct", "said", "tag")]
     if refused:
         raise _refuse(
             figure.path, f"is how often luck alone would do this, which `said` or `tag` spells, not {refused[0]}"
         )
     if "said" in filters:
-        return luck_said(value)
-    return LUCK_TAGS[luck_band(value)] if "tag" in filters else luck_share(value)
+        return luck_said(value, over=figure.luck_over)
+    if "tag" not in filters:
+        return luck_share(value)
+    # Two copies of one arm have a gap no comparison calls.
+    return figure.luck_tag or LUCK_TAGS[luck_band(value, called=False)]
 
 
 def format_figure(figure: Figure, filters: Sequence[str] = (), *, forms: PageForms) -> str:

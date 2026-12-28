@@ -33,7 +33,7 @@ the page has or their order.
   see; a label several share says how many and the arms their records name. Each evidence block is
   completed and drawn by the code ``block_render`` uses:
   :func:`~threetears.evals.analysis.report.block_spec.complete_chart`, then
-  :func:`~threetears.evals.analysis.report.parts.resolve.resolve_chart` under
+  :func:`~threetears.evals.analysis.report.parts.resolve.chart_and_ranges` under
   :func:`~threetears.evals.analysis.report.block_spec.block_look` (the arms in the input's order, nothing
   recommended), so a block on the page is the block the analyst saw drawn, value for value.
 - *Explore*: a table of the document's prose rows. *Next steps*: after the claims.
@@ -71,7 +71,9 @@ from threetears.evals.analysis.report.doc_page.caveats import (
 )
 from threetears.evals.analysis.report.doc_page.compare import compare_table, compared_with
 from threetears.evals.analysis.report.doc_page.stopped import stopped_method, stopped_said
+from threetears.evals.analysis.report.keys.luck import contrast_luck
 from threetears.evals.analysis.report.keys.reads import cost_basis
+from threetears.evals.analysis.report.luck_words import RangeRead, range_levels
 from threetears.evals.analysis.report.doc_page.strip import from_the_document, month_words, switching_costs, what_to_do
 from threetears.evals.analysis.report.doc_page.model import (
     DocCaveatLine,
@@ -92,6 +94,7 @@ from threetears.evals.analysis.report.doc_page.model import (
 from threetears.evals.analysis.report.doc_page.words import (
     MONTH_SAID,
     MONTH_TERM,
+    RANGES_TERM,
     RUNS_TERM,
     TABLE_TERM,
     CHANGE_IF,
@@ -130,7 +133,7 @@ from threetears.evals.analysis.report.parts.model import (
     PageChart,
     PageMasthead,
 )
-from threetears.evals.analysis.report.parts.resolve import as_drawn, resolve_chart
+from threetears.evals.analysis.report.parts.resolve import as_drawn, chart_and_ranges
 from threetears.evals.analysis.report.parts.tables import arms_key
 from threetears.evals.analysis.report.parts.words import REFERENCE_TEMPLATE, explains_strict_intervals
 from threetears.evals.analysis.report.call import (
@@ -180,12 +183,14 @@ _EXPLORE_ORDER = "as the report lists them"
 @dataclass
 class _Reader:
     """One page's reading of its document: strict, refusing what does not resolve, or not, noting each path that
-    degraded; each key written in the page's forms, on the input they were built from."""
+    degraded; each key written in the page's forms, on the input they were built from; and how the ranges its charts draw
+    are read, where no head says it (``ranges``)."""
 
     arm_names: Mapping[str, str]
     strict: bool
     forms: PageForms
     degraded: list[str] = field(default_factory=list)
+    ranges: list[RangeRead] = field(default_factory=list)
 
     @property
     def report_input(self) -> ReportInput:
@@ -507,6 +512,18 @@ def _slot_titles(report_input: ReportInput) -> Mapping[str, str]:
     return SLOT_TITLES if base is not None and base.role == "control" else SLOT_TITLES | SLOT_TITLES_NO_CONTROL
 
 
+def _ranges_method(report_input: ReportInput, drawn: Sequence[RangeRead]) -> list[DocTerm]:
+    """The level each range of a change on the page is read at, which no head states: the likely ranges the input holds,
+    and the ones its charts draw that are none (``drawn``); nothing where there is no range."""
+    likely = [
+        (read.kind, read.adjusted, read.range_level)
+        for contrast in report_input.every_contrast
+        if (read := contrast_luck(report_input, contrast)) is not None and read.range is not None
+    ]
+    said = range_levels([*likely, *drawn])
+    return [DocTerm(term=RANGES_TERM, text=said, caveats=[])] if said else []
+
+
 def _month_method(report_input: ReportInput, forms: PageForms) -> list[DocTerm]:
     """What every figure a month on the page multiplies, said once in Method; nothing where the campaign states no
     volume or the input no cost, which leaves the page no such figure."""
@@ -669,7 +686,9 @@ def _drawn(
     spec, faults = complete_chart(planned, reader.report_input, path, forms=reader.forms)
     if faults:
         raise UnresolvableReference("; ".join(f"{at} {why}" for at, why in faults))
-    return spec, resolve_chart(spec, look, title="", fallback_title=title, forms=reader.forms)
+    chart, ranges = chart_and_ranges(spec, look, title="", fallback_title=title, forms=reader.forms)
+    reader.ranges.extend(ranges)
+    return spec, chart
 
 
 def _evidence(evidence: Evidence, path: str, reader: _Reader, look: PageLook) -> DocEvidence:
@@ -993,6 +1012,7 @@ def build(
             if compared is not None and compared.aside
             else []
         )
+        + _ranges_method(report_input, reader.ranges)
         + _month_method(report_input, forms)
         + ([DocTerm(term=RUNS_TERM, text=method, caveats=[])] if method else []),
         findings=_findings(findings, {claim.id: claim.place for claim in claims}, reader),

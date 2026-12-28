@@ -233,7 +233,7 @@ class ComparisonRow(BaseModel):
     )
     excludes_zero: bool | None = Field(
         description="Whether the interval excludes zero; None with no interval. False beside a low luck is no "
-        "contradiction: the interval is the stricter test."
+        "contradiction: the interval allows for every comparison the campaign is decided on and every look at them."
     )
     ahead: str | None = Field(
         description="The arm ahead by the interval, as arm:<id>, where it excludes zero and the measure states which "

@@ -151,3 +151,48 @@ date = 2026-12-24
 basis = "unmeasured"
 monthly_envelope_usd = 50
 reason = "the owner's ruling of 2026-12-24 that 'maybe better' and 'maybe worse' read 'no clear difference' wherever luck is over 10%, on a row that said '1214 maybe worse' of a gap two identical versions would show 46% of the time: the writer is given that one phrase past 10%, with no direction, in place of 'maybe better' and 'no sign of a difference', and is told it says this run can't show a difference, not that there is none; one exemplar and one example sentence say it so; the editor's text is unchanged; no paid write was approved for it; not measured"
+
+[[shipped]]
+skill = "96ff9852b2ab8b7230673541fb616e108ec720f13b0a9ca47819d29c36fced74"
+analyst = "5df9d4a2f415ab6fd1f22b285973bf029740083d6fc8a218f482d511fc72a078"
+editor = "192ecd84720d2d63cab61cb2ccfddefc42581fb90b235ff7483793d1a79e4393"
+date = 2026-12-25
+basis = "unmeasured"
+monthly_envelope_usd = 50
+reason = "the owner's rulings of 2026-12-24 that 'shown better' and 'shown worse' mean luck of 5% or less over everything the campaign is decided on and every time it was read, and that nothing else decides: the writer and the editor are told that on those readings the luck figure is the one the campaign's own call is made by, that every other difference is a lead, given by its numbers and called one, which leads earn a place on page one, that a gate, floor or margin keeps its own stricter test, and that a row held back claims no direction; the round-b note reads its pass rates so, its headline says 'no clear gain in quality' where it said 'mixed', and its other differences are leads; the rubric is unchanged; no paid write was approved for it; not measured"
+
+[[shipped]]
+skill = "c75fcb11cde8a997b7e2c83dd4f1da8210f61e9b4c32fefd115d482cbcd48b8e"
+analyst = "3bc3c21cf6e3acd071c5b0cbd59f7b6b625139660c0992b15f6b95e1ce0a3673"
+editor = "7fd5f9e1ae86549b7ffbb0f2979be47ebac96223e380966193fcc462f9ba698e"
+date = 2026-12-25
+basis = "unmeasured"
+monthly_envelope_usd = 50
+reason = "the owner's ruling of 2026-12-25 that a gap the campaign calls has one word, 'shown', at 5% luck or less, and that one over 5% to 10% is 'likely, not shown': the table that turns luck into words, and the tagged finding the writer and the editor are each shown, say so in place of 'clear' under 1% and 'likely' to 10%; the rubric is unchanged; no paid write was approved for it; not measured"
+
+[[shipped]]
+skill = "35c97bac2d7d2319bdc73f5f9af9ace43bd50aee7077582c2e8325af32e38689"
+analyst = "9ab77a556e531751fced77305a09f6c0830e0e0317e4be4cf8bc143f9afbf839"
+editor = "b302a72fbd0ed10a7b43b204ff2179f2b997beca2abb735c89105c44489df482"
+date = 2026-12-25
+basis = "unmeasured"
+monthly_envelope_usd = 50
+reason = "the owner's rulings of 2026-12-25 on one word for a gap that is called and one head for a range, carried through the rest of what the writer and the editor read: a lead is never shown or likely; what a shown gap, a likely one and a chance one can each bear is in the table that turns luck into words; a sentence uses page one's own words, since 'clearly' reads as a second strength; a change's likely range, a margin's range and an arm's own 95% interval are told apart, and Method gives each level; the exploratory headline claims no likely effect, and three notes and two examples say 'shown' for 'clear'; the rubric is unchanged; no paid write was approved for it; not measured"
+
+[[shipped]]
+skill = "4480e0ea2789b0dcbdc16bb534dc58d110a4d8f5b8fc37081678831e9ccc6030"
+analyst = "188536ffee1ae9a33e1cab6043b3f8a3ffdaf99b3f2fd592b593b7563d402fdd"
+editor = "b302a72fbd0ed10a7b43b204ff2179f2b997beca2abb735c89105c44489df482"
+date = 2026-12-25
+basis = "unmeasured"
+monthly_envelope_usd = 50
+reason = "the owner's ruling of 2026-12-24 that a campaign which declares nothing is decided by each aspect's pass rate, carried into the exploratory story: the writer is told that with no question a gap in a pass rate is shown or not, as on any page, and that everything else is a lead, where it was told that everything is, against the page beside it; the editor's text and the rubric are unchanged; no paid write was approved for it; not measured"
+
+[[shipped]]
+skill = "e02c6998de1e3e79ff15004e0c14dd35e76dd7d3bf11c2f3ec7883687abdca43"
+analyst = "84564f31a803d8769f16697d90158f7130ba9a667840f8bc2f5314799748877a"
+editor = "ebf5b279a3e6e69485c98299e934206a9717eb0eb6188f2d0831d5902f378c58"
+date = 2026-12-25
+basis = "unmeasured"
+monthly_envelope_usd = 50
+reason = "where no version is named the control, page one said that a rerun has to confirm any difference, on a page that can show one of two versions better; the pairs are what such a campaign is decided on (the owner's rulings of 2026-12-24 on what decides a campaign), so the line now says that the versions are compared with each other, two at a time, and the writer and the editor are told that code says so; that the best of several is partly the luckiest, and is never the finding, stays as it was; the rubric is unchanged; no paid write was approved for it; not measured"

@@ -28,10 +28,12 @@ editor's own model. ``await WriterEval(...).run()``:
    Under ``separated`` the arms launch ``batch_size`` cases at a time, in the bet's order, each batch a run of every
    arm filed into the one campaign; after each batch the pass judges only the new pairs, carrying the answers it has,
    and the arms stop launching once every candidate's preference has separated, or at the last case. The gated
-   readings and guardrails are fixed-n tests, read once, at the stop, on the cases launched, and the result and the
-   page say how many; a candidate whose preference separated improved while a guardrail is not shown held on them
-   goes on to the last case, and its pass says those readings had a second look. At the last case the side-by-side
-   reading is the one a single batch of every case reads, number for number, and so are the gated readings: a run that
+   readings and guardrails are read on the cases launched, and the result and the page say how many; a candidate whose
+   preference separated improved while a guardrail is not shown held on them goes on to the last case. The campaign
+   shows its readings after each batch, so its design plans a look for each batch it may launch, and a gated reading is
+   called at one look's share of the 5%; launched at once, it plans the one look it takes. At the last case the
+   side-by-side reading is the one a single batch of every case reads, number for number, and the gated readings move
+   by the same amounts, called at that share: a run that
    stored no page sits in its arm's test setup, its unwritten reports failures in Report finished and absent from the
    judged readings, its pairs read side by side, and said once.
    Either way each look is recorded, the result says what happened in one sentence, and the launch's disclosures say
@@ -206,6 +208,7 @@ from threetears.evals.ops.report_writer.writer_contract import (
     WriterArm,
     WriterModelFactory,
     WriterModels,
+    gated_readings,
 )
 from threetears.evals.ops.report_writer.loop import MOST_REVISIONS, TurnModel, WriterLimits
 from threetears.evals.ops.report_writer.writer_pairwise import (
@@ -503,10 +506,16 @@ def _launched_line(
     *,
     capped: str | None = None,
 ) -> str:
-    """Where a batched run stopped launching, in one sentence: the cases the gated readings and guardrails are read on,
-    and how often. ``read_on`` is the cases each candidate's were read on, at its own stop or the last batch."""
+    """Where a batched run stopped launching, and the cases the gated readings and guardrails are read on; and, where
+    it could take more than one batch, what each look may spend. ``read_on`` is the cases each candidate's were read
+    on, at its own stop or the last batch."""
     reports = [report for ran in passes.values() if (report := _report_of(ran)) is not None]
-    again = any(report.stopping is not None and report.stopping.past_the_stop for report in reports)
+    looks = _looks_planned(planned, batch)
+    each_look = (
+        ""
+        if looks == 1
+        else f" The campaign planned {looks} looks, one a batch, so each look may spend 1/{looks} of the 5%."
+    )
     ran = (
         f"The arms ran every {side} case"
         if launched >= planned
@@ -517,11 +526,10 @@ def _launched_line(
         each = ", ".join(f"{count} for {arm}" for arm, count in read_on.items())
         return (
             f"{ran}, and each candidate stopped launching at its own stop, so its gated readings and guardrails were "
-            f"read {'' if again else 'once, '}on the cases launched by then: {each}."
+            f"read on the cases launched by then: {each}.{each_look}"
         )
     if launched >= planned:
-        read = "read on every case" if again else "read once, on every case"
-        return f"{ran}, so the gated readings and guardrails were {read}."
+        return f"{ran}, so the gated readings and guardrails were read on every case.{each_look}"
     separated = len(reports) == len(passes) and all(
         report.stopping is not None and report.stopping.stopped_at is not None for report in reports
     )
@@ -529,10 +537,16 @@ def _launched_line(
     if capped is not None:
         return (
             f"{ran}, until the spend cap stopped it (the pass's line says where), so the gated readings and guardrails "
-            f"were read once, on {those}."
+            f"were read on {those}.{each_look}"
         )
     why = "every candidate's preference had separated" if separated else "no candidate's pass could read further"
-    return f"{ran}, and stopped once {why}, so the gated readings and guardrails were read once, on {those}."
+    return f"{ran}, and stopped once {why}, so the gated readings and guardrails were read on {those}.{each_look}"
+
+
+def _looks_planned(cases: int, batch: int) -> int:
+    """How many batches of ``batch`` launch every one of ``cases``: the looks a batched run's campaign may take, since
+    its readings show after each."""
+    return max(1, -(-cases // batch))
 
 
 @dataclass(frozen=True)
@@ -884,9 +898,9 @@ class WriterEval:
         :param pairwise_share: The part of ``max_cost_usd`` reserved for the pairwise passes, strictly between 0 and 1.
         :param turns: Each report's turn cap, which bounds how long a cell can run (the module docstring's table).
         :param request_s: The ceiling for one request on the writer's client, in seconds.
-        :param margin: How far, in points of a 0-100 rate, a candidate may fall below the control before it is shown
-            worse: the author's own, a non-inferiority question's. ``None`` declares none, and the question is a
-            superiority one, a candidate's drop read against zero.
+        :param margin: The drop below the control you accept, in points of a 0-100 rate: a version shown within it is
+            no worse than the margin. The author's own, a non-inferiority question's; ``None`` declares none, and the
+            question is a superiority one.
         :param writer_provider: The provider every writer (and editor) is built on to record, whose key a recording run
             reads, and which tells a writer's family to the judge's check.
         :param store: Where the cases and runs are kept: ``None`` for ``.evals/evals.sqlite``, ``":memory:"``, a file
@@ -1187,7 +1201,13 @@ class WriterEval:
             # leave it out, and the pass reads its page as any other.
             if campaign_id is None:
                 campaign_id = await run_blocking(
-                    eval_host.blocking_executor, self._file_campaign, eval_host, run_ids, template_id, declared_at
+                    eval_host.blocking_executor,
+                    self._file_campaign,
+                    eval_host,
+                    run_ids,
+                    template_id,
+                    declared_at,
+                    len(batches),
                 )
             else:
                 await run_blocking(
@@ -1677,12 +1697,20 @@ class WriterEval:
         }
 
     def _file_campaign(
-        self, host: EvalHost, run_ids: Mapping[str, Sequence[str]], template_id: str, declared_at: str
+        self,
+        host: EvalHost,
+        run_ids: Mapping[str, Sequence[str]],
+        template_id: str,
+        declared_at: str,
+        planned_looks: int,
     ) -> str:
         """File the campaign over every arm's runs (its first batch's, the later batches joining it as they run),
         control first, its design, question, margin and control dated ``declared_at``, when the arms launched; its id.
-        Blocking."""
+        The design plans ``planned_looks``, the batches the eval may launch: its readings show after each. Blocking."""
         control, *candidates = self.arms
+        template = host.storage.load_template(template_id, self.scope_id)
+        if template is None:
+            raise NotFoundError("template", template_id, remedy="restore the template, then run the eval again")
         levels = {arm: _levels(writer) for arm, writer in self.arms.items()}
         axes = []
         for lever in (SKILL_LEVER, _EFFORT_LEVER, _REVISIONS_LEVER, _EDITOR_LEVER, CANDIDATE_MODEL_LEVER):
@@ -1709,6 +1737,9 @@ class WriterEval:
                         "axes": axes,
                         "held_fixed": {"stimulus": "controlled", "apparatus": "commissioned"},
                         "intended_repetitions": self.k,
+                        "planned_looks": planned_looks,
+                        # What a promotion is held back by when it is shown worse.
+                        "primary_readings": gated_readings(template.rubric),
                     },
                 }
             ],

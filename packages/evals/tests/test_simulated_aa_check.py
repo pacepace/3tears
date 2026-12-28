@@ -2,22 +2,22 @@
 
 | Claim | Set-up | Passes when |
 |---|---|---|
-| An honest rig rarely separates | No difference between the two set-ups; 7, 12, 20 and 40 cases; k 1 and 3; nine readings over three aspects (each aspect a pass rate, a rate on 0 to 1 and an unbounded measure), one Holm family; 2,000 campaigns a row | Any reading separated in at most 5% of campaigns (plus four Monte Carlo standard errors) |
+| An honest rig rarely separates | No difference between the two set-ups; 7, 12, 20 and 40 cases; k 1 and 3; nine readings over three aspects (each aspect a pass rate, a score on 0 to 1 and an unbounded measure), called together; 2,000 campaigns a row | Any reading separated in at most 5% of campaigns (plus four Monte Carlo standard errors) |
 | The cost of the set-aside | An honest rig and a candidate with a true improvement on one reading (the first aspect's count, by a case-level sd), the A/A family over all three aspects; 7 to 40 cases, k 3; 1,000 campaigns a row | Of the campaigns that found the improvement, the A/A check set it aside in at most 5% (plus four standard errors) |
 | What the set-aside buys | The rig drifted between the control's launch and the launch of the candidate and the control run twice, by half a case-level sd on the first aspect's readings, enough to fake an improvement on its count, the other aspects still; 7, 12, 20 and 40 cases, k 3; 1,000 campaigns a row | Both firing rates recorded: how often the drift faked an improvement, and how often the A/A check set the fake aside. No bar |
 
-Each A/A family is the rule ``identical_arms_family`` reads by (design-judges C-8, owner ruling 2026-12-15): every
-reading of the pair on every aspect, paired by case, two-sided, corrected as one Holm family at α. It is composed from
-the engine's public statistics (:func:`~packages.evals.tests.simulation_support.family_verdicts`, over the nine readings
-at α) because thousands of bundles would take minutes; ``TestTheRuleIsTheEngines`` pins ``identical_arms_family`` to it
+Each A/A family is the rule ``identical_arms_family`` reads by, which is the rule that calls arms (owner ruling,
+2026-12-24), over every reading of the pair on every aspect (design-judges C-8, owner ruling 2026-12-15). It is composed from
+the engine's public statistics (:func:`~packages.evals.tests.simulation_support.campaign_verdicts`, over the nine readings,
+the one look a plan of one allows, which spends the whole 5% on it) because thousands of bundles would take minutes;
+``TestTheRuleIsTheEngines`` pins ``identical_arms_family`` to it
 over two aspects' readings, and ``test_aa_check.py`` pins the checks a bundle publishes to the same rule.
 
 **What the drift rows record** (seeded, as run): the drift faked an improvement in 52%, 90%, 100% and 100% of
-campaigns at 7, 12, 20 and 40 cases, and the A/A check set aside 38%, 79%, 99% and 100% of those fakes. On these draws
-the per-aspect split this family replaced set aside exactly as many (196, 708, 983 and 1,000): one drifted reading is
-the family's smallest p, read at α over the nine readings either way. Close to the bar at small sizes, so said plainly:
-at 7 cases the check misses most of a drift the candidate's own contrast is fooled by about half the time; it is a
-guard against a gross rig fault there, not a proof the rig is sound. From 20 cases it catches nearly every fake.
+campaigns at 7, 12, 20 and 40 cases, and the A/A check set aside 38%, 79%, 98% and 100% of those fakes. Close to the bar at
+small sizes, so said plainly: at 7 cases the check misses most of a drift the candidate's own contrast is fooled by about
+half the time; it is a guard against a gross rig fault there, not a proof the rig is sound. From 20 cases it catches nearly
+every fake.
 """
 
 from __future__ import annotations
@@ -30,9 +30,10 @@ import pytest
 
 from threetears.evals.kernel.scoring import PassStandard
 from threetears.evals.analysis.bundle.comparisons import identical_arms_family, identical_arms_readings
+from threetears.evals.analysis.bundle.deciding import DecidedOn
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 from packages.evals.tests.factories import make_eval_result
-from packages.evals.tests.simulation_support import FamilyVerdict, at_most, family_verdicts
+from packages.evals.tests.simulation_support import FamilyVerdict, at_most, campaign_verdicts
 from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
 from packages.evals.tests.test_aa_check import seeded_aa_campaign
 
@@ -42,6 +43,8 @@ SEPARATED = ("improved", "regressed")
 
 #: Each aspect's readings: a pass rate (each case the share of its trials passed), a rate on 0 to 1, a count.
 RANGES: tuple[tuple[float, float] | None, ...] = ((0.0, 1.0), (0.0, 1.0), None)
+#: Which of them is a yes or no per trial, whose luck the paired sign-flip counts.
+YES_NO = (True, False, False)
 
 
 def _logistic(value: float) -> float:
@@ -71,11 +74,12 @@ def _aspect(rng: random.Random, cases: int, repeats: int, shifts: tuple[float, .
 
 
 def _aa(aspects: list[list[list[dict[str, float]]]], first: int, again: int) -> list[FamilyVerdict]:
-    """The A/A family: side ``again`` read against side ``first`` on every reading of every aspect, as one Holm family
-    at α. Reading ``r`` of aspect ``a`` is at ``a * 3 + r``."""
-    return family_verdicts(
+    """The A/A family: side ``again`` read against side ``first`` on every reading of every aspect, called together.
+    Reading ``r`` of aspect ``a`` is at ``a * 3 + r``."""
+    return campaign_verdicts(
         [(by_side[first], by_side[again], True) for readings in aspects for by_side in readings],
         value_ranges=list(RANGES) * len(aspects),
+        yes_no=list(YES_NO) * len(aspects),
     )
 
 
@@ -87,9 +91,11 @@ def _campaign(
 
 
 def _contrast(readings: list[list[dict[str, float]]], control: int, candidate: int) -> list[FamilyVerdict]:
-    """The question's family on one aspect: the candidate against the control on every reading, at α."""
-    return family_verdicts(
-        [(by_side[control], by_side[candidate], True) for by_side in readings], value_ranges=list(RANGES)
+    """A campaign of the one aspect: the candidate against the control on every reading, called together."""
+    return campaign_verdicts(
+        [(by_side[control], by_side[candidate], True) for by_side in readings],
+        value_ranges=list(RANGES),
+        yes_no=list(YES_NO),
     )
 
 
@@ -161,10 +167,11 @@ class TestWhatTheSetAsideBuys:
 
 class TestTheRuleIsTheEngines:
     """``identical_arms_family`` corrects a pair's readings on every aspect by the rule the rows above run: on two
-    aspects' seeded readings, every comparison carries the rule's adjusted p and verdict over all four together."""
+    aspects' seeded readings, every comparison carries the rule's adjusted p and verdict over all four together, at the
+    half of the 5% a first look may spend where none is planned."""
 
     @pytest.mark.parametrize("drift", [0.0, 0.2])
-    def test_two_aspects_readings_are_one_family_at_alpha(self, drift: float) -> None:
+    def test_two_aspects_readings_are_called_together(self, drift: float) -> None:
         held = [seeded_aa_campaign(drift=drift, seed=f"rule-{drift}-{aspect}") for aspect in ("a", "b")]
         names = ("field_accuracy", "fields_stripped")
         pairs = []
@@ -195,19 +202,21 @@ class TestTheRuleIsTheEngines:
                     measures_judged=[],
                     profile=toyhost_profile(),
                     standard=PassStandard(threshold=4, catalog=bundle.measure_catalog),
+                    deciding=DecidedOn("asked", asked=True),
                 )
             )
 
         corrected = identical_arms_family(pairs)
 
         assert [[comparison.name for comparison in one] for one in corrected] == [list(names), list(names)]
-        expected = family_verdicts(
+        expected = campaign_verdicts(
             [
                 (written[("first", name)], written[("again", name)], comparison.higher_is_better)
                 for (_bundle, written), one in zip(held, corrected, strict=True)
                 for name, comparison in zip(names, one, strict=True)
             ],
             value_ranges=[(0.0, 1.0), None, (0.0, 1.0), None],
+            share=0.5,
         )
         for comparison, rule in zip([c for one in corrected for c in one], expected, strict=True):
             assert comparison.p_adjusted == pytest.approx(rule.p_adjusted, rel=1e-9, abs=1e-12), comparison.name

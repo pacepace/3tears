@@ -887,7 +887,7 @@ def test_a_floor_on_an_aspect_with_no_rate_still_has_a_row_to_settle() -> None:
         "count for the rate that needs most." in page
     )
     assert _lines(page, r"^\| no share answered drops by more than 5 points \| Share answered \|")
-    left = page.replace("tone has no pass rate", "")
+    left = page.replace("tone has no pass rate", "").replace("so it has no pass rate", "")
     assert "pass rate" not in left.lower().replace("such as a pass rate dropping too far", ""), "no other pass rate"
 
 

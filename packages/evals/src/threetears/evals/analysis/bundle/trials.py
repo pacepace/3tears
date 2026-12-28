@@ -110,6 +110,7 @@ from threetears.evals.schema.models import USAGE_ROLES, rubric_dim_scale
 
 if TYPE_CHECKING:  # runtime models — TYPE_CHECKING-only to keep the runtime import graph minimal.
     from threetears.evals.analysis.aspects import AspectDeclaration
+    from threetears.evals.kernel.metrics import MetricDescriptor
     from threetears.evals.kernel.result_reading import ResultView, UsageView
     from threetears.evals.schema.models import EvalResult, EvalRun, JudgeEvidence, RubricScale, RubricScore
 
@@ -278,10 +279,29 @@ def reads_a_rate(bundle: AnalysisContextBundle) -> bool:
     return holds_a_check(bundle) or reads_answered(bundle)
 
 
+def listed_readings(order: Iterable[str], catalog: Mapping[str, MetricDescriptor]) -> list[str]:
+    """The readings an aspect's design lists (``AspectDesign.measure_order``), in order, each by the one name its
+    evidence has for it.
+
+    A design lists a goal-state check by its text, as its template does, and a campaign stores it so. The evidence reads
+    how often that check passed as a measure, whose name the registry mints
+    (:func:`~threetears.evals.kernel.metrics.goal_check_measure`), and every comparison and verdict carries that name.
+    Any other reading has one key in both. So a listed reading is matched with a comparison only once it has been
+    through here: by its text, a check matches none, and the question asked of it is never decided.
+
+    :param order: The readings, as the design lists them.
+    :param catalog: What describes the evidence's measures, by name: the checks its results were graded on among them.
+    :return: The readings, by the names comparisons carry.
+    """
+    checks = {goal_check_of(name) for name in catalog}
+    return [goal_check_measure(name) if name in checks else name for name in order]
+
+
 def declared_readings(bundle: AnalysisContextBundle) -> list[str]:
-    """The readings the aspect's design lists, in order (``AspectDesign.measure_order``); none where it lists none."""
+    """The readings the aspect's design lists, in order, by the names its evidence has for them
+    (:func:`listed_readings`); none where it lists none."""
     design = bundle.declared.design if bundle.declared is not None else None
-    return list(design.measure_order) if design is not None else []
+    return listed_readings(design.measure_order, bundle.measure_catalog) if design is not None else []
 
 
 def declared_pass_checks(declared: AspectDeclaration | None) -> frozenset[str]:

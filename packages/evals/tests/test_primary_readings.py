@@ -1,19 +1,23 @@
-"""Primary readings: a design declares the readings its question is decided on, and only those decide it.
+"""What an aspect is decided on: few readings, said in advance, and every other one a lead called nothing.
 
-An aspect's question is otherwise decided on every reading on its asked axes and the pass rate, all corrected as one
-Holm family, so two arms over many readings correct across dozens of comparisons and a pre-registered single reading
-that would separate does not. ``AspectDesign.primary_readings`` names the decision family; every other reading the
-question's axes cover is read in an exploratory family of its own (``MultipleComparisons.exploratory``), corrected by
-Holm on its own, and never in the decision. Declared with the question, they are timed as its bars are, and named as a
-late criterion where set after the first result. With none declared nothing moves.
+Every further reading makes each one harder to call, so an aspect is decided on the primary readings its design
+declared before the results; with none declared, on its pass rate and on the readings on cost, speed or reliability
+its question names (owner ruling, 2026-12-24, "what decides a campaign when nobody says"). Primary readings not
+declared before the first result are read as what they may be, the best of many: the question is then decided on every
+reading they could have been picked from. An aspect nothing can fail a trial on has no pass rate, and is decided on
+every reading its question asks about; one asked nothing is decided on its pass rate, or on nothing. Every other
+reading is a lead (``MultipleComparisons.exploratory``): its own figures, no correction and no verdict.
 
 Mutations that turn this file red (each run against a saved copy and restored from it):
 
-- ``multiple_comparisons``: building the decision family from every reading (``tested_on(readings)``) whatever is
-  declared; folding the exploratory readings into ``families``; correcting the exploratory family with the decision's.
-- ``_names_a_primary``: matching the pass rate whether or not ``passed`` is named; dropping the ``goal_check_of``
-  branch, so a check declared by its text falls to the exploratory family.
+- ``what_decides``: every asked reading deciding with none declared; the pass rate alone whatever axes are named; a
+  late primary deciding alone; the pass rate deciding an aspect that has none.
+- ``DecidedOn.primary``: matching the pass rate whether or not ``passed`` is named; dropping the ``goal_check_of``
+  branch, so a check declared by its text falls to the leads.
+- ``multiple_comparisons``: folding the leads into ``families``; ``_lead_family``: giving a lead a verdict or a
+  corrected p, or reading its interval at the family's level.
 - ``MultipleComparisons.stated_families``: returning ``families`` alone, so the page's forms never meet a lead.
+- ``campaign_readings``: calling a pass rate its aspect is not decided on.
 - ``late_criteria``: leaving the primary readings untimed.
 - ``reading_scope``: labelling only off-axis readings exploratory (dimensions or measures).
 - ``_refuse_unread_primary_readings``: dropping the call from the gate, or the axis-scope filter.
@@ -33,8 +37,9 @@ from threetears.evals.analysis.report.aspect.contrasts import contrast_rows
 from threetears.evals.analysis.report.blocks import DisclosureBlock, TableBlock
 from threetears.evals.analysis.report.build import build_code_only_report
 from threetears.evals.analysis.bundle.confounds import confound_catalog
-from threetears.evals.analysis.campaign_readings import campaign_readings
+from threetears.evals.analysis.campaign_readings import AspectReading, campaign_readings
 from threetears.evals.analysis.bundle.schema import Confound
+from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.actions import ActionOutcome, MountedTool, eval_catalogue, standard_tools
 from threetears.evals.analysis.campaigns import add_runs_to_campaign, create_campaign, set_campaign_control
@@ -86,6 +91,8 @@ def _bundle(
     asked_after_runs: bool = False,
     graded: bool = False,
     planned_looks: int | None = None,
+    checked: bool = True,
+    asked: bool = True,
 ) -> AnalysisContextBundle:
     """A control and one contrast over twelve cases, scored on one capability dimension per entry of ``differences``
     (the control 3 everywhere, the contrast 3 plus the difference), under the question "is the contrast better?" asked
@@ -95,7 +102,8 @@ def _bundle(
     check on every case and the control on three (:data:`CHECK_PASSES`), field accuracy spreads widely by case and
     moves by under a point on the contrast, and the contrast costs a cent less a document; only the control's results
     carry a manual review rate; the 95th-percentile extraction time is 3.0 ms on every control case and 3.5 on every
-    contrast case. ``planned_looks`` is the design's plan of looks."""
+    contrast case. ``checked`` False leaves the check out, so nothing the aspect grades can fail a trial. ``planned_looks``
+    is the design's plan of looks; ``asked`` False asks no question."""
     return _declared_bundle(
         differences,
         primary=primary,
@@ -103,6 +111,8 @@ def _bundle(
         asked_after_runs=asked_after_runs,
         graded=graded,
         planned_looks=planned_looks,
+        checked=checked,
+        asked=asked,
     )[1]
 
 
@@ -114,8 +124,12 @@ def _declared_bundle(
     asked_after_runs: bool = False,
     graded: bool = False,
     planned_looks: int | None = None,
+    checked: bool = True,
+    asked: bool = True,
+    margin: float | None = None,
+    choice: bool = False,
 ) -> tuple[EvalCampaign, AnalysisContextBundle]:
-    """:func:`_bundle`'s campaign, and its bundle."""
+    """:func:`_bundle`'s campaign, and its bundle; ``margin`` is the aspect's, and a ``choice`` names no control."""
     runs = []
     results: dict[str, list[EvalResult]] = {}
     for model in (CONTROL, CONTRAST):
@@ -130,7 +144,7 @@ def _declared_bundle(
                 test_case_id=f"tc-{case:02d}",
                 goal_state_outcomes=(
                     [GoalStateOutcome(expression=EVERY_FIELD_EMITTED, passed=model == CONTRAST or case in CHECK_PASSES)]
-                    if graded
+                    if graded and checked
                     else []
                 ),
                 host_measures=(
@@ -161,30 +175,46 @@ def _declared_bundle(
             )
             for case in range(12)
         ]
-    asked = min(run.created_at for run in runs)
+    when = min(run.created_at for run in runs)
     if asked_after_runs:
-        asked = (datetime.fromisoformat(max(run.created_at for run in runs)) + timedelta(days=1)).isoformat()
+        when = (datetime.fromisoformat(max(run.created_at for run in runs)) + timedelta(days=1)).isoformat()
     campaign = make_aspect_campaign(
         label="b",
         run_ids=[run.id for run in runs],
         design=minimal_aspect_design(
-            merit_axes=merit_axes or ["quality"], primary_readings=list(primary), planned_looks=planned_looks
+            merit_axes=(["quality"] if merit_axes is None else merit_axes) if asked else None,
+            primary_readings=list(primary),
+            planned_looks=planned_looks,
         ),
-        question="is the contrast better?",
-        asked_at=asked,
-        control=CampaignArm(
+        question="is the contrast better?" if asked else "",
+        asked_at=when if asked else None,
+        control=None
+        if choice
+        else CampaignArm(
             label="control",
             role="control",
             variant_key=fixture_variant_key(CONTROL),
             identity_version=IDENTITY_VERSION,
-            named_at=asked,
+            named_at=when,
         ),
+        margin=margin,
         scope_id=runs[0].scope_id,
         name="primary readings",
         subject_id=runs[0].subject_snapshot.subject_id,
         subject_kind="s",
     )
     return campaign, assemble_context_bundle(campaign, storage=ToyhostStorage(runs, results), profile=toyhost_profile())
+
+
+#: The graded fixture's one check, as the bundle reads its rate.
+CHECK = goal_check_measure(EVERY_FIELD_EMITTED)
+
+
+def _leads(bundle: AnalysisContextBundle) -> ComparisonFamily:
+    """The aspect's leads."""
+    leads = bundle.multiple_comparisons.exploratory
+    assert leads is not None
+    return leads
 
 
 def _decision(bundle: AnalysisContextBundle) -> ComparisonFamily:
@@ -205,24 +235,80 @@ _TEN = [BORDERLINE, *([NOISE] * 9)]
 
 
 class TestNoneDeclared:
-    def test_a_design_declaring_none_stores_and_reads_as_before(self) -> None:
-        """The field is left out of the stored design and of the bundle while empty, and the decision family is every
-        asked reading and the pass rate, as before the field."""
+    """Owner ruling, 2026-12-24 (what decides a campaign when nobody says): the pass rate, plus cost, speed or
+    reliability where the question asks about them."""
+
+    def test_the_pass_rate_alone_decides_and_every_other_reading_is_a_lead(self) -> None:
         assert "primary_readings" not in minimal_aspect_design().to_dict()
         bundle = _bundle(_TEN)
 
-        dumped = bundle.model_dump(mode="json")
-        assert "exploratory" not in dumped["multiple_comparisons"]
-        assert "primary_readings" not in dumped["multiple_comparisons"]["families"][0]
-        assert bundle.multiple_comparisons.exploratory is None
         family = _decision(bundle)
-        assert sorted(_readings(family)) == sorted(["passed", *(_dim(index) for index in range(10))])
-        assert _verdict(family, _dim(0)) == "not_separated", "corrected across eleven, the borderline reading is lost"
+        assert _readings(family) == ["passed"]
+        assert family.family_size == 1
+        assert "primary_readings" not in bundle.model_dump(mode="json")["multiple_comparisons"]["families"][0]
+        assert sorted(_readings(_leads(bundle))) == sorted(_dim(index) for index in range(10))
+        assert family.disclosure.startswith(
+            "No reading was declared to decide this question, so its pass rate decides it; every other reading is a lead"
+        )
+
+    def test_the_axes_the_question_names_decide_beside_it(self) -> None:
+        """Quality is what the pass rate reads, so naming it adds nothing; cost and speed add their own readings."""
+        bundle = _bundle([NOISE], merit_axes=["quality", "cost", "latency"], graded=True)
+
+        family = _decision(bundle)
+        assert sorted(_readings(family)) == ["cost_per_document_usd", "p95_extract_ms", "passed"]
+        assert sorted(_readings(_leads(bundle))) == sorted(["field_accuracy", CHECK, _dim(0)])
+        assert "with its readings on cost and speed, which the question asks about" in family.disclosure
+
+    def test_an_unscoped_question_names_no_axis_so_its_pass_rate_alone_decides(self) -> None:
+        bundle = _bundle([NOISE], merit_axes=[], graded=True)
+
+        assert _readings(_decision(bundle)) == ["passed"]
+        assert {"cost_per_document_usd", "p95_extract_ms"} <= set(_readings(_leads(bundle)))
+
+    def test_the_one_check_a_pass_is_made_of_decides_under_its_own_name(self) -> None:
+        """Its rate is the pass rate case for case: one row, marked as the pass, and no second row repeating it."""
+        bundle = _bundle([], graded=True)
+
+        (comparison,) = _decision(bundle).comparisons
+        assert comparison.name == CHECK and comparison.whole_pass
+        assert comparison.verdict == "improved"
+        assert "passed" not in _readings(_leads(bundle))
+        assert CHECK not in bundle.reading_scope.exploratory_measures
+
+    def test_with_no_pass_rate_every_reading_asked_about_decides(self) -> None:
+        """Nothing the aspect grades can fail a trial, so the question has only its numbers to be decided on."""
+        bundle = _bundle([], merit_axes=["quality", "cost"], graded=True, checked=False)
+
+        family = _decision(bundle)
+        assert sorted(_readings(family)) == ["cost_per_document_usd", "field_accuracy"]
+        assert bundle.multiple_comparisons.exploratory is None
+        assert family.disclosure.startswith("Nothing this aspect grades can fail a trial, so it has no pass rate")
+
+    def test_an_aspect_asked_nothing_is_decided_on_its_pass_rate(self) -> None:
+        bundle = _bundle(_TEN, asked=False)
+
+        family = _decision(bundle)
+        assert _readings(family) == ["passed"]
+        assert family.aspect is None, "no question's family"
+        assert family.disclosure.startswith(
+            "This campaign asks no question of this aspect, so its pass rate decides it. Every other reading is a lead. "
+        )
+        assert len(_readings(_leads(bundle))) == 10
+
+    def test_asked_nothing_and_with_no_pass_rate_nothing_decides(self) -> None:
+        bundle = _bundle([], graded=True, checked=False, asked=False)
+
+        family = _decision(bundle)
+        assert family.comparisons == [] and family.family_size == 0
+        assert "nothing here is decided" in family.disclosure
+        assert "field_accuracy" in _readings(_leads(bundle))
 
 
 class TestTheDecisionFamily:
     def test_the_declared_reading_is_the_whole_decision_family_and_separates_alone(self) -> None:
-        bundle = _bundle(_TEN, primary=[_dim(0)])
+        # One look planned, so it may spend the whole 5%: a first look with none planned spends half.
+        bundle = _bundle(_TEN, primary=[_dim(0)], planned_looks=1)
 
         family = _decision(bundle)
         assert _readings(family) == [_dim(0)], "the pass rate is not named, so it is not in the decision family"
@@ -233,22 +319,34 @@ class TestTheDecisionFamily:
             f"The question is decided on the primary readings its design declared ({_dim(0)})"
         )
 
-    def test_every_other_reading_is_an_exploratory_family_corrected_on_its_own(self) -> None:
-        """The leads are corrected among themselves, apart from the decision: a clear lead separates in them, and none
-        of them is in the decision family any reader of ``families`` reads."""
+    def test_every_other_reading_is_a_lead_and_is_called_nothing(self) -> None:
+        """A clear difference among the leads keeps its figures and is called nothing (owner ruling, 2026-12-24: every
+        other measure shows its numbers with no word for better or worse), and none is in the decision family any reader
+        of ``families`` reads."""
         bundle = _bundle([BORDERLINE, CLEAR, *([NOISE] * 8)], primary=[_dim(0)])
 
-        exploratory = bundle.multiple_comparisons.exploratory
-        assert exploratory is not None
-        assert sorted(_readings(exploratory)) == sorted(["passed", *(_dim(index) for index in range(1, 10))])
-        assert exploratory.family_size == 10, "the leads' own m: nine dimensions and the pass rate"
-        assert exploratory.correction == "holm"
-        assert _verdict(exploratory, _dim(1)) == "improved"
-        assert exploratory.disclosure.startswith("Exploratory:")
-        assert exploratory.aspect == "b"
-        assert exploratory.primary_readings == []
+        leads = _leads(bundle)
+        assert sorted(_readings(leads)) == sorted(["passed", *(_dim(index) for index in range(1, 10))])
+        (clear,) = [comparison for comparison in leads.comparisons if comparison.name == _dim(1)]
+        assert clear.p_raw is not None and clear.p_raw < 0.001
+        assert clear.interval is not None and clear.interval[0] > 0
+        assert clear.verdict == "not_separated"
+        assert clear.not_separated_reason == "a lead, which this aspect is not decided on"
+        assert {comparison.p_adjusted for comparison in leads.comparisons} == {None}
+        assert leads.family_size == 0, "corrected with nothing"
+        assert leads.interval_level == 0.95, "each read on its own"
+        assert leads.disclosure.startswith("These readings are leads")
+        assert leads.aspect == "b"
+        assert leads.primary_readings == []
         # Every reader of the decision reads `families` (or the rows built from it): no lead is there.
         assert len(contrast_rows(bundle)) == 1, "the contrast verdicts read the one primary contrast, no lead"
+
+    def test_a_lead_that_could_not_be_tested_still_says_why(self) -> None:
+        bundle = _bundle([], primary=["passed"], merit_axes=["quality", "reliability"], graded=True)
+
+        (review,) = [one for one in _leads(bundle).comparisons if one.name == "manual_review_rate"]
+        assert review.verdict == "untested" and review.untested_reason
+        assert "1 could not be tested; each says why." in _leads(bundle).disclosure
 
     def test_the_pass_rate_joins_the_decision_family_when_named(self) -> None:
         family = _decision(_bundle(_TEN, primary=[_dim(0), "passed"]))
@@ -281,7 +379,9 @@ class TestTheDecisionFamily:
         scope = _bundle(_TEN, primary=[_dim(0)]).reading_scope
 
         assert scope.exploratory_dimensions == sorted(_dim(index) for index in range(1, 10))
-        assert _bundle(_TEN).reading_scope.exploratory_dimensions == [], "with none declared, as before"
+        assert _bundle(_TEN).reading_scope.exploratory_dimensions == sorted(_dim(index) for index in range(10)), (
+            "with none declared, the pass rate decides"
+        )
 
 
 class TestThePage:
@@ -297,19 +397,20 @@ class TestThePage:
         assert len(leads.rows) == 10
         assert {row["question"].value for row in tables["exploratory_comparison_statistics"].rows} == {"exploratory"}
         notes = [block.text for block in report.blocks if isinstance(block, DisclosureBlock)]
-        assert any(text.startswith("Exploratory:") for text in notes)
+        assert any(text.startswith("These readings are leads") for text in notes)
 
-    def test_with_none_declared_the_page_holds_no_exploratory_table(self) -> None:
+    def test_with_none_declared_the_leads_are_the_same_table(self) -> None:
         report = build_code_only_report(_bundle(_TEN), assembled_at="2026-12-15T00:00:00Z")
+        tables = {block.name: block for block in report.blocks if isinstance(block, TableBlock)}
 
-        assert not [block for block in report.blocks if isinstance(block, TableBlock) and "exploratory" in block.name]
+        assert len(tables["comparisons"].rows) == 1
+        assert len(tables["exploratory_comparisons"].rows) == 10
 
     def test_a_lead_is_stated_in_the_page_s_forms_as_a_decision_contrast_is(self) -> None:
         """The page's forms are built over the leads too: field accuracy's change has its places set from its interval, where a reading the forms never met would fall
         back to bare places."""
         bundle = _bundle([], primary=["passed"], merit_axes=["quality", "cost"], graded=True)
-        exploratory = bundle.multiple_comparisons.exploratory
-        assert exploratory is not None and "cost_per_document_usd" in _readings(exploratory)
+        assert "cost_per_document_usd" in _readings(_leads(bundle))
 
         forms = PageForms.of_bundle(bundle)
         places = forms.contrast_places("field_accuracy", "measure")
@@ -347,8 +448,8 @@ class TestThePage:
         assert methods["Readings not shown"] == "1 carried by no trial: Manual review rate"
 
     def test_a_plan_of_looks_the_leads_went_past_is_stated_for_them(self) -> None:
-        """The leads' intervals hold at their own family's level, so where their plan of looks is not kept the page
-        says so for them, naming them, as it does for the decision's."""
+        """Each lead's interval is read at its own level, so where the plan of looks is not kept the page says so for
+        them, naming them, as it does for the decision's calls."""
         bundle = _bundle(_TEN, primary=[_dim(0)], planned_looks=2)
         assert bundle.reading_scope.looks is not None
         past = bundle.reading_scope.looks.model_copy(update={"taken": 3, "recorded": True, "evidence_changes": None})
@@ -356,8 +457,22 @@ class TestThePage:
         report = build_code_only_report(bundle, assembled_at="2026-12-15T00:00:00Z")
 
         notes = [block.text for block in report.blocks if isinstance(block, DisclosureBlock)]
-        (leads,) = [text for text in notes if text.startswith("95% (adjusted for 10 comparisons) is the level")]
+        (leads,) = [
+            text
+            for text in notes
+            if text.startswith("95% is the level each lead's interval") and "extraction d9" in text
+        ]
         assert "extraction d9 (judged) and Pass rate had is 3, past the plan" in leads
+
+    def test_with_no_plan_no_lead_is_said_to_hold_over_the_looks_taken(self) -> None:
+        """With no plan a lead is read at 95% at every look, and pays for none of them."""
+        bundle = _bundle(_TEN, primary=[_dim(0)])
+        again = Looks(planned=None, taken=2, lower_bound=True, tests=["bounded", "sign_flip", "t"])
+        bundle = bundle.model_copy(update={"reading_scope": bundle.reading_scope.model_copy(update={"looks": again})})
+        report = build_code_only_report(bundle, assembled_at="2026-12-15T00:00:00Z")
+        notes = [block.text for block in report.blocks if isinstance(block, DisclosureBlock)]
+        assert any("the level the calls of better and worse are held to" in text for text in notes)
+        assert not [text for text in notes if "each lead's interval is read to hold" in text]
 
     def test_the_campaign_code_page_reads_a_lead_at_the_aspect_page_s_places(self) -> None:
         """A lead's change is among the figures the code page sets its places from, as the aspect page's is: the
@@ -398,8 +513,11 @@ class TestTiming:
 
         assert not [criterion for criterion in late if criterion.criterion == "primary_reading"]
 
-    def test_declared_after_the_first_result_it_is_named_as_set_late_and_still_decides(self) -> None:
-        """Timed at the aspect's question, as its bars are; disclosed, never enforced."""
+    def test_declared_after_the_first_result_every_reading_it_could_have_been_picked_from_decides(self) -> None:
+        """A primary named once its results could be seen may be the best of many: read alone it is called by luck far
+        more often than it states, so the question is decided on all of them, corrected together (the plan's rule for the
+        2026-12-24 ruling, which spends the whole of the 5% on what was fixed in advance). Timed at the aspect's
+        question, as its bars are."""
         bundle = _bundle(_TEN, primary=[_dim(0)], asked_after_runs=True)
 
         late = [
@@ -407,7 +525,71 @@ class TestTiming:
         ]
         assert [criterion.name for criterion in late] == [_dim(0)]
         assert late[0].set_at is not None
-        assert _readings(_decision(bundle)) == [_dim(0)]
+        family = _decision(bundle)
+        assert sorted(_readings(family)) == sorted(["passed", *(_dim(index) for index in range(10))])
+        assert _verdict(family, _dim(0)) == "not_separated", "corrected across eleven, the borderline reading is lost"
+        assert family.primary_readings == [_dim(0)]
+        assert family.disclosure.startswith(
+            f"Its primary readings ({_dim(0)}) were not declared before its first result"
+        )
+        assert bundle.multiple_comparisons.exploratory is None
+
+
+class TestThePassRateSCall:
+    """The campaign's own reading of the pass rate follows what its aspect is decided on."""
+
+    def _reading(self, **declared: Any) -> AspectReading:
+        campaign, bundle = _declared_bundle([], graded=True, **declared)
+        (reading,) = campaign_readings(campaign, {"b": bundle}, arms=self._arms(campaign)).readings
+        return reading
+
+    @staticmethod
+    def _arms(campaign: EvalCampaign) -> list[CampaignArm]:
+        contrast = CampaignArm(
+            label="contrast",
+            role="candidate",
+            variant_key=fixture_variant_key(CONTRAST),
+            identity_version=IDENTITY_VERSION,
+        )
+        return [*campaign.arms, contrast]
+
+    def test_where_it_decides_it_is_called(self) -> None:
+        assert self._reading().reading == "better"
+        assert self._reading(primary=["passed"]).reading == "better"
+        assert self._reading(primary=[EVERY_FIELD_EMITTED]).reading == "better", "the one check is the pass rate"
+
+    def test_where_another_reading_decides_it_is_a_lead(self) -> None:
+        reading = self._reading(primary=["field_accuracy"])
+
+        assert reading.change == 75.0
+        assert reading.reading == "unclear"
+        assert reading.p_holm is None, "it is in no family"
+        assert reading.interval is not None and reading.interval[0] > 0, "its interval is still shown"
+        assert reading.confidence == 0.95
+        assert reading.reason == (
+            "contrast's change is a lead: this aspect is not decided on its pass rate, so it is not called better or "
+            "worse"
+        )
+
+    def test_a_lead_can_still_read_within_the_margin(self) -> None:
+        """No worse than the margin is a claim of its own, which needs no place in the family."""
+        assert self._reading(primary=["field_accuracy"], margin=10.0).reading == "within_margin"
+
+    @pytest.mark.parametrize(("primary", "ahead"), [((), True), (("field_accuracy",), False)])
+    def test_a_choice_s_pairs_are_called_where_the_pass_rate_decides(
+        self, primary: tuple[str, ...], ahead: bool
+    ) -> None:
+        campaign, bundle = _declared_bundle([], graded=True, primary=primary, choice=True)
+        control = CampaignArm(
+            label="control",
+            role="candidate",
+            variant_key=fixture_variant_key(CONTROL),
+            identity_version=IDENTITY_VERSION,
+        )
+        (pair,) = campaign_readings(campaign, {"b": bundle}, arms=[control, *self._arms(campaign)]).pairs
+
+        assert (pair.ahead is not None) is ahead
+        assert (pair.p is not None) is ahead
 
 
 class TestTheDeclaration:
@@ -608,7 +790,7 @@ class TestSetOnAFinishedRound:
         round_a = off_loop(_declared_and_run, fixture)
         before = off_loop(_bundle_of, fixture, round_a.id)
         assert before.reading_scope.late_criteria == [], "the finished round was declared before its results"
-        assert _PRIMARY in _readings(_decision(before)) and len(_readings(_decision(before))) > 1
+        assert _readings(_decision(before)) == ["passed"], "with none declared, the pass rate decides"
 
         created = await _create(
             fixture, aspects_from=[round_a.id], primary_readings={fixture.campaign.behavior: [_PRIMARY]}
@@ -620,9 +802,11 @@ class TestSetOnAFinishedRound:
         assert bundle.declared is not None and bundle.declared.asked_at == round_a.aspects[0].asked_at
         assert bundle.declared.primary_readings_declared_at == late.set_at
         family = _decision(bundle)
-        assert _readings(family) == [_PRIMARY] and family.primary_readings == [_PRIMARY]
-        assert bundle.multiple_comparisons.exploratory is not None
-        assert set(_readings(bundle.multiple_comparisons.exploratory)) == set(_readings(_decision(before))) - {_PRIMARY}
+        assert family.primary_readings == [_PRIMARY]
+        assert set(_readings(family)) == {*_readings(_decision(before)), *_readings(_leads(before))}, (
+            "named late, so decided on every reading it could have been picked from"
+        )
+        assert bundle.multiple_comparisons.exploratory is None
 
         report = build_code_only_report(bundle, assembled_at=utc_now_iso())
         timing = [

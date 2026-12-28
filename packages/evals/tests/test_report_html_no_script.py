@@ -247,8 +247,9 @@ def test_a_static_page_s_drawings_render_with_no_script_and_no_injected_element(
 
 
 @pytest.mark.browser
-def test_once_the_kit_has_drawn_the_charts_no_injected_markup_is_an_element(tmp_path: Path) -> None:
-    """In headless Chromium, after the kit has drawn every chart of the hostile report: the page holds its one
+@pytest.mark.parametrize("width", [1200, 390])
+def test_once_the_kit_has_drawn_the_charts_no_injected_markup_is_an_element(tmp_path: Path, width: int) -> None:
+    """In headless Chromium at a page's width and a phone's, after the kit has drawn every chart of the hostile report: the page holds its one
     script, no element the markup in the labels tried to add, every chart drawn with no error, the injected markup
     present as words, and every tooltip nothing but text (the first line bold)."""
     reason = chromium_unavailable()
@@ -272,7 +273,7 @@ def test_once_the_kit_has_drawn_the_charts_no_injected_markup_is_an_element(tmp_
         tipCount: document.querySelectorAll('[data-tip]').length,
       };
     }"""
-    seen, errors = rendered(page, probe)
+    seen, errors = rendered(page, probe, width=width)
     assert errors == []
     assert seen["scripts"] == 1
     assert seen["injected"] == []

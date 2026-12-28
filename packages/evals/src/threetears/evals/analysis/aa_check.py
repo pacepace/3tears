@@ -4,13 +4,23 @@ An arm launched again with ``replicate`` above 1 (the control run twice, or a ca
 setup set up again: whatever separates the two is the rig's, never the arm's. So the two are read against each other on
 every reading the aspect's contrasts read, through the functions those contrasts are read by
 (:func:`~threetears.evals.analysis.bundle.comparisons.identical_arms_readings`), paired by case, and every reading of a
-pair on every aspect is corrected as one two-sided Holm family (:func:`aa_checks`). Each reading's result is a
+pair on every aspect is corrected together (:func:`aa_checks`). Each reading's result is a
 :class:`~threetears.evals.analysis.checks.Check` of the rig (``instrument`` ``rig``, ``against`` ``identical_arms``):
 
 - ``met``: the two are shown equivalent at the reading's declared margin (``paired_equivalence``); never without one.
 - ``undecided``: they did not separate, and equivalence is not shown.
 - ``not_met``, ``identical_arms_separated``: they separated. Every ``improved`` contrast the check covers on that
   reading is set aside for it, since the setup alone moved the reading that far.
+
+**They separate by the rule that calls arms** (:mod:`~threetears.evals.analysis.shown`), over the readings each aspect is
+decided on and at the part of the 5% this read of it may spend: a check read more strictly than the calls it speaks for
+would stay quiet on a gap that is called. Where one reading decides one aspect, a gap that would be called between two arms
+is never one the check stays quiet on; over several readings or aspects it can be. Each time it is read, it raises an alarm
+by luck at most 1 time in 20 for each arm set up again. A reading that decides nothing is called nothing, so it never
+separates: it keeps its figures, and may be ``met``.
+Past the looks the design plans, and while a run of the arm has trials to come, nothing separates.
+The other results:
+
 - ``insufficient``, ``not_recorded``: the candidate was launched in another launch group than the arm set up again,
   so the check does not speak for its contrasts.
 - ``insufficient``, ``identity_unrecorded``: either side's identity is unrecorded on a coordinate (a response named no
@@ -31,7 +41,8 @@ rig where the arm's first set-ups ran under a rig that differs in anything else 
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections import Counter
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -40,6 +51,8 @@ from threetears.evals.analysis.bundle.comparisons import (
     identical_arms_family,
     identical_arms_readings,
 )
+from threetears.evals.analysis.bundle.counted import run_elsewhere
+from threetears.evals.analysis.bundle.deciding import DecidedOn
 from threetears.evals.analysis.bundle.observations import measure_definition_levels
 from threetears.evals.analysis.bundle.schema import FamilyComparison, JudgedMeasure
 from threetears.evals.analysis.checks import Check
@@ -159,6 +172,8 @@ def aa_pairs(
     profile: HostProfile,
     run_margins: Mapping[str, float] | None,
     standard: PassStandard,
+    deciding: DecidedOn,
+    unfinished: Collection[str],
 ) -> list[AaPair]:
     """Every arm an aspect's runs set up again, each tested against its first set-up on every reading, uncorrected.
 
@@ -176,6 +191,8 @@ def aa_pairs(
     :param profile: The host whose vocabulary this reads.
     :param run_margins: The margins every member run declared alike on a core rate measure.
     :param standard: What the aspect holds a trial to.
+    :param deciding: What the aspect is decided on (:func:`~threetears.evals.analysis.bundle.deciding.what_decides`).
+    :param unfinished: The arms a first run of which has trials to come.
     :return: One pair per arm and set-up, in that order.
     """
     first_of: dict[str, list[EvalRun]] = {}
@@ -214,6 +231,8 @@ def aa_pairs(
             profile=profile,
             run_margins=run_margins,
             standard=standard,
+            deciding=deciding,
+            waits=variant in unfinished or _to_come(runs, results_by_run),
         )
         pairs.append(
             AaPair(
@@ -229,27 +248,37 @@ def aa_pairs(
     return pairs
 
 
-def aa_checks(aspects: Sequence[Sequence[AaPair]]) -> list[list[Check]]:
+def _to_come(runs: Sequence[EvalRun], results_by_run: Mapping[str, Sequence[ResultView]]) -> bool:
+    """Whether the second set-up has trials to come: a run of it did not finish, and the others did not run its cases."""
+    ran = Counter(result.test_case_id for run in runs for result in results_by_run.get(run.id, ()))
+    return any(run.status != "completed" and not run_elsewhere(run, ran) for run in runs)
+
+
+def aa_checks(aspects: Sequence[Sequence[AaPair]], looks: Sequence[tuple[int | None, int | None]]) -> list[list[Check]]:
     """Every A/A check of a campaign, each aspect's in its order: the one place the A/A readings are corrected.
 
     **One family per pair over every aspect** (design-judges C-8; owner ruling 2026-12-15). An arm set up again is one
-    pair wherever the campaign reads it, so its readings on every aspect are corrected together, once, by Holm's method
-    (:func:`~threetears.evals.analysis.bundle.comparisons.identical_arms_family`); no aspect corrects its share first.
-    The aspects' own contrasts keep their per-aspect families.
+    pair wherever the campaign reads it, so its readings on every aspect are corrected together, once
+    (:func:`~threetears.evals.analysis.bundle.comparisons.identical_arms_family`), and apart from the rows the campaign
+    is decided on.
 
     :param aspects: Each aspect's pairs (:func:`aa_pairs`), in the campaign's order; empty for an aspect with none.
+    :param looks: The looks each aspect's calls are read at: those the plan in force allows, None where none is, and those
+        taken, a late version's left out. The calls' own, never the aspect's: a check that had spent more than them would
+        stay quiet on a gap they call.
     :return: Each aspect's checks, in the order given: per pair, in the order of the arm, its set-up and the reading;
         for the control set up again, one per reading for the candidates it covers and one for those it does not.
     """
-    families: dict[tuple[str, int], list[AaPair]] = {}
-    for pairs in aspects:
+    families: dict[tuple[str, int], list[tuple[AaPair, IdenticalArmsReadings]]] = {}
+    for pairs, (planned, taken) in zip(aspects, looks, strict=True):
         for pair in pairs:
             if pair.readings is not None:
-                families.setdefault((pair.variant, pair.replicate), []).append(pair)
+                read = pair.readings._replace(planned=planned, taken=taken)
+                families.setdefault((pair.variant, pair.replicate), []).append((pair, read))
     corrected: dict[int, list[FamilyComparison]] = {}
     for members in families.values():
-        readings = [pair.readings for pair in members if pair.readings is not None]
-        for pair, comparisons in zip(members, identical_arms_family(readings), strict=True):
+        called = identical_arms_family([read for _, read in members])
+        for (pair, _), comparisons in zip(members, called, strict=True):
             corrected[id(pair)] = comparisons
     return [[check for pair in pairs for check in _pair_checks(pair, corrected.get(id(pair), []))] for pairs in aspects]
 

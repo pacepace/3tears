@@ -690,6 +690,13 @@ _V2_RANGED_ENDS: Final = {
 }
 
 
+#: What a campaign with no control said of its comparisons when the ``v2:`` fingerprints were taken.
+_V2_NO_CONTROL = (
+    "No control resolved, so there is no arm for a contrast to be tested against and no separation between arms is tested "
+    "here; every comparison in this campaign is marginal."
+)
+
+
 def _with_v2_ranged_ends(node: Any) -> Any:
     """A bundle's document with each interval end of :data:`_V2_RANGED_ENDS` as its ``v2:`` fingerprint was taken."""
     if isinstance(node, dict):
@@ -709,7 +716,10 @@ def test_a_fingerprint_stored_under_version_2_is_reproduced_through_like(name: s
     factor replacing the earlier one. ``scaled_two_aspects``' ``tpl-support`` holds two, the pool's and the aarch64
     dev container's on glibc 2.39: a version 2 fingerprint reads the platform's ``lgamma`` there, which is why it was
     replaced, and what a platform stored is what that platform reproduces. A mean on a declared range has since taken
-    another interval, so its ends are put back first: they are all that moved."""
+    another interval, and a question that declares nothing to decide it has since been decided on its pass rate alone
+    (owner ruling, 2026-12-24), and what a campaign with no control says of its comparisons points to where its versions are
+    compared, so the interval's ends, the labels of the readings that are now leads and that sentence are put back first:
+    they are all that moved."""
     read = subject(name)
     pinned = _pinned_v2()[name]
 
@@ -719,6 +729,8 @@ def test_a_fingerprint_stored_under_version_2_is_reproduced_through_like(name: s
     for aspect in aspects:
         stored = pinned[aspect.aspect]
         document = _with_v2_ranged_ends(aspect.to_dict())
+        document["reading_scope"] |= {"exploratory_measures": ["cost_usd"], "exploratory_dimensions": []}
+        document["multiple_comparisons"]["withheld"] = _V2_NO_CONTROL
         assert evidence_digest(document, like=stored[0]) in stored, (name, aspect.aspect)
         assert aspect.fingerprint(like=stored[0]) not in stored, "the control: the ends moved"
         assert aspect.fingerprint(like=stored[0]).startswith("v2:")

@@ -19,7 +19,7 @@ the control. Everything here is the engine's own path, composed:
 - **The control is named from the control arm's run**, by the arm's own name, as the campaign is created: its variant
   key is the one that run's observations carry.
 - **The report is the campaign's report**: with no analysis generated, the code-only report, whose contrasts table
-  tests every other arm against the control on every reading, Holm-corrected, and says which separated.
+  tests every other arm against the control on every reading, corrected together, and says which separated.
 
 **Printed, a result is quiet** (:meth:`Result.render`): the verdict, each arm's scoreboard and readings, the top
 misses, and where the runs are stored. What is never quieted is printed whatever is asked: errors, exclusions and
@@ -65,6 +65,7 @@ from threetears.evals.kernel import (
     CONFUSION_CELL_MEASURE,
     MATCH_MEASURE,
     ArmGuardrails,
+    GuardrailCheck,
     GuardrailMargin,
     GuardrailReadings,
     confusion_cell,
@@ -86,13 +87,14 @@ from threetears.evals.kernel.text_block import one_line
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, ArmScoreboard
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.bundle.comparisons import (
-    LATE_QUESTION_SENTENCE,
     REREAD_SENTENCE,
+    RESTART_SENTENCE,
+    late_question_said,
     read_by_bet,
     undo_lowering_ignored,
 )
 from threetears.evals.quick.continuation import MEMORY_WHERE, UNKEPT_SENTENCE
-from threetears.evals.analysis.bundle.trials import case_outcomes, trial_order
+from threetears.evals.analysis.bundle.trials import case_outcomes, declared_readings, listed_readings, trial_order
 from threetears.evals.analysis.cells import cell_ref
 from threetears.evals.analysis.confusion import confusion_matrix, label_statistics
 from threetears.evals.analysis.run_ending import stopped_short
@@ -157,6 +159,9 @@ QUIET_MISSES = 5
 
 #: How many characters of an answer a miss line shows where the graded field cannot be read off it.
 _MISS_ANSWER_CHARS = 120
+
+#: What a guardrail comes to, from the one that lets an arm through to the one that keeps it back.
+_KEEPS_BACK = ("held", "undecided", "breached")
 
 
 def coordinates(arm: str) -> dict[str, str] | None:
@@ -247,13 +252,15 @@ class Result:
     :ivar store: Where the runs are stored, in words: the file, or that they are held in memory.
     :ivar fields: The eval's field graders, in the order listed; the classifier is the first not declared a guardrail.
     :ivar grader_readings: The measure each grader reads, in the order the eval lists its graders: the classifier's
-        ``accuracy``, any other field's or function's own name, a judge's every dimension. A comparison's first line
-        leads on the first of these the contrasts tested; empty when the result was built without them.
+        ``accuracy``, any other field's or function's own name, a judge's every dimension, and for a check of a world
+        the measure its rows and verdicts carry (``goal_state:<check>``), or its text where no trial was graded on it.
+        A comparison's first line leads on the first of these the contrasts tested; empty when the result was built
+        without them.
     :ivar question: The one sentence the comparison answers, as the eval declared it and its campaign asks it; ``None``
-        when none was declared, and every reading is a lead.
-    :ivar margin: How far the pass rate may fall below the control before it is shown worse, in the measure's units (a
-        share of 0 to 1), as the eval declared it: a non-inferiority question's. ``None`` declares none: a question
-        with no margin asks whether a candidate does better (a superiority question), read against zero.
+        when none was declared, so every reading decides it, all corrected together.
+    :ivar margin: The drop below the control the eval accepts in the pass rate, in the measure's units (a share of 0 to
+        1): a version shown within it is no worse than the margin. A non-inferiority question's; ``None`` declares none: a
+        question with no margin asks whether a candidate does better (a superiority question), read against zero.
     :ivar judge: The eval's judge, or ``None``.
     :ivar disclosures: What the run must say about how it was run, beside its readings: a tool recording replayed or
         made, a logged runner's file.
@@ -740,14 +747,28 @@ class Result:
 
     def _guardrail_said(self, arm: str) -> dict[str, str]:
         """What this comparison came to on each guardrail for ``arm``, by measure name, as its measure line says it:
-        ``guardrail undecided against v1``; the control's, that the other arms are decided against it."""
+        ``guardrail undecided against v1``, and of one that must never get worse what was counted, ``guardrail breached
+        against v1: worse on 3 of 60 cases, double-charge among them``; the control's, that the other arms are decided
+        against it. A count read under several set-ups says the one that keeps the arm back most: a breach under any, then
+        one undecided, then the one held on fewest cases."""
         if arm == self.control:
             return {
                 check.name: "the guardrail the other arms are decided against"
                 for check in self.guardrail_readings.checks
             }
         control = _shown_arm_name(self.control)
-        return {row["measure_id"]: f"guardrail {row['outcome']} against {control}" for row in self.guardrails(arm)}
+        rows = self.guardrails(arm)
+        # The last row of a measure is the one its line says.
+        rows.sort(
+            key=lambda row: (
+                (0, 0) if row["count"] is None else (_KEEPS_BACK.index(row["outcome"]), -row["count"]["cases"])
+            )
+        )
+        return {
+            row["measure_id"]: f"guardrail {row['outcome']} against {control}"
+            + ("" if row["count"] is None else str(row["decision"]).removeprefix(row["outcome"]))
+            for row in rows
+        }
 
     def _measure_texts(self, forms: PageForms, summary: EvalSummary, arm: str) -> list[str]:
         """Each measure's line, the classifier's ``match`` under its field's name and its matrix's count left out.
@@ -912,21 +933,25 @@ class Result:
         (:func:`~threetears.evals.analysis.bundle.comparisons.read_by_bet`) and its runs are kept in a store a later run
         continues it from; where they were kept in memory, that running it again is a new comparison
         (:data:`~threetears.evals.quick.continuation.UNKEPT_SENTENCE`), which is what the page's sentence, said of a
-        store that keeps the runs, comes to there. Empty for one arm, or a family no bet read. A question set after the
-        results (:data:`~threetears.evals.analysis.bundle.comparisons.LATE_QUESTION_SENTENCE`), and a lowering of how hard the
+        store that keeps the runs, comes to there. Where the cases of all it is decided on disagree, that only a new
+        comparison settles it (:data:`~threetears.evals.analysis.bundle.comparisons.RESTART_SENTENCE`), wherever its runs are
+        kept. Empty for one arm, or a family no bet read. A question set after the
+        results (:func:`~threetears.evals.analysis.bundle.comparisons.late_question_said`), and a lowering of how hard the
         switch is to undo declared after them and ignored
         (:data:`~threetears.evals.analysis.style.UNDO_LOWERING_IGNORED_SENTENCE`), say so first, as the
-        page's disclosure does: its bet leans no way."""
+        page's disclosure does."""
         families = self.report.bundle.multiple_comparisons.families
         if not any(read_by_bet(family) for family in families):
             return []
-        late = [LATE_QUESTION_SENTENCE] if any(f.primary is not None and f.lean is None for f in families) else []
+        late = list(dict.fromkeys(said for family in families if (said := late_question_said(family)) is not None))
         declared = self.report.bundle.declared
         late += (
             [UNDO_LOWERING_IGNORED_SENTENCE]
             if any(undo_lowering_ignored(family, declared) for family in families)
             else []
         )
+        if all(family.disclosure.endswith(RESTART_SENTENCE) for family in families if read_by_bet(family)):
+            return [*late, RESTART_SENTENCE]
         return [*late, UNKEPT_SENTENCE if self.store == MEMORY_WHERE else REREAD_SENTENCE]
 
     def _stopped_lines(self) -> list[str]:
@@ -1064,16 +1089,18 @@ class Result:
     def contrasts(self, reading: str | None = None) -> list[dict[str, Any]]:
         """Every contrast against the control the report tested, the ones its page leaves out under the case floor too.
 
-        :param reading: Only the rows on this reading, by its key (``"accuracy"``) or as the report heads it
-            (``"Accuracy"``); ``None`` keeps every row.
+        :param reading: Only the rows on this reading, by its key (``"accuracy"``), as the report heads it
+            (``"Accuracy"``), or, for a check of a world, as the eval lists it (``'state.lit == "yes"'``); ``None``
+            keeps every row.
         :return: One row per arm and reading, keyed ``arm`` (the arm tested, by its key in :attr:`arms`: the name
             you gave it), ``measure_id`` (the key of the measure read, to cite or filter
             on), ``question`` (in the words it was asked), ``reading`` (the measure as the report heads it),
             ``contrast`` (the arm, as the report names it), ``control`` (the control, as the report names it),
             ``control_mean`` and ``arm_mean`` (over the cases the test read), ``cases`` (how many, paired or not,
             and any one side ran that the test left out), ``delta`` (arm minus control), ``interval`` (on the
-            delta, simultaneous over the family), ``hedges_g`` (the standardized effect), ``p_adjusted`` (Holm,
-            over the campaign's family), ``verdict`` (in words, printed from ``outcome``) and ``outcome`` (the
+            delta, simultaneous over the family; None on a row that can claim nothing, whose cases disagree or whose gap
+            the trials not graded leave open, and where no test ran: never "no difference"), ``hedges_g`` (the
+            standardized effect), ``p_adjusted`` (corrected over the comparison's family), ``verdict`` (in words, printed from ``outcome``) and ``outcome`` (the
             typed verdict: ``improved``, ``regressed``, ``equivalent``, ``not_separated`` or ``untested``, which
             code branches on), and ``advice`` (what to do beside that proof, on the first grader's reading: ``switch``
             or ``keep``, which an agent branches on as it does on ``outcome``; None on any other reading, where no bet
@@ -1086,11 +1113,17 @@ class Result:
         arms = self.contrast_arms if len(self.contrast_arms) == len(rows) else (None,) * len(rows)
         keys = self.contrast_measures if len(self.contrast_measures) == len(rows) else (None,) * len(rows)
         outcomes = [verdict.outcome for verdict in typed] if len(typed) == len(rows) else [None] * len(rows)
+        wanted = None if reading is None else self._as_read(reading)
         return [
             {"arm": arm, "measure_id": key, **row, "advice": row["advice"] if advised else None, "outcome": outcome}
             for row, arm, key, outcome in zip(rows, arms, keys, outcomes, strict=True)
-            if reading is None or reading in (key, row["reading"])
+            if wanted is None or wanted in (key, row["reading"])
         ]
+
+    def _as_read(self, reading: str) -> str:
+        """A reading a caller names, by the name its rows and verdicts carry: an eval lists a world's check by its
+        text."""
+        return listed_readings([reading], self.report.bundle.measure_catalog)[0]
 
     def verdicts(self, reading: str | None = None, *, kind: VerdictKind | None = None) -> list[Verdict]:
         """The report's typed verdicts: every contrast against the control, guardrail and bar, as code reads them.
@@ -1098,33 +1131,35 @@ class Result:
         The source of truth for every verdict the report prints, which is rendered from these: branch on
         :attr:`~threetears.evals.analysis.Verdict.outcome`, never on the words.
 
-        :param reading: Only the verdicts on this reading, by its key (``"accuracy"``) or as the report heads it
-            (``"Accuracy"``); ``None`` keeps every one.
+        :param reading: Only the verdicts on this reading, named as :meth:`contrasts` reads it; ``None`` keeps every
+            one.
         :param kind: Only ``"contrast"``, ``"guardrail"`` or ``"bar"`` verdicts; ``None`` keeps every kind.
         :return: The verdicts, guardrails first, then bars, then contrasts, each in its table's row order.
         """
+        wanted = None if reading is None else self._as_read(reading)
         return [
             verdict
             for verdict in self.report.verdicts
-            if (reading is None or reading in (verdict.name, verdict.heading))
-            and (kind is None or verdict.kind == kind)
+            if (wanted is None or wanted in (verdict.name, verdict.heading)) and (kind is None or verdict.kind == kind)
         ]
 
     def gate(self, fail_on: Iterable[str] = DEFAULT_FAIL_ON, *, readings: Iterable[str] | None = None) -> GateResult:
         """Gate a build on this comparison's verdicts, as ``python -m threetears.evals gate`` does on a campaign.
 
         :param fail_on: The outcomes that fail it (:data:`~threetears.evals.analysis.gate.GATE_TOKENS`). The default,
-            :data:`~threetears.evals.analysis.gate.DEFAULT_FAIL_ON`, fails on a regressed contrast, one with strong
-            evidence that the arm is worse where the advice is to keep the control, a breached guardrail and an
-            undecided guardrail.
-        :param readings: Only the verdicts on these readings, by key or heading; ``None`` gates every verdict.
+            :data:`~threetears.evals.analysis.gate.DEFAULT_FAIL_ON`, fails on a regressed contrast, a score with strong
+            evidence that the arm is worse where the advice is to keep the control (on a yes/no reading such a drop is
+            called regressed), a breached guardrail and an undecided guardrail.
+        :param readings: Only the verdicts on these readings, each named as :meth:`contrasts` reads it; ``None`` gates
+            every verdict.
         :return: The gate's result: ``failed`` when a named outcome occurred, ``passed`` only when every verdict was
             decided and none failed, ``undecided`` otherwise — never a pass. Always ``failed`` where a runner's or a
             grader's code is known to have changed since cases it reads ran (:attr:`code_since`): run the eval under a new
             name to test the code as it is.
         :raises ValueError: A ``fail_on`` name that is no outcome, or a reading no verdict is on.
         """
-        return gate_verdicts(self.report.verdicts, fail_on=fail_on, readings=readings, code_since=self.code_since)
+        wanted = None if readings is None else [self._as_read(reading) for reading in readings]
+        return gate_verdicts(self.report.verdicts, fail_on=fail_on, readings=wanted, code_since=self.code_since)
 
     def strata(self, arm: str | None = None, *, reading: str | None = None) -> list[dict[str, Any]]:
         """The rows of the report's "By stratum" table: each arm's figures over all cases, then per kind of case.
@@ -1183,7 +1218,8 @@ class Result:
 
         A guardrail (``grader(guard=...)``, ``Judge(guard=...)``) is decided on its own for each arm against the
         control, never in the contrasts: ``held`` when the arm is shown no worse than the control by more than the
-        margin, ``breached`` when it is shown worse by more, and ``undecided`` otherwise, which is never safe.
+        margin, ``breached`` when it is shown worse by more, and ``undecided`` otherwise, which is never safe. One declared
+        at 0 must never get worse: a single case the arm did worse on breaches it.
 
         :param arm: Only this arm's rows, by its key in :attr:`arms`; ``None`` keeps every arm's.
         :return: One row per guardrail and arm, keyed ``arm`` (the arm checked, by its key in :attr:`arms`),
@@ -1191,7 +1227,11 @@ class Result:
             ``breached`` or ``undecided``), ``contrast`` (the arm, as the report names it), and the table's other
             columns: ``guardrail`` (as the report heads it), ``control_mean`` and ``arm_mean``, ``cases``,
             ``delta`` (arm minus control), ``interval`` (on the delta), ``margin`` and ``decision`` (the outcome in
-            words, with why when undecided); empty when no reading is a guardrail or no control resolved.
+            words, with why when undecided). ``count`` is what a guardrail declared at 0 is decided on, as
+            :class:`~threetears.evals.kernel.surface.GuardrailCount` holds it (``cases``, ``worse``, ``worse_case``,
+            ``in_doubt``, ``in_doubt_case``, ``could_be_worse``, ``control_short``, ``tries``), each case by the id its
+            author gave it, else its place, and None on every other. Empty when no reading is a guardrail or no
+            control resolved.
         :raises ValueError: ``arm`` names no arm.
         """
         if arm is not None:
@@ -1206,6 +1246,15 @@ class Result:
         if len(checks) != len(rows):
             return []
         arm_of_variant = {variant: key for key, variant in self.arm_variants.items()}
+        # Each case as its author wrote it, never the id it is stored under.
+        written = {one.case_id: one.case for summary in self.arms.values() for one in summary.case_results or ()}
+
+        def counted(check: GuardrailCheck) -> dict[str, Any] | None:
+            if check.count is None:
+                return None
+            held = check.count.model_dump()
+            return held | {key: written.get(held[key], held[key]) for key in ("worse_case", "in_doubt_case")}
+
         return [
             {
                 "arm": arm_of_variant.get(check.contrast.variant_key),
@@ -1213,6 +1262,7 @@ class Result:
                 "outcome": check.decision,
                 "contrast": row["arm"],
                 **{key: value for key, value in row.items() if key != "arm"},
+                "count": counted(check),
             }
             for check, row in zip(checks, rows, strict=True)
             if arm is None or arm_of_variant.get(check.contrast.variant_key) == arm
@@ -1250,8 +1300,8 @@ class Result:
 
         The engine tests every arm against one control, so in a factorial the effect of one factor at the control's
         level of the other is in :attr:`report`, and its effect at another level is read here — the prompt's effect on
-        the second model is the contrast against the first prompt on that model. Each campaign Holm-corrects its own
-        contrasts, so the two reports are two families, not one.
+        the second model is the contrast against the first prompt on that model. Each campaign calls its own
+        contrasts together, so the two reports are two families, not one.
 
         A question (or its margin) declared here is asked of runs whose readings already exist, as an exploratory run
         read again once its question sharpens is: never refused, and read as asked, its page saying once that its
@@ -1306,7 +1356,7 @@ class Result:
                 measure_latency=design.measure_latency if design is not None else False,
                 question=asked,
                 margin=held,
-                measure_order=self.grader_readings,
+                measure_order=design.measure_order if design is not None else (),
                 runs=self._arm_runs(),
                 # A bar is never lowered once the results are in: an earlier "hard" stands, and an "easy" asked over it
                 # is recorded as ignored.
@@ -1370,8 +1420,7 @@ def refuse_an_unusable_margin(margin: float | None, question: str | None) -> Non
         )
     if question is None:
         raise ValueError(
-            "margin= is how far a candidate may fall below the control before the question's answer reads it worse, "
-            "and this eval asks no question for it to apply to: pass question= with it, or leave margin out"
+            "margin= is the drop below the control the question accepts, and this eval asks no question for it to apply to: pass question= with it, or leave margin out"
         )
 
 
@@ -2018,7 +2067,7 @@ def declare(
         arm_variants=arm_variants,
         labelled_arms=labelled_arms,
         arm_labels=arm_labels,
-        grader_readings=tuple(measure_order),
+        grader_readings=tuple(declared_readings(bundle)),
         question=question,
         margin=margin,
     )

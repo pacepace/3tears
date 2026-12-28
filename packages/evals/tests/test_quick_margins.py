@@ -162,7 +162,7 @@ class TestHowManyCasesEquivalenceTakes:
         graders = [*(["label"] if expected else []), grader(correct, margin=margin)]
         scope = f"how-many-{margin}-{expected}"
         assert (await self._verdict(first - 1, graders, reading="correct", scope=scope)).startswith(
-            "cheaper level with current, undecided"
+            "no clear difference between cheaper and current"
         )
         assert (await self._verdict(first, graders, reading="correct", scope=scope)).startswith(
             "cheaper and current equivalent"
@@ -172,7 +172,7 @@ class TestHowManyCasesEquivalenceTakes:
         """A 1-to-5 score within 0.5, the only reading the family tests."""
         graders = [grader(rating, margin=0.5, range=(1, 5))]
         assert (await self._verdict(31, graders, reading="rating", scope="how-many-rating")).startswith(
-            "cheaper level with current, undecided"
+            "no clear difference between cheaper and current"
         )
         assert (await self._verdict(32, graders, reading="rating", scope="how-many-rating")).startswith(
             "cheaper and current equivalent"
@@ -184,8 +184,8 @@ class TestAPassFailInterval:
         """Half of six cases flip to right: a t interval on the delta runs to 1.075, past any pass-rate difference.
 
         No margin is declared, so only the scorer's ``bool`` annotation says the values are 0 or 1 (the
-        cassettes example printed ``[-0.0748, 1.075]`` before it did). A pass rate is drawn on the bounded interval
-        on that range, which never leaves the differences a share allows.
+        cassettes example printed ``[-0.0748, 1.075]`` before it did). A pass rate is drawn on the bet that decides it,
+        turned round over the gaps a share allows, so it never leaves them.
         """
         six = CASES[:6]
 
@@ -199,15 +199,15 @@ class TestAPassFailInterval:
         row = _row(comparison, "correct")
         # A pass rate is a share, so its change reads in points on the percent ruler.
         assert row["delta"] == pytest.approx(50.0)
-        assert row["interval"] == "-36 to +94 pts at 95%", (
-            "the bounded interval on the 0-1 range, its upper end where a pass-rate difference ends"
+        assert row["interval"] == "-61 to +100 pts at 95%", (
+            "the direction bet's interval, its upper end where a pass-rate difference ends"
         )
 
 
 class TestNoMargin:
     async def test_no_contrast_reads_equivalent_and_the_report_says_why_in_one_line(self) -> None:
         comparison = await _compare()
-        assert _row(comparison, "correct")["verdict"].startswith("cheaper behind current, undecided")
+        assert _row(comparison, "correct")["verdict"].startswith("cheaper behind current, but that could be chance")
         (line,) = _no_margin_lines(comparison)
         assert "a change luck could easily give never means the arms are alike" in line
         # One sentence, then each reading once in a table, with how it takes a margin.

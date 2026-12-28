@@ -91,7 +91,9 @@ V0701_BLOCKS = [
     ("header", "disclosure", 2),
     ("scoreboard", "table", 1),
     ("scoreboard", "chart", 1),
-    ("contrasts", "table", 3),
+    # The pass rate the aspect is decided on and its statistics, then every other reading as a lead and theirs (owner ruling,
+    # 2026-12-24): one table of each before.
+    ("contrasts", "table", 5),
     ("cases", "table", 1),
     ("trials", "disclosure", 1),
     ("trials", "table", 1),
@@ -100,8 +102,8 @@ V0701_BLOCKS = [
     ("not_tested", "disclosure", 3),
     ("not_tested", "table", 1),
     ("methods", "table", 1),
-    # How to read the luck figure closes it, once.
-    ("methods", "disclosure", 7),
+    # What decides the aspect and what its leads are, each said once; how to read the luck figure closes it.
+    ("methods", "disclosure", 8),
 ]
 
 QUESTION = "Does the candidate answer support requests as well as production?"
@@ -659,8 +661,7 @@ def _timing(page: CampaignReport) -> list[str]:
 #: What :func:`_build_two` says once when its aspects are asked after their readings, its margins and control set
 #: before.
 _SET_LATE = (
-    "The aspect, bar and floor on every aspect were set after the results there existed, so they were not fixed in "
-    "advance."
+    "Each aspect, its bar and its floor were chosen after its results existed, so they were not fixed in advance."
 )
 
 
@@ -929,7 +930,7 @@ async def test_a_choice_s_call_on_an_arm_shown_behind_is_recorded_and_the_page_w
 
     assert recorded.call.arm == "production"
     first = _first_screen(off_loop(campaign_report, held.host, choice.id, SCOPE))
-    assert "candidate is shown ahead of production on tone." in first
+    assert "candidate is shown better than production on tone." in first
 
 
 async def test_a_campaign_changed_while_its_readings_were_read_refuses_the_call(

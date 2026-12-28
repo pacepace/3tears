@@ -793,9 +793,9 @@ def compute_history(
     # sibling disclosures on this surface are already assembled ahead of.
     attribution_withheld = _attribution_withheld(descriptor)
     # The host's declared margin on the measure — the one margin a bar is read against too. Only it
-    # licenses an `equivalent` step; the caller's gate never does.
+    # licenses an `equivalent` step; the caller's gate never does. One declared as 0 leaves nothing to be equivalent within.
     margin = descriptor.materiality_threshold
-    flag_test = PAIRED_TEST_NAME if margin is None else f"{PAIRED_TEST_NAME}; {EQUIVALENCE_TEST_NAME}"
+    flag_test = PAIRED_TEST_NAME if not margin else f"{PAIRED_TEST_NAME}; {EQUIVALENCE_TEST_NAME}"
 
     # A series of elapsed time never steps across a contended reading: latency read under concurrency is removed
     # before any point is built, so a regression flag compares only time taken serially (#701). Decided by the

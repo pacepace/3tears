@@ -6,6 +6,71 @@
      earlier one is a new entry naming the one it replaces, by its date and subject, never by
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
+**2026-12-26 (one subject a cell, which may be a group; no host's specifics in the engine).** Asked "Should the engine keep to
+one subject per test, where the subject may be a pair?", with yes recommended and nothing built until a host has a real case,
+the owner: "Yes to all", and then "A subject may be a group, not just a pair. But it's the same thing". On evals of two
+agents in one conversation, relayed by the Discodon session the same day: both are wanted, as separate campaigns (one agent
+with a given partner, and the pair as one subject), and "I really hope none of those requires special case work in 3tears,
+or 3tears knowing anything at all about our scenarios. It's ok if we need new features from 3tears [but] they must not leak
+the specifics of discodon". Landed in `architecture.md` § Direction. The same "Yes to all" covered deleting the merged branch
+`evals/first-line-1696` and filing two issues. Not covered: building any of it, a push of this entry into `evals/main`, or a
+consumer's pin.
+
+**2026-12-26 (the last review of the line-a-version build may be forced past the version check).** The budget of six full
+review rounds was spent, and the follow-up review, which reads only the last fixes, refuses while the family version check
+is red, as it is on the base too. Asked whether it may be run with `--force` over `9a157b7ea..c5e42bba3`, the owner: "Yes to
+forcing the follow up". Built under `build-plan-evals-first-line.md` (#1696). Not covered: a larger review budget, a version
+bump, or forcing anything else.
+
+**2026-12-26 (a line for each version is approved, and merges into evals/main).** Shown six pictures of rendered pages, told
+that the review had found five blocking faults, by then fixed, and asked "Are you happy with how the pages read?", which kept
+the line for a cost or other score that is shown or likely, and "If the review passes, may I push the branch and merge it into
+`evals/main`?", each with yes recommended, the owner: "Yep, looks great. Ship when ready. Ship meaning merge it into evals/main,
+not develop." Built under `build-plan-evals-first-line.md` (#1696). The session reads "when ready" as a full suite red on
+nothing but the version check, which the base fails too, and a review with nothing blocking. Not covered: `develop`, `main`,
+the merge of any pull request, a tag, a release, or a consumer's pin.
+
+**2026-12-26 (the guardrail build merges into evals/main; the nightly test fix joins #1692 after a review).** Asked two
+questions, each with yes recommended: "May I push the guardrail work and merge it into `evals/main`, then delete its branch
+and worktree?" and "May I add the nightly database test fix to #1692 once it passes an independent review?", the owner:
+"Yes to all recommendations". The owner had been told that no reviewer saw the build's last small change (bf37ffafb), and
+that a guardrail already declared at 0 gets stricter. Not covered: a merge of #1692 or any other pull request, a merge into
+`develop` or `main`, a tag, a release, or a consumer's pin.
+
+**2026-12-26 (a broken guardrail comes before "switch"; a guardrail of 0 means never).** Asked "When a version wins but
+breaks a guardrail, should the page's first line say so before it says "switch"?" and "Should setting a guardrail to 0 mean
+"never get worse"?", each with yes recommended, the owner: "2. Yes 3. Yes". Built under
+`build-plan-evals-guardrail-first.md`. The rule that reads a 0 (any case on which the version did worse breaches it, with
+no allowance for luck) is the session's own, and so are the words both print. Not covered: a push, a merge into
+`evals/main`, `develop` or `main`, or a tag.
+
+**2026-12-26 (where a test runs).** Asked whether to stop running even single test files on this machine while the pool is
+up, the owner: "Use judgment. If a single test is light snd fast, sure, if heavy, use the pool. If it's too complex to
+decide that, pool always is better".
+
+**2026-12-25 (one word for a gap that is called: "shown"; a range's head gives no percentage).** Shown a page whose Billing
+row read "Likely worse" at 2% luck, which counts as shown worse, and asked two questions, the owner: "1. Yes 2. Yes". So,
+in the session's wording: (1) every gap the campaign calls, at 5% luck or less, reads "shown better" or "shown worse", in
+place of "clearly" and "likely"; from 5% to 10% it reads "likely better, not shown"; over 10% it could be chance; the luck
+figure stays beside the word. This replaces the bands approved on 2026-12-22 (under 1% clear, 1 to 10% likely). (2) The
+head over a range reads "Likely range (adjusted for N comparisons)", and each range's exact level is in Methods. This
+replaces the 2026-11-09 ruling that heads state the joint 95%, which is true of the calls together and of no one range.
+Built under `build-plan-evals-more-than-luck.md`. Not covered: a push, a merge into `evals/main`, `develop` or `main`, or
+a tag.
+
+
+**2026-12-24 (a drop inside the accepted margin does not fail a build).** Asked "If a version is shown to be a little
+worse, but also shown to be within the drop you said you'd accept, should the build still pass?", with the page to say
+"shown worse, within the margin", and yes recommended, the owner: "yes". So the build fails on a drop only when it is not
+shown to be inside the margin the campaign accepted. This is question 2 of `build-plan-evals-more-than-luck.md`;
+Chunk 03 rests on it.
+
+**2026-12-24 (what decides a campaign when nobody says).** Asked "When nobody says what decides a campaign, should it be
+each test's pass rate, plus cost, speed or reliability if the question asks about them?", with yes recommended because
+every further reading makes each one harder to call, the owner: "yes". So a campaign that declares nothing is decided by
+each aspect's pass rate, and by the readings on cost, speed or reliability when its question names them; every other
+measure shows its numbers with no word for better or worse. This is question 1 of
+`build-plan-evals-more-than-luck.md`; Chunk 01 rests on it.
 
 **2026-12-24 (a chart's colours are safe for a colour-blind reader).** Shown the round B report pages redrawn before the
 truth wave merges, the owner, with a picture of a two-arm cost chart on the dark theme: "The pages you sent look great,

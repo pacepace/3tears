@@ -37,7 +37,8 @@ from threetears.evals.kernel.storage import LeaseClock
 from threetears.evals.schema.logs import get_logger
 from threetears.evals.kernel.remedies import FIND_ANALYSIS, FIND_CAMPAIGN, FIND_INSIGHT, FIND_RUN, UNREADABLE_LEASE
 from threetears.evals.kernel.campaign import EvalAnalysis
-from threetears.evals.kernel.declaration import MembershipChange, membership_changed
+from threetears.evals.kernel.declaration import MembershipChange, membership_changed, run_departure
+from threetears.evals.kernel.run_pages import ResultKey, UnreadableResultKey
 from threetears.evals.schema.models import NON_TERMINAL_RUN_STATUSES, utc_now_iso
 
 if TYPE_CHECKING:
@@ -109,6 +110,10 @@ class CurationStore(Protocol):
 
     def query_eval_result_ids_by_run(self, run_id: str, scope_id: str, /) -> list[str]:
         """The id of every result belonging to one run within a scope, read off the rows without reconstructing them."""
+        ...
+
+    def query_eval_result_keys_by_run(self, run_id: str, scope_id: str, /) -> list[ResultKey]:
+        """Each of those results' key, which says when it was scored. Raises ``UnreadableResultKey`` for a row with none."""
         ...
 
     def delete_eval_result(self, result_id: str, scope_id: str, /) -> bool:
@@ -212,7 +217,15 @@ _NO_INSIGHT_ARCHIVE = (
 
 
 class _RunCascadeStore(Protocol):
-    """What a run delete's cascade destroys and rewrites, whichever way the run was found."""
+    """What a run delete's cascade reads, destroys and rewrites, whichever way the run was found."""
+
+    def query_eval_result_ids_by_run(self, run_id: str, scope_id: str, /) -> list[str]:
+        """See :meth:`CurationStore.query_eval_result_ids_by_run`."""
+        ...
+
+    def query_eval_result_keys_by_run(self, run_id: str, scope_id: str, /) -> list[ResultKey]:
+        """See :meth:`CurationStore.query_eval_result_keys_by_run`."""
+        ...
 
     def delete_eval_result(self, result_id: str, scope_id: str, /) -> bool:
         """See :meth:`CurationStore.delete_eval_result`."""
@@ -236,12 +249,8 @@ class _RunCascadeStore(Protocol):
 
 
 class UnreadableRunDeleteStore(_RunCascadeStore, LeaseClock, Protocol):
-    """What :func:`delete_unreadable_run` reads and destroys: the cascade's port, a run's result ids, and the clock
-    a stored lease is read against (:class:`~threetears.evals.kernel.storage.LeaseClock`, store-wide)."""
-
-    def query_eval_result_ids_by_run(self, run_id: str, scope_id: str, /) -> list[str]:
-        """See :meth:`~threetears.evals.kernel.EvalStorage.query_eval_result_ids_by_run`."""
-        ...
+    """What :func:`delete_unreadable_run` reads and destroys: the cascade's port, and the clock a stored lease is read
+    against (:class:`~threetears.evals.kernel.storage.LeaseClock`, store-wide)."""
 
 
 def require_delete_confirmation(
@@ -526,18 +535,23 @@ def delete_run(storage: CurationStore, run: EvalRun, scope_id: str, *, confirm: 
             remedy=f"cancel it first (job_cancel run:{run_id}), confirm it reached a terminal status, then delete",
         )
 
-    # Only the ids are read, as the cascade of a run this build cannot read reads them: never the run's results.
-    return _delete_run_cascade(storage, run_id, scope_id, storage.query_eval_result_ids_by_run(run_id, scope_id))
+    held = None if run.completeness is None else run.completeness.persisted_cells
+    return _delete_run_cascade(storage, run_id, scope_id, launch=run.launch_group_id, held=held)
 
 
 def _delete_run_cascade(
-    storage: _RunCascadeStore, run_id: str, scope_id: str, results: Sequence[str]
+    storage: _RunCascadeStore, run_id: str, scope_id: str, *, launch: str | None = None, held: int | None = None
 ) -> dict[str, Any]:
-    """Destroy ``results``, detach the run from every campaign, then destroy the run — one cascade for every delete.
+    """Destroy the run's results, detach it from every campaign, then destroy the run — one cascade for every delete.
+
+    What the run's look is counted by is read with the results' ids, before anything is destroyed (:func:`_leaving`):
+    ``launch`` is the group it was launched in and ``held`` how many results it recorded storing, each None where that is
+    not known.
 
     Shared by :func:`delete_run` and :func:`delete_unreadable_run`, so a run this build can read and one it cannot
     lose exactly the same rows, in the same order, with the same partial-failure record.
     """
+    results, leaving = _leaving(storage, run_id, scope_id, launch=launch, held=held)
     failed: list[str] = []
     reasons: list[str] = []
     for result_id in results:
@@ -568,7 +582,7 @@ def _delete_run_cascade(
             + (f". First cause: {reasons[0]}" if reasons else "")
         )
 
-    campaigns = _detach_run_from_all_campaigns(storage, run_id, scope_id, results_already_deleted=len(results))
+    campaigns = _detach_run_from_all_campaigns(storage, leaving, scope_id, results_already_deleted=len(results))
 
     if not storage.delete_eval_run(run_id, scope_id):
         log.error(
@@ -590,6 +604,29 @@ def _delete_run_cascade(
         campaigns or "(none)",
     )
     return {"run_id": run_id, "results_deleted": len(results), "campaigns_detached": campaigns}
+
+
+def _leaving(
+    storage: _RunCascadeStore, run_id: str, scope_id: str, *, launch: str | None, held: int | None
+) -> tuple[list[str], MembershipChange]:
+    """The ids of a run's results, and the departure it leaves in each campaign holding it once deleted, as one taken out
+    leaves (:func:`~threetears.evals.kernel.declaration.run_departure`): deleting a run that was read does not give its look
+    back. One read of the results' keys gives both, never the results themselves; where a key cannot be read, the ids alone.
+
+    A delete taken up again after it failed part-way may find the run's results gone, so none found says it held none only
+    where the run recorded storing none (``held``)."""
+    try:
+        keys = storage.query_eval_result_keys_by_run(run_id, scope_id)
+        results, scored = [key.id for key in keys], [key.scored_at for key in keys]
+    except UnreadableResultKey as unreadable:
+        log.warning(
+            "eval.delete_run run=%s scope=%s leaves with no first result, so its campaigns' looks are a lower bound: %s",
+            run_id,
+            scope_id,
+            unreadable,
+        )
+        results, scored, held = storage.query_eval_result_ids_by_run(run_id, scope_id), [], None
+    return results, run_departure(run_id, scored, at=utc_now_iso(), launch=launch, held_none=held == 0)
 
 
 def delete_unreadable_run(
@@ -657,7 +694,7 @@ def delete_unreadable_run(
         scope_id,
         "; ".join(row.reasons),
     )
-    return _delete_run_cascade(storage, run_id, scope_id, storage.query_eval_result_ids_by_run(run_id, scope_id))
+    return _delete_run_cascade(storage, run_id, scope_id)
 
 
 def _lease_expiry(expires_at: str | None) -> datetime | None:
@@ -799,9 +836,9 @@ def delete_insight(
 
 
 def _detach_run_from_all_campaigns(
-    storage: _RunCascadeStore, run_id: str, scope_id: str, *, results_already_deleted: int
+    storage: _RunCascadeStore, leaving: MembershipChange, scope_id: str, *, results_already_deleted: int
 ) -> list[str]:
-    """Remove ``run_id`` from every campaign holding it; return those campaign ids.
+    """Remove the run ``leaving`` from every campaign holding it; return those campaign ids.
 
     Called on the delete path so destroying a run cannot leave a campaign
     pointing at an id that no longer resolves — a dangling member reads as an
@@ -816,7 +853,7 @@ def _detach_run_from_all_campaigns(
     the scan is kept, and one it already took the run out of is left as it is.
 
     :param storage: Eval storage backend.
-    :param run_id: The run being removed from campaign membership.
+    :param leaving: The run being removed from campaign membership, with what its look is counted by.
     :param scope_id: The scope the run, and so every campaign holding it, lives in.
     :param results_already_deleted: How many of the run's results the caller has
         already destroyed. Required, not defaulted: this helper only ever runs
@@ -833,14 +870,13 @@ def _detach_run_from_all_campaigns(
     :raises ConflictError: Other writers kept changing a campaign, so it was not written. The
         message names the same.
     """
+    run_id = leaving.run_id
 
     def _without_the_run(campaign: EvalCampaign) -> EvalCampaign | None:
         if run_id not in campaign.run_ids:
             return None
         # Detached from the one aspect holding it: a run belongs to one aspect of a campaign. Its departure is
-        # recorded, so the look it made is not erased with it; its results are gone, so it records no first result
-        # and the aspect's looks read as a lower bound.
-        left_at = utc_now_iso()
+        # recorded, so the look it made is not erased with it.
         return campaign.model_copy(
             update={
                 "aspects": [
@@ -849,8 +885,8 @@ def _detach_run_from_all_campaigns(
                             "run_ids": [rid for rid in aspect.run_ids if rid != run_id],
                             "membership": membership_changed(
                                 aspect.membership,
-                                left=[MembershipChange(run_id=run_id, change="left", at=left_at)],
-                                at=left_at,
+                                left=[leaving],
+                                at=leaving.at,
                             ),
                         }
                     )

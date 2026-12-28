@@ -694,41 +694,59 @@ _LINKED_IN_PLACE: dict[str, re.Pattern[str]] = {
 }
 
 
+#: A rate and the one it moved to in a verdict's text, once escaped: never across a tag.
+_MOVED = re.compile(r"([^\s<>]+ → [^\s<>]+)")
+
+
+def _moves_held(text: str) -> str:
+    """A verdict's raw text escaped, each rate and the one it moved to held on one line by the stylesheet, so the page's text
+    stays the verdict's own."""
+    return _MOVED.sub(r'<span class="iv">\1</span>', code_html(text))
+
+
 def _verdict_markup(block: DisclosureBlock) -> str:
-    """The verdict line's markup: each piece of its raw text escaped on its own (:meth:`DisclosureBlock.emphasis_pieces`),
+    """The verdict line's markup: each piece of its raw text escaped on its own (:meth:`DisclosureBlock.verdict_lines`),
     its decisions set in bold, its figures and guardrails regular, so one weight carries the one emphasis. The
     undecided reading is linked where its sentence form stands whole in one piece; where it does not (a phrase cut by
-    the bold, or longer than the form allows), the line links the term after its words, as every other line does."""
+    the bold, or longer than the form allows), the line links the term after its words, as every other line does. A
+    verdict of several lines, one for each version, has each set on its own, and no line ends between a rate and the one
+    it moved to."""
     phrase = _LINKED_IN_PLACE.get(block.term or "")
     linked = phrase is None
-    out = []
-    for piece, bold in block.emphasis_pieces():
-        said = code_html(piece)
-        # linked only outside a code span, so neither half of the piece cuts one: the first such match, since an
-        # earlier one may cross a span while a whole one follows it
-        found = (
-            None
-            if linked or phrase is None
-            else next(
-                (
-                    match
-                    for match in phrase.finditer(piece)
-                    if "`" not in match.group(0) and not piece.count("`", 0, match.start()) % 2
-                ),
-                None,
+    lines: list[str] = []
+    for line in block.verdict_lines():
+        out = []
+        for piece, bold in line:
+            said = _moves_held(piece)
+            # linked only outside a code span, so neither half of the piece cuts one: the first such match, since an
+            # earlier one may cross a span while a whole one follows it
+            found = (
+                None
+                if linked or phrase is None
+                else next(
+                    (
+                        match
+                        for match in phrase.finditer(piece)
+                        if "`" not in match.group(0) and not piece.count("`", 0, match.start()) % 2
+                    ),
+                    None,
+                )
             )
-        )
-        if found is not None and block.term is not None:
-            said = (
-                code_html(piece[: found.start()])
-                + term_link(block.term, escape(found.group(0)))
-                + code_html(piece[found.end() :])
-            )
-            linked = True
-        out.append(f"<strong>{said}</strong>" if bold else said)
+            if found is not None and block.term is not None:
+                said = (
+                    _moves_held(piece[: found.start()])
+                    + term_link(block.term, escape(found.group(0)))
+                    + _moves_held(piece[found.end() :])
+                )
+                linked = True
+            out.append(f"<strong>{said}</strong>" if bold else said)
+        lines.append("".join(out))
     if block.term is not None and (phrase is None or not linked):
-        out.append(" " + term_link(block.term, f"({escape(block.term)})", css="term"))
-    return "".join(out)
+        lines[-1] += " " + term_link(block.term, f"({escape(block.term)})", css="term")
+    if len(lines) == 1:
+        return lines[0]
+    # A copy of the page's text keeps the lines apart, whatever its style does.
+    return "\n".join(f'<span class="said">{line}</span>' for line in lines)
 
 
 #: Elements HTML never closes, which hold nothing.

@@ -1,4 +1,4 @@
-"""How likely luck is for one comparison a bundle holds, read off its per-case values.
+"""How likely luck is for one comparison a bundle holds: the figure it is called by, or its own off its per-case values.
 
 The one reader of it: the analyst's report input states a contrast's luck from here, and code's own page of the same
 bundle does too, so the two pages never give one gap two figures, or withhold it on one and print it on the other. The
@@ -14,18 +14,20 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Literal
 
-from threetears.evals.analysis.bundle.comparisons import gap_way, unknown_passes_of
+from threetears.evals.analysis.bundle.comparisons import unknown_passes_of
 from threetears.evals.analysis.bundle.schema import (
     FLOOR_COST_MEASURE,
     AnalysisContextBundle,
     ArmCases,
+    ComparisonFamily,
     FamilyComparison,
     FloorContrast,
     UnknownPasses,
 )
-from threetears.evals.analysis.luck import LUCK_EDGE, luck_misled, luck_p, luck_range
+from threetears.evals.analysis.luck import LUCK_EDGE, luck_misled, luck_p, luck_range, paired_luck
+from threetears.evals.analysis.shown import fewest_apart
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, ReadingCounts, contrast_cases, covering_interval
 from threetears.evals.kernel.numbers import round_half_even
-from threetears.evals.analysis.stats import ReadingCounts, contrast_cases, covering_interval
 
 __all__ = [
     "Observations",
@@ -35,17 +37,20 @@ __all__ = [
     "cells_unknown",
     "comparison_luck",
     "cost_observations",
+    "decided_family",
+    "luck_called",
     "luck_figured_once",
     "luck_over_rigs",
     "luck_read",
     "luck_unclaimed",
+    "luck_unread",
 ]
 
 #: How many trials each per-case value averages, the control's and the arm's; None where not recorded.
 type Observations = tuple[Sequence[int], Sequence[int]] | None
 
-#: One paired gap's luck and likely range, by which of the two it is and its two sides' values.
-type _Figured = dict[tuple[str, tuple[float, ...], tuple[float, ...]], Any]
+#: One paired gap's luck and likely range, by which of the two it is, a range's edge, and its two sides' values.
+type _Figured = dict[tuple[str | float | tuple[float, ...], ...], Any]
 
 _FIGURED: ContextVar[_Figured | None] = ContextVar("luck_figured", default=None)
 
@@ -82,31 +87,177 @@ def _luck(control: Sequence[float], arm: Sequence[float]) -> float | None:
     return held
 
 
-def _range(control: Sequence[float], arm: Sequence[float]) -> tuple[float, float] | None:
+def _range(control: Sequence[float], arm: Sequence[float], edge: float) -> tuple[float, float] | None:
     figured = _FIGURED.get()
     if figured is None:
-        return luck_range(control, arm, paired=True)
-    key = ("range", tuple(control), tuple(arm))
+        return luck_range(control, arm, paired=True, edge=edge)
+    key = ("range", edge, tuple(control), tuple(arm))
     if key not in figured:
-        figured[key] = luck_range(control, arm, paired=True)
+        figured[key] = luck_range(control, arm, paired=True, edge=edge)
     held: tuple[float, float] | None = figured[key]
     return held
 
 
 def comparison_luck(aspect: AnalysisContextBundle, comparison: FamilyComparison) -> dict[str, Any]:
-    """What a contrast holds of luck (:func:`luck_read`), from its per-case values; no luck where its measure declares no
-    range and the side it favours failed some of the trials it leaves out (:func:`luck_unclaimed`).
+    """What a contrast holds of luck, which every word a page says of its change is chosen by.
 
-    A comparison carries them, and how many observations each averages. A bundle stored before every paired comparison
-    did holds them only where the reading declares a range: cost declares none, and its values are then the floor
-    contrast's on the same arm; and how many trials each value averages is then the pass rate's own count, every trial
-    of the arm on the case.
+    **One the campaign is decided on** holds the figure it is called by (``p_adjusted``: how often luck alone would give a
+    gap that big somewhere among all of them, over every look), the interval it is called on, and how many were read
+    together (``luck_over``). So a word, a range, a verdict and a gate read one figure and cannot part. **A lead**
+    (``lead``) holds its own luck (:func:`luck_read`), as if it were the only one, with its range at 95%, and is called
+    nothing by it, and so does one the campaign is decided on that is left untested. **A quick comparison's** holds the luck
+    its evidence is called at and the interval it is called on (``FamilyComparison.bet_luck``, ``luck_at_most``): a ceiling
+    over every read it may have, so it too is under 5% exactly where the row is called. Where no bet reads it, or one that
+    leans toward the side its question asks about, it holds its own, and the row's verdict is what calls it. A reading its
+    question is not asked of is a lead, a pass rate beside the check it is asked of among them: that row is called nothing,
+    however rare its gap.
+
+    No luck is held on a comparison nothing is claimed of, and ``luck_withheld`` says why: one a campaign waits on, one that
+    came late, one past the last look planned, one read without its campaign's other aspects, one whose every case changed by
+    the same amount, which its test cannot read, one the trials the setup lost leave open, and a quick comparison's whose
+    cases disagree; nor where the measure declares
+    no range and the side the gap favours failed some of the trials it leaves out (:func:`luck_unclaimed`).
+
+    A comparison carries its per-case values, and how many observations each averages. A bundle stored before every paired
+    comparison did holds them only where the reading declares a range: cost declares none, and its values are then the
+    floor contrast's on the same arm; and how many trials each value averages is then the pass rate's own count, every
+    trial of the arm on the case.
     """
-    held = _values_luck(aspect, comparison)
+    decided = decided_family(aspect)
+    held = _values_luck(aspect, comparison, LUCK_EDGE if decided is None else SIGNIFICANCE_ALPHA)
+    if comparison.held_back in ("unfinished", "late") or (
+        decided is None and comparison.held_back in ("lost", "disagree")
+    ):
+        return luck_unread(held, comparison.held_back)
+    if decided is None and _unasked(aspect, comparison):
+        held = {**held, "lead": True}
+    if decided is None and (comparison.bet_luck is not None or comparison.held_back == "unread"):
+        return _as_bet(held, comparison)
+    tested = comparison.p_raw is not None or comparison.evidence_better is not None
+    if decided is None and not tested and comparison.verdict == "not_separated":
+        # No bet reads a measure that declares no range, and no test can where every case of it moved alike.
+        return luck_unread(held, "constant")
+    if decided is not None and _place(comparison) in map(_place, decided.comparisons):
+        held = _as_called(held, comparison, decided)
+    elif decided is not None:
+        held = {**held, "lead": True}
     if not comparison.failed_left_out:
         return held
     sides = (comparison.control, comparison.contrast)
     return luck_unclaimed(held, comparison.unread_left_out or (0, 0), (sides[0].n_ran, sides[1].n_ran))
+
+
+def decided_family(aspect: AnalysisContextBundle) -> ComparisonFamily | None:
+    """The comparisons of an aspect its campaign is decided on (:mod:`~threetears.evals.analysis.shown`); None on a quick
+    comparison, whose evidence decides it, and where the aspect compares nothing."""
+    return next((one for one in aspect.multiple_comparisons.families if one.decided_by is not None), None)
+
+
+def _unasked(aspect: AnalysisContextBundle, comparison: FamilyComparison) -> bool:
+    """Whether a quick comparison's question is decided on another reading than this one's, or on one no test could read."""
+    if comparison.verdict == "untested":
+        return True
+    primary = next((one.primary for one in aspect.multiple_comparisons.families if comparison in one.comparisons), None)
+    return primary is not None and (comparison.name != primary or comparison.reading == "trial")
+
+
+def _as_bet(held: Mapping[str, Any], comparison: FamilyComparison) -> dict[str, Any]:
+    """The luck a quick comparison's row is called by (``FamilyComparison.bet_luck``) and its interval, in place of its own
+    (``held``), which would read its cases once as if nobody had looked before."""
+    found = {**_level(held), "luck": comparison.bet_luck, "luck_range": comparison.interval, "luck_at_most": True}
+    if held.get("lead") or comparison.reading == "trial":
+        # A quick question is asked of a check, and a pass rate that is that check case for case is no row of its own.
+        found["lead"] = True
+    unknown = held.get("unknown_passes")
+    if unknown is None:
+        return found
+    opposed = unknown["opposed"] or comparison.held_back == "unread"
+    if opposed:
+        # With no way shown, how often luck alone would give it is no question to answer.
+        found |= {"luck": None, "luck_range": None}
+    return {**found, "unknown_passes": {**unknown, "luck_without": comparison.bet_luck_read, "opposed": opposed}}
+
+
+def _place(comparison: FamilyComparison) -> tuple[str, str, str, str | None]:
+    """Which comparison of its aspect one is: its reading and its arm, under its rig."""
+    arm = comparison.contrast
+    return comparison.reading, comparison.name, arm.variant_key, arm.apparatus_class_id
+
+
+def _as_called(held: Mapping[str, Any], comparison: FamilyComparison, family: ComparisonFamily) -> dict[str, Any]:
+    """The luck a comparison the campaign is decided on is called by, in place of its own (``held``)."""
+    if family.look_alpha == 0:
+        return luck_unread(held, "spent")
+    if comparison.held_back == "lost":
+        return luck_unread(held, "lost")
+    if family.family_size == 0:
+        return luck_unread(held, "alone")
+    if held.get("luck_withheld") is not None:
+        return dict(held)
+    if comparison.p_adjusted is None:
+        # No test read it: none can where every case of a measure with no range moved alike, and one untested says why.
+        return {**held, "lead": True} if comparison.verdict == "untested" else luck_unread(held, "constant")
+    found = luck_called(
+        held,
+        figure=comparison.p_adjusted,
+        alone=comparison.p_raw,
+        ends=comparison.interval,
+        over=family.family_size,
+        turned_round=comparison.held_back == "unread",
+    )
+    if comparison.basis == "sign_flip" and comparison.sample is not None and family.interval_level is not None:
+        found["needs_cases"] = fewest_apart(1.0 - family.interval_level)
+        found["apart_on"] = sum(before != after for before, after in zip(*comparison.sample, strict=True))
+    return found
+
+
+def luck_called(
+    held: Mapping[str, Any],
+    *,
+    figure: float,
+    alone: float | None,
+    ends: tuple[float, float] | None,
+    over: int,
+    turned_round: bool,
+) -> dict[str, Any]:
+    """A contrast's luck where the campaign is decided on it: the figure and the interval it is called by, in place of its
+    own.
+
+    :param held: What it holds of its own luck (:func:`luck_read`).
+    :param figure: How often luck alone would give its gap somewhere among all the campaign is decided on.
+    :param alone: How often luck alone would give it, by its own test.
+    :param ends: The interval it is called on.
+    :param over: How many are read together.
+    :param turned_round: Whether the trials nobody could read could turn its gap round.
+    :return: The contrast's fields.
+    """
+    found = {**_level(held), "luck": figure, "luck_range": ends, "luck_over": over}
+    unknown = held.get("unknown_passes")
+    if unknown is None:
+        return found
+    without = unknown["luck_without"]
+    # What the trials that were read come to alone, corrected as the figure is: the rest is what the unread ones changed.
+    if without is not None and alone:
+        without = min(1.0, without * figure / alone)
+    opposed = unknown["opposed"] or turned_round
+    if opposed:
+        # With no way shown, how often luck alone would give it is no question to answer.
+        found |= {"luck": None, "luck_range": None}
+    return {**found, "unknown_passes": {**unknown, "luck_without": without, "opposed": opposed}}
+
+
+def luck_unread(held: Mapping[str, Any], why: str) -> dict[str, Any]:
+    """A contrast's luck where nothing is claimed of it: the control's level it holds, and why no figure is given.
+
+    :param held: What it holds of luck; empty where its cases were never paired, which hides none of this.
+    :param why: Why, as ``Contrast.luck_withheld`` says it.
+    :return: The contrast's fields.
+    """
+    return {**_level(held), "luck_withheld": why}
+
+
+def _level(held: Mapping[str, Any]) -> dict[str, Any]:
+    return {name: held[name] for name in ("baseline", "baseline_n_cases") if name in held}
 
 
 def luck_unclaimed(held: Mapping[str, Any], left_out: tuple[int, int], ran: tuple[int, int]) -> dict[str, Any]:
@@ -138,17 +289,17 @@ def luck_unclaimed(held: Mapping[str, Any], left_out: tuple[int, int], ran: tupl
     }
 
 
-def _values_luck(aspect: AnalysisContextBundle, comparison: FamilyComparison) -> dict[str, Any]:
-    """What a contrast's per-case values hold of luck, the trials it leaves out aside."""
+def _values_luck(aspect: AnalysisContextBundle, comparison: FamilyComparison, edge: float) -> dict[str, Any]:
+    """What a contrast's per-case values hold of luck, the trials it leaves out aside, its range at ``edge``."""
     floors = [one for one in aspect.floor_contrasts if one.contrast.variant_key == comparison.contrast.variant_key]
     every = _every_trial(floors)
     if comparison.sample is not None:
-        return luck_read(comparison.sample, comparison.case_observations or every, comparison.unknown_passes)
+        return luck_read(comparison.sample, comparison.case_observations or every, comparison.unknown_passes, edge=edge)
     same = (one for one in floors if (one.reading, one.name) == (comparison.reading, comparison.name))
     floor = next(same, None)
     if floor is None or floor.test != "paired":
         return {}
-    return luck_read(floor.case_values, floor.case_observations or every, floor.unknown_passes)
+    return luck_read(floor.case_values, floor.case_observations or every, floor.unknown_passes, edge=edge)
 
 
 def _every_trial(floors: Sequence[FloorContrast]) -> Observations:
@@ -314,48 +465,48 @@ def luck_read(
     sample: tuple[Sequence[float], Sequence[float]] | None,
     observations: Observations,
     unknown: UnknownPasses | None = None,
+    *,
+    edge: float = LUCK_EDGE,
 ) -> dict[str, Any]:
     """How often luck alone would give a paired gap (:func:`luck_p`), how big the gap could be (:func:`luck_range`), and
     the control's mean over the cases both read, as a contrast holds them; or why the first two are withheld.
 
-    **Where some trial was not read on it**, both are read with every such trial of the arm at the reading's
-    worst and of the control at its best, and the reverse: the luck is the larger and the range covers both. Where the
-    two run opposite ways and luck is unlikely to give one of them, there is no luck to give (``opposed``): it is how
-    often chance would give a gap that way, and no way is shown. Where luck would give either, no gap is clear however
-    they are counted, and the larger luck says so. So no word a page chooses by them is stronger than the trials bear
-    whatever the unread ones held.
+    **Where some trial was not read on it**, both cover it with every such trial at either end of the reading's scale
+    (:func:`~threetears.evals.analysis.luck.paired_luck`), so no word a page chooses by them is stronger than the trials
+    bear whatever the unread ones held.
 
     :param sample: The control's and the arm's per-case values, aligned; None where the arms were not paired, or the
         values are not held.
     :param observations: How many trials each value averages, on each side; None where not recorded, which withholds
         nothing.
     :param unknown: The contrast's unread trials, where there are any.
+    :param edge: The luck its range leaves out zero at: a quick comparison's words turn at 10%, and a campaign's at 5%.
     :return: The contrast's fields, empty for no sample.
     """
     if sample is None or not sample[0]:
         return {}
     control, arm = sample
     base = {"baseline": math.fsum(control) / len(control), "baseline_n_cases": len(control)}
-    if unknown is not None and unknown.paired:
-        if _withheld(unknown.case_trials):
-            return {**base, "luck_withheld": "repeats"}
-        both_ways = (unknown.at_worst, unknown.at_best)
-        ways = {gap_way(*sides) for sides in both_ways}
-        lucks = [luck for sides in both_ways if (luck := _luck(*sides)) is not None]
-        opposed = len(ways) > 1 and (len(lucks) < len(both_ways) or min(lucks) <= LUCK_EDGE)
-        return {
-            **base,
-            "luck": max(lucks) if lucks and not opposed else None,
-            "luck_range": covering_interval([_range(*sides) for sides in both_ways]),
-            "unknown_passes": {
-                "arm": unknown.contrast,
-                "arm_ran": unknown.contrast_ran,
-                "control": unknown.control,
-                "control_ran": unknown.control_ran,
-                "luck_without": _luck(control, arm),
-                "opposed": opposed,
-            },
-        }
-    if _withheld(observations):
+    counted = unknown if unknown is not None and unknown.paired else None
+    read = paired_luck(
+        sample,
+        trials=observations if counted is None else counted.case_trials,
+        both_ways=None if counted is None else (counted.at_worst, counted.at_best),
+        luck=_luck,
+    )
+    if read.misled:
         return {**base, "luck_withheld": "repeats"}
-    return {**base, "luck": _luck(control, arm), "luck_range": _range(control, arm)}
+    held = {**base, "luck": read.p, "luck_range": covering_interval([_range(*each, edge) for each in read.sides])}
+    if counted is None:
+        return held
+    return {
+        **held,
+        "unknown_passes": {
+            "arm": counted.contrast,
+            "arm_ran": counted.contrast_ran,
+            "control": counted.control,
+            "control_ran": counted.control_ran,
+            "luck_without": _luck(control, arm),
+            "opposed": read.opposed,
+        },
+    }

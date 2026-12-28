@@ -17,8 +17,8 @@ Each render waits for the page to draw: its web fonts loaded, then two frames. A
 SETTLE_S seconds fails that render, naming the fonts it was waiting on.
 
 Checks (GENERATOR.md §8, items 1-3): console and page errors; horizontal overflow (scrollWidth > viewport);
-elements that extend past the right edge outside a scrolling table; SVG text boxes that overlap each other inside
-one chart; a chart's label crossed by a drawn axis, zero line or reference line; a table wider than its frame
+elements that extend past the right edge outside a scrolling table; a chart's text that starts left of its chart,
+where its first words are cut off; SVG text boxes that overlap each other inside one chart; a chart's label crossed by a drawn axis, zero line or reference line; a table wider than its frame
 whose first column does not stay in view (sticky); a pinned (sticky) column drawn narrower than its floor (its
 min-width), or a word in it broken across lines (it wraps at spaces and after a hyphen or a slash; only a cell
 classed unbroken, an id-like token, may break anywhere); a pinned cell painted over the page's sticky nav. A table
@@ -78,12 +78,24 @@ PROBE = r"""async () => {
     const title = (fig?.querySelector('figcaption, .cap, h3, h4')?.textContent || fig?.id || '').trim().slice(0, 40);
     return `chart${si === undefined ? '' : ` ${si}`} (${kind}${title ? ` "${title}"` : ''})`;
   };
+  const cut = [];
+  document.querySelectorAll('.chart svg').forEach((svg, si) => {
+    const left = svg.getBoundingClientRect().left;
+    for (const t of svg.querySelectorAll('text')) {
+      const r = t.getBoundingClientRect();
+      if (r.width && r.left < left - 1) cut.push(`${chartName(svg, si)}: "${t.textContent.trim().slice(0,32)}" starts ${Math.round(left - r.left)} px left of it`);
+    }
+  });
   const overlaps = [];
   document.querySelectorAll('.chart svg').forEach((svg, si) => {
     const boxes = [...svg.querySelectorAll('text')].map(t => ({t: t.textContent, r: t.getBoundingClientRect()})).filter(b => b.r.width > 0 && b.t.trim());
     for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
       const a = boxes[i].r, b = boxes[j].r, pad = -1;
-      if (a.left < b.right - pad && a.right > b.left + pad && a.top < b.bottom - pad && a.bottom > b.top + pad)
+      // two labels in words on one row with less than a letter between them read as one, as two that overlap do; an
+      // axis's figures, each under its own tick, do not
+      const worded = Math.abs(a.top - b.top) < 2 && Math.min(boxes[i].t.trim().length, boxes[j].t.trim().length) > 10;
+      const apart = worded ? 6 : 1;
+      if (a.left < b.right + apart && a.right > b.left - apart && a.top < b.bottom - pad && a.bottom > b.top + pad)
         overlaps.push(`${chartName(svg, si)}: "${boxes[i].t.slice(0,24)}" × "${boxes[j].t.slice(0,24)}"`);
     }
   });
@@ -305,7 +317,7 @@ PROBE = r"""async () => {
     const last = f.querySelector('thead tr:last-child > th');
     if (last && !(parseFloat(getComputedStyle(last).borderBottomWidth) >= 1)) tables.push(`${name} has no rule under its header`);
   }
-  return {scrollWidth: document.documentElement.scrollWidth, past: out.slice(0, 8), overlaps: overlaps.slice(0, 12),
+  return {scrollWidth: document.documentElement.scrollWidth, past: out.slice(0, 8), cut: cut.slice(0, 8), overlaps: overlaps.slice(0, 12),
           crossed: crossed.slice(0, 8), wrapped: wrapped.slice(0, 8),
           unpinned: unpinned.slice(0, 8), crushed: crushed.slice(0, 8), under: under.slice(0, 8),
           uncued: uncued.slice(0, 8), measures: widths.size > 1 ? measures : [],
@@ -342,6 +354,7 @@ WIDTHS = (1200, 1104, 688, 390)
 SCHEMES = ("light", "dark")
 CHECKS = (
     "past",
+    "cut",
     "overlaps",
     "crossed",
     "wrapped",

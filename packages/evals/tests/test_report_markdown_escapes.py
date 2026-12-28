@@ -411,6 +411,7 @@ _STRUCTURE = frozenset(
         "reference",
         "tag",
         "better",
+        "read_as",
     }
 )
 

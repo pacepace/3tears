@@ -162,11 +162,11 @@ code,.mono{font-family:var(--f-mono)}
 .versus .range .viz-whisker{stroke:var(--arm);stroke-width:3.2}
 .versus .range .viz-point{fill:var(--arm);r:4;stroke:var(--bg);stroke-width:1.6}
 .versus .ends{display:block;font-size:var(--t-xs);line-height:1.4;color:var(--ink-2);font-variant-numeric:tabular-nums;white-space:nowrap}
-.versus .range .ends{width:9.5rem;text-align:center}
+.versus .range .ends{width:max-content;min-width:9.5rem;text-align:center}
 .versus .range .none{font-size:var(--t-sm);color:var(--muted)}
 .versus .so{color:var(--ink-2)}
 .versus .so[data-luck="likely"]{color:var(--ink)}
-.versus .so[data-luck="clear"]{color:var(--ink);font-weight:600}
+.versus .so[data-luck="shown"]{color:var(--ink);font-weight:600}
 .versus .so{min-width:9rem!important}
 .versus .so .luck{display:block;white-space:nowrap;font-size:var(--t-sm);line-height:1.4;font-weight:400;color:var(--muted)}
 .versus.several .tbl tr.of th{border-bottom:0;padding-block:.75rem .1rem}
@@ -241,7 +241,7 @@ section>header .body{color:var(--ink-2)}
   .versus .tbl tbody .so~.r:not(.first){margin-top:.45rem}
   .versus .so .luck{display:inline-block;margin-left:.6rem}
   .versus .tbl .range{display:flex!important;flex-wrap:wrap;align-items:center;gap:0 .8rem}
-  .versus .range .ends{width:auto}
+  .versus .range .ends{width:auto;min-width:0}
 }
 
 /* sections */

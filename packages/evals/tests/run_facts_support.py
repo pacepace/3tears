@@ -84,10 +84,11 @@ Trials = Sequence[tuple[EvalRun, Sequence[EvalResult]]]
 
 
 def aspect_bundle(
-    trials: Trials, *, merit_axes: Sequence[MeritAxis] = ()
+    trials: Trials, *, merit_axes: Sequence[MeritAxis] = (), primary: Sequence[str] = ()
 ) -> tuple[EvalCampaign, AnalysisContextBundle, list[CampaignArm]]:
     """The campaign of the one aspect over the runs, its bundle over them and their results, and its arms (the first
-    the control); its question asks about ``merit_axes``, every one by default."""
+    the control); its question asks about ``merit_axes``, every one by default, and is decided on ``primary``, or with
+    none declared by the engine's own rule."""
     runs = [run for run, _ in trials]
     arms = [
         CampaignArm(
@@ -102,7 +103,7 @@ def aspect_bundle(
         id="campaign-run-facts",
         label=ASPECT,
         run_ids=[run.id for run in runs],
-        design=minimal_aspect_design(merit_axes=list(merit_axes)),
+        design=minimal_aspect_design(merit_axes=list(merit_axes), primary_readings=list(primary)),
         question=QUESTION,
         asked_at=ASKED_AT,
         control=arms[0],

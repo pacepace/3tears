@@ -42,6 +42,7 @@ from threetears.evals.analysis.report.call import (
     caveat_touches,
     every_caveat,
     late_subject,
+    unsettled_arms,
 )
 from threetears.evals.analysis.report.doc_page.compare import compared_with
 from threetears.evals.analysis.report.doc_page.model import DocCaveatLine
@@ -382,12 +383,11 @@ def _short_label(caveat_ids: Sequence[str], report_input: ReportInput, look: Pag
 _NAMED_ARMS = 3
 
 
-def _clearing(caveat: Caveat | ImpliedCaveat, look: PageLook) -> tuple[str, str]:
-    """The arms a caveat about a gate they clear is about, as its sentence opens on them, and its verb's ending."""
-    arms = caveat.arms if isinstance(caveat, ImpliedCaveat) else ()
+def _named(arms: Sequence[str], look: PageLook) -> str:
+    """The arms a sentence is about, by name, or counted where there are more than it names."""
     if len(arms) > _NAMED_ARMS:
-        return MANY_ARMS.format(count=SMALL_COUNTS.get(len(arms), str(len(arms)))), ""
-    return _and_list([look.arm(arm).name for arm in arms]), "s" if len(arms) == 1 else ""
+        return MANY_ARMS.format(count=SMALL_COUNTS.get(len(arms), str(len(arms))))
+    return _and_list([look.arm(arm).name for arm in arms])
 
 
 def _fact(
@@ -416,7 +416,11 @@ def _fact(
         name = _unreported_name(rest, report_input)
     else:
         name = _setting_name(first.id, report_input)
-    arms, ending = _clearing(first, look)
+    # A caveat about a gate opens on the arms that clear it, so its verb agrees with them.
+    clearing = first.arms if isinstance(first, ImpliedCaveat) else ()
+    arms, ending = _named(clearing, look), "s" if len(clearing) == 1 else ""
+    if first.kind == "unsettled":
+        arms = f" for {_named(unsettled_arms(report_input)[first.id], look)}" if named_arms else ""
     return CAVEAT_LABELS.get(first.kind, humanize("dimension", first.kind)).format(name=name, arms=arms, s=ending)
 
 

@@ -5,8 +5,10 @@ verdict is rendered from — never the words. The caller names the outcomes that
 tokens:
 
 - ``regressed``: a contrast shown worse than the control.
-- ``strong-evidence-worse``: a contrast on the reading the advice is read on, not decided, whose advice is to keep the
-  control and whose evidence that the arm is worse is strong (``Verdict.strong_evidence_worse``).
+- ``strong-evidence-worse``: a contrast on a score the advice is read on, not decided, whose advice is to keep the
+  control and whose evidence that the arm is worse is strong, as the page grades it (``Verdict.strong_evidence_worse``).
+  A yes/no reading gives it only for an arm whose trials a case are too uneven to count luck in, which the bet for scores
+  reads. The bet on a yes/no question leans neither way, so a drop its evidence shows is a verdict of worse.
 - ``not-separated`` and ``untested``: a contrast the evidence could not decide.
 - ``breached``: a guardrail shown worse than the control by more than its margin.
 - ``undecided-guardrail``: a guardrail neither shown held nor breached.
@@ -14,10 +16,11 @@ tokens:
 - ``undecided-bar``: a bar a cell is not shown to clear or miss (``undecided``, ``no_interval``, ``no_data``).
 
 **The default fails on ``regressed``, ``strong-evidence-worse``, ``breached`` and ``undecided-guardrail``**
-(:data:`DEFAULT_FAIL_ON`). A regression and a breach are what a change must not ship with. Strong evidence that the arm
-is worse, short of the proof, fails too: the first screen then says to keep the control and that the evidence is strong,
-and a build that passed under it would say the opposite. Chance alone gives an arm identical to the control evidence
-that strong at most one time in ten, however often it is read. Advice to keep the control on anything weaker fails nothing: a tie keeps
+(:data:`DEFAULT_FAIL_ON`). A regression and a breach are what a change must not ship with. On a score, strong evidence that
+the arm is worse, short of the proof, fails too: the first screen then says to keep the control and that the evidence is strong,
+and a build that passed under it would say the opposite. Chance alone gives any of the arms evidence that strong at most
+one time in ten where all are identical to the control, however often it is read: the more arms, the more evidence each
+needs. Advice to keep the control on anything weaker fails nothing: a tie keeps
 it too. A guardrail is what the candidate must never get
 worse on, and an undecided one is not known to be safe, so it fails too: a gate that passed it would read
 "not shown unsafe" as "safe". Any other contrast that is not separated is not a regression the evidence shows, so it
@@ -28,6 +31,15 @@ equivalent.
 separated or untested, a guardrail or bar undecided — leaves the gate ``undecided``, not ``passed``; it does not
 fail the build, because the caller did not name it, and the gate says how many it is. ``passed`` means every
 verdict gated was decided and none failed. A gate over no verdict at all is ``undecided``: nothing was shown.
+
+**A drop shown, and shown to be inside the margin the campaign accepts, fails nothing** (owner ruling, 2026-12-24). Such a
+contrast's outcome is the margin's, ``equivalent``, and its words say both: ``v2 shown worse than v1, within the margin``. A drop
+not shown to be inside it fails. A quick comparison's question with a margin is read the same way, and its advice too.
+
+**A spent plan is never a pass.** Where an aspect was looked at more often than its design plans (``Verdict.past_plan``)
+nothing on it can be called better or worse, so no regression could show. Each of its verdicts that fails nothing counts as
+undecided, and the gate says that the plan is spent and what to run instead. Where not every look could be counted
+(``Verdict.looks_at_least``) more may have been taken than are known, and the gate says that.
 
 **Results about other code are never a pass.** Where a runner's or a grader's code is known to have changed after cases
 the verdicts read ran (:class:`~threetears.evals.kernel.campaign.CodeSince`, ``changed``), the gate is ``failed``
@@ -41,6 +53,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal, get_args
 
+from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.model import Verdict
 from threetears.evals.kernel.campaign import CodeSince
 from threetears.evals.kernel.text_block import one_line
@@ -133,7 +146,8 @@ class GateResult:
     :ivar fail_on: The tokens it failed on.
     :ivar gated: Every verdict it read, after any filter by reading.
     :ivar failures: The verdicts a token of ``fail_on`` names.
-    :ivar undecided: The verdicts outside ``fail_on`` that the evidence did not decide.
+    :ivar undecided: The verdicts outside ``fail_on`` that the evidence did not decide, or that were read past the looks
+        their design plans.
     :ivar code_since: What is known of the code the verdicts' cases ran on, where it is known to have changed since, which
         fails the gate, or is not known; ``None`` where there is nothing to say of it.
     """
@@ -169,18 +183,48 @@ class GateResult:
         return self.outcome == "passed"
 
     def render(self) -> str:
-        """The gate as a few lines for a terminal: the outcome, then each failure and each undecided verdict. One that
-        fails on code that changed since its cases ran leads with that and what to do; one where that is not known says
-        so under its outcome.
+        """The gate as a few lines for a terminal: the outcome, then each failure, each undecided verdict and each version
+        it passes for being inside the margin accepted that a reader has something to weigh of (it is shown worse, its margin
+        was set after the results, or it breaks a floor), each naming its aspect where the gate read more than one. One that fails
+        on code that changed since its cases ran leads with that and what to do; one where that is not known says so under
+        its outcome, as one over a plan of looks that is spent does, and one over looks that could not all be counted.
 
         :return: The text, without a trailing newline.
         """
         lines = [self._outcome_line()]
+        lines.extend(f"  {one_line(said)}" for said in (*self._spent_plans(), *self._uncounted_looks()))
         if self.code_since is not None and not self.code_changed:
             lines.append(f"  {one_line(self.code_since.said)}")
-        lines.extend(f"  failed: {_line(verdict)}" for verdict in self.failures)
-        lines.extend(f"  undecided: {_line(verdict)}" for verdict in self.undecided)
+        lines.extend(f"  failed: {self._line(verdict)}" for verdict in self.failures)
+        lines.extend(f"  undecided: {self._line(verdict)}" for verdict in self.undecided)
+        lines.extend(
+            f"  accepted: {self._line(verdict)}{despite}"
+            for verdict in self.gated
+            if (despite := _accepted_despite(verdict)) or verdict.shown_worse
+        )
         return "\n".join(lines)
+
+    def _line(self, verdict: Verdict) -> str:
+        """One verdict as the gate prints it (:func:`_line`), its aspect named where the gate read more than one."""
+        aspects = {one.aspect for one in self.gated if one.aspect is not None}
+        return _line(verdict, on=verdict.aspect if len(aspects) > 1 else None)
+
+    def _spent_plans(self) -> list[str]:
+        """What a plan of looks that is spent leaves a gate unable to say, and what to run instead; none where none is."""
+        spent = dict.fromkeys(verdict.past_plan for verdict in self.gated if verdict.past_plan is not None)
+        return [
+            f"the plan of looks is spent ({taken} taken, {planned} planned): nothing read since can be called better or "
+            "worse; ask the question again of a new campaign"
+            for taken, planned in spent
+        ]
+
+    def _uncounted_looks(self) -> list[str]:
+        """That some looks could not be counted, with the fewest there can have been; none where every one was."""
+        least = dict.fromkeys(one.looks_at_least for one in self.gated if one.looks_at_least is not None)
+        return [
+            f"not every look was counted (at least {taken} taken), so more may have been taken than the level allows for"
+            for taken in least
+        ]
 
     def _outcome_line(self) -> str:
         """The first line :meth:`render` prints."""
@@ -206,22 +250,35 @@ class GateResult:
         """
         if not self.failed:
             return None
-        verdicts = "; ".join(_line(verdict) for verdict in self.failures)
+        verdicts = "; ".join(self._line(verdict) for verdict in self.failures)
         if self.code_since is not None and self.code_changed:
             return f"failed: {self.code_since.said}" + (f" It also failed on {verdicts}" if verdicts else "")
         return f"failed on {verdicts}"
 
 
-def _line(verdict: Verdict) -> str:
+def _accepted_despite(verdict: Verdict) -> str:
+    """What a reader of a version inside the margin accepted has to weigh beside it: that its margin was set once results
+    could be seen, and a floor the arm breaks all the same. Neither fails the gate; the page says both. Empty for any other
+    verdict, and where neither holds."""
+    late = verdict.margin_after_results and verdict.outcome == "equivalent"
+    after = ", a margin set after the results" if late else ""
+    floor = verdict.breaks_floor
+    return after + (
+        f"; it breaks the {PageForms.off_page().declared(floor).text}-point floor" if floor is not None else ""
+    )
+
+
+def _line(verdict: Verdict, *, on: str | None = None) -> str:
     """One verdict as a gate prints it: what, whose, against what, and the report's words; a contrast whose words
-    name both arms (``v2 worse than v1``) is not told whose twice."""
+    name both arms (``v2 shown worse than v1``) is not told whose twice. ``on`` is its aspect, where that is to be named."""
     what = {"contrast": "", "bar": f"bar {verdict.threshold} on ", "guardrail": "guardrail "}[verdict.kind]
     strong = ", with strong evidence that it is worse" if verdict.strong_evidence_worse else ""
+    heading = verdict.heading if on is None else f"{verdict.heading} on {on}"
     # prose-canary: allow — Verdict.words is the sentence code rendered from the verdict, not a model's
     if verdict.kind == "contrast" and verdict.words.startswith(f"{verdict.arm} "):
-        return f"{what}{verdict.heading}: {verdict.words}{strong}"
+        return f"{what}{heading}: {verdict.words}{strong}"
     against = f" vs {verdict.control}" if verdict.control is not None else ""
-    return f"{what}{verdict.heading}, {verdict.arm}{against}: {verdict.words}{strong}"
+    return f"{what}{heading}, {verdict.arm}{against}: {verdict.words}{strong}"
 
 
 def gate_verdicts(
@@ -257,7 +314,8 @@ def gate_verdicts(
     undecided = [
         verdict
         for verdict in gated
-        if (held := _verdict_tokens(verdict)) & _UNDECIDED_TOKENS and not held & set(tokens)
+        if not (held := _verdict_tokens(verdict)) & set(tokens)
+        and (held & _UNDECIDED_TOKENS or verdict.past_plan is not None)
     ]
     return GateResult(
         fail_on=tokens, gated=tuple(gated), failures=tuple(failures), undecided=tuple(undecided), code_since=code_since

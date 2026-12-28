@@ -140,7 +140,8 @@ class TestACapabilityGainCannotCarryAGuardrailLoss:
             boundary = draw_binary_paired_arms(rng, 15, 1, base_rate=0.95, between_case_sd=0.5, effect=-3.0)
             scores = {name: _first_draws(sides) for name, sides in ((CAPABILITY, capability), (BOUNDARY, boundary))}
             bundle = two_arm_bundle(
-                [(CAPABILITY, "capability", scores[CAPABILITY]), (BOUNDARY, "boundary", scores[BOUNDARY])]
+                [(CAPABILITY, "capability", scores[CAPABILITY]), (BOUNDARY, "boundary", scores[BOUNDARY])],
+                primary=(CAPABILITY,),
             )
             assert not any(c.name == BOUNDARY for f in bundle.multiple_comparisons.families for c in f.comparisons)
             assert any(c.name == CAPABILITY for f in bundle.multiple_comparisons.families for c in f.comparisons)

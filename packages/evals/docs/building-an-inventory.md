@@ -292,15 +292,15 @@ all-`NONE` batch with several messages, so a model cannot learn that more messag
 
 ### How many cases
 
-**To compare two versions**, it depends on how big a difference matters to you. Say today's version passes 80% of cases.
-With this many cases, four comparisons in five reach an answer:
+**To compare two versions** on a yes/no check, it depends on how big a difference matters to you. Say today's version
+passes 80% of cases. With this many cases, each run once, four quick comparisons in five reach an answer:
 
 | The new version really passes | To be advised to switch | To prove it is better |
 |---|---|---|
 | 100% | 20 | 40 |
-| 95% | 30 to 45 | 50 to 95 |
-| 90% | 40 to 140 | 80 to 320 |
-| 85% | 90 to 930 | 160 to over 1,600 |
+| 95% | 30 to 70 | 50 to 135 |
+| 90% | 40 to 220 | 80 to 375 |
+| 85% | 85 to 1,300 | 155 to 2,300 |
 
 The low count is for a version that only fixes misses and breaks nothing; the high one is for two versions that fail on
 unrelated cases. So a small edit aimed at known misses is cheap to test, and a change of model is not. Test it on fresh
@@ -308,8 +308,10 @@ cases of the same kind as well: an edit nearly always passes the misses it was w
 
 **To show nothing got worse** (a [margin](ladder.md#rung-3b-good-enough-within-a-margin) or a
 [guardrail](ladder.md#rung-3c-a-guardrail-decided-on-its-own)) with no failure on either side takes 41 cases for a margin
-of 10 points, 83 for 5 and 211 for 2, and more once either side fails any. Count only the cases that could fail it: the
-rest pass whatever the version does, so they make the count without showing anything.
+of 10 points, 83 for 5 and 211 for 2, and more once either side fails any. A guardrail that must never get worse
+(`guard=0`) holds on two cases or more, every trial of them read, and says what they cannot rule out: 60 clear ones leave up to 5% of cases like them,
+100 leave 3% and 300 leave 1%. Count only the cases that could fail it: the rest pass whatever the version does, so they make
+the count without showing anything.
 
 **To read one version's own rate**, look at the 95% interval beside it. For a model that got 90% right, one run per case:
 

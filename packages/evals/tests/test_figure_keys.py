@@ -95,7 +95,7 @@ def _figure(path: str, filters: str = "", name: str = "r5") -> str:
 def _small(**parts: Any) -> ReportInput:
     """A minimal valid input, with ``parts`` replacing or adding its top-level fields."""
     base: dict[str, Any] = {
-        "schema": "report-input/1",
+        "schema": "report-input/2",
         "meta": {"campaign": "Small", "kind": "change"},
         "arms": [
             {"id": "base", "role": "control", "settings": {"model": "m-1"}},

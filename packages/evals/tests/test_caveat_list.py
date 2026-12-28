@@ -6,7 +6,9 @@ read back), never on entries built by hand:
 - **The list returns exactly what the page's reads returned before it.** For every report input a fixture holds,
   stored or built (``caveat_pins``), the stated caveats (:func:`~threetears.evals.analysis.caveats.from_legacy`), the
   implied ones, which stated caveats code proved immaterial and the options code's read calls are what the tree before
-  the list computed (``fixtures/caveat_list/before.json``); and the page's thin reads of the list say the same.
+  the list computed (``fixtures/caveat_list/before.json``); and the page's thin reads of the list say the same. One pin
+  has moved since: the scaled campaign's calls name no arm, a campaign's comparisons being called together (owner
+  ruling, 2026-12-24).
 - **Each of the sixteen reasons raises one caveat** with its class, reach, state and reason, from a reading's state
   on a stored input.
 - **The bundle's facts raise theirs**: an arm read per answering model is withheld, split on the served model; a run
@@ -87,6 +89,7 @@ from threetears.evals.analysis.report_input import (
     report_input_digest,
 )
 from threetears.evals.analysis.report_input_build import report_input
+from threetears.evals.analysis.significance import look_parts, looks_confidence
 from threetears.evals.kernel.declaration import CampaignCall
 from threetears.evals.schema.reading_states import REASONS_OF, ArmIdentity, Coordinate, ReadingState, Reason, StateOf
 
@@ -1166,15 +1169,20 @@ _PAIRS: tuple[tuple[tuple[int, int], int], ...] = (((1, 1), 60), ((1, 0), 10), (
 _UNSETTLED, _MARGIN = "queue discipline", 10.0
 
 
-def _paired_input(pairs: list[tuple[int, int]]) -> ReportInput:
+def _level(look: int) -> float:
+    """The level a margin is read at on a look nobody planned."""
+    return looks_confidence(stats.INTERVAL_LEVEL, look_parts(None, look))
+
+
+def _paired_input(pairs: list[tuple[int, int]], *, look: int = 1) -> ReportInput:
     """The reasoning-effort campaign with both candidates' readings on one aspect read from ``pairs`` by the
-    pipeline's own nominal interval (:func:`~threetears.evals.analysis.stats.bounded_difference_interval`, paired, at
-    :data:`~threetears.evals.analysis.stats.INTERVAL_LEVEL`), against a 10-point margin."""
+    pipeline's own bounded interval (:func:`~threetears.evals.analysis.stats.bounded_difference_interval`, paired, at
+    what a ``look`` nobody planned may spend), against a 10-point margin."""
     held = _inputs()["case:discodon-1017-reasoning-effort-01a18d4d"].model_copy(update={"caveat_list": None})
     control = [float(first) for first, _second in pairs]
     candidate = [float(second) for _first, second in pairs]
     bounded = stats.bounded_difference_interval(
-        control, candidate, paired=True, value_range=(0.0, 1.0), confidence=stats.INTERVAL_LEVEL
+        control, candidate, paired=True, value_range=(0.0, 1.0), confidence=_level(look)
     )
     assert bounded is not None
     interval = (bounded[0] * 100, bounded[1] * 100)
@@ -1185,6 +1193,7 @@ def _paired_input(pairs: list[tuple[int, int]]) -> ReportInput:
     update = {
         "change": change,
         "within_interval": interval,
+        "within_level": _level(look),
         "gain_interval": interval,
         "gain_confidence": stats.INTERVAL_LEVEL,
         "margin": _MARGIN,
@@ -1209,7 +1218,7 @@ def _draw_pairs(rng: random.Random, count: int) -> list[tuple[int, int]]:
 
 def test_an_unsettled_reading_s_planned_cases_lift_it_at_least_four_times_in_five() -> None:
     """Seeded simulation through the real path, 800 designs each. Today: 100 paired cases, a 4-point drop against a
-    10-point margin, its nominal (bounded) interval reaching past the margin's line: unsettled. Drawing the planned new
+    10-point margin, the bounded interval that margin is read on reaching past its line: unsettled. Drawing the planned new
     cases from today's estimate, pooling them with today's and reading the interval with the pipeline's own bounded
     function, :func:`~threetears.evals.analysis.answer.unsettled_arms` (what raises the caveat) no longer raises it in
     at least four designs of five, pooled or as a fresh design of the whole planned size (each held at least 77.5%).
@@ -1217,8 +1226,8 @@ def test_an_unsettled_reading_s_planned_cases_lift_it_at_least_four_times_in_fiv
     (:func:`~threetears.evals.analysis.separation.bounded_cases_to_separate`), so it is a size and no more than one:
     the fresh rate is held under 88%. The size this replaced read its spread off today's bounded interval as if that
     were a standard error, which is 1.40 times too wide here and asked for about twice the cases (a fresh design then
-    lifted 89.9%); at 20 cases the same reading asked for 219 where about 100 do. The plan is read at the nominal
-    interval's level, never the gain interval's corrected one, so a corrected gain level changes nothing; the step
+    lifted 89.9%); at 20 cases the same reading asked for 219 where about 100 do. The plan is read at the level the next
+    look reads the margin at, never the gain interval's corrected one, so a corrected gain level changes nothing; the step
     names the control, whose new cases pair with the candidates'."""
     today = [pair for pair, weight in _PAIRS for _ in range(weight)]
     held = _paired_input(today)
@@ -1251,7 +1260,7 @@ def test_an_unsettled_reading_s_planned_cases_lift_it_at_least_four_times_in_fiv
     designs = 800
 
     def lifted(pairs: list[tuple[int, int]]) -> bool:
-        return f"unsettled:{_UNSETTLED}" not in answer.unsettled_arms(_paired_input(pairs))
+        return f"unsettled:{_UNSETTLED}" not in answer.unsettled_arms(_paired_input(pairs, look=2))
 
     pooled = sum(lifted(today + _draw_pairs(rng, plan.cases)) for _ in range(designs))
     fresh = sum(lifted(_draw_pairs(rng, len(today) + plan.cases)) for _ in range(designs))
@@ -1267,9 +1276,9 @@ def test_an_unsettled_reading_s_planned_cases_lift_it_at_least_four_times_in_fiv
     assert reading.precision.case_spread == pytest.approx(100 * spread, rel=0.01)
     width = (reading.within_interval[1] - reading.within_interval[0]) / 2 / 100
     normal = statistics.NormalDist()
-    wide = width / (normal.inv_cdf(0.5 + stats.INTERVAL_LEVEL / 2) * spread / math.sqrt(len(today)))
+    wide = width / (normal.inv_cdf(0.5 + _level(1) / 2) * spread / math.sqrt(len(today)))
     assert 1.3 < wide < 1.5, wide
-    as_a_standard_error = (normal.inv_cdf(0.5 + stats.INTERVAL_LEVEL / 2) + normal.inv_cdf(0.80)) ** 2 * (
+    as_a_standard_error = (normal.inv_cdf(0.5 + _level(2) / 2) + normal.inv_cdf(0.80)) ** 2 * (
         wide * 100 * spread / (drift * 100 + _MARGIN)
     ) ** 2
     assert len(today) + plan.cases < 0.8 * as_a_standard_error, (plan.cases, as_a_standard_error)

@@ -1,10 +1,10 @@
-"""How often the build gate fails two versions that are the same, held to the column ``docs/serving.md`` prints for one
-candidate.
+"""How often the build gate fails two versions that are the same where the question is a score's, held to the column
+``docs/serving.md`` prints for one candidate.
 
-The default gate fails a build where the evidence that the arm is worse is strong
-(:data:`~threetears.evals.analysis.stats.EVIDENCE_STEPS`), and one proven worse. Over a pass/fail check run once a case,
-two versions that are the same move that evidence up and down equally often, and what it comes to depends only on how
-many cases moved it each way. So the chance is summed over those counts, which is every run there is, and not
+The default gate fails a build on a drop that is called, and on a score also where the evidence that the arm is worse is
+strong (:data:`~threetears.evals.analysis.stats.EVIDENCE_STEPS`), which it reaches first. The worst case is a score at one
+end of its range or the other. Two versions that are the same then move that evidence up and down equally often, and what
+it comes to depends only on how many cases moved it each way. So the chance is summed over those counts, which is every run there is, and not
 simulated: at the tenth of a percent the page prints, a simulation of 80,000 builds still moves by its own luck.
 
 A seeded run of the bet beside it holds that the order of the cases changes nothing.

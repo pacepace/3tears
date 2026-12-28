@@ -460,7 +460,7 @@ _REPEATS_BOUND = (
 
 def _family_level(report_input: ReportInput, contrast: Contrast) -> float | None:
     """A contrast's interval's level: its own, else the one family correcting its aspect's."""
-    own = level_share(contrast.level)
+    own = level_share(contrast.own_level or contrast.level)
     if own is not None:
         return own
     families = [family for family in report_input.contrast_families if family.aspect == contrast.aspect]

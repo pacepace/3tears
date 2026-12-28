@@ -158,7 +158,7 @@ def _r1() -> dict[str, Any]:
         )
     cases = sum(t["n"] for t in src["tasks"])
     return {
-        "schema": "report-input/1",
+        "schema": "report-input/2",
         "meta": _meta(
             "Concierge model selection",
             "Concierge chat assistant",
@@ -224,7 +224,7 @@ def _r2() -> dict[str, Any]:
         {"id": k} | ({"name": outcome_name[k]} if k in outcome_name else {}) for k in src["configs"][0]["outcomes"]
     ]
     return {
-        "schema": "report-input/1",
+        "schema": "report-input/2",
         "meta": _meta(
             "Query planner config sweep",
             "Research query planner",
@@ -364,7 +364,7 @@ def _r3() -> dict[str, Any]:
         return {arm: {"mean": c[field]} for arm, c in by_arm.items()}
 
     return {
-        "schema": "report-input/1",
+        "schema": "report-input/2",
         "meta": _meta(
             "Turn router classifier sweep",
             "Turn router: complexity × domain",
@@ -600,7 +600,7 @@ def _r4() -> dict[str, Any]:
     ]
     pref = src["human_pref"]
     return {
-        "schema": "report-input/1",
+        "schema": "report-input/2",
         "meta": _meta(
             "Persona model tradeoff",
             "Persona chat model",

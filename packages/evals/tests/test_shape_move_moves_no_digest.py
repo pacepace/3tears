@@ -19,6 +19,9 @@ caveat list, the first-screen value, the shapes of a check), all unset. Contract
 - **The first-screen value is outside the digest**, set or not.
 - **The builder is on the numbers side**: it imports nothing from ``analysis/report/``.
 
+The pins were taken anew when a campaign's comparisons came to be called together (owner ruling, 2026-12-24): every input
+states its contrasts and its rows by that rule, and a stored one was moved to its schema.
+
 ``THREETEARS_EVALS_SHAPE_MOVE_PINS=1`` rewrites the pins, which is right only on a tree before the move.
 """
 

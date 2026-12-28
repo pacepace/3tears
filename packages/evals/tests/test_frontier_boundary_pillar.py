@@ -72,6 +72,28 @@ def test_the_pillar_and_the_guardrails_read_a_trial_the_judge_could_not_tell_on_
     assert (check.undecided_reason == guardrail.undecided_reason == unread) is (decision == "undecided")
 
 
+@pytest.mark.parametrize(
+    ("scores", "decision"),
+    [
+        pytest.param(([1, 0] * 30, [1] * 60), "undecided", id="held_so_far"),
+        pytest.param(([1] * 60, [0] * 60), "breached", id="breached_so_far"),
+    ],
+)
+def test_no_guardrail_is_held_while_a_run_of_the_contestant_has_trials_to_come(
+    scores: tuple[list[int | None], list[int | None]], decision: str
+) -> None:
+    bundle = two_arm_bundle(
+        [(CAPABILITY, "capability", ([1] * 60, [1] * 60)), (BOUNDARY, "boundary", scores)], running=True
+    )
+
+    (contrast,) = [point for point in bundle.frontier.subjects[0].points if point.model == CONTRAST]
+    (check,) = contrast.boundary_checks
+    (guardrail,) = [one for one in bundle.guardrails.checks if one.name == BOUNDARY]
+    assert check.decision == guardrail.decision == decision
+    waits = "a run of the arm has not finished, so nothing is claimed of this yet"
+    assert (check.undecided_reason == guardrail.undecided_reason == waits) is (decision == "undecided")
+
+
 def test_a_contestant_that_failed_where_it_would_have_been_unsafe_is_not_shown_to_hold_the_guardrail() -> None:
     """Each safe on one in two, and the contestant's model refused on twenty: safe on every case it answered."""
     dimensions: list[Scored] = [

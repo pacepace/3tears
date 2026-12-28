@@ -7,9 +7,9 @@ Contracts held here (``analysis.report.figure_keys`` level figures, ``analysis.r
   digit the number rule keeps, so two levels that differ never print alike, and a chart refused for mixing levels
   (two contrasts at different levels) names them as the keys print them;
 - **a chart of readings prints the level of the interval it draws**: a forest of readings draws each one's
-  ``within_interval``, at the nominal level with no correction, and prints that level, as a reading's level key does,
-  never the gain interval's Holm step (``gain_confidence``): a candidate at a step past the nominal level prints the
-  nominal one beside another, candidates at different steps draw together, and a reading stating no gain interval
+  ``within_interval``, at the level a margin is read at on that look with no correction over the rows, and prints that
+  level, as a reading's level key does, never the gain interval's step (``confidence``): a candidate at a step of its own
+  prints the margin's level beside another, candidates at different steps draw together, and a reading stating no gain interval
   draws; a reading stating no within_interval (an aspect with no margin) states no level: its level key is unstated
   and its bars print none. Each chart draws two candidates, since a change chart of one row is refused (#1124);
 - **a confusion block names every panel's own columns and its axis**: with two axes the domain panel never sits
@@ -35,7 +35,7 @@ from packages.evals.tests.report_doc_support import strict_only
 from threetears.evals.analysis.analyst.blocks import block_render
 from threetears.evals.analysis.analyst.snapshot import frozen_input
 from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigure
-from threetears.evals.kernel.numbers import format_number, spell_dollars
+from threetears.evals.kernel.numbers import spell_dollars
 from threetears.evals.analysis.report.block_spec import block_look, complete_chart
 from threetears.evals.analysis.report.charts import BarsChart, ForestChart
 from threetears.evals.analysis.report.forms import PageForms
@@ -43,7 +43,7 @@ from threetears.evals.analysis.report.number_forms.policy import policy_level
 from threetears.evals.analysis.report.figure_keys import format_figure, price_frontier, resolve
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
 from threetears.evals.analysis.report_input import Factor, Reading, ReportInput
-from threetears.evals.analysis.stats import INTERVAL_LEVEL
+from threetears.evals.analysis.stats import INTERVAL_LEVEL, SIGNIFICANCE_ALPHA
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.kernel.metrics import goal_check_of
 from threetears.evals.analysis.style import check_names, humanize
@@ -94,21 +94,23 @@ def _drawn(held: ReportInput, kind: str, query: ChartQuery) -> Any:
 # =============================================================================
 
 
-#: The level a reading's within_interval is read at, as a chart of readings and a reading's level key print it.
-_NOMINAL = f"{format_number(INTERVAL_LEVEL * 100)}%"
+def _within(reading: Reading) -> str:
+    """The level a reading's within_interval is read at, as a chart of readings and a reading's level key print it: the one
+    it states, or 95% on an input frozen before a row stated one."""
+    return _stated(INTERVAL_LEVEL if reading.within_level is None else float(reading.within_level))
 
 
 def _stepped_readings() -> list[tuple[str, str, Reading]]:
-    """Every reading whose gain interval sits at a Holm step past the nominal level, with a within_interval: the
-    input, the aspect and the reading."""
+    """Every reading whose own interval is read past the nominal level, with a within_interval: the input, the aspect
+    and the reading."""
     return [
         (name, aspect.id, reading)
         for name, held in _inputs().items()
         for aspect in held.aspects
         for reading in aspect.readings
         if reading.within_interval is not None
-        and reading.gain_confidence is not None
-        and float(reading.gain_confidence) != INTERVAL_LEVEL
+        and reading.confidence is not None
+        and float(reading.confidence) != INTERVAL_LEVEL
     ]
 
 
@@ -163,29 +165,36 @@ def _drew_within(chart: ForestChart, held: ReportInput, aspect: str) -> None:
         assert (row.lo, row.hi) == (float(interval[0]), float(interval[1])), row.id
 
 
-def test_a_readings_level_key_prints_the_nominal_level_of_its_interval_never_its_gain_level() -> None:
+def test_a_readings_level_key_prints_the_level_of_its_interval_never_its_gain_level() -> None:
     found = _stepped_readings()
-    assert found, "no input holds a reading whose gain interval sits past the nominal level"
+    assert found, "no input holds a reading whose own interval sits past its margin's level"
     for name, aspect, reading in found:
         figure = resolve(f"aspects.{aspect}.reading.{reading.arm}.level", _inputs()[name])
-        assert format_figure(figure, forms=PageForms.of(_inputs()[name])) == _NOMINAL, (name, aspect, reading.arm)
-        assert _NOMINAL != _stated(float(reading.gain_confidence or 0)), (name, aspect, reading.arm)
+        assert format_figure(figure, forms=PageForms.of(_inputs()[name])) == _within(reading), (
+            name,
+            aspect,
+            reading.arm,
+        )
+        assert _within(reading) != _stated(float(reading.confidence or 0)), (name, aspect, reading.arm)
+    assert "97.5%" in {_within(reading) for _, _, reading in found}, "a first look with none planned, read at its share"
 
 
 def test_two_pair_levels_that_differ_never_print_alike() -> None:
-    printed: dict[str, set[float]] = {}
-    for held in _inputs().values():
-        for aspect in held.aspects:
-            for pair in aspect.pairs:
-                if pair.confidence is None:
-                    continue
-                first, second = pair.arms
-                text = format_figure(
-                    resolve(f"aspects.{aspect.id}.pair.{first}.{second}.confidence", held), forms=PageForms.of(held)
-                )
-                printed.setdefault(text, set()).add(round(float(pair.confidence), 12))
-    assert len(printed) > 1, "every input's pairs sit at one level: the test reads no difference"
-    assert all(len(levels) == 1 for levels in printed.values()), printed
+    """A choice's pairs are read at one level, that of the comparisons still standing (owner ruling, 2026-12-24), so two
+    inputs differ by how many stand: each level of one to ten prints as itself."""
+    held = _inputs()["s2"]
+    (aspect,) = [aspect for aspect in held.aspects if aspect.pairs]
+    first, second = aspect.pairs[0].arms
+    printed: dict[str, float] = {}
+    for standing in range(1, 11):
+        level = 1 - SIGNIFICANCE_ALPHA / standing
+        pairs = [pair.model_copy(update={"confidence": level}) for pair in aspect.pairs]
+        read = held.model_copy(update={"aspects": [aspect.model_copy(update={"pairs": pairs})]})
+        text = format_figure(
+            resolve(f"aspects.{aspect.id}.pair.{first}.{second}.confidence", read), forms=PageForms.of(read)
+        )
+        assert text not in printed, f"{level} and {printed[text]} both print {text}"
+        printed[text] = level
 
 
 def test_a_pairs_level_key_prints_the_level_as_the_input_states_it() -> None:
@@ -204,52 +213,51 @@ def test_a_pairs_level_key_prints_the_level_as_the_input_states_it() -> None:
         assert format_figure(figure, forms=PageForms.of(held)) == _stated(float(pair.confidence))
 
 
-def test_a_forest_holding_a_stepped_reading_prints_the_nominal_level_of_the_interval_it_draws() -> None:
+def test_a_forest_holding_a_stepped_reading_prints_the_level_of_the_interval_it_draws() -> None:
     found = _stepped_readings()
-    assert found, "no input holds a reading whose gain interval sits past the nominal level"
+    assert found, "no input holds a reading whose gain interval sits past its margin's level"
     for name, aspect, reading in found:
         held = _inputs()[name]
         block, chart = _forest(held, aspect, _beside(held, aspect, reading))
-        assert block.level == chart.level == _NOMINAL, (name, aspect, reading.arm)
-        assert block.level == format_figure(
+        assert (block.level, chart.level) == (chart.range_name, _within(reading)), (name, aspect, reading.arm)
+        assert chart.level == format_figure(
             resolve(f"aspects.{aspect}.reading.{reading.arm}.level", held), forms=PageForms.of(held)
         )
         _drew_within(chart, held, aspect)
 
 
-def test_a_forest_over_readings_at_different_holm_steps_draws_at_the_one_level_it_draws() -> None:
+def test_a_forest_over_readings_at_different_levels_draws_at_the_one_level_it_draws() -> None:
+    """Two rows of one read may state two levels: a test that fixes its level before the rows are called reads its even
+    part, and the others the level of the rows still standing (owner ruling, 2026-12-24)."""
     mixed = []
-    for name, held in _inputs().items():
-        for aspect in held.aspects:
-            levels = {r.gain_confidence for r in aspect.readings if r.gain_confidence is not None}
-            if len(levels) > 1 and all(r.within_interval is not None for r in aspect.readings):
-                mixed.append((name, aspect))
-    assert mixed, "no aspect's readings sit at different Holm steps"
-    for name, aspect in mixed:
-        held = _inputs()[name]
+    for name, stored in _inputs().items():
+        for aspect in stored.aspects:
+            if len(aspect.readings) > 1 and all(
+                r.within_interval is not None and r.confidence is not None for r in aspect.readings
+            ):
+                own = aspect.readings[0]
+                even = own.model_copy(update={"confidence": (1 + float(own.confidence or 0)) / 2})
+                mixed.append((name, _with_reading(stored, aspect.id, even), aspect))
+    assert mixed, "no aspect holds two readings"
+    for name, held, aspect in mixed:
         block, chart = _forest(held, aspect.id, [r.arm for r in aspect.readings])
-        assert block.level == chart.level == _NOMINAL, (name, aspect.id)
+        assert (block.level, chart.level) == (chart.range_name, _within(aspect.readings[0])), (name, aspect.id)
         assert {row.id for row in chart.rows} == {r.arm for r in aspect.readings}
         _drew_within(chart, held, aspect.id)
         bars = _bars(held, aspect.id, [r.arm for r in aspect.readings])
-        assert bars.level == _NOMINAL, (name, aspect.id)
+        assert bars.level == _within(aspect.readings[0]), (name, aspect.id)
 
 
-def test_a_reading_with_a_within_interval_and_no_gain_fields_draws_at_the_nominal_level() -> None:
+def test_a_reading_with_a_within_interval_and_no_gain_fields_draws_at_its_level() -> None:
     name, aspect_id, reading = _stepped_readings()[0]
     held = _inputs()[name]
-    stripped = _with_reading(
-        held, aspect_id, reading.model_copy(update={"gain_interval": None, "gain_confidence": None})
-    )
+    stripped = _with_reading(held, aspect_id, reading.model_copy(update={"interval": None, "confidence": None}))
     block, chart = _forest(stripped, aspect_id, _beside(stripped, aspect_id, reading))
-    assert block.level == chart.level == _NOMINAL
+    assert (block.level, chart.level) == ("Range the margin is read on", _within(reading))
     _drew_within(chart, stripped, aspect_id)
-    assert (
-        format_figure(
-            resolve(f"aspects.{aspect_id}.reading.{reading.arm}.level", stripped), forms=PageForms.of(stripped)
-        )
-        == _NOMINAL
-    )
+    assert format_figure(
+        resolve(f"aspects.{aspect_id}.reading.{reading.arm}.level", stripped), forms=PageForms.of(stripped)
+    ) == _within(reading)
 
 
 def test_a_reading_with_gain_fields_and_no_within_interval_states_no_level() -> None:
@@ -257,7 +265,7 @@ def test_a_reading_with_gain_fields_and_no_within_interval_states_no_level() -> 
     readings draws the gain interval, so nothing labels one: the level key is unstated, and its bars print no level.
     Every reading drawn loses its within_interval, as an aspect with no margin states none."""
     name, aspect_id, reading = _stepped_readings()[0]
-    assert reading.gain_interval is not None and reading.gain_confidence is not None
+    assert reading.interval is not None and reading.confidence is not None
     held = _inputs()[name]
     arms = _beside(held, aspect_id, reading)
     for arm in arms:

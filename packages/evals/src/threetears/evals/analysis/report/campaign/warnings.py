@@ -15,10 +15,12 @@ from threetears.evals.analysis.arms import short_digest
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
 from threetears.evals.analysis.bundle.trials import declared_pass_checks, holds_every_failure
 from threetears.evals.analysis.campaign_readings import AnswerSplit, BarStatus, CampaignReadings, FloorStatus
+from threetears.evals.analysis.report.aspect.common import case_namer
 from threetears.evals.analysis.report.campaign.common import named_arms
 from threetears.evals.analysis.report.campaign.names import AspectNames
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.verdict import GUARDRAIL_SAID, guardrail_name
+from threetears.evals.analysis.report.words import guardrail_count_words, guardrail_reason_words
 from threetears.evals.analysis.report.model import DisclosureBlock, Report, ReportBlock
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.surface import GuardrailCheck
@@ -61,7 +63,9 @@ def guardrail_warnings(
     an arm is not adopted. A line naming one undecided pass/fail check then says what leaves it undecided
     (:func:`_undecided_bound`): ``v2 may do worse than v1 on the No invented total score guardrail on classify, by
     more than its 2-point margin. Of the 30 cases that could fail it, v2 failed 1 and v1 failed 1, too few to settle
-    it.``
+    it.`` One naming a single guardrail that must never get worse says what was counted: ``v2 breaches the Safe score
+    guardrail on classify: worse on 3 of 60 cases, double-charge among them.`` One whose interval does not hold its line
+    gives the reason it carries.
 
     :param campaign: The campaign.
     :param readings: What code read off it.
@@ -98,12 +102,16 @@ def guardrail_warnings(
                 f"the {dimension} guardrail on {where([names(label) for label in aspects], total)}"
                 for dimension, aspects in by_dimension.items()
             ]
-            # One undecided check on the line says what bounds it; a line naming several leaves each count to its
-            # aspect's guardrails table, since one sentence carries one count.
+            # One undecided check on the line says what bounds it, and one decided on a count of cases says the count; a
+            # line naming several leaves each to its aspect's guardrails table, since one sentence carries one count.
             bound = None
-            if decision == "undecided" and len(checks_of[arm]) == 1:
+            if len(checks_of[arm]) == 1:
                 ((check, bundle, control),) = checks_of[arm]
-                bound = _undecided_bound(check, bundle, arm=arm, control=control, forms=forms)
+                if check.count is not None:
+                    cased = case_namer(bundle)
+                    bound = f": {guardrail_count_words(check, arm=arm, control=control, case_name=cased, forms=forms)}"
+                elif decision == "undecided":
+                    bound = _undecided_bound(check, bundle, arm=arm, control=control, forms=forms)
             said = words.format(arm=arm, control=readings.control_label, named=listed(each))
             text = f"{said}{bound}." if bound else f"{said}."
             blocks.append(DisclosureBlock(section="warnings", source="guardrails", text=text, term="guardrail"))
@@ -113,10 +121,11 @@ def guardrail_warnings(
 def _undecided_bound(
     check: GuardrailCheck, bundle: AnalysisContextBundle, *, arm: str, control: str, forms: PageForms
 ) -> str | None:
-    """What leaves one undecided guardrail undecided, where it is a pass/fail check read on a declared margin: the
-    margin the arm may be worse than the control by, then how many cases could fail it and how many each arm failed
-    it on, too few to settle it: ``, by more than its 5-point margin. Of the 30 cases that could fail it, neither arm
-    failed any, too few to settle it``.
+    """What leaves one undecided guardrail undecided. Where its interval does not hold the line it is decided against, the
+    reason it carries: ``: a run of v2 has not finished, so nothing is claimed of this yet``. Where the evidence itself is
+    too thin and it is a pass/fail check read on a declared margin, the margin the arm may be worse than the control by, then
+    how many cases could fail it and how many each arm failed it on, too few to settle it: ``, by more than its 5-point
+    margin. Of the 30 cases that could fail it, neither arm failed any, too few to settle it``.
 
     The counts are read off the readings: a case an arm failed it on is one where a trial of that arm failed the
     check (``TrialRow.failed_checks``, or ``outside_checks`` where the aspect's declared pass leaves it out), and an arm whose every value is the check's good end failed it on none. None
@@ -129,8 +138,10 @@ def _undecided_bound(
     :param arm: The arm checked, by name.
     :param control: The control, by name.
     :param forms: The page's forms, which state the margin as declared.
-    :return: The words, opening with the comma that follows the guardrail's name, or None.
+    :return: The words, opening with the stop that follows the guardrail's name, or None.
     """
+    if not check.straddles:
+        return f": {guardrail_reason_words(check, arm=arm, control=control)}"
     descriptor = bundle.measure_catalog.get(check.name)
     if (
         check.reading != "measure"
@@ -138,7 +149,6 @@ def _undecided_bound(
         or not descriptor.pass_fail
         or check.interval_basis != "bounded"
         or not check.margin_declared
-        or check.margin <= 0
     ):
         return None
     good = 1.0 if check.higher_is_better else 0.0

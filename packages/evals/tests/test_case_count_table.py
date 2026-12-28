@@ -1,8 +1,8 @@
 """The case counts ``docs/building-an-inventory.md`` gives a newcomer sizing a comparison, held to the engine's own math.
 
 A table that promises too few cases sends a reader away undecided, and one that promises too many keeps them from
-starting, so each count on the page is worked out again here: the smallest set on which four simulated comparisons in
-five are advised to switch, or proven. The page's last row takes minutes to work out, so it is not worked out here.
+starting, so each count on the page is drawn again here: on a set that size about four simulated comparisons in five are advised
+to switch, or proven.
 """
 
 from __future__ import annotations
@@ -16,28 +16,25 @@ from typing import Any
 
 import pytest
 from threetears.evals import Eval, grader
-from threetears.evals.analysis.stats import advice_path
+from threetears.evals.analysis.stats import direction_bet
 
 PAGE = (Path(__file__).parents[1] / "docs" / "building-an-inventory.md").read_text(encoding="utf-8")
 
 CONTROL_PASSES = 0.8  # "Where today's version passes 80% of cases"
 SWITCH = 3.0  # moderate evidence, what the advice asks for a switch that is easy to undo
-PROOF = 22.2  # what a comparison of 30 cases names as its bar ("proving it needs evidence of 22")
+PROOF = 20.0  # what a comparison of two versions names as its bar ("proving it needs evidence of 20")
 
 
-def _cases_needed(passes: float, *, only_fixes: bool, bar: float, most: int, draws: int = 300) -> int:
-    """The smallest set on which four draws in five clear ``bar``, for a version that truly passes ``passes``."""
-    rng = random.Random(7)
-    cleared = [0] * (most + 1)
+def _reached(passes: float, *, only_fixes: bool, bar: float, cases: int) -> float:
+    """The share of drawn comparisons of ``cases`` cases, each run once, that clear ``bar`` for a version that truly
+    passes ``passes``, read by the bet a yes/no question is read by."""
+    rng, draws, cleared = random.Random(7), 400, 0
     for _ in range(draws):
-        luck = [rng.random() for _ in range(most)]
+        luck = [rng.random() for _ in range(cases)]
         control = [float(case < CONTROL_PASSES) for case in luck]
         version = [float((case if only_fixes else rng.random()) < passes) for case in luck]
-        path = advice_path(control, version, value_range=(0.0, 1.0), bar=bar)
-        assert path is not None
-        for read, over in enumerate(path, start=most - len(path) + 1):
-            cleared[read] += over
-    return next(cases for cases in range(2, most + 1) if cleared[cases] >= 0.8 * draws)
+        cleared += direction_bet(control, version).advises(bar)
+    return cleared / draws
 
 
 def _printed(passes: int) -> list[list[int]]:
@@ -47,13 +44,14 @@ def _printed(passes: int) -> list[list[int]]:
     return [[int(count.replace(",", "")) for count in re.findall(r"[\d,]+", cell)] for cell in row.groups()]
 
 
-@pytest.mark.parametrize(("passes", "most"), [(100, 60), (95, 130), (90, 420)])
-def test_each_count_is_what_the_engine_needs_four_times_in_five(passes: int, most: int) -> None:
+@pytest.mark.parametrize("passes", [100, 95, 90, 85])
+def test_each_count_is_what_the_engine_needs_four_times_in_five(passes: int) -> None:
+    """The page's counts are the new bet's (owner ruling, 2026-12-24: a yes/no question is read by it)."""
     for bar, printed in zip((SWITCH, PROOF), _printed(passes), strict=True):
-        worked = [_cases_needed(passes / 100, only_fixes=fixes, bar=bar, most=most) for fixes in (True, False)]
         # A perfect version has no unrelated failure to bring, so its row holds one count.
-        for shown, count in zip(printed, worked, strict=False):
-            assert shown == pytest.approx(count, rel=0.15), (passes, bar, printed, worked)
+        for cases, only_fixes in zip(printed, (True, False), strict=False):
+            reached = _reached(passes / 100, only_fixes=only_fixes, bar=bar, cases=cases)
+            assert 0.74 <= reached <= 0.86, (passes, bar, cases, only_fixes, reached)
 
 
 async def _outcome(cases: int, margin: float) -> str:

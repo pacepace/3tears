@@ -78,7 +78,7 @@ def _first[T](values: Iterable[T]) -> T | None:
 
 
 def with_case_spreads(held: ReportInput, spread: float = 25.0) -> ReportInput:
-    """``held`` as an input built today states it: each reading that holds an interval and no spread of one case's
+    """``held`` as an input built today states it: each reading that holds an interval, its own or its margin's, and no spread of one case's
     change (an input frozen before readings carried one) given ``spread``, in points. A reading that states its own is
     left as it is.
 
@@ -91,7 +91,7 @@ def with_case_spreads(held: ReportInput, spread: float = 25.0) -> ReportInput:
     """
 
     def stated(reading: Reading) -> Reading:
-        if reading.gain_interval is None:
+        if reading.interval is None and reading.within_interval is None:
             return reading
         if reading.precision is not None and reading.precision.case_spread is not None:
             return reading

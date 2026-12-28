@@ -1058,8 +1058,8 @@ sat in B, `(5 - score) / 4` when it sat in A. 0.5 is no preference. A case's sha
 shares, so a lean to one slot cancels. "Can't tell" is counted and left out of the share.
 
 **The verdict.** Each case's candidate share is read against the control's, one minus it, paired on the range 0 to 1,
-by the bounded test and interval every rate contrast reads, at α 0.05 and an interval level of 0.95. Its family is
-this one reading. It reads `improved`, `regressed` or `not_separated`, and on fewer than 5 cases it is marked too few.
+by the bounded test and interval a floor reads, at α 0.05 and an interval level of 0.95. Its family is this one
+reading. It reads `improved`, `regressed` or `not_separated`, and on fewer than 5 cases it is marked too few.
 
 **The reliability readings**, reported beside the verdict:
 
@@ -1104,15 +1104,17 @@ each batch a run of every arm in one campaign. After each batch the pass judges 
 answers it already has, and reads the bet's prefix. The arms stop launching once every candidate's preference has
 separated, or at N. A host picks the batch from its concurrent-cell count and its admitted-runs limit: a batch of the
 cells a run holds in flight is one full wave. At k = N the side-by-side reading is the one-batch reading, number for
-number, and so are the gated readings. A batch run that stored no page judged nothing, yet it sits in its arm's test
+number. The gated readings then show the same changes too, called at a smaller share of the 5%: the campaign shows them
+after each batch, so its design plans one look for each batch it may launch (`planned_looks`), and each look may spend
+an even share. Launched all at once (`never`), it plans one look and spends the whole 5%. A batch run that stored no page judged nothing, yet it sits in its arm's test
 setup: a judge dimension none of its results exercised reads at the level its arm's runs read. Its unwritten reports
 count as failures in Report finished, the judged readings find no score of it, its pairs read side by side (a missing
 page losing its pair, or tying it), and the run says so once.
 
 | At the stop | What the run does |
 |---|---|
-| Separated, either way | Stops launching. The gated readings and guardrails are fixed-n tests, read once, on the cases launched; the page says how many. |
-| Separated improved, a guardrail not shown held | Goes on to N, and says the gated readings and guardrails had a second look. The writer template declares no guardrail, so only a scope whose template a host gave one reaches this row. |
+| Separated, either way | Stops launching. The gated readings and guardrails are read on the cases launched; the page says how many, and what share of the 5% each look may spend. |
+| Separated improved, a guardrail not shown held | Goes on to N, and says so. The batches it goes on to are among the looks the campaign planned. The writer template declares no guardrail, so only a scope whose template a host gave one reaches this row. |
 | Cannot tell apart | Launches the next batch, or ends at N. |
 
 The money is in the arms: a landslide over 25 cases stops near case 7 or 8 and saves the rest of the writing.
@@ -1136,7 +1138,7 @@ in the recorded no-editor run) + 7 pairs × $0.016 = $5.39. The recorded live no
 rule stopped at case 7 for $4.31, against about $13.53 for all 25.
 
 **A rule declared late.** A rule declared after the arms' first result, or with no time, is not refused and its
-verdict is not demoted. The record and the page say when it was declared, the same standing a late criterion has.
+verdict stands. The record and the page say when it was declared.
 
 **What is recorded.** The pass's report carries the rule, the cases it stopped at, the first case that separated,
 and the preference after each case (its p and interval), for a running chart. The page says what happened in one

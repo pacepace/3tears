@@ -107,3 +107,8 @@ entries of three reports ran past page one's caps: `r1 without its gates` on bot
 the shipped one. Each lost a word or two and no figure ("the order is the same in every task" reads "the order holds
 in every task"), and the 18 judge calls about the two documents that moved are keyed to them as they read now, nothing
 sent.
+
+**Keyed to cases frozen again, 2026-12-24.** The report input moved to its second shape when a campaign's calls came to
+be corrected together, so each case has a new snapshot id. The 14 turn files are renamed and the 112 judge calls keyed
+to the new ids; no document, answer or cost moved, and nothing was sent. The kairo case moved a second time, when its
+rows' stored reasons were dropped for not saying what the moved rows read: 2 turn files and 16 calls.

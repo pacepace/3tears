@@ -1,4 +1,4 @@
-"""The report input: one campaign's results, normalized for the report writer (``report-input/1``).
+"""The report input: one campaign's results, normalized for the report writer (``report-input/2``).
 
 The input sits between the pipeline and the writer: an adapter builds it from the campaign bundle, the analyst reads
 it through its snapshot, and code reads it to classify the eval (candidate structure, baseline, score type, strata,
@@ -57,12 +57,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, Self
+from typing import Any, Final, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from threetears.evals.analysis.checks import Check, Corrected, Looks
 from threetears.evals.analysis.significance import SeparationTest, Unquoted
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
+from threetears.evals.kernel.numbers import spell_share
 from threetears.evals.schema.reading_states import (
     ArmIdentity,
     CaveatClass,
@@ -82,10 +84,17 @@ from threetears.evals.schema.hashing import bytes_digest
 __all__ = [
     "ANALYST_ASPECT_FIELDS",
     "ANALYST_CONTRAST_FIELDS",
+    "REPORT_INPUT_SCHEMA",
     "ReportInput",
     "report_input_digest",
     "report_input_document_digest",
 ]
+
+
+#: The schema a report input is written in, and the only one this build reads. 2: a reading holds one interval, one level
+#: and one figure where it held a gain's and a drop's, and what it and a contrast are called is decided over every row of
+#: the campaign (owner ruling, 2026-12-24), so what an input of schema 1 calls better or worse is another rule's.
+REPORT_INPUT_SCHEMA: Final[Literal["report-input/2"]] = "report-input/2"
 
 
 class _Part(BaseModel):
@@ -117,6 +126,26 @@ class Meta(_Part):
     volume_per_month: Number | None = Field(
         default=None,
         description="Replies or calls per month, when the host declares it; enables monthly cost.",
+    )
+    called_at_most: Number | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How often a campaign like this one would call any difference at all if its versions behaved alike, at "
+        "most, 0 to 1: 0.05, or more where some comparisons joined after the first results and were not counted until then. "
+        "None where nothing decides it, and where that is not known (`called_unknown`).",
+    )
+    called_unknown: Literal["uncounted", "untimed", "sized", "chosen"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Why that is not known: the reads before this one are not all counted, when some comparison was added is "
+        "not recorded, a test was never measured over so many reads, or what is compared was chosen after the results "
+        "(`chosen`).",
+    )
+    ran_apart: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether some arm ran at another time than the one it is compared with, and the control was not run "
+        "twice to check that nothing else changed.",
     )
 
 
@@ -198,6 +227,14 @@ class Precision(_Part):
     )
 
 
+#: What ``held_open`` holds, on a reading and on a pair.
+_HELD_OPEN = (
+    "Why it claims nothing that more cases alike would not settle: lost, the trials that were not graded leave its gap open, "
+    "and new cases would lose as many until the setup is mended; disagree, its earlier cases and its later ones show "
+    "different changes, so only a new comparison settles it. None where neither holds it back."
+)
+
+
 class Reading(_Part):
     """One arm's reading on an aspect: its change from the control, with the interval it was read on."""
 
@@ -206,14 +243,32 @@ class Reading(_Part):
     change: Number = Field(description="The arm minus the control, in points.")
     within_interval: tuple[Number, Number] | None = Field(
         default=None,
-        description="The interval on the change at the nominal level, low then high, in points: what within_margin is "
-        "read on. None where the aspect declares no margin.",
+        description="The interval on the change at within_level, low then high, in points: what within_margin is "
+        "read on. None where the aspect declares no margin, and past the last look planned.",
     )
-    gain_interval: tuple[Number, Number] | None = Field(
+    within_level: Number | None = Field(
         default=None,
-        description="The interval on the change at gain_confidence, low then high, in points: what a gain is read on.",
+        exclude_if=lambda value: value is None,
+        description="The level within_interval is read at: all but what this look may spend of the 1 in 20. None with no "
+        "interval, and on an input built before a margin's claim paid for its looks, read at 95%, or tighter under a plan.",
     )
-    gain_confidence: Number | None = Field(default=None, description="The gain interval's confidence level.")
+    within_margin: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether the drop is shown to stay within the margin, whatever the verdict: a reading may be shown "
+        "worse and shown within the margin.",
+    )
+    interval: tuple[Number, Number] | None = Field(
+        default=None,
+        description="The interval on the change at confidence, low then high, in points: it leaves out zero exactly "
+        "where the reading is better or worse. None where something could take a call back, and past the last look planned.",
+    )
+    confidence: Number | None = Field(default=None, description="The level `interval` is read at.")
+    p_holm: Number | None = Field(
+        default=None,
+        description="How often luck alone would give a change this big somewhere among the rows the campaign is decided "
+        "on, over every look it may have; the reading is better or worse at 5% or less. None for a lead.",
+    )
     margin: Number | None = Field(default=None, description="The margin the reading was read against, in points.")
     control_passed: str | None = Field(default=None, description="The control's passes, as 'k of n'.")
     arm_passed: str | None = Field(default=None, description="The arm's passes, as 'k of n'.")
@@ -246,6 +301,9 @@ class Reading(_Part):
         description="What the trials the arms answered would show if those not read on every check were left out, and do "
         "not show with them: which way the change goes (zero), or which side of the margin it is on (margin). More cases "
         "settle neither until the checks are recorded.",
+    )
+    held_open: Literal["lost", "disagree"] | None = Field(
+        default=None, exclude_if=lambda value: value is None, description=_HELD_OPEN
     )
 
     def rests_on(self) -> int | None:
@@ -459,6 +517,9 @@ class PairRead(_Part):
         exclude_if=lambda value: not value,
         description="Whether one of the two would be shown ahead with the trials not read on every check left out, and "
         "is not with them: more cases do not settle it until the checks are recorded.",
+    )
+    held_open: Literal["lost", "disagree"] | None = Field(
+        default=None, exclude_if=lambda value: value is None, description=_HELD_OPEN
     )
 
     def rests_on(self) -> int | None:
@@ -928,7 +989,7 @@ class UnknownTrials(_Part):
 
 class Contrast(_Part):
     """One contrast of an arm against the control on one measure, multiple-comparison-corrected where a test ran; in a
-    campaign with no control, against the arm it names, and untested."""
+    campaign with no control, against the arm it names, its verdict untested and its luck what says how it is read."""
 
     arm: str = Field(description="The arm's id.")
     control: str | None = Field(
@@ -944,10 +1005,39 @@ class Contrast(_Part):
         default=None, description="The arm minus the control, in the measure's units; none when untested."
     )
     interval: tuple[Number, Number] | None = Field(
-        default=None, description="The corrected interval on the delta; none when untested."
+        default=None,
+        description="The interval on the delta, which leaves out zero exactly where the verdict calls the contrast; none "
+        "when untested, where something could take a call back, and past the last look planned.",
     )
-    level: str | None = Field(default=None, description="The interval's level: its family's.")
-    p_adjusted: Number | None = Field(default=None, description="The adjusted p.")
+    level: str | None = Field(
+        default=None,
+        description="The level its family's intervals are read at: this one's, unless own_level states another.",
+    )
+    own_level: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The level this interval is at, where its test fixes one of its own; none where it is level.",
+    )
+    margin_interval: tuple[Number, Number] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The interval a claim that the arm is no worse by more than the margin is read on, by a test that "
+        "assumes nothing about how results vary; none where no margin is read on the contrast, or interval is that one.",
+    )
+    margin_level: str | None = Field(
+        default=None, exclude_if=lambda value: value is None, description="The level margin_interval is at."
+    )
+    within_margin: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether a change shown worse is also shown to be inside the drop the campaign accepts, by the margin's "
+        "own test: it fails no build, and both facts are said.",
+    )
+    p_adjusted: Number | None = Field(
+        default=None,
+        description="How often luck alone would give a change this big somewhere among the family's contrasts, over every "
+        "look they may have: the verdict calls it at 5% or less. None on a lead.",
+    )
     materiality: str | None = Field(default=None, description="Whether the delta is material.")
     confounds: list[str] = Field(default_factory=list, description="Confounds on the contrast, by dimension.")
     reason: str | None = Field(default=None, description="Why it is untested or not separated, in one sentence.")
@@ -998,21 +1088,66 @@ class Contrast(_Part):
     luck: Number | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="How often two identical arms would differ by at least the delta, either way, 0 to 1: a figure for a "
-        "reader, uncorrected, never the verdict's test. None where the test did not pair the arms.",
+        description="How often luck alone would give a change at least this big, either way, 0 to 1. On a contrast the "
+        "question is decided on (`luck_over`) it is `p_adjusted`, which the verdict reads: somewhere among all of them, over "
+        "every look they may have. On a quick comparison's it is a ceiling (`luck_at_most`). On any other it is the "
+        "contrast's own, as if it were the only one, and None where the "
+        "test did not pair the arms.",
+    )
+    luck_over: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How many contrasts `luck` is read among: every one the campaign's question is decided on, over every "
+        "aspect and arm. None where it is the contrast's own.",
+    )
+    lead: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether the contrast is a lead: a number, called neither better nor worse whatever its luck, since the "
+        "question is not decided on it, or its test can read no gap like it. On a quick comparison, the pass rate beside "
+        "the check its question is asked of.",
+    )
+    needs_cases: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="On a yes/no contrast the question is decided on, the fewest cases that must come out differently on the "
+        "two arms before any change can be shown among so many contrasts.",
+    )
+    apart_on: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Beside `needs_cases`, how many of the paired cases came out differently on the two arms.",
     )
     luck_range: tuple[Number, Number] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="How big the change could be by the same reading luck takes, low then high, in the measure's units: "
-        "it holds zero exactly where luck is over 10%. A range for a reader, never one a decision is read on. None "
-        "where luck is, where every case moved alike, and under five paired cases.",
+        description="How big the change could be by the same reading luck takes, low then high, in the measure's units. It "
+        f"leaves out zero exactly where luck is {spell_share(SIGNIFICANCE_ALPHA)} or less, and on a quick comparison's luck of "
+        "one read (no `luck_at_most`) exactly where luck makes the change likely or shown. On a contrast the question is "
+        "decided on, or whose luck is a ceiling (`luck_at_most`), it is `interval`. None where luck is, where every case moved "
+        "alike, and, on a contrast's own luck, under five paired cases.",
     )
-    luck_withheld: Literal["repeats"] | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-        description="Why luck is not given for arms compared case by case: repeats, the two arms' values average too "
-        "different numbers of repeats of a case, which would make identical arms look different too often.",
+    luck_at_most: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether `luck` is a ceiling over every read the contrast may have, however often it is read, and every "
+        "arm it is read with: a quick comparison's, read by a bet on its cases in the order they came. It is then 5% or less "
+        "exactly where `luck_range`, which is `interval`, leaves out zero: where the verdict calls it, on what the question is "
+        "decided on.",
+    )
+    luck_withheld: Literal["repeats", "unfinished", "late", "lost", "disagree", "spent", "alone", "constant"] | None = (
+        Field(
+            default=None,
+            exclude_if=lambda value: value is None,
+            description="Why luck is not given for arms compared case by case: repeats, the two arms' values average too "
+            "different numbers of repeats of a case, which would make identical arms look different too often; unfinished, a "
+            "run it reads has trials to come; late, it was not named before the campaign's first comparison could be read, "
+            "under a plan of looks; lost, the trials that were not graded leave the change open: they could close it, or one "
+            "arm lost clearly more of them; disagree, its earlier cases and its later ones show different changes; spent, it "
+            "was read past the last look planned; alone, it was read without the campaign's other aspects; constant, every case "
+            "changed by the same amount, which its test cannot read. Nothing is claimed of any of them on a comparison the "
+            "campaign is decided on, but that one with uneven repeats may still be shown inside its margin.",
+        )
     )
     unknown_passes: UnknownTrials | None = Field(
         default=None,
@@ -1065,6 +1200,7 @@ class Contrast(_Part):
                 "control": self.arm,
                 "delta": None if self.delta is None else -self.delta,
                 "interval": other_way(self.interval),
+                "margin_interval": other_way(self.margin_interval),
                 "luck_range": other_way(self.luck_range),
                 "unknown_passes": None if self.unknown_passes is None else self.unknown_passes.turned(),
                 "unread_left_out": None if self.unread_left_out is None else self.unread_left_out[::-1],
@@ -1081,7 +1217,7 @@ ANALYST_CONTRAST_FIELDS: frozenset[str] = frozenset({"n_cases", "control_n_cases
 
 
 class ContrastFamily(_Part):
-    """One family of contrasts corrected together."""
+    """One aspect's part of the contrasts its campaign is decided on, which are corrected together over every aspect."""
 
     aspect: str | None = Field(default=None, description="The aspect whose contrasts it corrects.")
     merit_axes: list[str] = Field(
@@ -1089,9 +1225,17 @@ class ContrastFamily(_Part):
     )
     correction: str | None = Field(default=None, description="The correction method, e.g. holm, none.")
     alpha: Number | None = Field(default=None, description="The family's alpha.")
-    family_size: int | None = Field(default=None, description="Contrasts in the family.")
+    family_size: int | None = Field(
+        default=None, description="How many contrasts were corrected together, over every aspect of the campaign."
+    )
     disclosure: str | None = Field(default=None, description="What the correction means, in plain words.")
     level: str | None = Field(default=None, description="Each interval's level.")
+    decides: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether these are the contrasts the campaign is decided on: `alpha` is then what the calls are held to "
+        "together, and each interval is read at `level`, or at its contrast's own.",
+    )
 
 
 class Stratum(_Part):
@@ -1503,7 +1647,7 @@ class FalseSeparation(_Part):
     which is not known, and it is no limit on it: a campaign launched smaller, extended by more cases a step, or
     reading several claims at once can err more. For a claim of held (one tail) it is the two-sided separation rate."""
 
-    test: SeparationTest = Field(description="The test the reference simulates: bounded or t.")
+    test: SeparationTest = Field(description="The test the reference simulates: bounded, sign_flip or t.")
     rate: float | None = Field(
         description=(
             "The rate a reference simulation of this test, plan and count measured, as a share, in the setting beside "
@@ -1602,7 +1746,7 @@ class CaveatEntry(_Part):
     cases: int | None = Field(
         default=None, description="The cases the readings it names rest on, where one count says it."
     )
-    # The two below are left out when unset, so an entry of every other kind dumps as it did.
+    # The three below are left out when unset, so an entry of every other kind dumps as it did.
     looks: Looks | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -1611,11 +1755,22 @@ class CaveatEntry(_Part):
             "(`Aspect.looks`)."
         ),
     )
+    call_alpha: Number | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "For a caveat on looks: the chance of a false call this look of the aspect may spend on calling anything "
+            "better or worse, as a share. A look pays for the ones before it: with no plan the first may spend 0.025, "
+            "the second about 0.008 and the third about 0.004, so all of them together stay under 0.05; past a plan it "
+            "is 0, and nothing is called. A claim of no worse than a margin, and a floor or guardrail held, is not read "
+            "this way. None where the looks were not recorded."
+        ),
+    )
     false_separation: list[FalseSeparation] = Field(
         default_factory=list,
         exclude_if=lambda value: not value,
         description=(
-            "For a caveat on looks: per test the aspect's readings are read by, a reference false-separation rate from "
+            "For a caveat on looks: per test the claims it names are read by, a reference false-separation rate from "
             "a simulation of that test, plan and count, with the setting it was simulated in, or why none is quoted. "
             "A reference figure, never this campaign's own rate, which is not known and can be higher. Empty where "
             "the looks counted are a lower count (more may have been taken, so no row is the situation's: the count "
@@ -1709,10 +1864,20 @@ Remedy = Literal[
 #: case is expected to differ and no size can be promised; ``on_the_line``, today's estimate sits exactly on its line,
 #: so no finite size settles it there; ``past_any_plan``, a size there is, and it is more cases than any plan holds;
 #: ``no_count``, no count says how many cases the figure rests on; ``not_read``, only trials that were not read on every
-#: check hold it open, so more cases alike settle nothing until the checks are recorded;
+#: check hold it open, so more cases alike settle nothing until the checks are recorded; ``not_graded``, the trials that
+#: were not graded leave it open, so more cases alike would lose as many until the setup is mended; ``cases_disagree``, its
+#: earlier cases and its later ones show different changes, which later cases do not undo;
 #: ``nothing_to_settle``, the caveat names no figure with a line, a margin or a floor a size could be read against.
 UnsizedReason = Literal[
-    "no_interval", "no_spread", "on_the_line", "past_any_plan", "no_count", "not_read", "nothing_to_settle"
+    "no_interval",
+    "no_spread",
+    "on_the_line",
+    "past_any_plan",
+    "no_count",
+    "not_read",
+    "not_graded",
+    "cases_disagree",
+    "nothing_to_settle",
 ]
 
 #: Why no catalogue action takes a step: ``unclassed_kind``, an analyst's own kind, outside the package's classes;
@@ -1971,9 +2136,9 @@ class AlsoGraded(_Part):
 
 
 class ReportInput(_Part):
-    """One campaign's results as the report planner reads them (``report-input/1``)."""
+    """One campaign's results as the report planner reads them (``report-input/2``)."""
 
-    schema_: Literal["report-input/1"] = Field(alias="schema", description="The document's schema.")
+    schema_: Literal["report-input/2"] = Field(alias="schema", description="The document's schema.")
     meta: Meta
     arms: list[Arm] = Field(min_length=1)
     aspects: list[Aspect]
@@ -1995,8 +2160,9 @@ class ReportInput(_Part):
         exclude_if=lambda value: not value,
         description="Every other measure and judged dimension of each arm against the control, aspect by aspect, the "
         "least likely by luck first: leads for the analyst, never what the question is decided on. In a campaign with no "
-        "control, each arm against the reference arm, untested; with no reference either, every pair of up to eight arms "
-        "(of more, each against the first listed) on the pass rate, cost per reply and the primary judged dimension.",
+        "control, each arm against the reference arm; with no reference either, every pair of up to eight arms "
+        "(of more, each against the first listed) on the pass rate, cost per reply and the primary judged dimension. Such a "
+        "campaign is decided on those pass rates, and the rest are leads (`lead`).",
     )
     descriptive: list[Contrast] = Field(
         default_factory=list,

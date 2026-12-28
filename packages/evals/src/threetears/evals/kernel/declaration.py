@@ -269,6 +269,13 @@ class BarOverride(EvalDocumentModel, CoreShapeModel):
     )
 
 
+#: Why a judged guardrail takes no margin of 0, which on a check of code's own means never worse on any case.
+JUDGED_NEVER_REFUSED = (
+    "0 would mean never worse on any case, and a judge's scores move between two readings of the same answer, so luck alone "
+    "would break it. Give the dimension an allowance above 0, or hold a check that code makes to never"
+)
+
+
 class GuardrailMargin(EvalDocumentModel, CoreShapeModel):
     """How much worse than the control an arm may be on one judged guardrail, and still hold it.
 
@@ -294,6 +301,14 @@ class GuardrailMargin(EvalDocumentModel, CoreShapeModel):
             "of a pass/fail one): positive, and narrower than the scale."
         ),
     )
+
+    @field_validator("margin", mode="before")
+    @classmethod
+    def _no_judge_is_held_to_never(cls, margin: object) -> object:
+        """Say why 0 is refused, where the bound alone would say only that it is."""
+        if isinstance(margin, int | float) and not isinstance(margin, bool) and margin == 0:
+            raise ValueError(JUDGED_NEVER_REFUSED)
+        return margin
 
 
 class RateDrop(EvalDocumentModel, CoreShapeModel):
@@ -702,8 +717,8 @@ class AspectDesign(EvalDocumentModel, CoreShapeModel):
         default=None,
         description=(
             "Which axes the campaign's question would move on this aspect. The bundle lists the bars on these axes "
-            "(`verdict_order`). None = the campaign asks no question, so every reading here is exploratory and none "
-            "confirms anything. Empty = an unscoped question, which asks about every axis."
+            "(`verdict_order`). None = the campaign asks no question of this aspect, so its pass rate decides it "
+            "and every other reading is a lead. Empty = an unscoped question, which asks about every axis."
         ),
     )
     merit_priority: list[MeritAxis] = Field(
@@ -745,8 +760,9 @@ class AspectDesign(EvalDocumentModel, CoreShapeModel):
         exclude_if=lambda looks: looks is None,
         description=(
             "How many times this aspect's contrasts are planned to be read, declared before the first: each read "
-            "after more runs join is one more look, and a test looked at more often than planned is read at a "
-            "looser level than it states. None = no plan stated."
+            "after more runs join is one more look. Calling anything better or worse is paid for by the look: each look "
+            "planned may spend an even share of the 5% chance of a false call, and one past the plan calls nothing. None "
+            "= no plan stated: the first look may spend half of it, the second a sixth, the third a twelfth, and on."
         ),
     )
     measure_order: list[str] = Field(
@@ -754,10 +770,11 @@ class AspectDesign(EvalDocumentModel, CoreShapeModel):
         # Written only when stated, so a design stating none is stored as it was before the field.
         exclude_if=lambda order: not order,
         description=(
-            "The measures this aspect's graders read, by key, in the order the host listed its graders: where a "
-            "guardrail warns, the campaign page's lead reads the first of them a contrast tested that is no cost. "
-            "Empty = no order stated, and the lead reads the classifier's accuracy where the aspect has one, else the "
-            "pass rate. It changes no reading."
+            "The measures this aspect's graders read, by key (a goal-state check by its verbatim text), in the order "
+            "the host listed its graders: where a guardrail warns, the campaign page's lead reads the first of them a "
+            "contrast tested that is no cost. Empty = no order stated, and the lead reads the classifier's accuracy "
+            "where the aspect has one, else the pass rate. A quick comparison's question is decided on the first; in "
+            "any other campaign the order changes no reading."
         ),
     )
     primary_readings: list[str] = Field(
@@ -768,10 +785,12 @@ class AspectDesign(EvalDocumentModel, CoreShapeModel):
             "The readings the campaign's question is decided on, declared before the results: each a measure by its "
             f"key, a goal-state check by its verbatim text, a judged dimension by its name, or `{PASS_RATE_READING}` "
             "for the overall pass rate, each on an axis the question asks about. The aspect's decision family is then "
-            "these readings alone, corrected together; every other reading on those axes is exploratory, read in a "
-            "family of its own with its own correction, and decides nothing. Set with the aspect's question "
-            "(`Aspect.asked_at`), as its bars are, and named as set late where that is after its first result. Empty "
-            "= none declared: every reading on the asked axes, and the pass rate, is in the decision family."
+            "these readings alone, corrected together; every other reading on those axes is a lead, shown with its own "
+            "figures and called nothing. Set with the aspect's question (`Aspect.asked_at`), as its bars are. Not "
+            "declared before the aspect's first result, they are named as set late and the question is decided on every "
+            "reading they could have been picked from, corrected together. Empty = none declared: the pass rate decides, "
+            "with the readings on cost, latency and reliability where `merit_axes` names those axes; an aspect nothing "
+            "can fail a trial on has no pass rate, and every reading on the asked axes decides it."
         ),
     )
     pass_checks: list[str] = Field(
@@ -1133,6 +1152,36 @@ class MembershipChange(EvalDocumentModel, CoreShapeModel):
     )
 
 
+def run_departure(
+    run_id: str, scored_at: Iterable[str], *, at: str, launch: str | None, held_none: bool
+) -> MembershipChange:
+    """A run leaving an aspect, holding what its look is counted by once the run is gone: when its first result was scored,
+    or that it held none. Taken out of a campaign or deleted, a run that was read was read.
+
+    :param run_id: The run leaving.
+    :param scored_at: When each of its stored results was scored.
+    :param at: When it leaves.
+    :param launch: The launch group it was launched in; None for a run launched alone, or where that is not known.
+    :param held_none: Whether a run with no stored result is known never to have held one.
+    :return: The departure. Where neither fact is known, or a result's time cannot be ordered, it records neither, and the
+        aspect's looks read as a lower bound.
+    """
+    stamps = list(scored_at)
+    try:
+        ordered = sorted((aware_instant(stamp, "a result's scored_at"), stamp) for stamp in stamps)
+    except ValueError:
+        # NOSILENT: a time that cannot be ordered leaves the first unknown, which is what the departure then records.
+        ordered = []
+    return MembershipChange(
+        run_id=run_id,
+        change="left",
+        at=at,
+        first_result_at=ordered[0][1] if ordered else None,
+        launch=launch,
+        empty=held_none and not stamps,
+    )
+
+
 def membership_changed(
     prior: Iterable[MembershipChange],
     *,
@@ -1196,11 +1245,9 @@ class Aspect(EvalDocumentModel, CoreShapeModel):
         lt=100.0,
         allow_inf_nan=False,
         description=(
-            "How far, in points of a 0-100 pass rate, a candidate may fall below the control here before it is "
-            "shown worse: the author's own, which a non-inferiority question declares. None = no margin declared: "
-            "under a question a superiority one, its drop read against zero (shown better, shown worse or not "
-            "separated); asked nothing, its readings are shown better or unclear, never shown worse, and the page "
-            "says no margin was declared."
+            "The drop below the control you accept here, in points of a 0-100 pass rate: a version shown within it is "
+            "no worse than the margin. The author's own, which a non-inferiority question declares. None = no margin "
+            "declared: a question is then a superiority one, and the page says no margin was declared."
         ),
     )
     design: AspectDesign | None = Field(
@@ -1317,7 +1364,7 @@ class Aspect(EvalDocumentModel, CoreShapeModel):
 class Floor(EvalDocumentModel, CoreShapeModel):
     """A line a candidate is warned for crossing on one aspect: a typed clause, read on that aspect's readings.
 
-    A floor WARNS, and loudly: a broken floor is the first thing on the campaign's page, the writer must address it,
+    A floor WARNS, and loudly: a broken floor is on the first screen of the campaign's page, the writer must address it,
     and a recorded call that adopts the arm anyway names it as overridden (:attr:`CampaignCall.floors_overridden`).
     It never blocks or removes an option. Read broken on an asked aspect, it caps the candidate's standing in code's
     dominance read (:mod:`~threetears.evals.analysis.report.call`). A stored decision rule reads back as floors on
@@ -2416,6 +2463,7 @@ __all__ = [
     "Aspect",
     "MembershipChange",
     "membership_changed",
+    "run_departure",
     "AspectDesign",
     "BarName",
     "BarNameKind",
@@ -2429,6 +2477,7 @@ __all__ = [
     "DecisionClause",
     "Floor",
     "GuardrailMargin",
+    "JUDGED_NEVER_REFUSED",
     "OverriddenBar",
     "RateDrop",
     "ResolvedControl",
