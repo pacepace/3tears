@@ -107,6 +107,8 @@ class _FakeSDKClient:
             _FakeSDKClient.received.append(CliInput(options=self._options, query=prompt))
             return
         sent = [message async for message in prompt]
+        again = [message async for message in prompt]
+        assert again == sent, "a second read of the prompt, as a retry handed it would make, sent something else"
         assert len(sent) == 1, f"a call sends one user message, not {len(sent)}"
         [message] = sent
         assert message["type"] == "user" and message["message"]["role"] == "user", message

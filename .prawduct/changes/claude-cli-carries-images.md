@@ -13,7 +13,9 @@ message carried it). LangChain's image shapes become Anthropic image blocks: `im
 http(s) URL (what `format_image_block` builds), and `image` with an Anthropic `source`, `base64` + `mime_type`,
 `source_type: "base64"` + `data`, or `url`. An image in any other shape, or in a leading system message (the CLI
 takes the system prompt as text), raises `ValueError` instead of reaching the model as a sentence about a picture.
-A round without an image is sent as plain text, as before.
+Either scheme may be in any case. The prompt can be read more than once, so a retry handed the same one sends the
+same message. A schema rejection the CLI reads back, which an error carries with no image after it, names an image
+it held as `[an image, not attached]`. A round without an image is sent as plain text, as before.
 
 ## Consumer note
 A consumer that sent images to a subscription model got an answer that never saw them; it now gets one that does,

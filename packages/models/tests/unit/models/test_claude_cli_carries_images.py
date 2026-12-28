@@ -151,6 +151,16 @@ class TestAnImageReachesTheCli:
             {"type": "url", "url": "https://example.test/cat.png"},
             id="standard-url",
         ),
+        pytest.param(
+            {"type": "image_url", "image_url": {"url": "HTTPS://example.test/cat.png"}},
+            {"type": "url", "url": "HTTPS://example.test/cat.png"},
+            id="scheme-in-capitals",
+        ),
+        pytest.param(
+            {"type": "image_url", "image_url": {"url": f"DATA:IMAGE/PNG;BASE64,{_PNG_B64}"}},
+            _png_source(),
+            id="data-uri-in-capitals",
+        ),
     ],
 )
 def test_each_image_shape_reaches_the_cli_as_an_anthropic_image(

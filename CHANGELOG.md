@@ -13,7 +13,10 @@ packages (bumped in lock-step).
 A round holding images is now one user message: the flattened query, then each image under the label the query names
 it by (`[image N]`). `image_url` blocks (a base64 data URI or an http(s) URL, as `format_image_block` builds) and
 `image` blocks (an Anthropic `source`, `base64` + `mime_type`, `source_type: "base64"` + `data`, or `url`) become
-Anthropic image blocks. An image in any other shape, or in a leading system message, raises `ValueError`.
+Anthropic image blocks; either scheme may be in any case. An image in any other shape, or in a leading system
+message, raises `ValueError`. The prompt can be read more than once, so a retry handed the same one sends the same
+message. A schema rejection the CLI reads back, which an error carries and no image follows, names an image it held as
+`[an image, not attached]`.
 
 **Consumers:** images sent to a subscription model now reach it. A round without one is sent as text, as before.
 
