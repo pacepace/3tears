@@ -10,9 +10,8 @@ packages (bumped in lock-step).
 
 ### registry: every L3 pool of a registry process proves its requests, not the rbac stack's alone
 
-**Fixed.** The registry server handed its identity's key to the rbac factory only. The pools behind the host's pod
-authenticator and limit guard got the token alone, which the hub's `l3` door refuses from 2027-01-05: from that day no
-tool pod could sign in, and a guard that fails open let a customer over its spend limit through.
+**Fixed.** The hub's `l3` door requires a proof from 2027-01-05. Every L3 pool of a registry process now carries it, the
+ones behind the host's pod authenticator and limit guard too.
 
 **Breaking**, for a host of the registry server:
 
@@ -27,7 +26,7 @@ tool pod could sign in, and a guard that fails open let a customer over its spen
   `NatsProxyL3Backend(...)`.
 - `build_registry_rbac_stack` takes `identity=` in place of `identity_token=` and `pop_key=`.
 - No identity, one without a token, or one without a key is refused at start with `RegistryIdentityUnavailableError`
-  (`require_registry_identity`), where a missing key used to be found by the first read past the door's date.
+  (`require_registry_identity`).
 - `IdentityTokenProvider` and `LegacyUsageEmitterFactory` are removed, and with them the usage emitter factory that
   takes the NATS client alone.
 
@@ -49,10 +48,9 @@ registers again beside each heartbeat, so an old one is heard for as long as it 
 
 ### security: a process without a key it cannot work without does not start
 
-**Breaking.** A missing key was a warning at start, and from 2027-01-05 every call that needs it is refused, one by one,
-by a process that reports itself up. Now the process refuses to start and its error names the setting. A deployment that
-rolls stops at the first such pod and the old ones serve on. A version that refuses reaches a repo only when that repo
-takes 0.102.0: **set the values first, then take the version.**
+**Breaking.** A missing key was a warning at start. Now the process refuses to start and its error names the setting. A
+deployment that rolls stops at the first such pod and the old ones serve on. A version that refuses reaches a repo only
+when that repo takes 0.102.0: **set the values first, then take the version.**
 
 | Setting | Needed by |
 |---|---|
