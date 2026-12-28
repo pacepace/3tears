@@ -15,8 +15,12 @@ Also pinned:
 - each declared ``vector`` column is built at the width it is declared with (1024 by default).
 - two agent schemas in one database each get their own unique constraints
   (v022's guards once found the first schema's constraint and skipped).
+- an upgraded schema ends with exactly the declared indexes, whatever an older build left in it.
 - v029/v030: a chunk's heading outranks its summary in search, and rows
   written under v007's trigger are recomputed.
+
+A test that needs a second agent's schema beside the one it migrates has it built from the declarations
+(:func:`_build_declared`), not by a second run of the migrations: WHY is said there.
 """
 
 from __future__ import annotations
@@ -27,6 +31,11 @@ from datetime import UTC, datetime
 
 import asyncpg
 import pytest
+import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.dialects.postgresql import CreateEnumType
+from sqlalchemy.engine.default import DefaultDialect
+from sqlalchemy.schema import CreateIndex, CreateTable
 
 from threetears.agent.memory import collections as memory_collections
 from threetears.agent.memory.authorize import MemoryAuthorizerDependencies
@@ -34,11 +43,14 @@ from threetears.agent.memory.collections import MemoryChunkCollection
 from threetears.agent.memory.migrations import align_indexes_with_declarations
 from threetears.agent.memory.migrations import register as register_memory
 from threetears.agent.memory.migrations.v033_drop_legacy_index_names import DROP_LEGACY_INDEXES_SQL
+from threetears.conversations.collection import ConversationsCollection
+from threetears.conversations.folder_collection import FolderCollection
 from threetears.conversations.migrations import register as register_conversations
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.schema_backed import VECTOR_TYPE, SchemaBackedCollection, TableSchema
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.data.migrations import MigrationRunner
+from threetears.core.testing.schemas import drop_schema
 
 from .conftest import AsyncpgStore
 
@@ -94,6 +106,44 @@ async def _migrate(conn: asyncpg.Connection, schema: str, target: int | None = N
     """
     await conn.execute(f'SET search_path TO "{schema}", public')
     await _runner().apply_for_agent_schema(AsyncpgStore(conn), target=target)
+
+
+async def _build_declared(conn: asyncpg.Connection, schema: str) -> None:
+    """build ``schema`` as another agent's schema ends up, from the declarations: the tables of conversations and memory
+    with every declared column, primary key and named unique constraint, and memory's indexes.
+
+    It stands for a second agent's schema: what a migration's guard must not find when it looks for a name in the
+    schema it migrates, and what a migrated schema's indexes must come to. Foreign keys are left out (some name a
+    host's tables), and so are the names only an older build held: a guard that looked for one of those here would
+    find nothing.
+
+    WHY not a second run of the migrations: one is about 370 statements, and on YugabyteDB each statement of DDL is a
+    catalog commit and most indexes a tablet of their own. A test that ran the chain in two schemas took 2 to 6 minutes
+    on most of the pool's runners and 5 to 10 on the one whose disk is slow to force a write, where it ran past the
+    600 s a test may take in 6 of 14 runs (2026-12-22 to 12-25). This is under 30 statements.
+
+    :param conn: connection to the test database
+    :ptype conn: asyncpg.Connection
+    :param schema: the schema, empty
+    :ptype schema: str
+    """
+    await conn.execute(f'SET search_path TO "{schema}", public')
+    # typed through DefaultDialect, as threetears.core.testing.catalog_parity does: the paramstyle leaves a % alone
+    dialect_class: type[DefaultDialect] = postgresql.dialect
+    dialect = dialect_class(paramstyle="named")
+    metadata = sa.MetaData()
+    memory = _declared_schemas()
+    for declared in (FolderCollection.schema, ConversationsCollection.schema, *memory):
+        table = declared.to_sqlalchemy_table(metadata)
+        # in the declared order, as a migration builds it: the table's own key follows its columns' order, and a guard
+        # that looks for ``PRIMARY KEY (agent_id, memory_id)`` would have nothing to be misled by
+        table.append_constraint(sa.PrimaryKeyConstraint(*declared.primary_key))
+        for column in table.columns:
+            if isinstance(column.type, sa.Enum):
+                await conn.execute(str(CreateEnumType(column.type).compile(dialect=dialect)))
+        await conn.execute(str(CreateTable(table, include_foreign_key_constraints=[]).compile(dialect=dialect)))
+        for index in table.indexes if declared in memory else ():
+            await conn.execute(str(CreateIndex(index).compile(dialect=dialect)))
 
 
 async def _index_names(conn: asyncpg.Connection, schema: str, table: str) -> set[str]:
@@ -228,6 +278,36 @@ async def _index_rows(conn: asyncpg.Connection, schema: str) -> list[tuple[str, 
     return sorted((r["tablename"], r["indexname"], r["indexdef"].replace(f"{schema}.", "")) for r in rows)
 
 
+async def _primary_keys(conn: asyncpg.Connection, schema: str) -> dict[str, tuple[str, tuple[str, ...]]]:
+    """each table of ``schema`` with a primary key -> the key's index name and its columns, in the key's order.
+
+    :param conn: connection to the test database
+    :ptype conn: asyncpg.Connection
+    :param schema: schema to read
+    :ptype schema: str
+    :return: ``{table: (index name, columns)}``
+    :rtype: dict[str, tuple[str, tuple[str, ...]]]
+    """
+    rows = await conn.fetch(
+        """
+        SELECT tc.relname AS table_name, ic.relname AS index_name,
+               ARRAY(
+                 SELECT att.attname::text
+                   FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+                   JOIN pg_catalog.pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = k.attnum
+                  ORDER BY k.ord
+               ) AS cols
+          FROM pg_catalog.pg_constraint con
+          JOIN pg_catalog.pg_class tc ON tc.oid = con.conrelid
+          JOIN pg_catalog.pg_class ic ON ic.oid = con.conindid
+          JOIN pg_catalog.pg_namespace ns ON ns.oid = tc.relnamespace
+         WHERE ns.nspname = $1 AND con.contype = 'p'
+        """,
+        schema,
+    )
+    return {r["table_name"]: (r["index_name"], tuple(r["cols"])) for r in rows}
+
+
 def v033_names() -> list[str]:
     """the index names v033 drops, read off its statements.
 
@@ -295,6 +375,30 @@ async def _assert_matches_declarations(conn: asyncpg.Connection, schema: str) ->
         assert await _vector_column_types(conn, schema, declared.name) == declared_widths, declared.name
 
 
+async def _assert_indexes_are_the_declared_ones(conn: asyncpg.Connection, schema: str, declared: str) -> None:
+    """assert memory's tables in both schemas have the declared primary keys, column for column, and ``schema`` exactly
+    the other indexes ``declared`` has, by name and definition.
+
+    :param conn: connection to the test database
+    :ptype conn: asyncpg.Connection
+    :param schema: migrated agent schema
+    :ptype schema: str
+    :param declared: a schema :func:`_build_declared` built
+    :ptype declared: str
+    """
+    schemas = {each.name: each for each in _declared_schemas()}
+    declared_keys = {name: each.primary_key for name, each in schemas.items()}
+    # a primary key's own index goes by its columns: its name is the migration's, which no declaration gives
+    secondary = {}
+    for each in (schema, declared):
+        keys = await _primary_keys(conn, each)
+        assert {table: keys[table][1] for table in schemas} == declared_keys, each
+        key_names = {name for name, _ in keys.values()}
+        secondary[each] = [r for r in await _index_rows(conn, each) if r[0] in schemas and r[1] not in key_names]
+    assert secondary[declared], "the declarations name no index"
+    assert secondary[schema] == secondary[declared]
+
+
 @pytest.fixture
 async def two_schemas(pg_url: str) -> AsyncIterator[tuple[str, str, str]]:
     """two fresh agent schemas in the one test database.
@@ -316,8 +420,9 @@ async def two_schemas(pg_url: str) -> AsyncIterator[tuple[str, str, str]]:
     yield (pg_url, first, second)
     conn = await asyncpg.connect(pg_url)
     try:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{first}" CASCADE')
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{second}" CASCADE')
+        # YugabyteDB answers a concurrent catalog write with SerializationError: retried, never a teardown error
+        await drop_schema(conn, first)
+        await drop_schema(conn, second)
     finally:
         await conn.close()
 
@@ -339,30 +444,30 @@ class TestBuiltSchemaMatchesDeclarations:
         self, two_schemas: tuple[str, str, str]
     ) -> None:
         """a schema built before v028 (legacy index names in place) and carried through the rest of the chain ends
-        with exactly the indexes a fresh build has, none of the names v033 drops among them."""
-        url, fresh, upgraded = two_schemas
+        with exactly the declared indexes, as a fresh build does
+        (:meth:`TestTwoAgentSchemasInOneDatabase.test_each_schema_has_its_own_unique_constraints`), none of the names
+        v033 drops among them."""
+        url, declared, upgraded = two_schemas
         conn = await asyncpg.connect(url)
         try:
-            await _migrate(conn, fresh)
+            await _build_declared(conn, declared)
             await _migrate(conn, upgraded, target=27)
             before = {name for _, name, _ in await _index_rows(conn, upgraded)}
             assert {"idx_mem_agent", "idx_chunks_user", "idx_media_memory_id"} <= before
             await _migrate(conn, upgraded)
-            fresh_rows = await _index_rows(conn, fresh)
-            upgraded_rows = await _index_rows(conn, upgraded)
+            await _assert_indexes_are_the_declared_ones(conn, upgraded, declared)
+            names = {name for _, name, _ in await _index_rows(conn, upgraded)}
         finally:
             await conn.close()
-        assert upgraded_rows == fresh_rows
-        names = {name for _, name, _ in fresh_rows}
         assert not names & set(v033_names()), names & set(v033_names())
 
     async def test_a_schema_holding_the_unread_indexes_ends_without_them(
         self, two_schemas: tuple[str, str, str]
     ) -> None:
         """a schema built through v034 holds the seven indexes no read uses; carried through v035 it ends with
-        exactly the indexes a fresh build has, none of them among them, and keeps idx_media_agent_user (a user
-        merge's repoint reads it)."""
-        url, fresh, upgraded = two_schemas
+        exactly the declared indexes, as a fresh build does, none of the seven among them, and keeps
+        idx_media_agent_user (a user merge's repoint reads it)."""
+        url, declared, upgraded = two_schemas
         # the seven v035 drops, named here: the test reads the migration through its front door (the runner)
         unread = {
             "ix_media_user_date",
@@ -375,7 +480,7 @@ class TestBuiltSchemaMatchesDeclarations:
         }
         conn = await asyncpg.connect(url)
         try:
-            await _migrate(conn, fresh)
+            await _build_declared(conn, declared)
             await _migrate(conn, upgraded, target=34)
             # the released v028 (before 0.95.0) also built these two; a schema it migrated holds them
             await conn.execute(f'SET search_path TO "{upgraded}", public')
@@ -384,12 +489,10 @@ class TestBuiltSchemaMatchesDeclarations:
             before = {name for _, name, _ in await _index_rows(conn, upgraded)}
             assert unread <= before, unread - before
             await _migrate(conn, upgraded)
-            fresh_rows = await _index_rows(conn, fresh)
-            upgraded_rows = await _index_rows(conn, upgraded)
+            await _assert_indexes_are_the_declared_ones(conn, upgraded, declared)
+            names = {name for _, name, _ in await _index_rows(conn, upgraded)}
         finally:
             await conn.close()
-        assert upgraded_rows == fresh_rows
-        names = {name for _, name, _ in upgraded_rows}
         assert not names & unread, names & unread
         assert "idx_media_agent_user" in names
 
@@ -464,7 +567,10 @@ class TestTwoAgentSchemasInOneDatabase:
     """each agent schema gets its own unique constraints."""
 
     async def test_each_schema_has_its_own_unique_constraints(self, two_schemas: tuple[str, str, str]) -> None:
-        url, first, second = two_schemas
+        """Flips if a migration's guard finds the name it looks for in another agent's schema: the schema migrated
+        beside one that holds every declared table, column, primary key and unique constraint, and memory's indexes,
+        has its own of each, through v022 and at the end of the chain, and the other schema is left as it was."""
+        url, other, migrated = two_schemas
         declared_unique = {
             declared.name: {uc.name for uc in declared.unique_constraints}
             for declared in _declared_schemas()
@@ -473,18 +579,20 @@ class TestTwoAgentSchemasInOneDatabase:
         assert declared_unique, "no declared unique constraints to check"
         conn = await asyncpg.connect(url)
         try:
-            # through v022: its guards must look in their own schema only.
-            for schema in (first, second):
-                await _migrate(conn, schema, target=_V022)
-            for schema in (first, second):
-                for table, names in declared_unique.items():
-                    built = await _unique_constraint_names(conn, schema, table)
-                    assert names <= built, f"{schema}.{table} is missing {sorted(names - built)}"
-            # and the whole chain leaves each schema exactly as declared.
-            for schema in (first, second):
-                await _migrate(conn, schema)
-            for schema in (first, second):
-                await _assert_matches_declarations(conn, schema)
+            await _build_declared(conn, other)
+            other_before = await _catalog_snapshot(conn, other)
+            # through v022: its guards must look in their own schema only, and the other one holds every name they add
+            await _migrate(conn, migrated, target=_V022)
+            for table, names in declared_unique.items():
+                assert names <= await _unique_constraint_names(conn, other, table), f"{table}: nothing to be misled by"
+                built = await _unique_constraint_names(conn, migrated, table)
+                assert names <= built, f"{migrated}.{table} is missing {sorted(names - built)}"
+            # and the whole chain leaves the schema exactly as declared.
+            await _migrate(conn, migrated)
+            await _assert_matches_declarations(conn, migrated)
+            await _assert_indexes_are_the_declared_ones(conn, migrated, other)
+            assert await _catalog_snapshot(conn, other) == other_before
+            await _assert_matches_declarations(conn, other)
         finally:
             await conn.close()
 
