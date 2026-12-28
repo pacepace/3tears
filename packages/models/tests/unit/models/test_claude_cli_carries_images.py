@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from typing import Any
 
 import pytest
 
@@ -39,11 +40,11 @@ def _png_source() -> dict[str, str]:
     return {"type": "base64", "media_type": "image/png", "data": _PNG_B64}
 
 
-def _asking(*blocks: object) -> HumanMessage:
+def _asking(*blocks: dict[str, Any]) -> HumanMessage:
     """a person's message holding ``blocks`` after a question.
 
     :param blocks: content blocks
-    :ptype blocks: object
+    :ptype blocks: dict[str, Any]
     :return: the message
     :rtype: HumanMessage
     """

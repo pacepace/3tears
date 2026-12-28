@@ -1047,7 +1047,11 @@ def _built_subscription_model_cls() -> type:
             # which the base class's own `_wrap_langchain_tool -> Callable[..., Any]` signature doesn't
             # account for -- a stub gap in langchain-claude-code itself.
 
-        def _convert_messages(self, messages: list[BaseMessage]) -> tuple[str | list[dict[str, Any]], str | None]:
+        # widens the supertype's query from str: the base class hands it, unread, to `_aquery`, which this
+        # class overrides, and `_cli_stream` sends it itself; both send content blocks as one user message
+        def _convert_messages(  # type: ignore[override]
+            self, messages: list[BaseMessage]
+        ) -> tuple[str | list[dict[str, Any]], str | None]:
             """The CLI's query text and its system prompt, from LangChain messages.
 
             Returns the STABLE part of the system prompt as the system prompt and carries
