@@ -41,7 +41,7 @@ from threetears.observe.logging import (
     representative_exception,
     set_context,
 )
-from threetears.observe.metrics import counter, gauge, histogram, metered
+from threetears.observe.metrics import counter, gauge, histogram, metered, render_metrics
 from threetears.observe.resilience import retry_bounded, retry_until_done, retry_with_backoff
 from threetears.observe.slow_path import slow_path
 from threetears.observe.tracing import set_span_attribute, traced
@@ -74,6 +74,7 @@ __all__ = [
     "contained",
     "frames_released",
     "remove_tree",
+    "render_metrics",
     "counter",
     "gauge",
     "get_context",

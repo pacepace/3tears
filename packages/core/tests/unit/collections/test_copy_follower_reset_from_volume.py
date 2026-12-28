@@ -3097,7 +3097,7 @@ async def test_a_label_never_names_an_epoch_while_rows_of_a_later_moment_are_rea
         record = world.log.records[(_RESET, f"inc:{world.log.count[_RESET]}")].delta_file
         assert record is not None
         lost = record
-        saved = (_volume / lost).read_bytes()
+        saved = await asyncio.to_thread((_volume / lost).read_bytes)
         (_volume / lost).unlink()
         await world.follower.catch_up()
         assert lost in world.follower.status().waiting_for_file[_RESET]
@@ -3668,7 +3668,7 @@ async def test_a_reload_held_past_the_cap_lands_only_with_the_waiting_tables_sta
     world.write(_RESET, [("VA", 0, 900)])
     lost = world.log.records[(_RESET, f"inc:{world.log.count[_RESET]}")].delta_file
     assert lost is not None
-    saved = (_volume / lost).read_bytes()
+    saved = await asyncio.to_thread((_volume / lost).read_bytes)
     (_volume / lost).unlink()
     await world.follower.catch_up()
     world.write(_OTHER, [("VA", geo, 700 + geo) for geo in range(4)])
@@ -3959,7 +3959,7 @@ async def test_arrival_parts_written_on_the_worker_backend_during_a_hold_obey_it
     world.write(_RESET, [("VA", 0, 900)])
     lost = world.log.records[(_RESET, f"inc:{world.log.count[_RESET]}")].delta_file
     assert lost is not None
-    saved = (_volume / lost).read_bytes()
+    saved = await asyncio.to_thread((_volume / lost).read_bytes)
     (_volume / lost).unlink()
     await world.follower.catch_up()
     assert lost in world.follower.status().waiting_for_file[_RESET]
@@ -4070,7 +4070,7 @@ async def test_keys_held_back_for_a_waiting_tables_scope_past_the_cap_wait_for_a
     world.write(_RESET, [("VA", 0, 900)])
     lost = world.log.records[(_RESET, f"inc:{world.log.count[_RESET]}")].delta_file
     assert lost is not None
-    saved = (_volume / lost).read_bytes()
+    saved = await asyncio.to_thread((_volume / lost).read_bytes)
     (_volume / lost).unlink()
     await world.follower.catch_up()
     assert lost in world.follower.status().waiting_for_file[_RESET]
@@ -5740,7 +5740,7 @@ async def test_an_aged_out_copy_whose_list_is_thinned_of_another_log_or_disagree
     elif case == "list_mismatch":
         # the block's entries out of their places: the list is never read past
         block = _volume / _RESET / "records" / "inc" / "0.json"
-        body = json.loads(block.read_bytes())
+        body = json.loads(await asyncio.to_thread(block.read_bytes))
         body["entries"].reverse()
         block.write_text(json.dumps(body))
     world.log.age_out(_RESET)
@@ -7343,7 +7343,7 @@ async def test_a_change_held_by_file_whose_file_is_gone_when_the_full_lands_wait
     world = _World(_volume, recreate=asks)
     at, epochs, va = await _waiting_with_four_files(world)
     gone = _file_of(world, epochs[2])
-    saved = (_volume / gone).read_bytes()
+    saved = await asyncio.to_thread((_volume / gone).read_bytes)
     (_volume / gone).unlink()
     _publish_va_at(world, at, va)
     await world.reloaded(_RESET)

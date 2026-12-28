@@ -9,6 +9,7 @@ from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from threetears.interfaces.message_text import message_text
 from threetears.observe.text_block import under
 from threetears.observe import get_logger, traced
 
@@ -191,7 +192,8 @@ class ToolRouter:
             HumanMessage(content=user_message),
         ]
         response = await model.ainvoke(messages)
-        content = response.content if hasattr(response, "content") else str(response)
+        # a thinking model answers with a list of blocks: only its text blocks are the answer
+        content = message_text(response)
 
         parsed = _parse_routing_decision(content)
         selected_name = parsed.get("tool_name")

@@ -639,6 +639,35 @@ async def test_a_batch_run_statement_by_statement_is_run_once_when_refused_part_
     assert pool.ran == ["UPDATE 1", "UPDATE 2"]
 
 
+@pytest.mark.parametrize("refusal", [asyncpg.SerializationError, asyncpg.DeadlockDetectedError])
+async def test_a_batch_of_one_statement_refused_keeps_the_database_s_error_and_is_run_again(
+    refusal: type[asyncpg.PostgresError],
+) -> None:
+    """Flips if a one-statement batch on no transaction, refused, is reported as possibly part-committed: the refused
+    statement was the whole batch, nothing landed, and the bulk writes keep the database's error for one statement."""
+
+    class _RefusesTheFirst:
+        def __init__(self) -> None:
+            self.sent = 0
+
+        async def execute(self, query: str, *params: Any) -> str:
+            self.sent += 1
+            if self.sent == 1:
+                raise refusal("could not serialize access")
+            return "UPDATE 1"
+
+    with pytest.raises(refusal, match="could not serialize access"):
+        await SqlL3Backend(_RefusesTheFirst()).execute_batch([{"query": "UPDATE 1"}], transaction=False)
+
+    pool = _RefusesTheFirst()
+
+    async def unit() -> list[Any]:
+        return await SqlL3Backend(pool).execute_batch([{"query": "UPDATE 1"}], transaction=False)
+
+    assert await retry_serialization_conflicts(unit, attempts=2, first_wait=0) == ["UPDATE 1"]
+    assert pool.sent == 2
+
+
 class _RefusesStatement:
     """a direct pool whose ``at``-th statement is refused as YugabyteDB refuses a contended one."""
 

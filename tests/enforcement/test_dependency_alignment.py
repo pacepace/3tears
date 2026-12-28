@@ -256,6 +256,8 @@ _RECORDED_AS_FOUND: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "3tears",
             "3tears-agent-acl",
+            "3tears-interfaces",  # message_text reads a model's reply; dependency-free
+            "3tears-tool-contract",  # its tool inputs hold argument rules (HoldsArgumentRules); observe + tool-schema
             "3tears-langgraph",
             "3tears-nats",
             "3tears-observe",
@@ -273,6 +275,7 @@ _RECORDED_AS_FOUND: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "3tears",
             "3tears-observe",
+            "3tears-tool-contract",  # its tool inputs hold argument rules (HoldsArgumentRules); observe + tool-schema
             "langchain-core",
             "pydantic",
             "uuid-utils",
@@ -307,6 +310,7 @@ _RECORDED_AS_FOUND: tuple[tuple[str, tuple[str, ...]], ...] = (
             "3tears-agent-skills",
             "3tears-observe",
             "3tears-scheduled-jobs",
+            "3tears-tool-contract",  # its tool inputs hold argument rules (HoldsArgumentRules); observe + tool-schema
             "uuid-utils",
             "apscheduler",
             "langchain-core",

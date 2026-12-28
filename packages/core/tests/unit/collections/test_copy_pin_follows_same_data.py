@@ -223,7 +223,7 @@ async def test_a_merge_that_drops_a_row_of_a_key_held_twice_leaves_the_pin_where
         await backend.apply([ChangePage(ROWS, "runs", _run_rows(run))])
     current = store.current
     assert current is not None
-    held = held_parts(store.root, current.name, "runs")
+    held = await asyncio.to_thread(held_parts, store.root, current.name, "runs")
     second_tiers = {}
     for part in held:
         tier = tier_of(part)

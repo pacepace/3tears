@@ -13,6 +13,7 @@ the same instant it keeps its held text and the part's column keeps its token, s
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Sequence
@@ -128,7 +129,7 @@ async def test_a_column_outside_the_key_is_held_in_one_spelling_whichever_path_w
                 ChangePage(ROWS, "feed", _rows([None], [5], [5])),
             ]
         )
-        rows, _ = _part(store)
+        rows, _ = await asyncio.to_thread(_part, store)
     finally:
         await backend.close()
     assert rows.column("data_time").to_pylist() == [_ONE, _ONE, _ONE, "2026-11-03T23:59:00.123456+00:00", None]
@@ -148,11 +149,11 @@ async def test_a_row_written_again_with_its_instant_unchanged_keeps_its_held_tex
 ) -> None:
     """an older pod's copy: one row with no zone, one ``Z``. The rail writes both again, same instants, new votes"""
     await _held_by_an_older_pod(store, [_EXPORT, _RAIL, _EXPORT])
-    before, tokens = _part(store)
+    before, tokens = await asyncio.to_thread(_part, store)
     backend = _backend(store)
     try:
         await backend.apply([ChangePage(ROWS, "feed", _rows([_RAIL, _EXPORT], [11, 12]))])
-        after, moved = _part(store)
+        after, moved = await asyncio.to_thread(_part, store)
     finally:
         await backend.close()
     assert after.column("data_time").equals(before.column("data_time")), "no row's text changed for its spelling"
@@ -168,7 +169,7 @@ async def test_a_row_whose_instant_changes_takes_the_one_spelling_and_the_rest_s
     backend = _backend(store)
     try:
         await backend.apply([ChangePage(ROWS, "feed", _rows(["2026-11-04T00:00:00", _RAIL], [11, 12]))])
-        after, _ = _part(store)
+        after, _ = await asyncio.to_thread(_part, store)
     finally:
         await backend.close()
     assert after.column("data_time").to_pylist() == ["2026-11-04T00:00:00.000000+00:00", _RAIL, _EXPORT], (
@@ -181,14 +182,14 @@ async def test_a_whole_change_of_the_same_instants_keeps_the_held_column_and_its
 ) -> None:
     """a reload (a whole change) of rows the older pod held, every instant the same, spelled as the rail does"""
     await _held_by_an_older_pod(store, [_EXPORT, _RAIL, "2026-11-03T23:59:00.25"])
-    before, tokens = _part(store)
+    before, tokens = await asyncio.to_thread(_part, store)
     backend = _backend(store)
     try:
         await backend.apply(
             [ChangePage(ROWS, "feed", _rows([_RAIL, _RAIL, "2026-11-03T23:59:00.250000Z"], [10, 10, 10]))],
             whole={"feed"},
         )
-        after, moved = _part(store)
+        after, moved = await asyncio.to_thread(_part, store)
     finally:
         await backend.close()
     assert after.equals(before), "a reload whose instants did not change writes the held rows back as they were"

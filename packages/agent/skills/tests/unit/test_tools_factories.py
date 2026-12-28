@@ -19,6 +19,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+from pydantic import ValidationError
 from uuid_utils import uuid7
 
 from packages.agent.skills.tests.unit.skill_fakes import (
@@ -102,9 +103,13 @@ class TestSkillCreate:
             skills_collection=coll,
             registry=reg,
         )
-        out = await tool.ainvoke({"name": "empty", "summary": "no payload"})
-        assert "[TOOL ERROR]" in out
-        assert "at least one" in out
+        # without tool skills offered, a tool is no payload the call could give, so the refusal does not name one
+        with pytest.raises(
+            ValidationError,
+            match="none of body, tool_additions or tool_restrictions was given. "
+            "Give at least one of body, tool_additions and tool_restrictions.",
+        ):
+            await tool.ainvoke({"name": "empty", "summary": "no payload"})
         assert len(coll.rows) == 0
 
     async def test_acl_rejects_unauthorized_tool(
@@ -1167,18 +1172,16 @@ class TestToolCallSkill:
         create, _, _ = _tool_factories(
             coll, FakeRegistry(permitted_tools={"loki.query"}), agent_id=agent_id, user_id=user_id
         )
-        out = await create.ainvoke({"name": "both", "summary": "s", "body": "steps", "tool": "loki.query"})
-        assert out.startswith("[TOOL ERROR] skill_create:")
-        assert "not both" in out
+        with pytest.raises(ValidationError, match="body and tool were given together. Give body or tool, never both."):
+            await create.ainvoke({"name": "both", "summary": "s", "body": "steps", "tool": "loki.query"})
         assert coll.rows == {}
 
     async def test_create_arguments_without_tool_refused(self) -> None:
         agent_id, user_id = _new_uuid(), _new_uuid()
         coll = FakeSkillsCollection()
         create, _, _ = _tool_factories(coll, FakeRegistry(), agent_id=agent_id, user_id=user_id)
-        out = await create.ainvoke({"name": "orphan", "summary": "s", "body": "steps", "arguments": {"q": 1}})
-        assert "[TOOL ERROR]" in out
-        assert "arguments need a tool" in out
+        with pytest.raises(ValidationError, match="arguments was given without tool. Give tool with arguments."):
+            await create.ainvoke({"name": "orphan", "summary": "s", "body": "steps", "arguments": {"q": 1}})
         assert coll.rows == {}
 
     async def test_create_tool_needs_acl(self) -> None:

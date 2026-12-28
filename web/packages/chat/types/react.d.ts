@@ -47,7 +47,8 @@ export function useTurnLine(conversationId: string, send: (frame: Record<string,
 /** @typedef {import("./socket.js").ChatSocket} ChatSocket */
 /**
  * The chat's WebSocket, for a page the app draws (`openChatSocket` under it):
- * - `status`: `connecting`, `connected`, `reconnecting` (shown however the app likes)
+ * - `status`: `connecting`, `connected`, `reconnecting`, and `stopped` once `onClose` said to reopen no more
+ *   (shown however the app likes)
  * - `stale`: the server's pages are a newer build than this page (it reloads once `reload.when()` says so)
  * - `send(frame)`: put a frame on the socket; false when it is not open (the frame went nowhere)
  * `url` null: no socket yet (not logged in, still loading); a new url opens a new socket. The handlers and

@@ -117,7 +117,7 @@ from threetears.core.exceptions import (
     LoadCountMismatchError,
     LoadFilesBusyError,
 )
-from threetears.core.utils._run_again import committing_in_parts
+from threetears.core.utils._run_again import committing_in_parts, committing_in_parts_if_several
 from threetears.core.namespaces import PLURAL_PREFIX_AGENT, build_namespace_name
 from threetears.core.security.delegated_token import L3_DOOR
 from threetears.core.security.door_request import (
@@ -301,7 +301,7 @@ _REFUSAL_REPLY_MAX_BYTES: Final = 4096
 #: the SQLSTATEs with which a database refuses a transaction it asks its client to run again: 40001 (a serialization
 #: conflict, YugabyteDB's answer to a contended write) and 40P01 (a deadlock). Never an outage, and never in doubt: the
 #: transaction was aborted, so nothing of it landed, a refused COMMIT's too. (A request that commits several
-#: transactions, a load or a batch run statement by statement, raises neither error: ``committing_in_parts``.) Read by
+#: transactions, a load or a batch of several statements run one by one, raises neither: ``committing_in_parts``.) Read by
 #: the ``sqlstate``, whichever ``error_code`` the refusing door gives (but the two that name another refusal); a hub
 #: that names no ``sqlstate`` on it is read as before
 _RUN_AGAIN_SQLSTATES: Final = frozenset({"40001", "40P01"})
@@ -1937,7 +1937,8 @@ class NatsProxyL3Backend:
         """execute batch of queries with optional transaction.
 
         without one, each statement commits as it runs, so a batch refused part way leaves the statements before the
-        refused one committed, and never raises an error that asks for it to be run again.
+        refused one committed, and a batch of more than one statement never raises an error that asks for it to be
+        run again. A batch of one keeps the database's own error: nothing of it landed.
 
         :param queries: list of query dicts with operation, query, params keys
         :ptype queries: list[dict[str, Any]]
@@ -1979,9 +1980,13 @@ class NatsProxyL3Backend:
         record_reply_generations(response, ends_write=True)
 
         if not response.get("success", False):
-            # run statement by statement, those before the refused one stay committed: the batch is not the unit that
-            # may be run again
-            with nullcontext() if transaction else committing_in_parts("a batch run statement by statement"):
+            # run statement by statement, those before the refused one stay committed: a batch of several is not the
+            # unit that may be run again
+            with (
+                nullcontext()
+                if transaction
+                else committing_in_parts_if_several("a batch run statement by statement", len(queries))
+            ):
                 self.raise_for_failed_reply(response, "batch query")
 
         results: list[Any] = response.get("results", [])

@@ -1419,8 +1419,16 @@ def _refuse_parameter(report_input: ReportInput, parameter: str, fault: str) -> 
     )
 
 
-def _sweep_of(report_input: ReportInput, parameter: str, range_low: float | None, range_high: float | None) -> _Sweep:
-    kind, _colon, name = parameter.partition(":")
+def refuse_a_sweep_range(parameter: str, range_low: float | None, range_high: float | None) -> None:
+    """Refuse a range no sweep of ``parameter`` reads, whatever the snapshot holds: the sensitivity's rule over its
+    arguments alone, which ``decision_sensitivity``'s parameters hold too.
+
+    :param parameter: What is swept, ``<kind>:<name>``.
+    :param range_low: Where the sweep starts, or None.
+    :param range_high: Where it ends, or None.
+    :raises RefusedInput: ``range_low`` above ``range_high``; or either below zero for a margin or a floor.
+    """
+    kind = parameter.partition(":")[0]
     if range_low is not None and range_high is not None and range_low > range_high:
         raise RefusedInput(
             "range_low is above range_high",
@@ -1440,6 +1448,12 @@ def _sweep_of(report_input: ReportInput, parameter: str, range_low: float | None
                 remedy="give a range_high of zero or more",
                 parameters=("range_high",),
             )
+
+
+def _sweep_of(report_input: ReportInput, parameter: str, range_low: float | None, range_high: float | None) -> _Sweep:
+    refuse_a_sweep_range(parameter, range_low, range_high)
+    kind, _colon, name = parameter.partition(":")
+    if kind in ("margin", "floor"):
         low = 0.0 if range_low is None else range_low
         words = _range_words(kind, low, range_high, range_low is not None, range_high is not None)
         if kind == "margin":
@@ -1812,15 +1826,24 @@ def _stratum_slices(report_input: ReportInput, aspect: str | None, notes: list[s
     return found
 
 
-def _slices(report_input: ReportInput, slice_by: SliceBy, aspect: str | None, notes: list[str]) -> list[_SliceKey]:
-    if slice_by == "stratum":
-        return _stratum_slices(report_input, aspect, notes)
-    if aspect is not None:
+def refuse_an_aspect_off_strata(slice_by: SliceBy, aspect: str | None) -> None:
+    """Refuse an aspect named for slices no aspect holds: the breakdown's rule over its arguments alone, which
+    ``measure_breakdown``'s parameters hold too.
+
+    :raises RefusedInput: ``aspect`` named with ``slice_by`` other than ``stratum``.
+    """
+    if slice_by != "stratum" and aspect is not None:
         raise RefusedInput(
             f"aspect_filter narrows strata, and a {slice_by} is not held on an aspect",
             remedy="omit aspect_filter, or slice by stratum",
             parameters=("aspect_filter",),
         )
+
+
+def _slices(report_input: ReportInput, slice_by: SliceBy, aspect: str | None, notes: list[str]) -> list[_SliceKey]:
+    refuse_an_aspect_off_strata(slice_by, aspect)
+    if slice_by == "stratum":
+        return _stratum_slices(report_input, aspect, notes)
     if slice_by == "task":
         return [
             _SliceKey(task.id, f"task.{task.id}", None, None, False, True, task.per_arm) for task in report_input.tasks
