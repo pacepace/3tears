@@ -71,16 +71,16 @@ class TestThePromptShape:
         assert call.query == "The person's current message:\n<prompt-current-message>\nhi\n</prompt-current-message>"
 
     def test_list_content_everywhere_is_read_as_text(self) -> None:
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
         query = sent_to_cli(
             [
-                HumanMessage(
-                    content=[{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": "x"}}]
-                ),
+                HumanMessage(content=[{"type": "text", "text": "look"}, image]),
                 AIMessage(content=[{"type": "text", "text": "seen"}]),
                 ToolMessage(content=[{"type": "text", "text": "42"}], tool_call_id="c", name="calc"),
             ]
         ).query
-        assert "<prompt-current-message>\nlook\n\n[image_url content omitted]\n</prompt-current-message>" in query
+        # the image is named where it was and sent after the query (test_claude_cli_carries_images)
+        assert "<prompt-current-message>\nlook\n\n[image 1]\n</prompt-current-message>" in query
         assert '<prompt-turn role="assistant">\nseen\n</prompt-turn>' in query
         assert '<prompt-turn role="tool" name="calc">\n42\n</prompt-turn>' in query
         assert "{'type'" not in query

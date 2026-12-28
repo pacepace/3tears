@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### models: an image in a subscription model's round reaches the model as an image
+
+**Fixed:** the Claude subscription (CLI) route wrote every image block into its text query as
+`[image_url content omitted]`, so the model answered without the picture while `get_capabilities` said it could see.
+A round holding images is now one user message: the flattened query, then each image under the label the query names
+it by (`[image N]`). `image_url` blocks (a base64 data URI or an http(s) URL, as `format_image_block` builds) and
+`image` blocks (an Anthropic `source`, `base64` + `mime_type`, `source_type: "base64"` + `data`, or `url`) become
+Anthropic image blocks. An image in any other shape, or in a leading system message, raises `ValueError`.
+
+**Consumers:** images sent to a subscription model now reach it. A round without one is sent as text, as before.
+
 ## v0.102.0 -- 2026-12-24
 
 ### mcp: `threetears-mcp` is installed again
