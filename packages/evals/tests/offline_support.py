@@ -11,10 +11,17 @@ failed assertion's values, so a record's ``repr`` leads with the host and the fr
 first and past the socket and HTTP client's own: what survives the shortening names the maker. A test asserts none
 was made with :func:`assert_no_connects`, which fails with every record whole, frames and all: pytest shortens an
 ``== []`` comparison's values, never a failure's own message.
+
+One connect goes through: to a unix socket in this process's own ``multiprocessing`` directory, which is the process
+talking to itself and reaches no provider. Core's shared Arrow pieces wake a gone store's server that way, from a
+thread that lives as long as the process, whenever a store some earlier test built is freed. Refused, that failed
+whichever offline test was running then (2026-12-24), and ended the thread for the rest of the process.
 """
 
 from __future__ import annotations
 
+import multiprocessing.util
+import os
 import socket
 import sys
 import sysconfig
@@ -22,7 +29,7 @@ import threading
 import traceback
 from dataclasses import dataclass
 from collections.abc import Sequence
-from typing import Final, NoReturn
+from typing import Any, Final, NoReturn
 
 import pytest
 
@@ -95,7 +102,8 @@ def refuse_connects(monkeypatch: pytest.MonkeyPatch, *, run: str = "a replay-onl
     """Refuse every socket connect in the process until ``monkeypatch`` is undone, and keep each one.
 
     Every ``connect`` and ``connect_ex`` raises :class:`AssertionError`, is written to stderr, and is appended to the
-    list returned, which the test asserts empty, whichever thread made it.
+    list returned, which the test asserts empty, whichever thread made it. Only the process's own ``multiprocessing``
+    sockets are connected to as ever (the module's docstring says why).
 
     :param monkeypatch: The monkeypatch whose undoing gives the process its ``connect`` back.
     :ptype monkeypatch: pytest.MonkeyPatch
@@ -109,6 +117,11 @@ def refuse_connects(monkeypatch: pytest.MonkeyPatch, *, run: str = "a replay-onl
     attempts: list[Connect] = []
     resolved = threading.local()
     getaddrinfo = socket.getaddrinfo
+    real_connect, real_connect_ex = socket.socket.connect, socket.socket.connect_ex
+    own_sockets = multiprocessing.util.get_temp_dir()
+
+    def is_own(sock: socket.socket, address: object) -> bool:
+        return sock.family == socket.AF_UNIX and isinstance(address, str) and os.path.dirname(address) == own_sockets
 
     def resolve(host: object, *args: object, **kwargs: object) -> object:
         resolved.host = host if isinstance(host, str) else repr(host)
@@ -124,11 +137,15 @@ def refuse_connects(monkeypatch: pytest.MonkeyPatch, *, run: str = "a replay-onl
         sys.stderr.write(f"refused: {run} tried {made}\n")
         raise AssertionError(f"{run} tried {made}")
 
-    def connect(_self: socket.socket, address: object) -> NoReturn:
-        refuse(address)
+    def connect(self: socket.socket, address: Any) -> None:
+        if not is_own(self, address):
+            refuse(address)
+        real_connect(self, address)
 
-    def connect_ex(_self: socket.socket, address: object) -> NoReturn:
-        refuse(address)
+    def connect_ex(self: socket.socket, address: Any) -> int:
+        if not is_own(self, address):
+            refuse(address)
+        return real_connect_ex(self, address)
 
     monkeypatch.setattr(socket, "getaddrinfo", resolve)
     monkeypatch.setattr(socket.socket, "connect", connect)

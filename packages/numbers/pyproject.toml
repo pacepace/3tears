@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "3tears-numbers"
-version = "0.101.0"
+version = "0.102.0"
 description = "Async client for the number service: each change's number and order, one log per name"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -23,8 +23,8 @@ classifiers = [
 # Client only, and light on purpose: a loader takes it without core's NATS client, Postgres driver or pydantic.
 # The floor is pinned in tests/enforcement/test_dependency_alignment.py.
 dependencies = [
-    "3tears-interfaces>=0.101.0,<0.102.0",  # PicklesWhole: the errors cross a process boundary as themselves
-    "3tears-observe>=0.101.0,<0.102.0",  # get_logger, and retry_bounded for the repeats
+    "3tears-interfaces>=0.102.0,<0.103.0",  # PicklesWhole: the errors cross a process boundary as themselves
+    "3tears-observe>=0.102.0,<0.103.0",  # get_logger, and retry_bounded for the repeats
     "httpx>=0.27",  # the service speaks HTTP/1.1 and JSON
 ]
 

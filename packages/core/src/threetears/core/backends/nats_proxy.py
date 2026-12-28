@@ -4,14 +4,12 @@ drop-in replacement for direct asyncpg pool. routes all L3 queries
 through Hub's L3 Broker via NATS request-reply. collections use
 this transparently without knowing queries are proxied.
 
-errors keep the drop-in contract where the database itself refused the statement: a
-constraint violation (SQLSTATE class 23) raises the asyncpg exception a direct pool raises
-(``asyncpg.UniqueViolationError`` and its siblings), rebuilt from the fields the broker
-forwards. a refusal on the pod's data version raises one of two subclasses of
-:class:`DataLayerUnavailableError`: :class:`DataVersionSupersededError` (the pod is older than its
-space's target and must exit) or :class:`DataVersionNotReadyError` (the pod is at the target and
-the upgrade has not finished; wait). every other failed reply -- a broker refusal, a timeout, an
-exhausted pool, an unreachable broker -- raises :class:`DataLayerUnavailableError`.
+errors keep the drop-in contract where the database itself refused the statement: the asyncpg
+exception a direct pool raises, rebuilt from the fields the broker forwards, for a read as for a
+write. :meth:`NatsProxyL3Backend.raise_for_failed_reply` is the one home of which refusals those are,
+and of the subclasses of :class:`DataLayerUnavailableError` a refusal on the pod's data version
+raises; every method here raises what it raises. anything else -- a broker refusal, a timeout, an
+exhausted pool, an unreachable broker -- is :class:`DataLayerUnavailableError`.
 
 a reply that ends a commit may name the write generation the broker advanced for each switched-on
 table the commit wrote, or the tables it could not advance; the proxy keeps them for the collection
@@ -26,6 +24,7 @@ import contextvars
 import functools
 import json
 import os
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -118,6 +117,7 @@ from threetears.core.exceptions import (
     LoadCountMismatchError,
     LoadFilesBusyError,
 )
+from threetears.core.utils._run_again import committing_in_parts, committing_in_parts_if_several
 from threetears.core.namespaces import PLURAL_PREFIX_AGENT, build_namespace_name
 from threetears.core.security.delegated_token import L3_DOOR
 from threetears.core.security.door_request import (
@@ -298,9 +298,17 @@ _UNANSWERED_BACKOFF_SECONDS: Final = 0.2
 #: a reply this long or longer is never a refusal, so it is never read for :data:`_REPLICA_LEAVING_ERROR_CODE`
 _REFUSAL_REPLY_MAX_BYTES: Final = 4096
 
+#: the SQLSTATEs with which a database refuses a transaction it asks its client to run again: 40001 (a serialization
+#: conflict, YugabyteDB's answer to a contended write) and 40P01 (a deadlock). Never an outage, and never in doubt: the
+#: transaction was aborted, so nothing of it landed, a refused COMMIT's too. (A request that commits several
+#: transactions, a load or a batch of several statements run one by one, raises neither: ``committing_in_parts``.) Read by
+#: the ``sqlstate``, whichever ``error_code`` the refusing door gives (but the two that name another refusal); a hub
+#: that names no ``sqlstate`` on it is read as before
+_RUN_AGAIN_SQLSTATES: Final = frozenset({"40001", "40P01"})
+
 #: SQLSTATE class 23, integrity constraint violation: a deterministic refusal of this statement,
-#: never an infrastructure fault, so it is the one class rebuilt as its asyncpg error rather than
-#: reported as unavailability.
+#: never an infrastructure fault, so it is rebuilt as its asyncpg error rather than reported as
+#: unavailability.
 _INTEGRITY_CONSTRAINT_CLASS = "23"
 
 #: each violation field the broker sends, and the server-message field letter asyncpg reads it from.
@@ -338,6 +346,12 @@ def _raise_for_failed_reply(
     :class:`DataLayerUnavailableError` made every such branch dead in a broker-backed pod and
     told the caller a conflict was an outage.
 
+    a refusal whose ``sqlstate`` asks for the transaction to be run again
+    (:data:`_RUN_AGAIN_SQLSTATES`) is rebuilt too (``SerializationError``,
+    ``DeadlockDetectedError``): :func:`~threetears.core.utils.retry_serialization_conflicts` runs
+    its unit again on those types alone, so reported as unavailability a contended write through
+    the broker stopped at its first refusal where a direct pool's was run again.
+
     every other failure -- including a violation code without a class-23 SQLSTATE, which is a
     broker fault rather than a statement the database refused -- stays
     :class:`DataLayerUnavailableError`.
@@ -355,6 +369,8 @@ def _raise_for_failed_reply(
     :raises DataVersionNotReadyError: for :data:`DATA_VERSION_NOT_READY_ERROR_CODE`
     :raises asyncpg.IntegrityConstraintViolationError: for a well-formed constraint violation
     :raises asyncpg.LockNotAvailableError: for :data:`LOCK_NOT_AVAILABLE_ERROR_CODE` with SQLSTATE 55P03
+    :raises asyncpg.SerializationError: for SQLSTATE 40001
+    :raises asyncpg.DeadlockDetectedError: for SQLSTATE 40P01
     :raises DataLayerUnavailableError: for every other failed reply
     """
     error_code = response.get("error_code")
@@ -383,7 +399,18 @@ def _raise_for_failed_reply(
             },
         )
         raise asyncpg.PostgresError.new(fields)
-    if error_code == LOCK_NOT_AVAILABLE_ERROR_CODE and sqlstate == _LOCK_NOT_AVAILABLE_SQLSTATE:
+    refused_lock = error_code == LOCK_NOT_AVAILABLE_ERROR_CODE and sqlstate == _LOCK_NOT_AVAILABLE_SQLSTATE
+    # a reply whose code says another refusal than its SQLSTATE does contradicts itself: a broker fault
+    run_again = (
+        isinstance(sqlstate, str)
+        and sqlstate in _RUN_AGAIN_SQLSTATES
+        and error_code not in (CONSTRAINT_VIOLATION_ERROR_CODE, LOCK_NOT_AVAILABLE_ERROR_CODE)
+    )
+    if refused_lock or run_again:
+        _logger.debug(
+            "broker reported a refusal the database's own error names",
+            extra={"extra_data": {"operation": what, "sqlstate": sqlstate, "error_code": error_code}},
+        )
         raise asyncpg.PostgresError.new({"C": sqlstate, "M": str(response.get("error_message", ""))})
     raise DataLayerUnavailableError(message)
 
@@ -1123,7 +1150,7 @@ class NatsProxyL3Backend:
         :ptype customer_scope: UUID | None
         :return: list of row dictionaries
         :rtype: list[dict[str, Any]]
-        :raises DataLayerUnavailableError: if broker returns error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         response, rows = await self._query_reply(
             query, list(params), "select", namespace, customer_scope=customer_scope, keep=None
@@ -1138,7 +1165,7 @@ class NatsProxyL3Backend:
 
         :return: the capability names
         :rtype: frozenset[str]
-        :raises DataLayerUnavailableError: if the broker returns an error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         response = await self._send_query("SELECT 1 AS one", [], "select", None)
         named = response.get(HUB_CAPABILITIES_FIELD) or ()
@@ -1175,7 +1202,7 @@ class NatsProxyL3Backend:
         :rtype: pyarrow.Table
         :raises ValueError: when the statement is not a SELECT
         :raises ReplyNotArrowError: when a value is not of its column's type
-        :raises DataLayerUnavailableError: if the broker returns an error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         if statement_operation(query) != "select":
             raise ValueError("fetch_arrow reads: its statement is a SELECT")
@@ -1205,7 +1232,7 @@ class NatsProxyL3Backend:
         :return: the page
         :rtype: L3Page
         :raises ValueError: when the statement is not a SELECT
-        :raises DataLayerUnavailableError: if the broker returns an error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         if statement_operation(query) != "select":
             raise ValueError("fetch_page reads: its statement is a SELECT")
@@ -1265,7 +1292,7 @@ class NatsProxyL3Backend:
         :rtype: L3Page
         :raises ValueError: when the statement is not a SELECT
         :raises ReplyNotArrowError: when a value is not of its column's type
-        :raises DataLayerUnavailableError: if the broker returns an error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         if statement_operation(query) != "select":
             raise ValueError("fetch_arrow_page reads: its statement is a SELECT")
@@ -1354,7 +1381,7 @@ class NatsProxyL3Backend:
         :ptype customer_scope: UUID | None
         :return: first row dictionary or None
         :rtype: dict[str, Any] | None
-        :raises DataLayerUnavailableError: if broker returns error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         # the first row alone: a cut answer still carries it
         _response, rows = await self._query_reply(
@@ -1389,7 +1416,7 @@ class NatsProxyL3Backend:
         :ptype customer_scope: UUID | None
         :return: first column of first row, or None when no rows
         :rtype: Any
-        :raises DataLayerUnavailableError: if broker returns error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         row = await self.fetchrow(query, *params, namespace=namespace, customer_scope=customer_scope)
         result = next(iter(row.values())) if row else None
@@ -1423,7 +1450,7 @@ class NatsProxyL3Backend:
         :ptype namespace: str | None
         :return: asyncpg-style status tag (e.g. ``"UPDATE 3"``)
         :rtype: str
-        :raises DataLayerUnavailableError: if broker returns error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         operation = statement_operation(query)
         response = await self._send_query(query, list(params), operation, namespace)
@@ -1447,7 +1474,8 @@ class NatsProxyL3Backend:
         :ptype reason: str | None
         :return: nothing
         :rtype: None
-        :raises DataLayerUnavailableError: if the broker refuses or does not answer
+        :raises DataLayerUnavailableError: when the broker does not answer, on a failed reply, or as
+            :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         payload = self._truncate_payload(table, namespace)
         if reason is not None:
@@ -1716,7 +1744,10 @@ class NatsProxyL3Backend:
                     f"L3 load_files of {table!r} answered LOAD_FILES_BUSY: nothing ran (no file fetched, no row "
                     f"committed); the same request may be sent again: {response.get('error_message', '')}"
                 )
-            self.raise_for_failed_reply(response, "L3 load_files")
+            # the database refused ONE of the request's transactions; those before it stay committed, so the request
+            # is not the unit that may be run again, and must not read as one
+            with committing_in_parts("L3 load_files"):
+                self.raise_for_failed_reply(response, "L3 load_files")
         record_reply_generations(response, ends_write=True)
         result = _load_result(response)
         expected = sum(file.rows for file in files)
@@ -1861,6 +1892,9 @@ class NatsProxyL3Backend:
             as older than its space's target
         :raises DataVersionNotReadyError: when the broker refuses it as current but not yet applied
         :raises asyncpg.IntegrityConstraintViolationError: for a well-formed constraint violation
+        :raises asyncpg.LockNotAvailableError: for a ``NOWAIT`` lock another transaction holds
+        :raises asyncpg.SerializationError: for a refusal with SQLSTATE 40001
+        :raises asyncpg.DeadlockDetectedError: for a refusal with SQLSTATE 40P01
         :raises DataLayerUnavailableError: for every other failed reply
         """
         _raise_for_failed_reply(response, what, report_superseded=self._report_superseded)
@@ -1902,6 +1936,10 @@ class NatsProxyL3Backend:
     ) -> list[Any]:
         """execute batch of queries with optional transaction.
 
+        without one, each statement commits as it runs, so a batch refused part way leaves the statements before the
+        refused one committed, and a batch of more than one statement never raises an error that asks for it to be
+        run again. A batch of one keeps the database's own error: nothing of it landed.
+
         :param queries: list of query dicts with operation, query, params keys
         :ptype queries: list[dict[str, Any]]
         :param namespace: target namespace
@@ -1910,7 +1948,7 @@ class NatsProxyL3Backend:
         :ptype transaction: bool
         :return: list of results per query
         :rtype: list[Any]
-        :raises DataLayerUnavailableError: if broker returns error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         ns = namespace or self.default_namespace
         # a batch marked cleanup's only deletes, every statement of it (cleanup_write_refusal), refused before it is sent
@@ -1942,7 +1980,14 @@ class NatsProxyL3Backend:
         record_reply_generations(response, ends_write=True)
 
         if not response.get("success", False):
-            self.raise_for_failed_reply(response, "batch query")
+            # run statement by statement, those before the refused one stay committed: a batch of several is not the
+            # unit that may be run again
+            with (
+                nullcontext()
+                if transaction
+                else committing_in_parts_if_several("a batch run statement by statement", len(queries))
+            ):
+                self.raise_for_failed_reply(response, "batch query")
 
         results: list[Any] = response.get("results", [])
         return results
@@ -2033,7 +2078,7 @@ class NatsProxyL3Backend:
         :ptype customer_scope: UUID | None
         :return: parsed response dict
         :rtype: dict[str, Any]
-        :raises DataLayerUnavailableError: if broker returns error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         response, _rows = await self._query_reply(
             query, params, operation, namespace, customer_scope=customer_scope, keep=0
@@ -2070,7 +2115,7 @@ class NatsProxyL3Backend:
         :ptype keep: int | None
         :return: parsed response dict, and its rows read
         :rtype: tuple[dict[str, Any], list[dict[str, Any]]]
-        :raises DataLayerUnavailableError: if broker returns error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         offload = _offloaded(params)
         payload = (
@@ -2720,7 +2765,7 @@ class _ProxyConnection:
         :ptype namespace: str | None
         :return: asyncpg-shape status tag
         :rtype: str
-        :raises DataLayerUnavailableError: on broker error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         :raises ValueError: when called with ``namespace`` inside an
             open transaction
         """
@@ -2786,7 +2831,8 @@ class _ProxyConnection:
         :return: the rows deleted, or for a versioned table the run markers written
         :rtype: int
         :raises ValueError: outside an open transaction
-        :raises DataLayerUnavailableError: on a broker error, or a broker without the request
+        :raises DataLayerUnavailableError: on a failed reply (a broker without the request among them), or as
+            :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         if self.tx_id is None:
             raise ValueError("delete_prefixes runs only inside an open transaction (l3.tx.delete_prefixes)")
@@ -3183,7 +3229,7 @@ class _ProxyConnection:
             is given beside no conflict target or beside one
         :raises ArrowWriteDoorClosedError: for an upsert the hub's door does not take, rows past one request to a hub
             with the door, or a jsonb or vector column to a hub that did not announce it; nothing sent
-        :raises DataLayerUnavailableError: on broker error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         del timeout
         if self.tx_id is None:
@@ -3282,7 +3328,7 @@ class _ProxyConnection:
         :return: ``"COPY <rows>"``, the rows the hub's statement counted
         :rtype: str
         :raises ArrowWriteDoorClosedError: when the rows' Arrow is past one request's budget; nothing is sent
-        :raises DataLayerUnavailableError: on broker error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         rows = await _on_copy_thread(
             self._fitting_arrow_rows, table_name, columns, records, asyncio.get_running_loop(), text_cast
@@ -3338,7 +3384,7 @@ class _ProxyConnection:
         :rtype: str
         :raises ArrowWriteDoorClosedError: when the hub announced no door, pyarrow is missing, or the rows' Arrow is
             past one request's budget; nothing is sent
-        :raises DataLayerUnavailableError: on broker error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         if not self.write_arrow:
             raise ArrowWriteDoorClosedError(
@@ -3419,7 +3465,7 @@ class _ProxyConnection:
         :rtype: int
         :raises ValueError: when no transaction is open, one row alone is past the budget, or ``max_rows`` is under one
         :raises ArrowWriteDoorClosedError: when the hub announced no write door (a ``ValueError``)
-        :raises DataLayerUnavailableError: on broker error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         if self.tx_id is None:
             raise ValueError("write_arrow_rows runs only inside an open transaction (l3.tx.copy)")
@@ -3555,7 +3601,7 @@ class _ProxyTransaction:
 
         :return: self
         :rtype: _ProxyTransaction
-        :raises DataLayerUnavailableError: on broker error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         :raises RuntimeError: when nested on an already-open tx
         """
         if self._connection.tx_id is not None:
@@ -3671,8 +3717,9 @@ class _ProxyTransaction:
         :ptype exc_tb: Any
         :return: None
         :rtype: None
-        :raises DataLayerUnavailableError: when the commit fails or goes unanswered; a rollback that
-            fails or goes unanswered is logged, so the exception that ended the transaction is the one raised
+        :raises DataLayerUnavailableError: when the commit goes unanswered or fails, or as
+            :meth:`NatsProxyL3Backend.raise_for_failed_reply` for its failed reply; a rollback that fails or goes
+            unanswered is logged, so the exception that ended the transaction is the one raised
         """
         tx_id = self._connection.tx_id
         if tx_id is None:
@@ -3820,7 +3867,7 @@ class _ProxyPoolTransactionCM:
 
         :return: proxy connection with ``tx_id`` set
         :rtype: _ProxyConnection
-        :raises DataLayerUnavailableError: on broker error
+        :raises DataLayerUnavailableError: on a failed reply, or as :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         self._acquire_cm = _ProxyAcquireCM(self._backend)
         conn = await self._acquire_cm.__aenter__()

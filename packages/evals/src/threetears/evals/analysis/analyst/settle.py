@@ -600,6 +600,52 @@ def _refuse_measure(
     return measure, wheres
 
 
+def refuse_lines_the_arms_cannot_take(
+    arms: Sequence[str], measure: str | None, criterion: str | None, line: float | None, against: str | None
+) -> None:
+    """Refuse lines a settle of ``arms`` cannot read, whatever the snapshot holds: :func:`settle_cases`'s rule over its
+    arguments alone, which ``settle_cases``'s parameters hold too. Two arms are settled apart on one measure, against
+    no line; one arm against one line at most, a hypothetical one on a measure.
+
+    :raises RefusedInput: Two arms with a criterion, a line or a margin, or with no measure; one arm with two lines,
+        or a hypothetical line with no measure.
+    """
+    if len(arms) == 2:
+        if criterion is not None or line is not None or against is not None:
+            raise RefusedInput(
+                "two arms are settled against each other, not against a line, and criterion_id, hypothetical_line or "
+                "against is given",
+                remedy="omit criterion_id, hypothetical_line and against to settle the two arms apart, or name one arm",
+                parameters=("criterion_id", "hypothetical_line", "against"),
+            )
+        if measure is None:
+            raise RefusedInput(
+                "two arms are settled apart on one measure, and measure_key is not given",
+                remedy="name a measure both arms hold, by the key campaign_overview lists",
+                parameters=("measure_key",),
+            )
+    if len(arms) == 1:
+        given = [
+            name
+            for name, value in (("criterion_id", criterion), ("hypothetical_line", line), ("against", against))
+            if value is not None
+        ]
+        if len(given) > 1:
+            raise RefusedInput(
+                f"{' and '.join(given)} each name a line; settle reads one, or every line the arm is judged by with "
+                "none named",
+                remedy="name a declared criterion, a margin or floor (against), or a hypothetical line with its "
+                "measure_key; one, not both",
+                parameters=tuple(given),
+            )
+        if line is not None and measure is None:
+            raise RefusedInput(
+                "a hypothetical line is read on one measure, and measure_key is not given",
+                remedy="name the measure the line is in the units of, by the key campaign_overview lists",
+                parameters=("measure_key",),
+            )
+
+
 def _rows(
     report_input: ReportInput,
     arms: Sequence[str],
@@ -612,13 +658,6 @@ def _rows(
 ) -> tuple[list[SettleRow], str, bool]:
     """Every row the call names, how they are read (one- or two-sided), and whether the line is hypothetical."""
     if len(arms) == 2:
-        if criterion is not None or line is not None or against is not None:
-            raise RefusedInput(
-                "two arms are settled against each other, not against a line, and criterion_id, hypothetical_line or "
-                "against is given",
-                remedy="omit criterion_id, hypothetical_line and against to settle the two arms apart, or name one arm",
-                parameters=("criterion_id", "hypothetical_line", "against"),
-            )
         first, second = arms
         held = {*report_input.measures, *report_input.judged}
         if measure == TRIAL_PASS_NAME and measure not in held and passed_aspects(report_input, arms):
@@ -641,19 +680,6 @@ def _rows(
         ]
         return rows, _TWO_SIDED, False
     (arm,) = arms
-    given = [
-        name
-        for name, value in (("criterion_id", criterion), ("hypothetical_line", line), ("against", against))
-        if value is not None
-    ]
-    if len(given) > 1:
-        raise RefusedInput(
-            f"{' and '.join(given)} each name a line; settle reads one, or every line the arm is judged by with none "
-            "named",
-            remedy="name a declared criterion, a margin or floor (against), or a hypothetical line with its "
-            "measure_key; one, not both",
-            parameters=tuple(given),
-        )
     if line is not None:
         key, wheres = _refuse_measure(report_input, measure, arms, "a hypothetical line is read on one measure")
         spelled = _line_text(line)
@@ -747,6 +773,7 @@ def settle_cases(
     :return: A page of rows.
     :raises RefusedInput: The arms, criterion, line or measure name nothing that can be settled, or no row reads.
     """
+    refuse_lines_the_arms_cannot_take(arms, measure, criterion, line, against)
     refuse_arms(report_input, arms, (1, 2), "settle_cases")
     rows, sided, hypothetical = _rows(
         report_input, arms, measure, criterion, line, against=against, assumed=assumed, bars_as=bars_as

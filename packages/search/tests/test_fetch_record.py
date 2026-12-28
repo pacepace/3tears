@@ -59,6 +59,7 @@ from threetears.search.extract import (
     CarrierUnreadable,
     extract,
 )
+from threetears.search.received import received_body
 from threetears.search.standalone import StandaloneTransport
 from threetears.search.testing import (
     LocalHttpServer,
@@ -69,6 +70,7 @@ from threetears.search.testing import (
     TransportScript,
 )
 
+from packages.core.tests.copy_workers_support import as_the_pool
 from packages.search.tests.search_instances import PROVENANCE
 from packages.search.tests.tavily_payloads import CONTENT_RESULT, body
 
@@ -388,6 +390,105 @@ async def test_bytes_after_a_deflate_stream_s_end_are_recorded_as_received_with_
     assert _only(result).reason == "the page's bytes could not be decoded: the deflate stream has bytes after its end"
 
 
+@pytest.mark.parametrize(
+    "tail",
+    [b"trailing junk", b"\x00\x00trailing junk after padding", b"\x1f\x00 not a member", b"\x1f"],
+    ids=["junk", "junk-after-padding", "1f-without-8b", "a-lone-1f"],
+)
+async def test_stray_bytes_after_a_complete_gzip_body_keep_the_page(tail: bytes) -> None:
+    """zlib, and httpx's decoder over it, ignore what follows a complete gzip body that is not another member."""
+    wire = _HELLO_GZIP_WIRE + tail
+    result = await _served_over_a_socket(
+        Reply(body=wire, headers={"Content-Type": "text/plain; charset=utf-8", "Content-Encoding": "gzip"})
+    )
+
+    record = _only(result)
+    _assert_body(record, _HELLO[0])
+    _assert_received(record, wire, ("gzip",))
+    assert result.content is not None and result.content.text == "hello, world\n"
+
+
+def test_a_gzip_member_whose_magic_is_split_across_received_chunks_is_still_decoded() -> None:
+    """The next member's ``1f 8b`` may straddle two reads: the first byte waits for the second before it is judged."""
+    second = gzip.compress(b"world\n")
+    chunks = (gzip.compress(b"hello, ") + second[:1], second[1:])
+
+    body, fingerprint, undecodable, past_cap = as_the_pool(received_body, chunks, ("gzip",), 1024)
+
+    assert (body, undecodable, past_cap) == (_HELLO[0], None, None)
+    assert fingerprint == sha1_base32(b"".join(chunks))
+
+
+def test_once_stray_bytes_follow_a_gzip_body_every_later_chunk_is_past_it_too() -> None:
+    """Stray bytes end the body: a later chunk that happens to begin ``1f 8b`` is more of them, not a member."""
+    chunks = (_HELLO_GZIP_WIRE + b"junk", b"\x1f\x8b more junk")
+
+    body, _, undecodable, _ = as_the_pool(received_body, chunks, ("gzip",), 1024)
+
+    assert (body, undecodable) == (_HELLO[0], None)
+
+
+def test_a_corrupt_member_after_a_complete_gzip_body_is_still_undecodable() -> None:
+    """Bytes that begin ``1f 8b`` are another member, and a member that does not decode is not the page."""
+    body, _, undecodable, _ = as_the_pool(
+        received_body, (_HELLO_GZIP_WIRE + b"\x1f\x8b\x08\x00broken",), ("gzip",), 1024
+    )
+
+    assert body == b""
+    assert undecodable is not None and undecodable.startswith("the gzip stream")
+
+
+@pytest.mark.parametrize(
+    ("header", "wire", "codings"),
+    [
+        ("utf-8", _HELLO[0], ("utf-8",)),
+        ("none", _HELLO[0], ("none",)),
+        ("binary, Identity", _HELLO[0], ("binary",)),
+        ("gzip, utf-8", _HELLO_GZIP_WIRE, ("gzip", "utf-8")),
+    ],
+    ids=["utf-8", "none", "binary-identity", "gzip-then-utf-8"],
+)
+async def test_a_content_encoding_token_that_names_no_coding_is_read_past(
+    header: str, wire: bytes, codings: tuple[str, ...]
+) -> None:
+    """``Content-Encoding: utf-8`` names no coding: the bytes are read as the codings that are named, as httpx did."""
+    result = await _served_over_a_socket(
+        Reply(body=wire, headers={"Content-Type": "text/plain; charset=utf-8", "Content-Encoding": header})
+    )
+
+    record = _only(result)
+    _assert_body(record, _HELLO[0])
+    _assert_received(record, wire, codings)
+    assert result.content is not None and result.content.text == "hello, world\n"
+
+
+async def test_x_gzip_is_read_as_gzip() -> None:
+    """RFC 9110 §8.4.1.3: a recipient considers ``x-gzip`` equivalent to ``gzip``."""
+    result = await _served_over_a_socket(
+        Reply(
+            body=_HELLO_GZIP_WIRE, headers={"Content-Type": "text/plain; charset=utf-8", "Content-Encoding": "x-gzip"}
+        )
+    )
+
+    record = _only(result)
+    _assert_body(record, _HELLO[0])
+    _assert_received(record, _HELLO_GZIP_WIRE, ("x-gzip",))
+
+
+@pytest.mark.parametrize("coding", ["x-compress", "aes128gcm", "dcb", "dcz", "exi", "pack200-gzip"])
+async def test_every_registered_coding_the_transport_lacks_is_recorded_as_received_with_why(coding: str) -> None:
+    """The IANA HTTP Content Coding Registry's codings this transport cannot undo: the bytes are not the page."""
+    wire = b"\x1f\x9d\x90coded-ish"
+    result = await _served_over_a_socket(
+        Reply(body=wire, headers={"Content-Type": "text/plain", "Content-Encoding": coding})
+    )
+
+    record = _only(result)
+    _assert_received(record, wire, (coding,))
+    assert record.body_sha256 is None
+    assert record.reason is not None and f"{coding}, which this transport does not decode" in record.reason
+
+
 @pytest.fixture(scope="module")
 def stacked_bomb() -> bytes:
     """64 MiB of zero bytes, gzipped twice, built off the event loop and without ever holding the zeros."""
@@ -462,6 +563,45 @@ async def test_a_failed_status_with_an_undecodable_body_and_no_received_facts_is
     result = await extract(_candidate(), transport=transport, heavy_fetcher=_Renderer(reply))
 
     assert result.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_FAILED
+    assert result.content is None
+    assert result.fetches == ()
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [
+        (
+            200,
+            "the page's bytes could not be decoded: it is coded br, which this renderer does not decode "
+            "(a rendered page has no received bytes to record)",
+        ),
+        (503, "the site had an error (503)"),
+    ],
+    ids=["2xx", "5xx"],
+)
+async def test_a_rendered_answer_that_did_not_decode_is_a_failed_read_with_no_record_whatever_it_received(
+    status: int, reason: str
+) -> None:
+    """A rendered page never crossed the wire, so the received facts a renderer states are no record's to keep."""
+    reply = TransportResponse(
+        status_code=status,
+        body=b"",
+        final_url=_PAGE,
+        egress=EGRESS_DIRECT,
+        elapsed_seconds=0.1,
+        headers={"content-type": "text/html"},
+        received_sha1_base32=sha1_base32(b"coded"),
+        received_length=5,
+        content_encoding=("br",),
+        content_undecodable="it is coded br, which this renderer does not decode",
+    )
+
+    transport = RecordedFetchTransport({_ROBOTS: _ALLOW})
+
+    result = await extract(_candidate(), transport=transport, heavy_fetcher=_Renderer(reply))
+
+    assert result.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_FAILED
+    assert result.facets[EXTRACTION_REASON_FACET] == reason
     assert result.content is None
     assert result.fetches == ()
 

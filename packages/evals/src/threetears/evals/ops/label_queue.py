@@ -172,12 +172,51 @@ class LabelRecorded(EvalBaseModel):
 # --- the source --------------------------------------------------------------------------------------------------
 
 
-def _one_source(campaign_id: str | None, run_ids: Sequence[str] | None, read_id: str | None) -> None:
+# Each rule below is over the arguments alone, so the label queue's actions hold their parameters to it too
+# (:func:`~threetears.evals.actions.params.refused_as_input`), and a call the queue would refuse is refused before it runs.
+
+
+def refuse_not_one_source(campaign_id: str | None, run_ids: Sequence[str] | None, read_id: str | None) -> None:
     """:raises ValidationFailedError: Not exactly one of the three names the source."""
     if sum(source is not None for source in (campaign_id, run_ids, read_id)) != 1:
         raise ValidationFailedError(
             "the label queue is over one source: a campaign (campaign_id), runs (run_ids) or a blind read (read_id)",
             remedy="name exactly one of campaign_id, run_ids and read_id, the same on label_queue_rate as on the list",
+        )
+
+
+def refuse_criteria_of_a_read(read_id: str | None, criteria: Sequence[str] | None) -> None:
+    """:raises ValidationFailedError: Criteria are named of a blind read's queue, which asks the read's own."""
+    if read_id is not None and criteria is not None:
+        raise ValidationFailedError(
+            "a blind read asks the criteria it was drawn with", remedy="leave criteria out of a blind read's queue"
+        )
+
+
+def refuse_a_rater_of_outputs(read_id: str | None, rater: str | None) -> None:
+    """:raises ValidationFailedError: A rater is named of judged outputs, whose queue is everyone's."""
+    if read_id is None and rater is not None:
+        raise ValidationFailedError(
+            "a judged output takes one person's label, and then leaves the queue for everyone",
+            remedy="leave rater out of a judged queue; it names whose queue of a blind read to serve",
+        )
+
+
+def refuse_a_draft_of_a_read(read_id: str | None, draft_by: str | None) -> None:
+    """:raises ValidationFailedError: A confirmed draft is named of a blind read's item, which takes none."""
+    if read_id is not None and draft_by is not None:
+        raise ValidationFailedError(
+            "a blind read's answers are a person's or its declared model's, so it takes no confirmed draft",
+            remedy="give the person's own answer, or label the output on a judged queue (campaign_id, run_ids)",
+        )
+
+
+def refuse_a_preference_of_an_output(read_id: str | None, prefer: str | None, skipped: bool) -> None:
+    """:raises ValidationFailedError: A preference or a skip is given of a judged output, which takes its verdict."""
+    if read_id is None and (prefer is not None or skipped):
+        raise ValidationFailedError(
+            "a judged output is one output, labelled by its verdict: it asks no preference and takes no skip",
+            remedy="give the verdict, or leave the item and read the next page",
         )
 
 
@@ -328,12 +367,9 @@ def label_queue_list(
     :raises NotFoundError: The campaign, a run or the read is not stored.
     :raises ConflictError: The read is closed.
     """
-    _one_source(campaign_id, run_ids, read_id)
+    refuse_not_one_source(campaign_id, run_ids, read_id)
+    refuse_criteria_of_a_read(read_id, criteria)
     if read_id is not None:
-        if criteria is not None:
-            raise ValidationFailedError(
-                "a blind read asks the criteria it was drawn with", remedy="leave criteria out of a blind read's queue"
-            )
         read = _read(host, read_id, scope_id)
         answered = {
             answer.item for answer in read.answers if answer.made_by == "person" and rater in (None, answer.rater)
@@ -362,11 +398,7 @@ def label_queue_list(
             labelled={"person": len(answered)} if answered else {},
             excluded={},
         )
-    if rater is not None:
-        raise ValidationFailedError(
-            "a judged output takes one person's label, and then leaves the queue for everyone",
-            remedy="leave rater out of a judged queue; it names whose queue of a blind read to serve",
-        )
+    refuse_a_rater_of_outputs(read_id, rater)
     population = _judged_population(host, scope_id, campaign_id, run_ids, criteria)
     return _page(
         [_judged_item(queued) for queued in population.items],
@@ -525,13 +557,9 @@ def label_queue_rate(
     :raises NotFoundError: The source, or the item in it, is not found.
     :raises ConflictError: The read is closed; or an agent's rating stands where the confirmed draft would go.
     """
-    _one_source(campaign_id, run_ids, read_id)
+    refuse_not_one_source(campaign_id, run_ids, read_id)
+    refuse_a_draft_of_a_read(read_id, draft_by)
     if read_id is not None:
-        if draft_by is not None:
-            raise ValidationFailedError(
-                "a blind read's answers are a person's or its declared model's, so it takes no confirmed draft",
-                remedy="give the person's own answer, or label the output on a judged queue (campaign_id, run_ids)",
-            )
         canonical, _ = record_blind_answer(
             host,
             read_id,
@@ -559,11 +587,7 @@ def label_queue_rate(
         unchecked_remedy=_UNCHECKED_REMEDY,
         refused_remedy=_REFUSED_REMEDY,
     )
-    if prefer is not None or skipped:
-        raise ValidationFailedError(
-            "a judged output is one output, labelled by its verdict: it asks no preference and takes no skip",
-            remedy="give the verdict, or leave the item and read the next page",
-        )
+    refuse_a_preference_of_an_output(read_id, prefer, skipped)
     result, dim, unit = _resolved(host, scope_id, handle, campaign_id, run_ids)
     score = _verdict(result, dim, unit, verdicts or {})
     source = f"label_queue:{campaign_id}" if campaign_id is not None else "label_queue:runs"

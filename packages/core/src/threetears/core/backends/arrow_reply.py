@@ -22,7 +22,6 @@ Needs ``pyarrow`` (``3tears[snapshot]``).
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import io
 import json
@@ -30,6 +29,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Final
 
+from threetears.core._inline_drive import off_loop
 from threetears.core.backends.protocol import ArrowL3Reader
 
 try:
@@ -405,5 +405,5 @@ async def l3_fetch_arrow(l3: Any, query: str, *params: Any, types: Mapping[str, 
     if isinstance(l3, ArrowL3Reader):
         answered = await l3.fetch_arrow(query, *params, types=types)
     else:
-        answered = await asyncio.to_thread(_rail_arrow_table, await l3.fetch(query, *params), types)
+        answered = await off_loop(_rail_arrow_table, await l3.fetch(query, *params), types)
     return answered
