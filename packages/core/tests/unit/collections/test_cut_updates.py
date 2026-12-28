@@ -710,13 +710,13 @@ async def test_applying_the_file_to_the_cuts_rows_gives_the_copys_new_rows_delet
     entries = {entry["kind"]: entry for entry in done.write.version.written}
     assert set(entries) == {"d", "full"}
     directory = file_set_dir(volume.root, spec.set_name, "VA")
-    delta = _tables_in(directory / entries["d"]["name"])
+    delta = await asyncio.to_thread(_tables_in, directory / entries["d"]["name"])
     assert set(delta) == {RESULTS_TABLE}, "only the table that changed, as the format says"
     marked = delta[RESULTS_TABLE].filter(delta[RESULTS_TABLE]["_deleted"])
     assert _keys(marked) == sorted(("VA", geo) for geo in gone)
     upserted = delta[RESULTS_TABLE].filter(pc.invert(delta[RESULTS_TABLE]["_deleted"]))
     assert _keys(upserted) == sorted(("VA", geo) for geo in (*changed, new))
-    applied = _tables_in(directory / entries["full"]["name"])[RESULTS_TABLE]
+    applied = (await asyncio.to_thread(_tables_in, directory / entries["full"]["name"]))[RESULTS_TABLE]
     expected = _cut_rows(spec, newer_va)
     assert applied.sort_by([(SCOPE_COLUMN, "ascending"), ("geo_id", "ascending")]).equals(
         expected.sort_by([(SCOPE_COLUMN, "ascending"), ("geo_id", "ascending")]).combine_chunks()
@@ -868,7 +868,7 @@ async def test_several_cuts_are_written_in_one_pass(
     for update, cut, geo in zip(done, ("VA", "S07"), (_MOVED_GEO[0], _S07_GEO), strict=True):
         assert update.write is not None and update.write.costs.rows_written == 1
         (path,) = _files(volume, cut, "d")
-        assert _keys(_tables_in(path)[RESULTS_TABLE]) == [(cut, geo)]
+        assert _keys((await asyncio.to_thread(_tables_in, path))[RESULTS_TABLE]) == [(cut, geo)]
 
 
 async def test_the_claims_lease_prefix_is_the_callers(
@@ -1067,7 +1067,7 @@ async def test_a_record_the_log_does_not_hold_yet_advances_the_cut_to_the_list_a
     assert second.write.costs.rows_written == 2 and second.write.costs.waiting == {}
     assert second.write.reached is not None and second.write.reached[RESULTS_TABLE] == volume.log.at(volume.log.head())
     (one, two) = _files(volume, "VA", "d")
-    assert {tuple(_keys(_tables_in(path)[RESULTS_TABLE])) for path in (one, two)} == {
+    assert {tuple(_keys((await asyncio.to_thread(_tables_in, path))[RESULTS_TABLE])) for path in (one, two)} == {
         (("VA", _MOVED_GEO[0]),),
         (("VA", _MOVED_GEO[1]), ("VA", _MOVED_GEO[2])),
     }
@@ -1148,7 +1148,7 @@ async def test_a_prefix_naming_the_cuts_scope_is_written_with_the_rows_under_it_
     assert done.write is not None
     assert done.write.costs.prefixes_written == 1 and done.write.costs.rows_written == 200
     assert [entry["kind"] for entry in record.written] == ["md", "full"], "a delta carrying a clear is listed marked"
-    applied = _applied(volume, specs["VA"], record)[RESULTS_TABLE]
+    applied = (await asyncio.to_thread(_applied, volume, specs["VA"], record))[RESULTS_TABLE]
     assert _same_rows(applied, _as_files(specs["VA"], RESULTS_TABLE, newer_va), PART_RULES[RESULTS_TABLE].key)
     # another scope's cut and the unscoped cut: the prefix names VA, and no key of theirs moved
     for cut in ("S07", UNSCOPED):
@@ -1183,7 +1183,7 @@ async def test_a_commit_of_two_runs_dropping_the_older_from_the_copy_only_writes
     record = _written(done)
     assert done.write is not None
     assert done.write.costs.prefixes_written == 1 and done.write.costs.rows_written == 1, "the drop and the newer row"
-    applied = _applied(volume, spec, record)[RESULTS_TABLE]
+    applied = (await asyncio.to_thread(_applied, volume, spec, record))[RESULTS_TABLE]
     assert _same_rows(applied, _as_files(spec, RESULTS_TABLE, newer_va), PART_RULES[RESULTS_TABLE].key)
     assert older not in applied["geo_id"].to_pylist()
 
@@ -1218,7 +1218,7 @@ async def test_a_prefix_naming_no_scope_reaches_every_scope_cut_and_the_unscoped
         # no key of the item in the range says its scope (nothing written back): filed every cut, and counted
         assert done.write.costs.clears_every_cut == 1, cut
         assert done.write.costs.rows_written == 0 and done.write.costs.parts_read == 0, "a clear read the copy"
-        applied = _applied(volume, spec, record)[RACES_TABLE]
+        applied = (await asyncio.to_thread(_applied, volume, spec, record))[RACES_TABLE]
         expected = _as_files(spec, RACES_TABLE, newer_located.get(cut, races_part(cut, [])))
         assert _same_rows(applied, expected, PART_RULES[RACES_TABLE].key), cut
 
@@ -1294,7 +1294,7 @@ async def test_one_items_clear_applies_exactly_in_its_scopes_cut_and_leaves_anot
     fulls = _files(volume, "IL", "full")
     volume.commit(RACES_TABLE, races_delta([("VA-G", "VA")], clears=[{"item_key": "VA-G"}]))
     record = _written(await _pass(pool, lists, volume, copy, newer, specs["VA"]))
-    applied = _applied(volume, specs["VA"], record)[RACES_TABLE]
+    applied = (await asyncio.to_thread(_applied, volume, specs["VA"], record))[RACES_TABLE]
     assert _same_rows(applied, _as_files(specs["VA"], RACES_TABLE, newer_located["VA"]), PART_RULES[RACES_TABLE].key)
     assert applied.filter(pc.equal(applied["item_key"], "VA-G"))["amount"].to_pylist() == [-5]
     other = await _pass(pool, lists, volume, copy, newer, specs["IL"])
@@ -1334,7 +1334,7 @@ async def test_several_commits_in_one_version_apply_in_their_order_whichever_com
     record = _written(done)
     assert done.write is not None and done.write.costs.delta_files_read == 2
     assert done.write.costs.files_written == 2, "one version: its delta and the full rebuilt from it"
-    applied = _applied(volume, spec, record)[RESULTS_TABLE]
+    applied = (await asyncio.to_thread(_applied, volume, spec, record))[RESULTS_TABLE]
     assert _same_rows(applied, _as_files(spec, RESULTS_TABLE, newer_va), PART_RULES[RESULTS_TABLE].key)
     assert alone in applied["geo_id"].to_pylist() if clear_first else alone not in applied["geo_id"].to_pylist()
 
@@ -1365,7 +1365,7 @@ async def test_a_reset_the_empty_prefix_and_its_rows_applies_to_exactly_those_ro
         done = await _pass(pool, lists, volume, copy, newer, spec)
         record = _written(done)
         assert done.write is not None and done.write.costs.prefixes_written == 1, cut
-        applied = _applied(volume, spec, record)[RESULTS_TABLE]
+        applied = (await asyncio.to_thread(_applied, volume, spec, record))[RESULTS_TABLE]
         expected = _as_files(spec, RESULTS_TABLE, newer_va if cut == "VA" else newer_va.slice(0, 0))
         assert _same_rows(applied, expected, PART_RULES[RESULTS_TABLE].key), cut
 
@@ -1733,7 +1733,7 @@ async def test_one_change_naming_one_cut_of_five_reads_the_changes_once_and_writ
         assert done.advanced and done.reached is not None
         assert reaches(Recorded(reached=done.reached), dict.fromkeys(SOURCES, head))
         assert stored == dict(done.reached)
-        assert _deltas(volume, cut) == [[(cut, geo)]]
+        assert await asyncio.to_thread(_deltas, volume, cut) == [[(cut, geo)]]
     assert second.start == first.reached, "the second pass did not read from where the first left the set"
     for cut in ("S01", "S02", UNSCOPED):
         assert _files(volume, cut, "d") == [], "a cut no change named was written"
@@ -1770,14 +1770,19 @@ async def test_two_pods_in_one_pass_never_advance_the_sets_position_past_a_held_
     s07 = sorted(_by_cut(done)["S07"].outcome.outcome for done in (a, b))
     assert Outcome.ADVANCED in s07 and s07.count(Outcome.ADVANCED) == 1, s07
     assert held_at == dict(volume.start), "the set's position moved past VA's change while VA was held"
-    assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]] and _deltas(volume, "VA") == []
+    assert (
+        await asyncio.to_thread(_deltas, volume, "S07") == [[("S07", _S07_GEO)]]
+        and await asyncio.to_thread(_deltas, volume, "VA") == []
+    )
     after = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"))
     by_cut = _by_cut(after)
     assert by_cut["VA"].outcome.outcome is Outcome.ADVANCED
     assert by_cut["S07"].outcome.outcome is Outcome.CURRENT and by_cut["S07"].write is None
     assert after.advanced and after.reached is not None
     assert reaches(Recorded(reached=after.reached), dict.fromkeys(SOURCES, volume.log.head()))
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]] and _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[0])]] and await asyncio.to_thread(
+        _deltas, volume, "S07"
+    ) == [[("S07", _S07_GEO)]]
 
 
 async def test_a_lost_set_position_is_rederived_from_the_cuts_and_no_change_is_missed_or_applied_twice(
@@ -1813,8 +1818,8 @@ async def test_a_lost_set_position_is_rederived_from_the_cuts_and_no_change_is_m
     assert va.wrote is Wrote.WRITTEN and va.own_read, "VA, past the set's position, did not read from its own"
     assert va.costs.rows_written == 1 and va.costs.delta_files_read == 1, "VA read or wrote its first change again"
     assert s07.wrote is Wrote.WRITTEN and not s07.own_read and s07.costs.rows_written == 1
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])], [("VA", _MOVED_GEO[1])]]
-    assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[0])], [("VA", _MOVED_GEO[1])]]
+    assert await asyncio.to_thread(_deltas, volume, "S07") == [[("S07", _S07_GEO)]]
     for cut in ("S01", "S02", UNSCOPED):
         assert _files(volume, cut, "d") == []
     stored = await _stored(positions)
@@ -1845,8 +1850,8 @@ async def test_a_cut_already_past_a_change_skips_it_and_the_set_still_moves(
     assert s07 is not None and s07.wrote is Wrote.WRITTEN and not s07.own_read
     assert done.advanced and done.reached is not None
     assert reaches(Recorded(reached=done.reached), dict.fromkeys(SOURCES, volume.log.head()))
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]], "VA took its change twice"
-    assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[0])]], "VA took its change twice"
+    assert await asyncio.to_thread(_deltas, volume, "S07") == [[("S07", _S07_GEO)]]
 
 
 def _closes_seen(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, asyncio.AbstractEventLoop | None]]:
@@ -1985,7 +1990,9 @@ async def test_each_named_cuts_own_version_choice_reaches_its_own_file_and_an_un
         assert by_cut[cut].outcome.outcome is Outcome.ADVANCED, cut
         assert int(_written(by_cut[cut]).live["version"]) == numbers[cut], cut
         assert _when(by_cut[cut]).startswith(times[cut].strftime("%Y-%m-%dT%H:%M:%S")), cut
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]] and _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[0])]] and await asyncio.to_thread(
+        _deltas, volume, "S07"
+    ) == [[("S07", _S07_GEO)]]
     assert _files(volume, "S01", "d") == []
     assert done.advanced and done.reached is not None
     assert reaches(Recorded(reached=done.reached), dict.fromkeys(SOURCES, volume.log.head()))
@@ -2393,7 +2400,7 @@ async def test_a_cut_whose_version_the_writer_refuses_says_why_on_its_result_and
     assert _files(volume, "VA", "d") == [], "the refused version was written"
     assert s07.outcome.outcome is Outcome.ADVANCED and s07.error is None
     assert int(_written(s07).live["version"]) == 1
-    assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+    assert await asyncio.to_thread(_deltas, volume, "S07") == [[("S07", _S07_GEO)]]
     assert not done.advanced and await _stored(positions) == dict(volume.start), "a failed cut no longer holds the set"
 
 
@@ -2437,7 +2444,9 @@ async def test_a_cut_offered_the_number_its_listing_names_after_a_restart_moved_
     assert va.error is None and va.write is not None and va.write.wrote is Wrote.NOTHING_MOVED
     assert va.write.version is None and va.write.reached is None and va.write.costs.files_written == 0
     assert await volume.writer().live_positions(_SET, "VA") == listed, "VA's listing moved"
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]], "a file was written at the listed number"
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[0])]], (
+        "a file was written at the listed number"
+    )
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR], [r.getMessage() for r in caplog.records]
     assert await _stored(positions) == held, "the set moved past a cut whose listing is behind the read"
     # the next commit's number: VA written from its listing, the tail's record and the commit's in one delta
@@ -2446,7 +2455,10 @@ async def test_a_cut_offered_the_number_its_listing_names_after_a_restart_moved_
     last = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), choices=choices)
     assert _by_cut(last)["VA"].outcome.outcome is Outcome.ADVANCED
     assert int(_written(_by_cut(last)["VA"]).live["version"]) == 42
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])], sorted(("VA", geo) for geo in _MOVED_GEO[1:3])]
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [
+        [("VA", _MOVED_GEO[0])],
+        sorted(("VA", geo) for geo in _MOVED_GEO[1:3]),
+    ]
     assert last.advanced
 
 
@@ -2624,7 +2636,7 @@ async def test_a_full_older_than_the_sets_position_never_lets_its_cut_skip_the_c
         assert isinstance(await _standing(volume, "VA"), NoFile), "a refused full was written"
         return
     done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", cuts)
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]], (
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[0])]], (
         "VA's full landed below the set's position and its next pass skipped the change between"
     )
     assert done.reached is not None and reaches(Recorded(reached=done.reached), pin20)
@@ -2648,7 +2660,9 @@ async def test_no_set_position_is_made_while_a_cut_of_the_set_has_no_file(
     done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", _SET_CUTS)
     assert await _stored(positions) is None, "a set's position was made while one of its cuts has no file"
     assert getattr(done, "unfiled", None) == (UNSCOPED,), "the pass did not say which cut has no file"
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]], "the cuts with a file stopped while one had none"
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[0])]], (
+        "the cuts with a file stopped while one had none"
+    )
     settled = await _settle(pool, lists, volume, copy, positions, _SET_CUTS)
     assert not settled.created and settled.position is None
     assert settled.unfiled == (UNSCOPED,)
@@ -2700,7 +2714,7 @@ async def test_a_set_position_that_outlived_its_files_is_replaced_by_the_first_f
     volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
     done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", _SET_CUTS)
     assert not done.rederived and done.named == ("VA",)
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]]
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[0])]]
 
     # another replica's position, moved on past the first files': a marked settle never lowers it
     moved_on = await _stored(positions)
@@ -2743,7 +2757,7 @@ async def test_a_files_gone_settle_places_a_kept_token_again_in_the_list_never_k
     volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
     done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", _SET_CUTS)
     assert not done.rederived and done.named == ("VA",)
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]]
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[0])]]
 
 
 @pytest.mark.parametrize("mark", ["unchanged", "moved"])
@@ -2786,7 +2800,7 @@ async def test_a_files_gone_settle_lifts_a_quiet_tables_token_before_its_restart
     done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", _SET_CUTS)
     assert UnknownReason.BEFORE_LIST not in done.keys_unknown.values()
     # the results' change before the reset (S07's) is read with it: the results table's position is the first files'
-    assert done.named == ("VA", "S07") and _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]]
+    assert done.named == ("VA", "S07") and await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[0])]]
 
 
 async def test_a_pass_whose_quiet_table_stands_at_the_copys_token_before_its_restarted_list_names_its_keys(
@@ -2813,7 +2827,7 @@ async def test_a_pass_whose_quiet_table_stands_at_the_copys_token_before_its_res
     wanted = {**dict.fromkeys(SOURCES, volume.log.head()), LSF_TABLE: volume.start[LSF_TABLE]}
     done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", _SET_CUTS, wanted=wanted)
     assert LSF_TABLE not in done.keys_unknown, f"the quiet table's empty span was answered {done.keys_unknown}"
-    assert done.named == ("VA", "S07") and _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]]
+    assert done.named == ("VA", "S07") and await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[0])]]
 
 
 async def test_a_set_pass_after_the_fulls_reads_only_the_named_cuts_listings_and_runs_no_placing_job(
@@ -2851,7 +2865,7 @@ async def test_a_set_pass_after_the_fulls_reads_only_the_named_cuts_listings_and
         (update,) = done.updates
         assert update.write is not None and update.write.wrote is Wrote.WRITTEN
         assert update.write.costs.delta_list_cost.jobs == 0, "the named cut ran list jobs of its own"
-        assert _deltas(volume, cut) == [[(cut, geo)]]
+        assert await asyncio.to_thread(_deltas, volume, cut) == [[(cut, geo)]]
         passes.append(done)
     first, second = passes
     assert first.read_costs.delta_list_cost.jobs == second.read_costs.delta_list_cost.jobs, (
@@ -2898,8 +2912,12 @@ async def test_two_fulls_in_flight_while_a_third_replica_settles_make_no_positio
         assert RecordedPosition.parse(position).token == pin10[table], "the set's position is not its lowest cut's"
     done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", cuts)
     assert done.named == ("S07",)
-    assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]], "S07, the oldest full, skipped its change"
-    assert _deltas(volume, "VA") == [] and _deltas(volume, "S01") == []
+    assert await asyncio.to_thread(_deltas, volume, "S07") == [[("S07", _S07_GEO)]], (
+        "S07, the oldest full, skipped its change"
+    )
+    assert (
+        await asyncio.to_thread(_deltas, volume, "VA") == [] and await asyncio.to_thread(_deltas, volume, "S01") == []
+    )
 
 
 async def test_a_full_claimed_before_the_position_exists_and_landing_after_it_is_never_below_it(
@@ -2933,10 +2951,12 @@ async def test_a_full_claimed_before_the_position_exists_and_landing_after_it_is
         )
     await _full_at(volume, night_parts, "VA", pin20)
     await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07", "S01"))
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[1])]], (
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[1])]], (
         "VA's full landed below the set's position and its next pass skipped its change"
     )
-    assert _deltas(volume, "S07") == [] and _deltas(volume, "S01") == []
+    assert (
+        await asyncio.to_thread(_deltas, volume, "S07") == [] and await asyncio.to_thread(_deltas, volume, "S01") == []
+    )
 
 
 async def test_a_full_landing_between_a_passs_read_and_its_claim_is_taken_or_refused_when_older(
@@ -2975,7 +2995,7 @@ async def test_a_full_landing_between_a_passs_read_and_its_claim_is_taken_or_ref
     assert landed == [None], f"a full at the copy's position was refused: {landed}"
     va = _by_cut(second)["VA"]
     assert va.outcome.outcome is Outcome.CURRENT and va.write is None, "the pass wrote over the full that landed"
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]]
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[0])]]
     assert second.advanced and second.reached is not None and reaches(Recorded(reached=second.reached), pin30)
     volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[2])]))
     older: list[Exception | None] = []
@@ -2992,8 +3012,8 @@ async def test_a_full_landing_between_a_passs_read_and_its_claim_is_taken_or_ref
     _refusal(older[0], "VA")
     va = _by_cut(third)["VA"]
     assert va.outcome.outcome is Outcome.ADVANCED and va.write is not None and not va.write.own_read
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])], [("VA", _MOVED_GEO[2])]]
-    assert _deltas(volume, "S07") == []
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[0])], [("VA", _MOVED_GEO[2])]]
+    assert await asyncio.to_thread(_deltas, volume, "S07") == []
 
 
 async def test_a_set_position_lost_and_made_again_lower_is_never_merged_back_up(
@@ -3026,7 +3046,9 @@ async def test_a_set_position_lost_and_made_again_lower_is_never_merged_back_up(
     await _set_pass(
         pool, lists, volume, copy, positions, "pod-b", cuts, writer=_BeforeClaimRead(volume, "VA", lost_and_made_again)
     )
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])], [("VA", _MOVED_GEO[1])]], "VA's change lost or twice"
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[0])], [("VA", _MOVED_GEO[1])]], (
+        "VA's change lost or twice"
+    )
     assert await _stored(positions) == remade, (
         "a pass merged the position it read before the key was lost back over the one made again from the listings"
     )
@@ -3070,7 +3092,7 @@ async def test_a_full_landing_below_a_lost_position_while_a_pass_that_read_it_is
         writer=_BeforeClaimRead(volume, "VA", lagging_full),
     )
     assert refused == [None], f"with no position to compare, VA's full was refused: {refused}"
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0]), ("VA", _MOVED_GEO[1])]], (
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[0]), ("VA", _MOVED_GEO[1])]], (
         "VA, listed below the position the pass read after the key was lost, skipped the changes between"
     )
     assert await _stored(positions) is None, "a pass wrote back the position it read before the key was lost"
@@ -3078,7 +3100,7 @@ async def test_a_full_landing_below_a_lost_position_while_a_pass_that_read_it_is
     assert again.rederived
     stored = await _stored(positions)
     assert stored is not None and reaches(Recorded(reached=stored), _pin(volume))
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0]), ("VA", _MOVED_GEO[1])]]
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[0]), ("VA", _MOVED_GEO[1])]]
 
 
 async def test_a_state_new_to_a_set_with_a_position_gets_no_full_older_than_it_and_loses_nothing(
@@ -3116,8 +3138,12 @@ async def test_a_state_new_to_a_set_with_a_position_gets_no_full_older_than_it_a
     done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", cuts)
     va = _by_cut(done)["VA"]
     assert va.write is not None and va.write.wrote is Wrote.WRITTEN and va.write.own_read
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[2])]], "VA's change after its full was skipped or doubled"
-    assert _deltas(volume, "S07") == [] and _deltas(volume, "S01") == []
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[2])]], (
+        "VA's change after its full was skipped or doubled"
+    )
+    assert (
+        await asyncio.to_thread(_deltas, volume, "S07") == [] and await asyncio.to_thread(_deltas, volume, "S01") == []
+    )
     assert done.reached is not None and reaches(Recorded(reached=done.reached), _pin(volume))
 
 
@@ -3828,7 +3854,9 @@ async def test_a_failed_cut_no_longer_holds_the_set_and_is_not_named_again_until
     assert after.named == ("S07",), "the failed cut was named by a change not its own"
     assert after.read_costs.rows_read == 1, "the pass read past the new change: the range from before the failure"
     assert after.read_costs.delta_files_read == 1
-    assert _deltas(volume, "VA") == [] and _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [] and await asyncio.to_thread(_deltas, volume, "S07") == [
+        [("S07", _S07_GEO)]
+    ]
     assert await _record_of(positions, "VA") is not None, "the record went without a success"
 
 
@@ -3863,7 +3891,7 @@ async def test_a_failed_cut_whose_own_keys_move_is_answered_whole_and_its_succes
     volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[2])]))
     then = await _code_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"))
     assert _by_cut(then)["VA"].write is not None and _written(_by_cut(then)["VA"])
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[2])]]
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[2])]]
 
 
 def _built_wrote(name: str) -> Wrote:
@@ -3894,7 +3922,7 @@ async def test_a_record_whose_cut_later_reached_its_pin_is_stale_and_the_pass_de
     assert await _record_of(positions, "VA") is None, "a stale record was kept"
     assert va.failed is None
     assert _counted("file_set_cut_failed_cleared_total") - cleared == 1
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[1])]]
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[1])]]
 
 
 async def test_a_writer_refusal_or_a_listing_read_failure_writes_no_record_and_holds_the_set_as_today(
@@ -4080,8 +4108,8 @@ async def test_a_lost_record_with_a_lost_position_falls_back_to_today_and_loses_
     done = await _code_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07"))
     assert done.rederived and done.start == dict(volume.start), "re-derived past the failed cut's listing"
     assert done.named == ("VA", "S07")
-    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]], "the failed change was lost"
-    assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+    assert await asyncio.to_thread(_deltas, volume, "VA") == [[("VA", _MOVED_GEO[0])]], "the failed change was lost"
+    assert await asyncio.to_thread(_deltas, volume, "S07") == [[("S07", _S07_GEO)]]
 
 
 async def test_a_lost_record_with_the_position_kept_never_serves_a_delta_from_the_sets_read(
@@ -4343,7 +4371,7 @@ async def test_a_cut_whose_files_were_written_under_an_older_definition_is_answe
     assert va.wrote.name == "REDEFINED", va.wrote
     assert _files(volume, "VA", "d") == [] and _files(volume, "VA", "md") == [], "a delta was saved for VA"
     assert by_cut["VA"].failed is None, "a definition change was recorded as a failed build"
-    assert s07.wrote is Wrote.WRITTEN and _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+    assert s07.wrote is Wrote.WRITTEN and await asyncio.to_thread(_deltas, volume, "S07") == [[("S07", _S07_GEO)]]
     assert not done.advanced and await _stored(positions) == dict(volume.start), "the set passed VA before its full"
     live = await volume.writer().live(_SET, "VA")
     assert live is not None and [entry["name"] for entry in live["files"]] == ["full/0-0.arrow"], "VA's files went"
@@ -4469,7 +4497,7 @@ async def test_a_cut_whose_files_were_keyed_otherwise_is_answered_whole_with_not
     assert va.wrote is Wrote.REDEFINED, va.wrote
     assert _files(volume, "VA", "d") == [] and _files(volume, "VA", "md") == [], "a delta was saved for VA"
     assert by_cut["VA"].failed is None, "a key change was recorded as a failed build"
-    assert s07.wrote is Wrote.WRITTEN and _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+    assert s07.wrote is Wrote.WRITTEN and await asyncio.to_thread(_deltas, volume, "S07") == [[("S07", _S07_GEO)]]
     assert not done.advanced and await _stored(positions) == dict(volume.start), "the set passed VA before its full"
     live = await volume.writer().live(_SET, "VA")
     assert live is not None and [entry["name"] for entry in live["files"]] == ["full/0-0.arrow"], "VA's files went"
@@ -4565,9 +4593,9 @@ async def test_a_change_to_a_source_every_cut_reads_writes_every_cut_at_a_fresh_
         assert update.outcome.outcome is Outcome.ADVANCED and update.write is not None, cut
         assert update.write.costs.delta_files_read == 0, f"{cut} read the changes again"
         assert int(_written(update).live["version"]) == 1, cut
-        assert _deltas(volume, cut) == [national], cut
+        assert await asyncio.to_thread(_deltas, volume, cut) == [national], cut
     (va_file,) = _files(volume, "VA", "d")
-    lsf = _tables_in(va_file)[LSF_TABLE]
+    lsf = (await asyncio.to_thread(_tables_in, va_file))[LSF_TABLE]
     assert list(zip(lsf[SCOPE_COLUMN].to_pylist(), lsf["item_key"].to_pylist(), strict=True)) == [("VA", "VA-S")]
     s07 = by_cut["S07"]
     # the writer answers the number's record as it stands (the full's), not this change: the claim finds the listing

@@ -10,13 +10,14 @@ from __future__ import annotations
 from functools import partial
 from typing import Annotated, Literal, get_args
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from threetears.evals.actions import render
 from threetears.evals.actions.blind_reads import Rater, ReadId
 from threetears.evals.actions.catalogue import Action, Caller
-from threetears.evals.actions.params import CampaignId, Limit, Offset
+from threetears.evals.actions.params import CampaignId, Limit, Offset, refused_as_input
 from threetears.evals.kernel.offload import run_blocking
+from threetears.evals.ops.blind_reads import refuse_a_skip_that_answers
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.label_queue import (
     LABEL_QUEUE_RATE_ACTION,
@@ -24,6 +25,11 @@ from threetears.evals.ops.label_queue import (
     LabelRecorded,
     label_queue_list,
     label_queue_rate,
+    refuse_a_draft_of_a_read,
+    refuse_a_preference_of_an_output,
+    refuse_a_rater_of_outputs,
+    refuse_criteria_of_a_read,
+    refuse_not_one_source,
 )
 from threetears.evals.ops.runs import PERSON_DESCRIPTION
 from threetears.evals.schema.base import EvalBaseModel
@@ -33,6 +39,10 @@ _QUEUE_PAGE: int = 20
 
 #: What ``run_ids`` means, as every action naming runs words it (one name, one meaning across a tool).
 _RUNS = "Runs, by id, as runs_list names them; every one in the caller's scope."
+
+
+#: The parameters naming the queue's source, exactly one of which a call gives.
+_SOURCES = ("campaign_id", "run_ids", "read_id")
 
 
 class _Source(EvalBaseModel):
@@ -53,6 +63,22 @@ class LabelQueueListParams(_Source):
     ] = None
     limit: Limit = _QUEUE_PAGE
     offset: Offset = 0
+
+    @model_validator(mode="after")
+    def _what_the_source_serves(self) -> LabelQueueListParams:
+        """Refuse a queue naming no source or several, criteria of a blind read, or a rater of judged outputs, as the
+        queue does.
+
+        :raises RefusedInput: Naming which.
+        """
+        refused_as_input(
+            lambda: refuse_not_one_source(self.campaign_id, self.run_ids, self.read_id), parameters=_SOURCES
+        )
+        refused_as_input(
+            lambda: refuse_criteria_of_a_read(self.read_id, self.criteria), parameters=("read_id", "criteria")
+        )
+        refused_as_input(lambda: refuse_a_rater_of_outputs(self.read_id, self.rater), parameters=("read_id", "rater"))
+        return self
 
 
 class LabelQueueRateParams(_Source):
@@ -89,6 +115,31 @@ class LabelQueueRateParams(_Source):
             ),
         ),
     ] = None
+
+    @model_validator(mode="after")
+    def _what_the_source_takes(self) -> LabelQueueRateParams:
+        """Refuse a label naming no source or several, a confirmed draft of a blind read's item, a preference or a
+        skip of a judged output, or a skip carrying an answer, as the queue does.
+
+        :raises RefusedInput: Naming which.
+        """
+        refused_as_input(
+            lambda: refuse_not_one_source(self.campaign_id, self.run_ids, self.read_id), parameters=_SOURCES
+        )
+        refused_as_input(
+            lambda: refuse_a_draft_of_a_read(self.read_id, self.draft_by), parameters=("read_id", "draft_by")
+        )
+        refused_as_input(
+            lambda: refuse_a_preference_of_an_output(self.read_id, self.prefer, self.skip),
+            parameters=("read_id", "prefer", "skip"),
+        )
+        refused_as_input(
+            lambda: refuse_a_skip_that_answers(
+                self.handle, skipped=self.skip, verdicts=self.verdicts, prefer=self.prefer
+            ),
+            parameters=("skip", "verdicts", "prefer"),
+        )
+        return self
 
 
 async def _list(host: OpsHost, caller: Caller, params: LabelQueueListParams) -> LabelQueue:

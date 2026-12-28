@@ -53,6 +53,19 @@ class TestTheOrderIsTheIndexTheFiltersLead:
         """Flips if a partial, descending or non-btree index is taken to answer an ascending keyset page."""
         assert _schema(index).keyset_order({"state"}) == _KEY
 
+    def test_an_index_paging_on_a_nullable_column_is_never_chosen(self) -> None:
+        """Flips if a read pages on a column a row may hold no value in: the cursor compares it, and a null meets
+        no comparison, so every row past one holding a null is lost."""
+        assert (
+            _schema(Index("by_state", "state", "votes", "office_key", "candidate", "geo")).keyset_order({"state"})
+            == _KEY
+        )
+
+    def test_a_nullable_column_the_filters_pin_does_not_keep_an_index_from_being_chosen(self) -> None:
+        """Flips if a nullable column is refused where the read pins it to a value: no row it reads is null there."""
+        schema = _schema(Index("by_votes", "votes", "state", "office_key", "candidate", "geo"))
+        assert schema.keyset_order({"votes"}) == ("state", "office_key", "candidate", "geo")
+
     def test_a_filter_leading_the_key_pages_on_the_rest_of_the_key(self) -> None:
         """Flips if a key-led read keeps paging on the column its filter already fixes."""
         assert _schema().keyset_order({"office_key"}) == ("candidate", "geo")

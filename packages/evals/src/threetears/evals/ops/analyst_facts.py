@@ -30,6 +30,7 @@ from threetears.evals.analysis.analyst.facts import (
     MeasureFigures,
     MeasureStatistic,
     ReadingsListing,
+    refuse_a_read_no_slice_gives,
 )
 from threetears.evals.analysis.analyst import facts
 from threetears.evals.analysis.report_input import ReportInput
@@ -60,6 +61,7 @@ __all__ = [
     "examples_list",
     "measure_read",
     "readings_list",
+    "refuse_a_read_no_slice_gives",
 ]
 
 

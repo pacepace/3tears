@@ -4,7 +4,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { IDLE, applyLineFrame, markStopping, parseLineFrame, stopFrame, takeBackFrame, waitingFrame } from "./line.js";
-import { openChatSocket } from "./socket.js";
+import { SOCKET_HANDLERS, openChatSocket } from "./socket.js";
 import { addLocal, applyEvent, parseEvent, settle } from "./turns.js";
 
 /** @typedef {import("./turns.js").Part} Part */
@@ -90,7 +90,8 @@ export function useTurnLine(conversationId, send) {
 
 /**
  * The chat's WebSocket, for a page the app draws (`openChatSocket` under it):
- * - `status`: `connecting`, `connected`, `reconnecting` (shown however the app likes)
+ * - `status`: `connecting`, `connected`, `reconnecting`, and `stopped` once `onClose` said to reopen no more
+ *   (shown however the app likes)
  * - `stale`: the server's pages are a newer build than this page (it reloads once `reload.when()` says so)
  * - `send(frame)`: put a frame on the socket; false when it is not open (the frame went nowhere)
  * `url` null: no socket yet (not logged in, still loading); a new url opens a new socket. The handlers and
@@ -128,19 +129,20 @@ export function useChatSocket(url, handlers, options = {}) {
       },
       reload: () => (r()?.reload ?? (() => globalThis.location.reload()))(),
     };
+    // every callback the socket calls, read from the app's latest handlers when it fires
+    /** @type {Record<string, (...args: any[]) => unknown>} */
+    const forwarded = {};
+    for (const name of SOCKET_HANDLERS) {
+      forwarded[name] = (...args) => /** @type {any} */ (h())[name]?.(...args);
+    }
     const s = openChatSocket(
       url,
       {
-        onOpen: () => h().onOpen?.(),
+        ...forwarded,
         onStatus: (st) => {
           setStatus(st);
           h().onStatus?.(st);
         },
-        onConnected: (f) => h().onConnected?.(f),
-        onStream: (f) => h().onStream?.(f),
-        onResponse: (f) => h().onResponse?.(f),
-        onError: (f) => h().onError?.(f),
-        onFrame: (f) => h().onFrame?.(f),
         onStale: () => {
           setStale(true);
           h().onStale?.();

@@ -424,7 +424,7 @@ def _held(store: Any) -> dict[str, int]:
 async def test_a_start_at_prods_shape_timed_phase_by_phase(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Measures (never bounds) a start from the volume at cobalt prod's shape of 2026-12-03, phase by phase, through
     to ready and to every older run back filled; flips only if a row is missing at the end or L3 is read."""
-    free, source = _free_bytes()
+    free, source = await asyncio.to_thread(_free_bytes)
     if free < _FREE_BYTES:
         pytest.fail(f"refused: {free / (1 << 30):.1f} GiB free, under {_FREE_BYTES >> 30} GiB ({source})")
     volume = tmp_path / "volume"

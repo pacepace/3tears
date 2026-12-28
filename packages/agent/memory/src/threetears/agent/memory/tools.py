@@ -39,7 +39,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, tzinfo
-from typing import Any, Final, Literal
+from typing import Any, ClassVar, Final, Literal
 from uuid import UUID
 
 from uuid_utils import uuid7
@@ -91,6 +91,12 @@ from threetears.core.exceptions import (
 from threetears.core.utils.local_time import parse_date_bound, render_local_time, resolve_zone
 from threetears.observe.text_block import one_line, under
 from threetears.observe import contain, get_logger
+from threetears.tool_contract.argument_rules import (
+    ArgumentRule,
+    HoldsArgumentRules,
+    at_least_one_of,
+    never_together,
+)
 
 __all__ = [
     "ChunkRecallInput",
@@ -207,8 +213,10 @@ _TYPES_LISTED = ", ".join(sorted(_VALID_MEMORY_TYPES))
 _ = MediaCollection  # imported for public symbol availability; factory users pass it via __init__ wiring
 
 
-class MemorySearchInput(BaseModel):
+class MemorySearchInput(HoldsArgumentRules, BaseModel):
     """Input schema for memory_search tool."""
+
+    argument_rules: ClassVar[tuple[ArgumentRule, ...]] = (at_least_one_of("query", "ids", "alias"),)
 
     query: str = Field(default="", description="What to look for.")
     type_filter: str | None = Field(
@@ -240,14 +248,12 @@ class MemorySearchInput(BaseModel):
 
     @model_validator(mode="after")
     def _validate(self) -> "MemorySearchInput":
-        if not self.query and not self.ids and not self.alias:
-            raise ValueError("Provide at least one of 'query', 'ids', or 'alias'.")
         if self.mode not in {"precise", "balanced", "fuzzy"}:
             raise ValueError(f"mode must be 'precise', 'balanced', or 'fuzzy'; got {self.mode!r}.")
         return self
 
 
-class MemoryRecallInput(BaseModel):
+class MemoryRecallInput(HoldsArgumentRules, BaseModel):
     """Input schema for ``memory_recall`` tool.
 
     v0.7.0 (transcript-chunks shard C) rewrote this from the old
@@ -272,20 +278,26 @@ class MemoryRecallInput(BaseModel):
       the caller).
 
     Passing more than one mode raises ValidationError before the
-    tool body runs.
+    tool body runs (``argument_rules``), as does passing neither
+    memory_id nor alias.
 
     Recalls of media or by-chunk-id moved to other tools:
     ``chunk_recall(chunk_id)`` is the single-chunk by-id read;
     media is reached via the parent memory's ``media.memory_id`` link.
     """
 
+    argument_rules: ClassVar[tuple[ArgumentRule, ...]] = (
+        at_least_one_of("memory_id", "alias"),
+        never_together("chunk_query", "chunk_indexes", "chunk_id_after", "chunk_id_before"),
+    )
+
     memory_id: str = Field(
         default="",
-        description="The id from a [memory:<id>] line. Give this or alias.",
+        description="The id from a [memory:<id>] line.",
     )
     alias: str | None = Field(
         default=None,
-        description="The name given to the memory with memory_add. Give this or memory_id.",
+        description="The name given to the memory with memory_add.",
     )
     chunk_query: str | None = Field(
         default=None,
@@ -298,25 +310,6 @@ class MemoryRecallInput(BaseModel):
     chunk_id_after: str | None = Field(default=None, description="Show the parts after this [chunk:<id>].")
     chunk_id_before: str | None = Field(default=None, description="Show the parts before this [chunk:<id>].")
     limit: int = Field(default=5, ge=1, le=50, description="Most parts to show, 1-50.")
-
-    @model_validator(mode="after")
-    def _validate(self) -> "MemoryRecallInput":
-        """Require memory_id or alias + reject ambiguous chunk modes."""
-        if not self.memory_id and not self.alias:
-            raise ValueError("Provide memory_id or alias.")
-        modes_set = sum(
-            1
-            for m in (
-                self.chunk_query,
-                self.chunk_indexes,
-                self.chunk_id_after,
-                self.chunk_id_before,
-            )
-            if m is not None and m != ""
-        )
-        if modes_set > 1:
-            raise ValueError("Pass at most one of chunk_query / chunk_indexes / chunk_id_after / chunk_id_before.")
-        return self
 
 
 def _tool_error(tool_name: str, action: str, error: str) -> str:
@@ -2434,8 +2427,13 @@ async def load_memory_add_tool(
     return [memory_add]
 
 
-class MemoryUpdateInput(BaseModel):
-    """Input schema for memory_update."""
+class MemoryUpdateInput(HoldsArgumentRules, BaseModel):
+    """Input schema for memory_update: the memory, and at least one thing to change.
+
+    A blank content, memory_type or alias is no change; memory_update refuses a blank content beside another change.
+    """
+
+    argument_rules: ClassVar[tuple[ArgumentRule, ...]] = (at_least_one_of("content", "memory_type", "alias"),)
 
     memory_id: str = Field(description="The id from a [memory:<id>] line.")
     content: str | None = Field(
@@ -2449,12 +2447,6 @@ class MemoryUpdateInput(BaseModel):
         default=None,
         description="A new name to open it by. 1-64 letters, digits, hyphens or underscores.",
     )
-
-    @model_validator(mode="after")
-    def _validate(self) -> "MemoryUpdateInput":
-        if self.content is None and self.memory_type is None and self.alias is None:
-            raise ValueError("Give content, memory_type or alias: at least one thing to change.")
-        return self
 
 
 async def load_memory_update_tool(

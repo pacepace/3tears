@@ -83,6 +83,7 @@ at_floor() {
             -c "$REPO_ROOT/$OBSERVE_DIR/pyproject.toml" \
             --import-mode=importlib \
             -o asyncio_mode=auto \
+            -o asyncio_default_fixture_loop_scope=function \
             -p no:cacheprovider \
             "$@"
 }

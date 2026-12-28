@@ -292,3 +292,29 @@ def test_a_where_fragment_holding_a_top_level_or_never_widens_past_the_pins(conn
         )
     )
     assert [(row["a"], row["b"]) for row in walked] == pinned
+
+
+@pytest.mark.parametrize("on_a_loop", [False, True], ids=["no_loop", "on_a_loop_s_thread"])
+# the sizes from which a read on a loop makes its distinct keys on a thread, and in a worker process
+@pytest.mark.parametrize("count", [99, 100, 10_000])
+async def test_a_read_of_composite_arrow_keys_stays_inline_at_every_size(
+    conn: duckdb.DuckDBPyConnection, count: int, on_a_loop: bool
+) -> None:
+    """Flips if a keyed read driven by run_inline hands its distinct keys to a thread or a worker process, as a read on
+    an event loop does from 100 and from 10,000 keys: with no loop it raised "no running event loop", and in
+    synchronous code a loop called it was refused as waiting on IO."""
+    conn.execute("CREATE TABLE wide AS SELECT 's' || (i % 50) AS a, i AS b, i AS v FROM range(20000) r(i)")
+    # each key named twice, so the distinct keys are the read's to find
+    named = [*range(count // 2), *range(count - count // 2)]
+    keys = KeyBatch(
+        ("a", "b"), [pa.array([f"s{at % 50}" for at in named]), pa.array(named, pa.int64())], ("text", "bigint")
+    )
+
+    def read() -> tuple[list[Any], list[int]]:
+        db = InlineDuckDB(conn)
+        rows = run_inline(read_keyed(db, "wide", keys=keys, columns=["v"]))
+        tables = run_inline(read_keyed_arrow(db, "wide", keys=keys, columns=["v"], types={"v": pa.int64()}))
+        return [row["v"] for row in rows], [value for table in tables for value in table["v"].to_pylist()]
+
+    rows, arrow = read() if on_a_loop else await asyncio.to_thread(read)
+    assert sorted(rows) == sorted(arrow) == list(range(count - count // 2))

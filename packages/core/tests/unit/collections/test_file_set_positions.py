@@ -356,9 +356,11 @@ async def test_the_data_files_are_the_same_bytes_with_and_without_positions(
     ):
         await _night(with_positions, spec, 6, positions=True)
         await _night(without, spec, 6, positions=False)
-        written = _data_files(file_set_dir(tmp_path / "with", spec.set_name, spec.cut))
+        written = await asyncio.to_thread(_data_files, file_set_dir(tmp_path / "with", spec.set_name, spec.cut))
         assert {name.split("/")[0] for name in written} == kinds
-        assert written == _data_files(file_set_dir(tmp_path / "without", spec.set_name, spec.cut))
+        assert written == await asyncio.to_thread(
+            _data_files, file_set_dir(tmp_path / "without", spec.set_name, spec.cut)
+        )
 
 
 @pytest.mark.parametrize(

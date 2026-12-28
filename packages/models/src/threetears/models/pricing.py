@@ -19,7 +19,7 @@ rate and the cache tokens on top would count them twice.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from decimal import Decimal
 from typing import Protocol
 
@@ -78,6 +78,39 @@ class TokenRates:
     cost_per_cache_read_token: Decimal | None = None
     cost_per_cache_write_token: Decimal | None = None
     cost_per_request: Decimal | None = None
+
+    @classmethod
+    def of(cls, rates: _Rates | None) -> TokenRates:
+        """every price ``rates`` carries (a ``ModelCapabilities``), copied by this class's own fields, so a price
+        added here is read from the capabilities by every caller with no edit of theirs; no price for ``None``.
+
+        :param rates: the prices' holder, or ``None``
+        :ptype rates: _Rates | None
+        :return: the prices
+        :rtype: TokenRates
+        """
+        if rates is None:
+            return cls()
+        return cls(**{price.name: getattr(rates, price.name) for price in fields(cls)})
+
+    @property
+    def prices_a_call(self) -> bool:
+        """whether these prices can price a call: both an input and an output price are set
+        (:func:`cost_of_usage` refuses a call without either).
+
+        :return: whether they price a call
+        :rtype: bool
+        """
+        return self.cost_per_input_token is not None and self.cost_per_output_token is not None
+
+    def as_arguments(self) -> dict[str, Decimal | None]:
+        """the prices by name, as the keyword arguments of a callback that takes them one at a time
+        (:meth:`~threetears.models.UsageTracker.make_callback`).
+
+        :return: field name -> price
+        :rtype: dict[str, Decimal | None]
+        """
+        return {price.name: getattr(self, price.name) for price in fields(self)}
 
 
 def _price(value: Decimal | float | None, fallback: Decimal) -> Decimal:

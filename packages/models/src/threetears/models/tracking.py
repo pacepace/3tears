@@ -1205,7 +1205,7 @@ class UsageTrackingCallback(BaseCallbackHandler):
         total_tokens = input_tokens + output_tokens
 
         cost_usd: Decimal | None = None
-        if self._rates.cost_per_input_token is not None and self._rates.cost_per_output_token is not None:
+        if self._rates.prices_a_call:
             cost_usd = cost_of_usage(
                 self._rates,
                 input_tokens=input_tokens,

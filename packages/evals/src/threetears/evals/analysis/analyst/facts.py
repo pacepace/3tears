@@ -1307,6 +1307,35 @@ def _slices_held(report_input: ReportInput, by: MeasureBy) -> bool:
     return held[by]
 
 
+def _vs_control_unread(by: MeasureBy) -> RefusedInput:
+    """The refusal of ``vs_control`` read by arm, which holds no slice, or on a snapshot with no control."""
+    return RefusedInput(
+        "vs_control reads a candidate's mean against the control's within a slice, "
+        + ("and this snapshot has no control" if by != "arm" else "and by arm there is no slice"),
+        remedy="contrasts_list holds each candidate against the control; drop vs_control, or read by a slice",
+        parameters=("statistics",),
+    )
+
+
+def refuse_a_read_no_slice_gives(
+    by: MeasureBy, statistics: Sequence[MeasureStatistic] | None, aspect_filter: str | None
+) -> None:
+    """Refuse a read its slices cannot give, whatever the snapshot holds: :func:`measure_read`'s rule over its
+    arguments alone, which ``measure_read``'s parameters hold too.
+
+    :raises RefusedInput: ``vs_control`` named by arm, where there is no slice; or an aspect named for tasks or
+        cells, which no aspect holds.
+    """
+    if by == "arm" and statistics is not None and _VS_CONTROL in statistics:
+        raise _vs_control_unread(by)
+    if aspect_filter is not None and by in ("task", "cell"):
+        raise RefusedInput(
+            f"{by}s are not held per aspect, so aspect_filter cannot narrow them",
+            remedy="omit aspect_filter",
+            parameters=("aspect_filter",),
+        )
+
+
 def measure_read(
     report_input: ReportInput,
     measure_key: str,
@@ -1345,6 +1374,7 @@ def measure_read(
         snapshot holds no slice of that kind, or holds the measure in none; ``vs_control`` is asked by arm, or with no
         control; an aspect is named for tasks or cells, which no aspect holds.
     """
+    refuse_a_read_no_slice_gives(by, statistics, aspect_filter)
     source, table = _table(report_input, measure_key)
     _known(arm_filter, _arm_ids(report_input), "arm_filter")
     _known(aspect_filter, [aspect.id for aspect in report_input.aspects], "aspect_filter")
@@ -1367,18 +1397,7 @@ def measure_read(
     held = _stated(by_slice[by])
     asked = held if statistics is None else list(dict.fromkeys(statistics))
     if _VS_CONTROL in asked and (by == "arm" or _control(report_input) is None):
-        raise RefusedInput(
-            "vs_control reads a candidate's mean against the control's within a slice, "
-            + ("and this snapshot has no control" if by != "arm" else "and by arm there is no slice"),
-            remedy="contrasts_list holds each candidate against the control; drop vs_control, or read by a slice",
-            parameters=("statistics",),
-        )
-    if aspect_filter is not None and by in ("task", "cell"):
-        raise RefusedInput(
-            f"{by}s are not held per aspect, so aspect_filter cannot narrow them",
-            remedy="omit aspect_filter",
-            parameters=("aspect_filter",),
-        )
+        raise _vs_control_unread(by)
     if by == "arm":
         spots = _on_arm(report_input, measure_key, source, table, aspect_filter)
     elif by == "stratum":

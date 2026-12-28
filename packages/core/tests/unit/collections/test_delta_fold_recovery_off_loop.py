@@ -12,6 +12,7 @@ off-loop rule, ``key_chunks_off_loop``).
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import threading
 import types
@@ -191,9 +192,15 @@ async def test_a_recovery_of_a_night_s_keys_runs_no_arrow_kernel_on_the_loop(
     folds.committed({schema.name: file}, {schema.name: "inc:1"}, version=5, in_flight_from=None)
     await folds.wait()
     await folds.close()
-    night = _rows(range(_NIGHT_KEYS), 7)
-    _save(tmp_path, schema, "w0002", 6, night)
-    l3 = _L3(night)
+
+    def left_over() -> _L3:
+        """the file the lost log left, a night's 30,000 keys, and the L3 that holds their rows."""
+        night = _rows(range(_NIGHT_KEYS), 7)
+        _save(tmp_path, schema, "w0002", 6, night)
+        return _L3(night)
+
+    # made on a thread: the test's setup, 60 ms of CPU on a quiet host, is never a turn of the loop it watches
+    l3 = await asyncio.to_thread(left_over)
 
     kernels = _LoopKernels(threading.get_ident())
     for name in dir(pc):
