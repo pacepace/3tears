@@ -396,10 +396,11 @@ class ToolEndpoint:
     :param holder_jkt: the thumbprint of the key the pod's verified registration was signed with,
         which each delegated token minted for a call to this pod binds; ``None`` when unknown
     :ptype holder_jkt: str | None
-    :param proves_delegation: whether the pod declared, in a verified registration, that it proves
-        a call's delegated token; a call to it then carries the delegation in place of the agent's own
-        token and user assertion
-    :ptype proves_delegation: bool
+    :param last_undeclared: when this registry last heard a registration of this copy that did NOT
+        declare, verified, that it proves a call's delegated token; ``None`` on a registration that
+        does. A copy new to this registry starts at the moment it is first heard, since other
+        replicas of its pod may not have been (see :meth:`proves_delegation`)
+    :ptype last_undeclared: datetime | None
     """
 
     pod_id: str
@@ -411,7 +412,44 @@ class ToolEndpoint:
     definitions: Mapping[str, AnnouncedDefinition] = field(default_factory=frozen)
     verified_publisher: bool = False
     holder_jkt: str | None = None
-    proves_delegation: bool = False
+    last_undeclared: datetime | None = field(default_factory=lambda: datetime.now(UTC))
+
+    def proves_delegation(self, *, now: datetime | None = None, ttl: timedelta | None = None) -> bool:
+        """whether EVERY live replica of the pod proves a call's delegated token.
+
+        A call to the pod then carries the delegation in place of the agent's own token and user
+        assertion. One pod id is all its replicas, and the broker, not the registry, picks which of
+        them takes a call: while one that cannot verify a delegation lives, a call that carries it
+        alone may land there and be refused. A registration does not say which replica sent it, but
+        every replica re-registers beside each heartbeat, so one that does not declare is heard
+        inside ``ttl`` for as long as it lives, and one that is gone stops counting with the
+        definitions it announced.
+
+        :param now: the reference instant; the wall clock when omitted
+        :ptype now: datetime | None
+        :param ttl: the liveness window, the one definitions live by; ``THREETEARS_REGISTRY_DEFINITION_TTL``
+            when omitted
+        :ptype ttl: timedelta | None
+        :return: true when nothing but declaring registrations was heard within the window
+        :rtype: bool
+        """
+        at = now if now is not None else datetime.now(UTC)
+        window = ttl if ttl is not None else _default_ttl()
+        return self.last_undeclared is not None and at - self.last_undeclared > window
+
+    def first_heard(self, now: datetime) -> None:
+        """begin this copy's record in a catalog that did not hold it.
+
+        its pod's other replicas may not have been heard yet, so the first window counts as one in
+        which a replica did not declare.
+
+        :param now: the moment of the copy's first registration here
+        :ptype now: datetime
+        :return: nothing
+        :rtype: None
+        """
+        if self.last_undeclared is None:
+            self.last_undeclared = now
 
     def announce(self, definition: ToolDefinition, now: datetime) -> None:
         """record that this pod announced ``definition`` at ``now``.
@@ -501,7 +539,6 @@ class ToolEndpoint:
             "date_last_heartbeat": json_datetime(self.date_last_heartbeat, field="date_last_heartbeat"),
             "verified_publisher": self.verified_publisher,
             "holder_jkt": self.holder_jkt,
-            "proves_delegation": self.proves_delegation,
             "definitions": [announcement.to_dict() for announcement in self.definitions.values()],
         }
         return result
@@ -512,9 +549,10 @@ class ToolEndpoint:
 
         in_flight is always reset to zero on load since pending calls
         cannot survive a restart. each definition is re-keyed by its digest as computed NOW,
-        so a stored key can never name a definition other than the one beside it. the pod's key
-        and its delegation mark are read back, so a loaded registry delegates as the one that
-        wrote them did; a row written before they were kept reads as a copy whose key is unknown.
+        so a stored key can never name a definition other than the one beside it. the pod's key is
+        read back; a row written before it was kept reads as a copy whose key is unknown. whether
+        the pod proves a delegation is not stored: it is about the replicas alive now, so a loaded
+        copy starts as one of which not every replica was heard yet.
 
         :param data: dictionary representation of endpoint
         :ptype data: dict[str, Any]
@@ -530,7 +568,6 @@ class ToolEndpoint:
             definitions=frozen((announcement.definition.digest, announcement) for announcement in announcements),
             verified_publisher=data["verified_publisher"],
             holder_jkt=data.get("holder_jkt"),
-            proves_delegation=data.get("proves_delegation", False),
         )
         return result
 
@@ -1172,6 +1209,7 @@ class ToolCatalog:
             # it was dropped
             self._written = without_entry(self._written, _sanitize_kv_key(entry.full_name))
             for endpoint in entry.endpoints:
+                endpoint.first_heard(now)
                 endpoint.prune_definitions(now, ttl)
             self._entries = with_entry(self._entries, entry.full_name, entry)
             target = entry
@@ -1179,6 +1217,7 @@ class ToolCatalog:
             for incoming in entry.endpoints:
                 held = existing.get_endpoint(incoming.pod_id)
                 if held is None:
+                    incoming.first_heard(now)
                     incoming.prune_definitions(now, ttl)
                     existing.add_endpoint(incoming)
                     continue
@@ -1189,7 +1228,9 @@ class ToolCatalog:
                 held.verified_publisher = incoming.verified_publisher
                 # the key a delegation for this pod binds is the one its latest registration signed with
                 held.holder_jkt = incoming.holder_jkt
-                held.proves_delegation = incoming.proves_delegation
+                # a registration that declares speaks for its own replica alone: what another said stands
+                if incoming.last_undeclared is not None:
+                    held.last_undeclared = incoming.last_undeclared
                 held.merge_announcements(incoming.definitions)
                 held.prune_definitions(now, ttl)
             target = existing

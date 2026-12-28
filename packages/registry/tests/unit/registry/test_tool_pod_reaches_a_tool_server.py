@@ -24,7 +24,7 @@ import json
 import itertools
 import time
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid7
 
@@ -446,7 +446,8 @@ class TestTheForwardedCallCarriesADelegatedToken:
                         pod_id=_SERVING_POD,
                         status="available",
                         holder_jkt=jwk_thumbprint(pod_key.public_key()) if pod_key is not None else None,
-                        proves_delegation=declares,
+                        # a pod whose every replica declares was heard for longer than one window
+                        last_undeclared=datetime.now(UTC) - timedelta(days=1 if declares else 0),
                     )
                 ],
                 timeout_seconds=5.0,

@@ -2298,10 +2298,11 @@ class CallProxy:
         """``request`` with a delegated token for ``pod_id`` on its context, when one can be minted.
 
         Minted only for a call with a context, a signer, and a pod whose key the registry learned
-        from its verified registration; otherwise the request goes as it came. A pod that declared it
-        proves the delegation (``proves_delegation`` on its verified registration) is sent the
-        delegation in place of the agent's own token and user assertion, so it never holds either;
-        any other pod gets the delegation beside them, as before. The proxy assertion is minted over
+        from its verified registration; otherwise the request goes as it came. A pod whose every live
+        replica declares that it proves the delegation
+        (:meth:`~threetears.registry.catalog.ToolEndpoint.proves_delegation`) is sent the delegation
+        in place of the agent's own token and user assertion, so it never holds either; any other pod
+        gets the delegation beside them. The proxy assertion is minted over
         the call body, which the context does not enter, so changing the context changes nothing it
         signs.
 
@@ -2333,7 +2334,7 @@ class CallProxy:
                 conversation_id=str(context.conversation_id) if context.conversation_id is not None else None,
             )
             forwarded: dict[str, str | None] = {"delegated_token": token}
-            if endpoint is not None and endpoint.proves_delegation and self._withholds_agent_token():
+            if endpoint is not None and endpoint.proves_delegation() and self._withholds_agent_token():
                 forwarded |= {"identity_token": None, "user_identity_token": None}
             result = request.model_copy(update={"context": context.model_copy(update=forwarded)})
         return result

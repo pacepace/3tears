@@ -31,6 +31,22 @@ tool pod could sign in, and a guard that fails open let a customer over its spen
 - `IdentityTokenProvider` and `LegacyUsageEmitterFactory` are removed, and with them the usage emitter factory that
   takes the NATS client alone.
 
+### registry: a pod that rolls onto a registration key keeps its calls
+
+**Fixed.** The registry kept one `proves_delegation` mark for a pod id, and each replica's registration overwrote it. All
+replicas of a Deployment share the pod id, and the broker picks which of them takes a call. So as soon as one new
+replica was heard, calls went out without the agent's own tokens, and those that landed on an old replica were refused
+with `IDENTITY_REFUSED` until the roll was over. The agent's tokens are now left out only when no registration without
+the mark was heard within `THREETEARS_REGISTRY_DEFINITION_TTL` (45 s), the window a definition lives by: every replica
+registers again beside each heartbeat, so an old one is heard for as long as it lives. Nothing changes on the wire.
+
+- **Roll the registry before the first pod that gains a `registration_key`.** An older registry still refuses calls
+  during such a roll.
+- A registry cannot know which replicas are alive until it has listened for one window. For that long after its start,
+  and after a pod's first registration, a declaring pod is sent the delegation beside the agent's tokens.
+- `ToolEndpoint.proves_delegation` is a method; the field behind it is `last_undeclared`, and the mark is no longer
+  written to the catalog's bucket.
+
 ### mcp: `threetears-mcp` is installed again
 
 **Fixed.** The `threetears-mcp` command (the stdio channel bridge, `threetears-mcp channel`) was lost from 3tears-mcp's
