@@ -13,12 +13,10 @@ from __future__ import annotations
 import asyncio
 import importlib
 import importlib.metadata
-import inspect
 import os
 import signal
 import time
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, cast
 
 from threetears.core.arrow_pool import use_system_pool_if_installed
 from threetears.core.collections import load_declared_collections
@@ -71,7 +69,6 @@ from threetears.registry.auth import (
     DenyAllAuthorizer,
     EndpointUsageEmitter,
     LimitGuard,
-    ProvingRegistryIdentity,
     RegistryIdentity,
     ToolPodAuthenticator,
 )
@@ -87,33 +84,17 @@ from threetears.registry.config import (
 )
 from threetears.registry.rbac_authorizer import RbacEvaluatorAuthorizer
 from threetears.registry.rbac_stack import RegistryRbacStack, build_registry_rbac_stack
-
-if TYPE_CHECKING:
-    from threetears.core.security.door_request import PopKey
 from threetears.registry.registration import RegistrationHandler
 
 __all__ = [
-    "IdentityTokenProvider",
     "RegistryServer",
     "build_heartbeat_collection_registry",
     "nats_connect",
 ]
 
-#: what every host factory that builds an L3 backend receives beside the connection: the bound
-#: :meth:`~threetears.registry.auth.RegistryIdentity.token` of the one identity this process
-#: holds, or ``None`` when no host identity is configured. A provider rather than a value because
-#: the host re-mints the token in place, and a captured value is expired within the hour.
-IdentityTokenProvider = Callable[[], str | None]
-
-#: the usage emitter factory: the connection and the registry's own identity-token provider, so
-#: each usage event can prove the registry published it.
-UsageEmitterFactory = Callable[["NatsClient", IdentityTokenProvider | None], Awaitable[EndpointUsageEmitter | None]]
-
-#: the usage emitter factory as hosts wrote it before the identity was handed over: the connection
-#: alone. Still called, with a warning, so a host need not release in step with this 3tears; its
-#: events carry no registry identity, and the hub refuses them from its publisher door's date
-#: (2027-01-05). Dropped in the first 3tears release after that date.
-LegacyUsageEmitterFactory = Callable[["NatsClient"], Awaitable[EndpointUsageEmitter | None]]
+#: the usage emitter factory: the connection and the registry's own identity, so each usage event can
+#: prove the registry published it.
+UsageEmitterFactory = Callable[["NatsClient", RegistryIdentity | None], Awaitable[EndpointUsageEmitter | None]]
 
 _logger = get_logger(__name__)
 
@@ -262,19 +243,19 @@ class RegistryServer:
         kv_bucket: str = "tool_catalog",
         identity_factory: "Callable[[NatsClient], Awaitable[RegistryIdentity]] | None" = None,
         rbac_authorizer_factory: (
-            "Callable[[NatsClient, IdentityTokenProvider | None], Awaitable[AgentToolAuthorizer]] | None"
+            "Callable[[NatsClient, RegistryIdentity | None], Awaitable[AgentToolAuthorizer]] | None"
         ) = None,
         pod_authenticator: ToolPodAuthenticator | None = None,
         pod_authenticator_factory: (
-            "Callable[[NatsClient, IdentityTokenProvider | None], Awaitable[ToolPodAuthenticator | None]] | None"
+            "Callable[[NatsClient, RegistryIdentity | None], Awaitable[ToolPodAuthenticator | None]] | None"
         ) = None,
         health_port: int | None = None,
         limit_guard: "LimitGuard | None" = None,
         limit_guard_factory: (
-            "Callable[[NatsClient, IdentityTokenProvider | None], Awaitable[LimitGuard | None]] | None"
+            "Callable[[NatsClient, RegistryIdentity | None], Awaitable[LimitGuard | None]] | None"
         ) = None,
         usage_emitter: "EndpointUsageEmitter | None" = None,
-        usage_emitter_factory: ("UsageEmitterFactory | LegacyUsageEmitterFactory | None") = None,
+        usage_emitter_factory: "UsageEmitterFactory | None" = None,
         on_shutdown: "Callable[[], Awaitable[None]] | None" = None,
         version: str | None = None,
     ) -> None:
@@ -311,19 +292,19 @@ class RegistryServer:
             :class:`NatsClient` and returning the host-minted
             :class:`~threetears.registry.auth.RegistryIdentity` this process presents on its L3
             reads. invoked ONCE from :meth:`serve`, before every other factory, which each
-            receive its bound ``token``; closed by :meth:`shutdown`. ``None`` (the pure-3tears /
-            dev default) hands every factory ``None``, and a factory that needs a token refuses
+            receive it; closed by :meth:`shutdown`. ``None`` (the pure-3tears / dev default) hands
+            every factory ``None``, and a factory that needs an identity refuses
         :ptype identity_factory: Callable[[NatsClient], Awaitable[RegistryIdentity]] | None
         :param rbac_authorizer_factory: optional async factory taking
-            the connected :class:`NatsClient` and the identity token provider
-            (:data:`IdentityTokenProvider`, or ``None``) and returning the
+            the connected :class:`NatsClient` and the identity (``None``
+            when no host identity is configured) and returning the
             production authorizer. invoked from :meth:`serve` after
             the NATS connection is up + before the catalog handlers
             register their subscriptions, so by the time tool calls
             arrive the authorizer slot already holds the rbac
             implementation. ``None`` keeps the constructor-supplied
             ``authorizer`` for the whole serve loop.
-        :ptype rbac_authorizer_factory: Callable[[NatsClient, IdentityTokenProvider | None], Awaitable[AgentToolAuthorizer]] | None
+        :ptype rbac_authorizer_factory: Callable[[NatsClient, RegistryIdentity | None], Awaitable[AgentToolAuthorizer]] | None
         :param pod_authenticator: tool-pod REGISTRATION authenticator, threaded into the
             :class:`~threetears.registry.registration.RegistrationHandler`. verifies each pod's
             self-minted identity JWT (carried on the manifest) against the pod's stored key and
@@ -333,14 +314,14 @@ class RegistryServer:
             pass this or a factory to CLOSE open mode.
         :ptype pod_authenticator: ToolPodAuthenticator | None
         :param pod_authenticator_factory: optional async factory taking the connected
-            :class:`NatsClient` and the identity token provider, and returning the pod
+            :class:`NatsClient` and the identity, and returning the pod
             authenticator (or ``None`` to keep open mode).
             invoked from :meth:`serve` after NATS connects + before the handlers register, mirroring
             ``rbac_authorizer_factory``, so a factory whose authenticator needs a live connection (a
             NATS-proxy-backed tool_pods read) can build against it. takes precedence over
             ``pod_authenticator`` when both are set. ``None`` keeps the constructor-supplied
             ``pod_authenticator`` for the whole serve loop.
-        :ptype pod_authenticator_factory: Callable[[NatsClient, IdentityTokenProvider | None], Awaitable[ToolPodAuthenticator | None]] | None
+        :ptype pod_authenticator_factory: Callable[[NatsClient, RegistryIdentity | None], Awaitable[ToolPodAuthenticator | None]] | None
         :param health_port: port the readiness HealthServer binds to;
             defaults to THREETEARS_REGISTRY_HEALTH_PORT env var,
             falling back to 8000. each container in the platform's
@@ -363,7 +344,7 @@ class RegistryServer:
             wires.
         :ptype limit_guard: LimitGuard | None
         :param limit_guard_factory: optional async factory taking the connected
-            :class:`NatsClient` and the identity token provider, and returning the pre-call spend
+            :class:`NatsClient` and the identity, and returning the pre-call spend
             gate (or ``None`` to keep the
             constructor-supplied ``limit_guard``). invoked from :meth:`serve` after NATS connects
             + before the handlers register (alongside ``pod_authenticator_factory``), so a guard
@@ -371,7 +352,7 @@ class RegistryServer:
             NATS-proxy-backed ``KvCallLimitGuard``) can build against it. takes precedence over
             ``limit_guard`` when both are set. ``None`` keeps the constructor-supplied
             ``limit_guard`` (``AllowAllLimitGuard`` by default) for the whole serve loop.
-        :ptype limit_guard_factory: Callable[[NatsClient, IdentityTokenProvider | None], Awaitable[LimitGuard | None]] | None
+        :ptype limit_guard_factory: Callable[[NatsClient, RegistryIdentity | None], Awaitable[LimitGuard | None]] | None
         :param usage_emitter: post-call endpoint-usage emit seam threaded into the
             :class:`~threetears.registry.proxy.CallProxy`. ``None`` (the pure-3tears / dev default)
             means no per-call usage event is published -- the standalone registry has no usage
@@ -379,12 +360,12 @@ class RegistryServer:
             (or a factory) to publish the ``EndpointUsageEvent`` gu-task-16 consumes.
         :ptype usage_emitter: EndpointUsageEmitter | None
         :param usage_emitter_factory: optional async factory taking the connected
-            :class:`NatsClient` and the registry's own identity-token provider (``None`` when the
-            registry has no identity), and returning the usage emitter (or ``None`` for no emit). invoked
+            :class:`NatsClient` and the registry's own identity (``None`` when the registry has
+            none), and returning the usage emitter (or ``None`` for no emit). invoked
             from :meth:`serve` after NATS connects (alongside ``limit_guard_factory``) so an emitter
             whose publish path needs the live connection can build against it. takes precedence over
             ``usage_emitter`` when both are set. ``None`` keeps the constructor-supplied ``usage_emitter``.
-        :ptype usage_emitter_factory: UsageEmitterFactory | LegacyUsageEmitterFactory | None
+        :ptype usage_emitter_factory: UsageEmitterFactory | None
         :param version: release version the health server echoes on its JSON body and startup
             log. ``python -m threetears.registry`` passes the installed ``3tears-registry``
             distribution's version; ``None`` (an embedding caller that passes none) leaves the
@@ -488,12 +469,12 @@ class RegistryServer:
         await bind_collections_bucket(nc, component="registry")
 
     async def apply_identity_factory(self, nc: "NatsClient") -> RegistryIdentity | None:
-        """build the host identity this process presents on its L3 reads, once.
+        """build the host identity this process presents to the host, once.
 
-        Every factory after this one that builds an L3 backend -- the rbac stack's, the pod
-        authenticator's, the limit guard's -- receives the SAME identity's bound ``token``, so
-        one process performs one host handshake and runs one refresh loop however many backends
-        it builds. :meth:`shutdown` closes it. Extracted from :meth:`serve` for the reason the
+        Every factory after this one -- the rbac stack's, the pod authenticator's, the limit
+        guard's, the usage emitter's -- receives the SAME identity, its token and the key that proves
+        it, so one process performs one host handshake and runs one refresh loop however many
+        backends it builds, and no factory can be handed the token without its key. :meth:`shutdown` closes it. Extracted from :meth:`serve` for the reason the
         other ``apply_*`` methods are: tests drive it without the serve loop.
 
         no-op when no factory is set.
@@ -512,31 +493,6 @@ class RegistryServer:
                 extra={"extra_data": {"identity": type(self._identity).__name__}},
             )
         return self._identity
-
-    def pop_key_provider(self) -> Callable[[], PopKey | None] | None:
-        """the provider of the key the identity's token binds, for an L3 backend to prove the token with.
-
-        The hub's ``l3`` door requires a proof of possession from 2027-01-05. An identity that holds the
-        key (:class:`~threetears.registry.auth.ProvingRegistryIdentity`) hands its bound ``pop_key``, read
-        per request like the token; any other identity, or none, hands ``None`` and its backends send the
-        token alone, which the door accepts until its window closes.
-
-        :return: the identity's bound ``pop_key``, or ``None``
-        :rtype: Callable[[], PopKey | None] | None
-        """
-        identity = self._identity
-        return identity.pop_key if isinstance(identity, ProvingRegistryIdentity) else None
-
-    def _identity_token_provider(self) -> IdentityTokenProvider | None:
-        """the bound token provider every L3-building factory receives, or ``None``.
-
-        :return: the identity's bound ``token``, or ``None`` when no identity is held
-        :rtype: IdentityTokenProvider | None
-        """
-        result: IdentityTokenProvider | None = None
-        if self._identity is not None:
-            result = self._identity.token
-        return result
 
     async def apply_rbac_factory(
         self,
@@ -569,7 +525,7 @@ class RegistryServer:
         """
         result: "AgentToolAuthorizer | None" = None
         if self._rbac_authorizer_factory is not None:
-            result = await self._rbac_authorizer_factory(nc, self._identity_token_provider())
+            result = await self._rbac_authorizer_factory(nc, self._identity)
             self._authorizer = result
         return result
 
@@ -596,7 +552,7 @@ class RegistryServer:
         :rtype: ToolPodAuthenticator | None
         """
         if self._pod_authenticator_factory is not None:
-            self._pod_authenticator = await self._pod_authenticator_factory(nc, self._identity_token_provider())
+            self._pod_authenticator = await self._pod_authenticator_factory(nc, self._identity)
         return self._pod_authenticator
 
     async def apply_limit_guard_factory(
@@ -623,9 +579,7 @@ class RegistryServer:
         :rtype: LimitGuard
         """
         if self._limit_guard_factory is not None:
-            self._limit_guard = (
-                await self._limit_guard_factory(nc, self._identity_token_provider()) or AllowAllLimitGuard()
-            )
+            self._limit_guard = await self._limit_guard_factory(nc, self._identity) or AllowAllLimitGuard()
         return self._limit_guard
 
     async def apply_usage_emitter_factory(
@@ -644,21 +598,8 @@ class RegistryServer:
         :return: the resolved emitter (also stored on self), or ``None`` when no factory / no emitter
         :rtype: EndpointUsageEmitter | None
         """
-        factory = self._usage_emitter_factory
-        if factory is not None:
-            # the registry's own identity, so each event can prove the registry published it. A
-            # host factory written before the identity was handed over takes the client alone, and
-            # keeps working: a 3tears upgrade never requires the host to release in lockstep
-            if _takes_a_second_argument(factory):
-                self._usage_emitter = await cast("UsageEmitterFactory", factory)(nc, self._identity_token_provider())
-            else:
-                _logger.warning(
-                    "usage emitter factory %r takes the connection alone: its usage events carry no registry "
-                    "identity, which the hub refuses from its publisher door's date; give it a second "
-                    "parameter for the identity-token provider",
-                    getattr(factory, "__qualname__", factory),
-                )
-                self._usage_emitter = await cast("LegacyUsageEmitterFactory", factory)(nc)
+        if self._usage_emitter_factory is not None:
+            self._usage_emitter = await self._usage_emitter_factory(nc, self._identity)
         return self._usage_emitter
 
     async def serve(self) -> None:
@@ -1252,7 +1193,7 @@ def _run_server() -> None:
     )
 
     authorizer: AgentToolAuthorizer
-    rbac_authorizer_factory: "Callable[[NatsClient, IdentityTokenProvider | None], Awaitable[AgentToolAuthorizer]] | None" = None
+    rbac_authorizer_factory: "Callable[[NatsClient, RegistryIdentity | None], Awaitable[AgentToolAuthorizer]] | None" = None
     # Bound HERE, above the mode branch, and not inside the rbac arm that fills it. The
     # teardown closure below reads it unconditionally, so binding it in one arm made
     # `shutdown()` raise `NameError` under `THREETEARS_REGISTRY_ALLOW_ALL_TOOLS=true` and
@@ -1283,23 +1224,19 @@ def _run_server() -> None:
         # rbac stack is live the server swaps in the real authorizer.
         authorizer = DenyAllAuthorizer()
 
-        async def _rbac_factory(nc: NatsClient, identity_token: IdentityTokenProvider | None) -> AgentToolAuthorizer:
+        async def _rbac_factory(nc: NatsClient, identity: RegistryIdentity | None) -> AgentToolAuthorizer:
             namespace = os.environ.get(
                 "THREETEARS_NATS_SUBJECT_NAMESPACE",
                 "3tears",
             )
-            # the server built the host identity before calling this, and hands every
-            # L3-building factory the same bound token. None means no host identity is
-            # configured, which the stack refuses at wiring time.
+            # the server built the host identity before calling this, and hands every factory the
+            # same one. None means no host identity is configured, which the stack refuses here
             l1_backend = create_registry_l1_backend()
             stack = build_registry_rbac_stack(
                 nats_client=nc,
                 subject_namespace=namespace,
                 l1_backend=l1_backend,
-                identity_token=identity_token,
-                # the same identity's key, so every L3 read proves its token at the l3 door. `server` is
-                # bound below; this factory runs only once serve() has built the identity
-                pop_key=server.pop_key_provider(),
+                identity=identity,
             )
             await stack.subscribe_invalidations()
             # hand the stack to the server's teardown. Without this the subscriptions this
@@ -1357,7 +1294,7 @@ def _resolve_identity_factory() -> "Callable[[NatsClient], Awaitable[RegistryIde
     connect JWT with the registry's own key, performs the Hub handshake and starts the
     refresh loop that keeps the token fresh until the server closes it.
 
-    UNSET -> ``None``: every factory receives no token provider, and
+    UNSET -> ``None``: every factory receives no identity, and
     :func:`~threetears.registry.rbac_stack.build_registry_rbac_stack` turns that into a
     wiring-time refusal. That is deliberate rather than a degraded mode: unlike the other
     three hooks there is no weaker-but-working fallback, because a broker that refuses an
@@ -1388,7 +1325,7 @@ def _resolve_identity_factory() -> "Callable[[NatsClient], Awaitable[RegistryIde
 
 
 def _resolve_pod_authenticator_factory() -> (
-    "Callable[[NatsClient, IdentityTokenProvider | None], Awaitable[ToolPodAuthenticator | None]] | None"
+    "Callable[[NatsClient, RegistryIdentity | None], Awaitable[ToolPodAuthenticator | None]] | None"
 ):
     """resolve the tool-pod REGISTRATION authenticator factory from a configurable plugin path.
 
@@ -1398,19 +1335,19 @@ def _resolve_pod_authenticator_factory() -> (
     points at a host-provided factory (e.g. the aibots Hub's
     ``aibots.hub.tools.registry_auth:pod_authenticator_factory``, which verifies each pod's
     self-minted identity JWT against the pod's stored public key). the referenced object is the async
-    factory itself -- ``Callable[[NatsClient, IdentityTokenProvider | None], Awaitable[ToolPodAuthenticator |
-    None]]`` -- invoked by :meth:`RegistryServer.serve` once NATS is up, with the process's one identity
-    token provider. UNSET -> ``None`` -> OPEN registration mode (the
+    factory itself -- ``Callable[[NatsClient, RegistryIdentity | None], Awaitable[ToolPodAuthenticator |
+    None]]`` -- invoked by :meth:`RegistryServer.serve` once NATS is up, with the process's one
+    identity. UNSET -> ``None`` -> OPEN registration mode (the
     pure-3tears / dev default; nothing to verify against without a host identity store).
 
     :return: the resolved factory, or ``None`` when the env var is unset
-    :rtype: Callable[[NatsClient, IdentityTokenProvider | None], Awaitable[ToolPodAuthenticator | None]] | None
+    :rtype: Callable[[NatsClient, RegistryIdentity | None], Awaitable[ToolPodAuthenticator | None]] | None
     :raises ValueError: when the env var is set but not a ``module:callable`` dotted path
     :raises ImportError / AttributeError: when the path does not resolve (fail loud -- a
         misconfigured authenticator plugin must crash startup, never silently drop to open mode)
     """
     spec = os.environ.get("THREETEARS_REGISTRY_POD_AUTHENTICATOR_FACTORY", "").strip()
-    result: "Callable[[NatsClient, IdentityTokenProvider | None], Awaitable[ToolPodAuthenticator | None]] | None" = None
+    result: "Callable[[NatsClient, RegistryIdentity | None], Awaitable[ToolPodAuthenticator | None]] | None" = None
     if spec:
         module_name, sep, attr = spec.partition(":")
         if not module_name or not sep or not attr:
@@ -1427,7 +1364,7 @@ def _resolve_pod_authenticator_factory() -> (
 
 
 def _resolve_limit_guard_factory() -> (
-    "Callable[[NatsClient, IdentityTokenProvider | None], Awaitable[LimitGuard | None]] | None"
+    "Callable[[NatsClient, RegistryIdentity | None], Awaitable[LimitGuard | None]] | None"
 ):
     """resolve the pre-call spend-gate factory from a configurable plugin path.
 
@@ -1436,18 +1373,18 @@ def _resolve_limit_guard_factory() -> (
     ``module:callable`` dotted path the operator points at a host-provided factory (the aibots Hub's
     ``aibots.hub.tools.registry_auth:limit_guard_factory``, which builds a NATS-proxy-backed
     ``KvCallLimitGuard`` over the usage counters). the referenced object is the async factory itself
-    -- ``Callable[[NatsClient, IdentityTokenProvider | None], Awaitable[LimitGuard | None]]`` -- invoked by
-    :meth:`RegistryServer.serve` once NATS is up, with the process's one identity token provider. UNSET -> ``None`` -> the constructor default
-    ``AllowAllLimitGuard`` (the pure-3tears / dev default; no counter store to enforce against).
+    -- ``Callable[[NatsClient, RegistryIdentity | None], Awaitable[LimitGuard | None]]`` -- invoked by
+    :meth:`RegistryServer.serve` once NATS is up, with the process's one identity. UNSET -> ``None`` ->
+    the constructor default ``AllowAllLimitGuard`` (the pure-3tears / dev default; no counter store to enforce against).
 
     :return: the resolved factory, or ``None`` when the env var is unset
-    :rtype: Callable[[NatsClient, IdentityTokenProvider | None], Awaitable[LimitGuard | None]] | None
+    :rtype: Callable[[NatsClient, RegistryIdentity | None], Awaitable[LimitGuard | None]] | None
     :raises ValueError: when the env var is set but not a ``module:callable`` dotted path
     :raises ImportError / AttributeError: when the path does not resolve (fail loud -- a
         misconfigured limit-guard plugin must crash startup, never silently drop to allow-all)
     """
     spec = os.environ.get("THREETEARS_REGISTRY_LIMIT_GUARD_FACTORY", "").strip()
-    result: "Callable[[NatsClient, IdentityTokenProvider | None], Awaitable[LimitGuard | None]] | None" = None
+    result: "Callable[[NatsClient, RegistryIdentity | None], Awaitable[LimitGuard | None]] | None" = None
     if spec:
         module_name, sep, attr = spec.partition(":")
         if not module_name or not sep or not attr:
@@ -1463,23 +1400,7 @@ def _resolve_limit_guard_factory() -> (
     return result
 
 
-def _takes_a_second_argument(factory: Callable[..., object]) -> bool:
-    """whether ``factory`` accepts a second positional argument.
-
-    :param factory: a host-supplied factory
-    :ptype factory: Callable[..., object]
-    :return: True when it takes two positional arguments, or any number
-    :rtype: bool
-    """
-    try:
-        parameters = list(inspect.signature(factory).parameters.values())
-    except TypeError, ValueError:
-        parameters = []
-    positional = [p for p in parameters if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
-    return len(positional) >= 2 or any(p.kind is p.VAR_POSITIONAL for p in parameters)
-
-
-def _resolve_usage_emitter_factory() -> "UsageEmitterFactory | LegacyUsageEmitterFactory | None":
+def _resolve_usage_emitter_factory() -> "UsageEmitterFactory | None":
     """resolve the post-call endpoint-usage emitter factory from a configurable plugin path.
 
     3tears stays host-agnostic: the standalone registry has no metering bus, so the usage emitter is
@@ -1487,18 +1408,18 @@ def _resolve_usage_emitter_factory() -> "UsageEmitterFactory | LegacyUsageEmitte
     dotted path the operator points at a host-provided factory (the aibots Hub's factory that
     publishes an ``EndpointUsageEvent`` on the metering subject gu-task-16 consumes). the referenced
     object is the async factory itself, taking the connected client and the registry's own
-    identity-token provider (so each event can prove the registry published it), invoked by
+    identity (so each event can prove the registry published it), invoked by
     :meth:`RegistryServer.serve` once NATS is up. UNSET -> ``None`` -> no per-call usage emit (the
     pure-3tears / dev default; no metering pipeline to publish to).
 
     :return: the resolved factory, or ``None`` when the env var is unset
-    :rtype: UsageEmitterFactory | LegacyUsageEmitterFactory | None
+    :rtype: UsageEmitterFactory | None
     :raises ValueError: when the env var is set but not a ``module:callable`` dotted path
     :raises ImportError / AttributeError: when the path does not resolve (fail loud -- a
         misconfigured emitter plugin must crash startup, never silently drop usage events)
     """
     spec = os.environ.get("THREETEARS_REGISTRY_USAGE_EMITTER_FACTORY", "").strip()
-    result: "UsageEmitterFactory | LegacyUsageEmitterFactory | None" = None
+    result: "UsageEmitterFactory | None" = None
     if spec:
         module_name, sep, attr = spec.partition(":")
         if not module_name or not sep or not attr:

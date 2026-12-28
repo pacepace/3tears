@@ -8,6 +8,29 @@ packages (bumped in lock-step).
 
 ## v0.102.0 -- 2026-12-24
 
+### registry: every L3 pool of a registry process proves its requests, not the rbac stack's alone
+
+**Fixed.** The registry server handed its identity's key to the rbac factory only. The pools behind the host's pod
+authenticator and limit guard got the token alone, which the hub's `l3` door refuses from 2027-01-05: from that day no
+tool pod could sign in, and a guard that fails open let a customer over its spend limit through.
+
+**Breaking**, for a host of the registry server:
+
+- Every factory that takes an identity is now handed the identity itself: `(nc, identity: RegistryIdentity | None)` for
+  the pod authenticator, the limit guard and the usage emitter. They were handed its bound `token`. A factory that took
+  `identity_token` renames the argument and reads `identity.token()` where it needs the token, on each use, since the
+  token is minted again in place.
+- `RegistryIdentity` has `pop_key()`, the key the current token names. `ProvingRegistryIdentity` is removed: an
+  identity that cannot prove is none.
+- `registry_l3_backend(nc, subject_namespace=..., identity=...)` (new, `threetears.registry.rbac_stack`) builds the
+  L3 pool of a registry process, the rbac stack's too. A host builds its pools with it, not with
+  `NatsProxyL3Backend(...)`.
+- `build_registry_rbac_stack` takes `identity=` in place of `identity_token=` and `pop_key=`.
+- No identity, one without a token, or one without a key is refused at start with `RegistryIdentityUnavailableError`
+  (`require_registry_identity`), where a missing key used to be found by the first read past the door's date.
+- `IdentityTokenProvider` and `LegacyUsageEmitterFactory` are removed, and with them the usage emitter factory that
+  takes the NATS client alone.
+
 ### mcp: `threetears-mcp` is installed again
 
 **Fixed.** The `threetears-mcp` command (the stdio channel bridge, `threetears-mcp channel`) was lost from 3tears-mcp's

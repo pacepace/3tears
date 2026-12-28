@@ -29,11 +29,9 @@ these tests exercise:
 
 from __future__ import annotations
 
-import logging
 
 import asyncio
 import runpy
-from collections.abc import Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid7
@@ -50,12 +48,11 @@ from threetears.agent.acl import (
 )
 
 from threetears.core.backends.sql import SqlL3Backend
+from threetears.core.security import PopKey, generate_signing_keypair
 from threetears.core.testing.kv import FakeNatsClient
-from threetears.nats import NatsClient
 from threetears.registry.auth import (
     AllowAllAuthorizer,
     DenyAllAuthorizer,
-    EndpointUsageEmitter,
 )
 from threetears.registry.l1_cache import (
     REGISTRY_L1_TABLE_NAMES,
@@ -66,10 +63,14 @@ from threetears.registry.rbac_stack import (
     REGISTRY_SERVICE_SENTINEL_AGENT_ID,
     RegistryIdentityUnavailableError,
     build_registry_rbac_stack,
+    registry_l3_backend,
+    require_registry_identity,
 )
 from threetears.registry import server as server_module
 from threetears.registry.rbac_authorizer import RbacEvaluatorAuthorizer
 from threetears.registry.server import RegistryServer
+
+from .identity_double import HostIdentity
 
 
 def _entrypoint_server_kwargs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
@@ -95,27 +96,9 @@ def _entrypoint_server_kwargs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]
         async def serve(self) -> None:
             return None
 
-        def pop_key_provider(self) -> None:
-            return None
-
     monkeypatch.setattr(server_module, "RegistryServer", _CapturingServer)
     runpy.run_module("threetears.registry", run_name="__main__")
     return captured
-
-
-def _identity_token_provider(token: str = "registry.identity.token") -> "Callable[[], str | None]":
-    """a stand-in for the host-minted identity token provider the stack now requires.
-
-    A PROVIDER rather than a string in the tests too, because that is what production
-    passes: the real one reads a holder the refresh loop rewrites, and a test that
-    handed a bare string would not exercise the same parameter.
-
-    :param token: the token the provider reports
-    :ptype token: str
-    :return: a zero-arg callable returning ``token``
-    :rtype: Callable[[], str | None]
-    """
-    return lambda: token
 
 
 def _make_nats_client() -> MagicMock:
@@ -179,7 +162,7 @@ class TestBuildRegistryRbacStack:
             nats_client=_make_nats_client(),
             subject_namespace="3tears",
             l1_backend=l1,
-            identity_token=_identity_token_provider(),
+            identity=HostIdentity(),
         )
         assert isinstance(stack.namespace_collection, NamespaceCollection)
 
@@ -193,7 +176,7 @@ class TestBuildRegistryRbacStack:
             nats_client=_make_nats_client(),
             subject_namespace="3tears",
             l1_backend=l1,
-            identity_token=_identity_token_provider(),
+            identity=HostIdentity(),
         )
         assert isinstance(stack.group_collection, GroupCollection)
         assert isinstance(stack.group_member_collection, GroupMemberCollection)
@@ -212,7 +195,7 @@ class TestBuildRegistryRbacStack:
             nats_client=_make_nats_client(),
             subject_namespace="3tears",
             l1_backend=l1,
-            identity_token=_identity_token_provider(),
+            identity=HostIdentity(),
         )
         assert isinstance(stack.acl_cache, AclCache)
 
@@ -228,7 +211,7 @@ class TestBuildRegistryRbacStack:
             nats_client=_make_nats_client(),
             subject_namespace="3tears",
             l1_backend=l1,
-            identity_token=_identity_token_provider(),
+            identity=HostIdentity(),
         )
         # the rbac pool is wired onto the registry as the default L3, read
         # through the registry's public accessor. L3B-03: the registry wraps
@@ -255,7 +238,7 @@ class TestBuildRegistryRbacStack:
             nats_client=_make_nats_client(),
             subject_namespace="3tears",
             l1_backend=l1,
-            identity_token=_identity_token_provider(),
+            identity=HostIdentity(),
         )
         pool = stack.registry.get_l3_pool("namespaces")
         assert isinstance(pool, SqlL3Backend)  # the registry wraps the proxy pool as its SQL store
@@ -272,7 +255,7 @@ class TestSubscribeInvalidations:
             nats_client=nc,
             subject_namespace="3tears",
             l1_backend=create_registry_l1_backend(),
-            identity_token=_identity_token_provider(),
+            identity=HostIdentity(),
         )
 
         await stack.subscribe_invalidations()
@@ -294,7 +277,7 @@ class TestTheAccessTablesAreFollowed:
             nats_client=_make_nats_client(),
             subject_namespace="3tears",
             l1_backend=create_registry_l1_backend(),
-            identity_token=_identity_token_provider(),
+            identity=HostIdentity(),
         )
 
     @pytest.mark.asyncio
@@ -457,7 +440,7 @@ class TestRegistryRbacStackClose:
             nats_client=nc,
             subject_namespace="3tears",
             l1_backend=create_registry_l1_backend(),
-            identity_token=_identity_token_provider(),
+            identity=HostIdentity(),
         )
         await stack.subscribe_invalidations()
         await stack.close()
@@ -478,7 +461,7 @@ class TestRegistryRbacStackClose:
             nats_client=nc,
             subject_namespace="3tears",
             l1_backend=create_registry_l1_backend(),
-            identity_token=_identity_token_provider(),
+            identity=HostIdentity(),
         )
         await stack.close()
         assert nc.unsubscribe.await_count == 0
@@ -491,7 +474,7 @@ class TestRegistryRbacStackClose:
             nats_client=nc,
             subject_namespace="3tears",
             l1_backend=create_registry_l1_backend(),
-            identity_token=_identity_token_provider(),
+            identity=HostIdentity(),
         )
         await stack.subscribe_invalidations()
         await stack.close()
@@ -669,50 +652,10 @@ class TestRegistryServerUsageEmitterFactory:
             usage_emitter_factory=factory,
         )
         result = await server.apply_usage_emitter_factory(nc)
-        # the registry's own identity provider rides along, so an event can prove its publisher;
+        # the registry's own identity rides along, so an event can prove its publisher;
         # this server was built with no identity factory, so there is none to hand over
         factory.assert_awaited_once_with(nc, None)
         assert result is emitter
-
-    @pytest.mark.asyncio
-    async def test_a_factory_taking_the_client_alone_still_builds(self, caplog: pytest.LogCaptureFixture) -> None:
-        """a host factory written before the identity was handed over keeps working: no lockstep."""
-        nc = AsyncMock()
-        emitter = MagicMock()
-        seen: list[object] = []
-
-        async def factory(client: NatsClient) -> EndpointUsageEmitter | None:
-            seen.append(client)
-            return emitter
-
-        server = RegistryServer(namespace="testns", authorizer=AllowAllAuthorizer(), usage_emitter_factory=factory)
-
-        with caplog.at_level(logging.WARNING):
-            assert await server.apply_usage_emitter_factory(nc) is emitter
-        assert seen == [nc]
-        assert any("takes the connection alone" in r.getMessage() for r in caplog.records)
-
-    @pytest.mark.asyncio
-    async def test_a_factory_whose_signature_cannot_be_read_is_called_with_the_client_alone(self) -> None:
-        """the safe call: a factory taking two arguments would fail loudly on one, never silently."""
-        nc = AsyncMock()
-        emitter = MagicMock()
-
-        class _Opaque:
-            __signature__ = "not a signature"  # inspect.signature raises TypeError on it
-
-            def __init__(self) -> None:
-                self.calls: list[tuple[object, ...]] = []
-
-            async def __call__(self, *args: object) -> object:
-                self.calls.append(args)
-                return emitter
-
-        factory = _Opaque()
-        server = RegistryServer(namespace="testns", authorizer=AllowAllAuthorizer(), usage_emitter_factory=factory)  # type: ignore[arg-type]
-
-        assert await server.apply_usage_emitter_factory(nc) is emitter
-        assert factory.calls == [(nc,)]
 
     @pytest.mark.asyncio
     async def test_fixed_emitter_kept_when_no_factory(self) -> None:
@@ -759,55 +702,46 @@ class TestResolveUsageEmitterFactory:
             _entrypoint_server_kwargs(monkeypatch)
 
 
-class TestTheStackRefusesWithoutAnIdentity:
-    """no identity token -> no backend at all, and the refusal happens at WIRING.
+class TestNoBackendIsBuiltWithoutAnIdentityThatProves:
+    """no identity, no token or no key: no backend at all, and the refusal happens at WIRING.
 
-    The host broker resolves the caller from a signed token and refuses a request that
-    carries none, so a stack built without a provider is a stack whose every read
-    fails. Building it anyway defers the failure to the first query -- after the
-    process has reported itself up, from whichever code path happened to touch L3
-    first, and reading as an intermittent data-layer fault rather than as a missing
-    credential.
+    The host's broker serves a request only from a caller that proves its token, so a backend built
+    without one of the two is a backend whose every read fails. Building it anyway defers the failure to
+    the first query -- after the process has reported itself up, from whichever code path happened to
+    touch L3 first, and reading as an intermittent data-layer fault rather than as a missing credential.
     """
 
-    def test_no_provider_refuses(self) -> None:
-        """the ``None`` case: nothing was wired at all."""
-        with pytest.raises(RegistryIdentityUnavailableError):
+    @pytest.mark.parametrize(
+        ("identity", "missing"),
+        [
+            (None, "has no identity"),
+            (HostIdentity(token=None), "holds no token"),
+            (HostIdentity(key=None), "not the key"),
+        ],
+        ids=["no identity", "no token", "no key"],
+    )
+    def test_the_stack_and_a_hosts_own_backend_refuse_alike(self, identity: HostIdentity | None, missing: str) -> None:
+        """every backend of a registry process is built by one function, so none is built past it."""
+        with pytest.raises(RegistryIdentityUnavailableError, match=missing):
             build_registry_rbac_stack(
                 nats_client=_make_nats_client(),
                 subject_namespace="3tears",
                 l1_backend=create_registry_l1_backend(),
-                identity_token=None,
+                identity=identity,
             )
+        with pytest.raises(RegistryIdentityUnavailableError, match=missing):
+            registry_l3_backend(_make_nats_client(), subject_namespace="3tears", identity=identity)
 
-    def test_an_empty_provider_refuses(self) -> None:
-        """a provider that has nothing to give is the same refusal, not a warning.
-
-        This is the state between process start and a completed handshake. A stack
-        built here would carry a provider that looks correct and forwards ``None``.
-        """
-        with pytest.raises(RegistryIdentityUnavailableError):
-            build_registry_rbac_stack(
-                nats_client=_make_nats_client(),
-                subject_namespace="3tears",
-                l1_backend=create_registry_l1_backend(),
-                identity_token=lambda: None,
-            )
-
-    def test_the_refusal_names_the_env_var_an_operator_must_set(self) -> None:
+    @pytest.mark.parametrize("identity", [None, HostIdentity(key=None)], ids=["no identity", "no key"])
+    def test_the_refusal_names_the_env_var_an_operator_must_set(self, identity: HostIdentity | None) -> None:
         """a credential error that names no variable leaves an operator guessing."""
         with pytest.raises(RegistryIdentityUnavailableError) as caught:
-            build_registry_rbac_stack(
-                nats_client=_make_nats_client(),
-                subject_namespace="3tears",
-                l1_backend=create_registry_l1_backend(),
-                identity_token=None,
-            )
+            require_registry_identity(identity)
         assert "THREETEARS_REGISTRY_IDENTITY_TOKEN_PROVIDER_FACTORY" in str(caught.value)
 
 
-class TestTheProviderIsForwardedByReferenceNotByValue:
-    """the backend reads THROUGH the provider on every request.
+class TestTheIdentityIsReadOnEveryRequest:
+    """the backend reads THROUGH the identity on every request.
 
     The token is short-lived and re-minted in place by a refresh loop, so a stack that
     captured the token string at construction would forward an expired credential
@@ -815,29 +749,24 @@ class TestTheProviderIsForwardedByReferenceNotByValue:
     it, and with a wiring-time check that passed.
     """
 
-    def test_a_re_minted_token_reaches_the_backend_without_rewiring(self) -> None:
-        """mutate what the provider returns; the backend forwards the NEW value."""
-        held: dict[str, str] = {"token": "first.token"}
-        stack = build_registry_rbac_stack(
-            nats_client=_make_nats_client(),
-            subject_namespace="3tears",
-            l1_backend=create_registry_l1_backend(),
-            identity_token=lambda: held["token"],
-        )
-        pool = stack.registry.get_l3_pool("namespaces")
-        assert isinstance(pool, SqlL3Backend)  # the registry wraps the proxy pool as its SQL store
-        assert pool.forwarded_identity_token() == "first.token"
-        held["token"] = "re-minted.token"
-        assert pool.forwarded_identity_token() == "re-minted.token"
+    def test_a_re_minted_token_and_its_key_reach_the_backend_without_rewiring(self) -> None:
+        """change what the identity holds; the backend presents the NEW token and key."""
+        identity = HostIdentity(token="first.token")
+        backend = registry_l3_backend(_make_nats_client(), subject_namespace="3tears", identity=identity)
+        assert backend.forwarded_identity_token() == "first.token"
+        assert backend.current_pop_key() is identity.held_key
+        identity.held_token, identity.held_key = "re-minted.token", PopKey(generate_signing_keypair()[0])
+        assert backend.forwarded_identity_token() == "re-minted.token"
+        assert backend.current_pop_key() is identity.held_key
 
 
 class TestTheIdentityTokenProviderFactoryHook:
-    """the rbac factory the entry point builds wires the stack with the token provider it is handed.
+    """the rbac factory the entry point builds wires the stack with the identity it is handed.
 
     Identity is the sharpest case of the host-agnostic rule: the token is minted by the
     HOST, over a handshake 3tears does not define, against a principal store 3tears
-    cannot read. The server builds the host identity ONCE and hands its bound token to
-    every factory that builds an L3 backend (``test_registry_identity_lifecycle.py`` pins
+    cannot read. The server builds the host identity ONCE and hands it to
+    every factory (``test_registry_identity_lifecycle.py`` pins
     that half); these pin the rbac factory's half, driven through the entry point a
     deployment runs, ``python -m threetears.registry``. Unlike the pod-authenticator,
     limit-guard and usage-emitter hooks there is no weaker-but-working default, because a
@@ -865,36 +794,37 @@ class TestTheIdentityTokenProviderFactoryHook:
             async def serve(self) -> None:
                 return None
 
-            def pop_key_provider(self) -> None:
-                return None
-
         monkeypatch.setattr(server_module, "RegistryServer", _CapturingServer)
         runpy.run_module("threetears.registry", run_name="__main__")
         factory = captured["rbac_authorizer_factory"]
         assert factory is not None, "rbac mode must hand the server an rbac factory"
         return factory
 
-    def test_no_provider_is_a_wiring_time_refusal(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """no host identity configured: the server hands no provider, which the stack refuses."""
+    def test_no_identity_is_a_wiring_time_refusal(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """no host identity configured: the server hands none, which the stack refuses."""
         monkeypatch.delenv("THREETEARS_REGISTRY_IDENTITY_TOKEN_PROVIDER_FACTORY", raising=False)
         factory = self._entry_point_rbac_factory(monkeypatch)
-        with pytest.raises(RegistryIdentityUnavailableError, match="no identity_token provider"):
+        with pytest.raises(RegistryIdentityUnavailableError, match="has no identity"):
             asyncio.run(factory(_make_nats_client(), None))
 
-    def test_the_handed_provider_reaches_the_stack(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """the stack is wired with the provider the server handed over, not one it resolved itself."""
+    def test_the_handed_identity_proves_the_stacks_reads(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """the entry point's stack reads with the identity the server handed over: its token, proven by its key."""
         monkeypatch.delenv("THREETEARS_REGISTRY_IDENTITY_TOKEN_PROVIDER_FACTORY", raising=False)
-        asked: list[bool] = []
+        built: list[tuple[str | None, PopKey | None]] = []
+        real = build_registry_rbac_stack
 
-        def _provider() -> str | None:
-            asked.append(True)
-            return "host.minted.token"
+        def _build(**kwargs: Any) -> Any:
+            stack = real(**kwargs)
+            pool = stack.registry.get_l3_pool("namespaces")
+            assert isinstance(pool, SqlL3Backend)
+            built.append((pool.forwarded_identity_token(), pool.current_pop_key()))
+            return stack
 
+        monkeypatch.setattr(server_module, "build_registry_rbac_stack", _build)
+        identity = HostIdentity(token="host.minted.token")
         factory = self._entry_point_rbac_factory(monkeypatch)
 
-        authorizer = asyncio.run(factory(_make_nats_client(), _provider))
+        authorizer = asyncio.run(factory(_make_nats_client(), identity))
 
-        # the stack asks the provider for a token before it builds, so the handed provider is
-        # the one the rbac stack was wired with -- a missing one would have refused above.
-        assert asked
+        assert built == [("host.minted.token", identity.held_key)]
         assert isinstance(authorizer, RbacEvaluatorAuthorizer)
