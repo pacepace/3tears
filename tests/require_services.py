@@ -37,11 +37,19 @@ integration test that never reaches it (a NATS round trip, a backup of a Postgre
 run proved it, and the second run would only repeat it. A test marked ``postgres_only`` proves what PostgreSQL alone
 does (its major, its ``pg_dump``), the mirror of ``yugabyte_only``: a run naming YugabyteDB deselects it too. A
 ``yugabyte_only`` test stays, whatever it reaches.
+
+**Tests that share a migrated schema travel together.** On YugabyteDB a test process migrates a package's schema once and
+hands it from test to test (:mod:`tests.pg_template`), and that migration is nearly all such a test costs: about 75 s
+against a fraction of a second for the test. The pool splits a suite into batches, a process each, so a batch of one test
+pays the whole migration for it. In a run naming YugabyteDB, the tests taking the shared schema (:data:`SCHEMA_FIXTURE`)
+carry an ``xdist_group`` mark, which keeps a group in one batch under the suite's ``--dist loadgroup``. A test that
+migrates a schema of its own shares nothing and carries none, so the pool spreads those freely.
 """
 
 from __future__ import annotations
 
 import os
+import zlib
 from collections.abc import Generator
 
 import pytest
@@ -58,10 +66,12 @@ ENGINE_ENV = "THREETEARS_TEST_ENGINE"
 YUGABYTE = "yugabyte"
 
 
+# tryfirst: testament's plugin reads each test's group in this same hook, and a mark added after it groups nothing
+@pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """deselect every ``process_only`` test outside process mode, every ``yugabyte_only`` test in a run that does
     not name YugabyteDB, and, in a run that does, every ``postgres_only`` test and every integration test that never
-    reaches the session database.
+    reaches the session database; then, in such a run, group the tests that share a migrated schema.
 
     :param config: the session's config
     :ptype config: pytest.Config
@@ -88,6 +98,35 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         config.hook.pytest_deselected(items=deselected)
         dropped = set(map(id, deselected))
         items[:] = [item for item in items if id(item) not in dropped]
+    if on_yugabyte:
+        for item in items:
+            group = _schema_group(item)
+            if group is not None:
+                item.add_marker(pytest.mark.xdist_group(group))
+
+
+#: the fixture through which a package's tests share its migrated schema (``tests.pg_template.migrated_copy``)
+SCHEMA_FIXTURE = "applied_schema"
+
+#: how many groups a package's sharing tests make, at most: each pays one migration, and a package in one group would be
+#: one batch as long as all its tests
+_SCHEMA_GROUPS = 4
+
+
+def _schema_group(item: pytest.Item) -> str | None:
+    """the batch group of a test sharing its package's migrated schema: its test directory and one of
+    :data:`_SCHEMA_GROUPS`, picked by the file's path, so a file's tests stay together and a test's group never depends
+    on what else was collected.
+
+    :param item: a collected test
+    :ptype item: pytest.Item
+    :return: the group, or None for a test that shares no migrated schema
+    :rtype: str | None
+    """
+    if SCHEMA_FIXTURE not in getattr(item, "fixturenames", ()):
+        return None
+    path = item.nodeid.split("::", 1)[0]
+    return f"{path.rpartition('/')[0]}:schema-{zlib.crc32(path.encode()) % _SCHEMA_GROUPS}"
 
 
 #: the session database's fixture: a test whose fixtures reach it is one a run on YugabyteDB proves anew

@@ -78,7 +78,9 @@ Usage::
                                        operation=lambda: load, status_tool="enr.load_status"))
     server.register(OperationStatusTool(name="enr.load_status", description="...",
                                         operation=lambda: load))
-    load.start_when_needed(loader.needs_load, retry_on=(DataLayerUnavailableError,), retry_seconds=30)
+    # out of reach, or refused by the database with a conflict or a deadlock: ask again
+    not_yet = (DataLayerUnavailableError, asyncpg.SerializationError, asyncpg.DeadlockDetectedError)
+    load.start_when_needed(loader.needs_load, retry_on=not_yet, retry_seconds=30)
     ...
     await load.stop()  # on shutdown
 

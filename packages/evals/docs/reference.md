@@ -1728,7 +1728,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `checks` | `boolean` | Re-grade the result's check dims (goal checks) from its trace. |
 | `claim_answers` | `object` | Each question the sheet asks, answered pass or fail (e.g. {'true': 'fail'}). |
 | `claim_criterion` | `string` | A claim criterion, by name, as the runs' template declares it. |
-| `claim_items` | `integer` or `null` | The claims planned in all, spread over the strata; omitted is the default plan. |
+| `claim_items` | `integer` or `null` | The claims planned in all, spread over the strata; omitted is the default plan. Not with per_stratum. |
 | `claim_read_id` | `string` | The claim read, by the id claim_read_create returned. |
 | `claims_definition` | `'recorded'` \| `'current'` | Which definition its claim criteria are graded again under: `recorded` (the default), the one the cell recorded, naming only the criteria it lost; or `current`, today's, naming every criterion graded under another definition than today's, completed or lost, with its recorded and today's fingerprints and its price ceiling (claims_redefined, claim_ceiling_usd), and every criterion the cell lost under today's definition, with what it lost and the loss (claims_lost), graded again under the same definition; each with its web step priced on the web checks the cell stored, since it searches nothing. `current` reads the criterion from the run's own template revision, so a change that landed as a later revision is never applied. Reading today's fingerprints and prices makes no model call; grading them again spends, and is applied through result_regrade_claims under a max_regrade_cost_usd cap. |
 | `column_factor` | `string` | The coordinate the columns are; a pooled ranking across the rows is checked for reversal on it. |
@@ -1740,7 +1740,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `criterion` | `string` | The rubric dimension's name on that template. |
 | `criterion_dim` | `string` or `null` | Only the profiles of this criterion's dim; omitted lists every one. |
 | `criterion_template_id` | `string` | The subject template whose rubric dimension the case is judged on, as templates_list names it. |
-| `cursor` | `string` or `null` | The next of the page before, to read the page after it; unset reads the first page. |
+| `cursor` | `string` or `null` | The next of the page before, to read the page after it, with the filters that page was read with; unset reads the first page. |
 | `description` (on `campaign_create`) | `string` | A longer description of the campaign. |
 | `description` (on `campaign_update`) | `string` or `null` | A longer description of the campaign. |
 | `dev_set` | `string` | The set the cases a change is tuned on join. |
@@ -1808,7 +1808,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `pairwise_job` | `string` or `null` | The completed writer_pairwise job over this candidate, whose report is the primary reading; without one the read never promotes. |
 | `part` | `'record'` \| `'judge'` \| `'spans'` | Which part of the stored trace to return: record (the output the kind stored, its call ledger and end state, beside the result), judge (what the judge was sent) or spans (the stored spans). |
 | `pass_checks` | `object` | An adopted aspect's label to the checks its pass is made of ([check, ...], as an aspect's design names them): set on the aspect's design at adoption, so its stored results are read under them with nothing run again. Set after the aspect's first stored result, they are named as set late; the adopted aspect keeps its own times. A name that is no check a trial there passes or fails is refused, listing the ones offered. |
-| `per_stratum` | `object` or `null` | The claims planned per stratum, fixed now; a stratum left out plans none. |
+| `per_stratum` | `object` or `null` | The claims planned per stratum, fixed now; a stratum left out plans none. Not with claim_items. |
 | `person` (on `result_rate_person`, `blind_read_answer`, `blind_read_sitting_answer`, `label_queue_rate`, `claim_read_answer`) | `string` | Whose verdict it is, as you name them; the host must vouch that you relay it for them, and records it under its own name for them. |
 | `person` (on `campaign_record`, `campaign_disposition`, `judge_case_author`) | `string` or `null` | Whose verdict it is, as you name them; the host must vouch that you relay it for them, and records it under its own name for them. |
 | `planned_items` | `integer` or `null` | The items the preference is read over, fixed now; omitted is all, up to 30. |
@@ -1851,9 +1851,9 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `sample_fraction` | `number` | The share of the run's judged results the second judge is asked about. |
 | `sample_seed` | `integer` | The seed the share is drawn with; the same seed draws the same results. |
 | `scenario` | `string` or `null` | The scenario the judge reads as what the case asks; omitted reads the criterion template's intent, as its runs' judge does. |
-| `schedule` | `string` or `null` | A schedule whose latest window of completed runs is the baseline, by its name; or name campaign_id instead. |
+| `schedule` | `string` or `null` | A schedule whose latest window of completed runs is the baseline, by its name; or name campaign_id instead. Name exactly one of the two. |
 | `score` | `integer` | The score, on the dimension's scale: 1-5, or 1 (pass) / 0 (fail). |
-| `second_judge_config_ids` | `object` or `null` | dim -> the versioned judge config whose prompt asks the second judge for that dim; omitted for the prompts the run recorded. A dim absent from a map given is asked with the built-in prompt. |
+| `second_judge_config_ids` | `object` or `null` | dim -> the versioned judge config whose prompt asks the second judge for that dim, each dim named &lt;context>.&lt;dim> as the run's scores spell it; omitted for the prompts the run recorded. A dim absent from a map given is asked with the built-in prompt. |
 | `second_judge_model` | `string` | The model the second judge sends every judged dimension to. |
 | `second_judge_temperature` | `number` or `null` | The temperature every second-judge call is requested at; omitted for what each prompt asks. |
 | `selection` | `'borderline'` \| `'all'` | Which scored dims are re-judged: borderline (stored score inside the scale, or a recorded repeat or second judge disagreed) or all. |

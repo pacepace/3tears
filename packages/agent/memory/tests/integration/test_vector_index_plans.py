@@ -425,15 +425,18 @@ async def test_ix_memories_message_source_serves_a_writers_same_event_lookup(wor
     assert not wide, wide
 
 
-#: the same-event read as it ran before ix_memories_message_source, with the message pin cast so no index on it can
-#: serve it: every guard find_same_event states, nearest first
+#: the same-event read answered exactly, by no index of the messages or the vectors: every guard find_same_event states,
+#: nearest first, the message pin cast so no index on it can serve it, and the order an expression over the distance so
+#: no vector index can. WHY the ``+ 0``: ordered by the bare distance, YugabyteDB walked ix_memories_embedding_hnsw past
+#: the owner's whole 20,000 memories, ten a page, to find the seven (2,001 requests, 85 s; the exact sort 17 ms), and
+#: a walk of an approximate index missed some of them or answered one twice, a run in five (2026-12-13 to 12-24)
 _SAME_EVENT_UNINDEXED = (
     "SELECT t.memory_id FROM memories t WHERE t.agent_id = $1 AND t.user_id = $2"
     " AND t.message_id_source::text = ANY($3::text[]) AND t.embedding IS NOT NULL"
     " AND (t.superseded_by IS NULL OR NOT EXISTS"
     " (SELECT 1 FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by))"
     " AND NOT (COALESCE(t.tags, '[]'::jsonb) ? 'retracted')"
-    " ORDER BY t.embedding <=> $4::public.vector LIMIT $5"
+    " ORDER BY (t.embedding <=> $4::public.vector) + 0 LIMIT $5"
 )
 
 
@@ -493,14 +496,18 @@ async def test_a_same_event_lookup_through_its_index_answers_what_it_did_without
 
             captured = CapturedL3(real=world.pool)
             found = [row["memory_id"] for row in await same_event(world.collection(MemoriesCollection, captured))]
-            unindexed = await world.pool.fetch(
-                _SAME_EVENT_UNINDEXED,
+            asked = (
                 world.agent,
                 owner,
                 [str(message) for message in messages],
                 "[" + ",".join(str(x) for x in _QUERY) + "]",
                 _K,
             )
+            async with world.pool.acquire() as conn:
+                unindexed = await conn.fetch(_SAME_EVENT_UNINDEXED, *asked)
+                plan = await explain_statement(conn, _SAME_EVENT_UNINDEXED, *asked)
+            # an approximate walk is no control: it may miss a row or answer one twice
+            assert not plan_uses_index(plan, "ix_memories_embedding_hnsw"), _shape(plan)
             assert found == [row["memory_id"] for row in unindexed], owner == world.heavy
             if owner == world.heavy:
                 assert kept_id in found

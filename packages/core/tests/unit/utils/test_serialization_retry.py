@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+import uuid
+
 import asyncpg
 import pytest
+from prometheus_client import REGISTRY
 
 from threetears.core.utils.serialization_retry import retry_serialization_conflicts
 
@@ -65,6 +69,37 @@ async def test_any_other_error_is_raised_at_once() -> None:
     with pytest.raises(asyncpg.UniqueViolationError):
         await retry_serialization_conflicts(unit, attempts=4, first_wait=0)
     assert unit.runs == 1
+
+
+def _reruns(what: str) -> float:
+    return REGISTRY.get_sample_value("threetears_serialization_reruns_total", {"what": what}) or 0.0
+
+
+async def test_a_unit_run_again_is_said_once_and_every_refusal_counted(caplog: pytest.LogCaptureFixture) -> None:
+    """Flips if a unit the database refused is run again with nothing recorded (a load slowed by contention said
+    nothing until its last refusal), if it logs a line a refusal, or if a refusal is not counted."""
+    what = f"a test's unit {uuid.uuid4().hex}"
+    caplog.set_level(logging.INFO, logger="threetears")
+    unit = _Unit(conflicts=3)
+    await retry_serialization_conflicts(unit, attempts=5, first_wait=0, what=what, extra={"table": "t"})
+    refused, answered = [record for record in caplog.records if getattr(record, "extra_data", {}).get("what") == what]
+    assert (refused.levelno, answered.levelno) == (logging.WARNING, logging.INFO)
+    said = refused.__dict__["extra_data"]
+    assert (said["table"], said["sqlstate"], said["runs_allowed"]) == ("t", "40001", 5)
+    assert (answered.__dict__["extra_data"]["table"], answered.__dict__["extra_data"]["runs"]) == ("t", 4)
+    assert _reruns(what) == 3
+
+
+async def test_a_unit_never_run_again_says_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    """Flips if a unit that answered at once, or one whose only run was refused and so raised to its caller, is recorded
+    as run again."""
+    what = f"a test's unit {uuid.uuid4().hex}"
+    caplog.set_level(logging.INFO, logger="threetears")
+    await retry_serialization_conflicts(_Unit(conflicts=0), attempts=3, first_wait=0, what=what)
+    with pytest.raises(asyncpg.SerializationError):
+        await retry_serialization_conflicts(_Unit(conflicts=1), attempts=1, first_wait=0, what=what)
+    assert not [record for record in caplog.records if getattr(record, "extra_data", {}).get("what") == what]
+    assert _reruns(what) == 0
 
 
 async def test_a_unit_is_tried_at_least_once() -> None:

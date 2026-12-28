@@ -692,6 +692,11 @@ class _Measured(ProcessWorkers):
 _PASS = 100_000
 
 
+def _row_count(shared: SharedCopy, table: str) -> int:
+    """how many rows the copy's current version holds of ``table``, its rows read and freed on the calling thread."""
+    return len(shared.rows(table))
+
+
 async def _handed_bytes(volume: Path, label: str, held: int) -> int:
     """the bytes a pass of :data:`_PASS` keys a table hands its merges, over a copy holding ``held`` of them."""
     workers = _Measured()
@@ -711,8 +716,10 @@ async def _handed_bytes(volume: Path, label: str, held: int) -> int:
         scopes.commit("state:VA")
         assert await follower.catch_up()
         assert workers.handed, "no merge was handed the pass"
-        rows = {table.name: await asyncio.to_thread(shared.rows, table.name) for table in _TABLES}
-        assert {table: len(each) for table, each in rows.items()} == {_KEYED: _PASS, _ROWED: _PASS}
+        # counted where they are read: a table's 100,000 rows made on a thread and freed on the loop, when this frame
+        # ends, held the loop 0.28 s of CPU on a slow runner
+        counts = {table.name: await asyncio.to_thread(_row_count, shared, table.name) for table in _TABLES}
+        assert counts == {_KEYED: _PASS, _ROWED: _PASS}
         return sum(workers.handed)
     finally:
         follower.stop()

@@ -14,11 +14,18 @@ locks, so the ones PostgreSQL takes are judged here, by key:
   fails on it.
 
 Every statement is recorded with its arguments and the connection that sent it, for a test's count of reads.
+
+A statement naming :data:`_MANY_KEYS` keys or more, and every one after it (a commit reads and writes the rows it left
+and names none of them), runs on a thread, as a server runs it away from the caller's loop: 4,000 scopes' statements
+took 0.1-0.2 s of CPU in DuckDB each, a turn of the test's loop that a busy pool runner stretched past the loop-stall
+guard's limit (#1602). A small table's run where they are sent.
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from itertools import count
@@ -51,6 +58,10 @@ _COLUMNS: Final = (
 )
 
 
+#: the keys a statement names from which the table's statements run on a thread
+_MANY_KEYS: Final = 64
+
+
 class WouldWaitError(AssertionError):
     """a statement would wait, on PostgreSQL, for another open transaction's lock."""
 
@@ -73,6 +84,10 @@ class EpochsDb:
         # key -> {connection id: "share" | "update"}: the row locks open transactions hold
         self._locks: dict[str, dict[int, str]] = {}
         self._ids = count(1)
+        # whether a statement named :data:`_MANY_KEYS` keys: from then on each runs on a thread
+        self._large = False
+        # one statement recorded, and its locks judged, at a time, whichever thread it runs on
+        self._judging = threading.Lock()
 
     # -- what a test reads -----------------------------------------------------------------------------------------
 
@@ -110,23 +125,36 @@ class EpochsDb:
         """a connection, its transaction not yet open."""
         return Conn(self, next(self._ids))
 
+    async def answered_to(self, conn_id: int, cursor: Any, sql: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+        """:meth:`run`, on a thread once a statement has named :data:`_MANY_KEYS` keys or more.
+
+        :return: the rows it answers
+        """
+        named = sum(len(param) if isinstance(param, list | tuple) else 1 for param in params)
+        self._large = self._large or named >= _MANY_KEYS
+        if self._large:
+            return await asyncio.to_thread(self.run, conn_id, cursor, sql, params)
+        return self.run(conn_id, cursor, sql, params)
+
     def run(self, conn_id: int, cursor: Any, sql: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
         """run one statement as connection ``conn_id`` on ``cursor``, its locks judged first.
 
         :return: the rows it answers
         """
-        self.sent.append((conn_id, sql, params))
-        # a statement refused answers no row; its place in ``answered`` is kept so the two lists stay aligned
-        self.answered.append(0)
-        locked = _LOCKED.search(sql)
-        if locked is not None:
-            mode = "update" if locked.group(1) == "UPDATE" else "share"
-            self._lock(conn_id, str(params[0]), mode, nowait=locked.group(2) is not None)
-            sql = sql[: locked.start()]
-        elif not sql.lstrip().upper().startswith(("SELECT", "(SELECT", "WITH")):
-            for key in _named_keys(params):
-                self._lock(conn_id, key, "update", nowait=False)
-            sql = sql.replace(_LOCKS_FIRST, ") AS locked)")
+        with self._judging:
+            self.sent.append((conn_id, sql, params))
+            # a statement refused answers no row; its place in ``answered`` is kept so the two lists stay aligned
+            place = len(self.answered)
+            self.answered.append(0)
+            locked = _LOCKED.search(sql)
+            if locked is not None:
+                mode = "update" if locked.group(1) == "UPDATE" else "share"
+                self._lock(conn_id, str(params[0]), mode, nowait=locked.group(2) is not None)
+                sql = sql[: locked.start()]
+            elif not sql.lstrip().upper().startswith(("SELECT", "(SELECT", "WITH")):
+                for key in _named_keys(params):
+                    self._lock(conn_id, key, "update", nowait=False)
+                sql = sql.replace(_LOCKS_FIRST, ") AS locked)")
         try:
             found = cursor.execute(sql, list(params))
         except duckdb.TransactionException as exc:
@@ -142,13 +170,14 @@ class EpochsDb:
             return []
         names = [column[0] for column in found.description]
         rows = [dict(zip(names, row, strict=True)) for row in found.fetchall()]
-        self.answered[-1] = len(rows)
+        self.answered[place] = len(rows)
         return rows
 
     def release(self, conn_id: int) -> None:
         """every lock connection ``conn_id`` holds, released at its transaction's end."""
-        for holders in self._locks.values():
-            holders.pop(conn_id, None)
+        with self._judging:
+            for holders in self._locks.values():
+                holders.pop(conn_id, None)
 
     def _lock(self, conn_id: int, key: str, mode: str, *, nowait: bool) -> None:
         holders = self._locks.setdefault(key, {})
@@ -197,14 +226,14 @@ class Conn:
         return self._transaction()
 
     async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
-        return self._db.run(self.id, self._cursor, sql, params)
+        return await self._db.answered_to(self.id, self._cursor, sql, params)
 
     async def fetchrow(self, sql: str, *params: Any) -> dict[str, Any] | None:
-        rows = self._db.run(self.id, self._cursor, sql, params)
+        rows = await self._db.answered_to(self.id, self._cursor, sql, params)
         return rows[0] if rows else None
 
     async def execute(self, sql: str, *params: Any) -> str:
-        self._db.run(self.id, self._cursor, sql, params)
+        await self._db.answered_to(self.id, self._cursor, sql, params)
         return "OK"
 
 
@@ -215,7 +244,7 @@ class _Pool:
         self._db = db
 
     async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
-        return self._db.run(0, self._db.cursor(), sql, params)
+        return await self._db.answered_to(0, self._db.cursor(), sql, params)
 
     @asynccontextmanager
     async def acquire(self) -> AsyncIterator[Conn]:

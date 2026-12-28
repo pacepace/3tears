@@ -24,6 +24,7 @@ from typing import Any, TypeVar
 
 from threetears.core.cache.duckdb_binds import run_bound
 from threetears.core.cache.sqlite import SQLiteBackend
+from threetears.core._inline_drive import DRIVEN_INLINE
 from threetears.core.keyed.threaded import InlineSQLite, duckdb_arrow
 
 __all__ = ["InlineDuckDB", "InlineTransaction", "inline_l1", "run_inline"]
@@ -185,6 +186,11 @@ def inline_l1(l1: Any) -> InlineSQLite | InlineDuckDB:
 def run_inline(awaitable: Coroutine[Any, Any, _T]) -> _T:
     """a coroutine's answer, run to its end here, with no event loop.
 
+    A helper run here does all its work on this thread, whatever its size, whether or not a loop runs on it: what it
+    would hand to a thread or a worker process to spare a loop (a large key batch's distinct keys, an Arrow answer's
+    table) it does itself. The reader is one that runs inline too (:class:`InlineDuckDB`, ``InlineSQLite``): a threaded one
+    sends each statement to a thread by design, and is refused.
+
     It is sent ``None`` until it returns; a bare yield (``asyncio.sleep(0)``) is stepped past. A coroutine that
     awaits real IO (a future, a task, a socket) cannot finish here: it is closed and refused, never left half run.
 
@@ -197,6 +203,7 @@ def run_inline(awaitable: Coroutine[Any, Any, _T]) -> _T:
     """
     if not inspect.iscoroutine(awaitable):
         raise TypeError(f"run_inline drives a coroutine, got {type(awaitable).__name__}")
+    driven = DRIVEN_INLINE.set(True)
     try:
         while True:
             yielded = awaitable.send(None)
@@ -207,3 +214,4 @@ def run_inline(awaitable: Coroutine[Any, Any, _T]) -> _T:
         return answer
     finally:
         awaitable.close()
+        DRIVEN_INLINE.reset(driven)

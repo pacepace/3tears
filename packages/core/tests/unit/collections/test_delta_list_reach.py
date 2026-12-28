@@ -343,24 +343,28 @@ async def test_a_quiet_database_writes_nothing_and_a_moved_head_one_point_a_tabl
     log = _Log()
     folds = await _started(tmp_path, log, workers, tables)
     first = await _told(folds, log, tmp_path, tables[0], "w0001")
-    files = _records_files(tmp_path, tables)
+    files = await asyncio.to_thread(_records_files, tmp_path, tables)
     # the database is quiet: rounds with no commit, the log's head where it was. Nothing is written
     for _ in range(3):
         since = len(workers.ran)
         await _list_round(folds, tables[1])
         assert workers.reach_jobs(since) == [], "the head did not move: no point recorded"
-        assert _records_files(tmp_path, tables) == files, "a quiet database wrote to a list"
+        assert await asyncio.to_thread(_records_files, tmp_path, tables) == files, "a quiet database wrote to a list"
     # the night moves the log on: every folded table's list end is now behind the head
     log.others(_NIGHT_RECORDS)
     since = len(workers.ran)
     await _list_round(folds, tables[1])
     jobs = workers.reach_jobs(since)
     assert len(jobs) == 1, "one job a round, whatever the tables"
-    written = {path: body for path, body in _records_files(tmp_path, tables).items() if files.get(path) != body}
+    written = {
+        path: body
+        for path, body in (await asyncio.to_thread(_records_files, tmp_path, tables)).items()
+        if files.get(path) != body
+    }
     head = f"{_INC}:{log.seq}"
     assert set(written) == {str(_reach_path(tmp_path, name).relative_to(tmp_path)) for name in tables}
     for name in tables:
-        body = json.loads(_reach_path(tmp_path, name).read_bytes())
+        body = json.loads(await asyncio.to_thread(_reach_path(tmp_path, name).read_bytes))
         assert body["reached"] == head and body["position"] == (1 if name == tables[0] else 0), (name, body)
     ((args, answer),) = jobs
     points = tuple((name, _INC, head, 1 if name == tables[0] else 0) for name in tables)
@@ -369,16 +373,20 @@ async def test_a_quiet_database_writes_nothing_and_a_moved_head_one_point_a_tabl
         "the job writes each table's point, its bytes the file's, and nothing more"
     )
     # a commit: the head is that commit's record, whose own list now ends there; every other table's point moves
-    files = _records_files(tmp_path, tables)
+    files = await asyncio.to_thread(_records_files, tmp_path, tables)
     since = len(workers.ran)
     last = await _told(folds, log, tmp_path, tables[2], "w0002")
     assert len(workers.reach_jobs(since)) == 1
-    moved = {path for path, body in _records_files(tmp_path, tables).items() if files.get(path) != body}
+    moved = {
+        path
+        for path, body in (await asyncio.to_thread(_records_files, tmp_path, tables)).items()
+        if files.get(path) != body
+    }
     blocks = {str((tmp_path / tables[2] / "records" / _INC / "0.json").relative_to(tmp_path))}
     assert moved == blocks | {
         str(_reach_path(tmp_path, name).relative_to(tmp_path)) for name in tables if name != tables[2]
     }, "the committed table's list ends at the head by its entry: no point for it"
-    assert json.loads(_reach_path(tmp_path, tables[0]).read_bytes())["reached"] == last
+    assert json.loads(await asyncio.to_thread(_reach_path(tmp_path, tables[0]).read_bytes))["reached"] == last
     assert first != last
     await folds.close()
 
@@ -425,7 +433,7 @@ async def test_a_table_whose_records_may_have_left_the_log_unheard_gets_no_point
     folds = await _started(tmp_path, log, workers, (_QUIET, _BUSY))
     quiet = await _told(folds, log, tmp_path, _QUIET, "w0001")
     busy = await _told(folds, log, tmp_path, _BUSY, "w0002")
-    point = json.loads(_reach_path(tmp_path, _QUIET).read_bytes())["reached"]
+    point = json.loads(await asyncio.to_thread(_reach_path(tmp_path, _QUIET).read_bytes))["reached"]
     assert point == busy
     await folds.close()
     unheard = log.commit(_QUIET, _save(tmp_path, _QUIET, "w0003"))  # the writer is down: no walk hears it
@@ -435,7 +443,9 @@ async def test_a_table_whose_records_may_have_left_the_log_unheard_gets_no_point
     # a later writer's fulls already hold every change (its recoveries): the start owes nothing of L3
     again = await _started(tmp_path, log, workers, (_QUIET, _BUSY), version=9, at=head)
     await _list_round(again, _BUSY)
-    assert json.loads(_reach_path(tmp_path, _QUIET).read_bytes())["reached"] == point, "no point past the unheard span"
+    assert json.loads(await asyncio.to_thread(_reach_path(tmp_path, _QUIET).read_bytes))["reached"] == point, (
+        "no point past the unheard span"
+    )
     behind = await _range(log, tmp_path, workers, _QUIET, DeltaListPosition(quiet, 1), head)
     assert (behind.span.outcome, behind.span.reason) == ("incomplete", "list_behind_log")
     assert unheard != head
@@ -491,12 +501,12 @@ async def test_a_list_an_older_fold_wrote_reads_as_before_and_an_older_reader_ne
     # a new fold over an older fold's list records its point: the blocks and the head an older reader reads are unchanged
     new_root = tmp_path / "newer"
     log, token = older_fold_s_list(new_root)
-    blocks = _records_files(new_root, (_QUIET,))
+    blocks = await asyncio.to_thread(_records_files, new_root, (_QUIET,))
     head = as_the_pool(delta_list_head_job, str(new_root), _QUIET, _INC)
     folds = await _started(new_root, log, workers, (_QUIET, _BUSY), version=6, at=f"{_INC}:{log.seq}")
     await _told(folds, log, new_root, _BUSY, "w0001")
     assert _reach_path(new_root, _QUIET).is_file()
-    after = _records_files(new_root, (_QUIET,))
+    after = await asyncio.to_thread(_records_files, new_root, (_QUIET,))
     assert {path: body for path, body in after.items() if not path.endswith("reached.json")} == blocks
     assert as_the_pool(delta_list_head_job, str(new_root), _QUIET, _INC) == head
     await folds.close()

@@ -14,7 +14,10 @@ so ``create_agent`` ends the turn on it, the person reads the markup, and nothin
   does not resolve to offered tools (a tool that was not offered, a block too broken to read), a
   ``HumanMessage`` saying so (``corrective_text``) is appended and the hook jumps to ``model``, at
   most ``max_corrections`` times in a row. The written reply has no tool calls, so the history it
-  leaves is valid for the checkpointer and for any later turn. With ``last_try_tool_choice`` set,
+  leaves is valid for the checkpointer and for any later turn. The rejected reply and the request
+  are both marked (:func:`~threetears.langgraph.mark_correction`), so a host rendering the thread
+  to the person leaves them out (:func:`~threetears.langgraph.without_corrections`) while the
+  model still reads them. With ``last_try_tool_choice`` set,
   the last allowed retry is made with that ``tool_choice`` (``"any"`` on Anthropic, ``"required"``
   on OpenAI-style providers; the Claude subscription route ignores it).
 - **The cap** (``wrap_model_call``). A reply still written on the last allowed try keeps only its
@@ -72,6 +75,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 
 from threetears.langgraph._said_text import SaidTextChatModel, model_call_failure
+from threetears.langgraph.corrections import mark_correction
 from threetears.models.written_tool_calls import (
     WRITTEN_CALLS_DROPPED,
     bound_tool_names,
@@ -445,8 +449,10 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
                     }
                 },
             )
+            # both marked, so a host rendering the thread can leave out the rejected reply and the request that
+            # answers it (threetears.langgraph.without_corrections); the reply keeps its id, so it is swapped in place
             return {
-                "messages": [HumanMessage(content=self.corrective_text)],
+                "messages": [mark_correction(reply), mark_correction(HumanMessage(content=self.corrective_text))],
                 "jump_to": "model",
                 _STATE_KEY: {"offered": offered, "corrections": corrections + 1},
             }

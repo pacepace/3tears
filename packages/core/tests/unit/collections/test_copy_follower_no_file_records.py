@@ -35,6 +35,10 @@ from packages.core.tests.unit.collections.pass_bound_world import (  # noqa: E40
 )
 from threetears.core.collections.complete_copy import Unsettled  # noqa: E402
 
+#: how long a test waits before it calls the follower hung: a cap, never a bound on speed. A pass of these few rows
+#: took 2.93 s on a busy runner, past the 3 s this was; what each test claims is the passes it counts.
+_HUNG_S = 20
+
 
 @pytest.fixture(autouse=True)
 def _close_what_the_test_opened() -> Iterator[None]:
@@ -99,7 +103,7 @@ async def test_several_records_naming_no_file_on_one_table_reach_current_with_no
     try:
         world.follower.poke()
         try:
-            async with asyncio.timeout(3):
+            async with asyncio.timeout(_HUNG_S):
                 while not world.same(VOTES) or world.follower.status().pending:
                     await asyncio.sleep(0.01)
         except TimeoutError:
@@ -147,7 +151,7 @@ async def test_a_pass_that_takes_nothing_and_leaves_records_behind_does_not_ask_
     running = asyncio.create_task(world.follower.run())
     try:
         world.follower.poke()
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(_HUNG_S):
             while passes.n == 0 or not world.follower.status().waiting_for_file:
                 await asyncio.sleep(0.01)
         # a pass asking for itself again runs within milliseconds; none may come

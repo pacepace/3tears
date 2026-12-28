@@ -5,6 +5,7 @@ table cut by its declared scope from its first change, at every size. Each fails
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from collections.abc import Sequence
@@ -179,7 +180,7 @@ class TestLetGo:
             assert applied.let_go.version != applied.version
             assert applied.let_go.parts == {"results": {"VA": True}}
             assert applied.let_go.rows == {"results": 2}
-            after = _held(store, "results", SCHEMA)
+            after = await asyncio.to_thread(_held, store, "results", SCHEMA)
             va = after.filter(pc.equal(after["state"], "VA"))
             assert sorted(va["candidate_id"].to_pylist()) == [0, 1, 2, 5, 6, 7, 8, 9]
             assert after.num_rows == 48
@@ -206,7 +207,7 @@ class TestLetGo:
             assert applied.let_go is not None
             assert applied.let_go.parts == {"by_run": {next(iter(parts)): True}}
             assert applied.let_go.rows == {"by_run": 20}
-            after = _held(store, "by_run", RUN_SCHEMA)
+            after = await asyncio.to_thread(_held, store, "by_run", RUN_SCHEMA)
             assert after.num_rows == 160
             left = after.filter(pc.equal(after["state"], "VA"))
             assert sorted(set(left["run_id"].to_pylist())) == [2, 3]
@@ -229,13 +230,13 @@ class TestLetGo:
             await backend.apply([ChangePage(ROWS, "by_run", rows)])
             current = store.current
             assert current is not None
-            assert set(held_parts(store.root, current.name, "by_run")) == {WHOLE_PART}
+            assert set(await asyncio.to_thread(held_parts, store.root, current.name, "by_run")) == {WHOLE_PART}
             backend.use_rules({**backend.rules, "by_run": BY_RUN})
             applied = await backend.apply([ChangePage(ROWS, "results", _rows("GA", 3))])
             assert applied.let_go is not None
             assert applied.let_go.rows == {"by_run": 20}
             assert applied.let_go.parts == {"by_run": {WHOLE_PART: True}}
-            after = _held(store, "by_run", RUN_SCHEMA)
+            after = await asyncio.to_thread(_held, store, "by_run", RUN_SCHEMA)
             assert after.num_rows == 160
             left = after.filter(pc.equal(after["state"], "VA"))
             assert sorted(set(left["run_id"].to_pylist())) == [2, 3]
@@ -279,8 +280,8 @@ class TestLeaveOut:
             for at, rows in enumerate(changes):
                 await leaving.apply([ChangePage(ROWS, "by_run", rows)])
                 await writing.apply([ChangePage(ROWS, "by_run", rows)])
-                kept = _held(store, "by_run", RUN_SCHEMA)
-                assert kept.equals(_held(reference_store, "by_run", RUN_SCHEMA)), at
+                kept = await asyncio.to_thread(_held, store, "by_run", RUN_SCHEMA)
+                assert kept.equals(await asyncio.to_thread(_held, reference_store, "by_run", RUN_SCHEMA)), at
             assert sorted(set(zip(kept["state"].to_pylist(), kept["run_id"].to_pylist(), strict=True))) == [
                 ("GA", 30),
                 ("VA", 31),
@@ -302,12 +303,12 @@ class TestLeaveOut:
                 rows = pa.concat_tables([_run_rows(s, run, 20) for s in ("GA", "VA")])
                 applied = await backend.apply([ChangePage(ROWS, "by_run", rows)])
                 if run == _BACKFILL[0]:
-                    written += _written_rows(store, applied.version, "by_run", applied.parts)
+                    written += await asyncio.to_thread(_written_rows, store, applied.version, "by_run", applied.parts)
                     continue
                 assert applied.let_go is None, run
                 assert not any((applied.parts.get("by_run") or {}).values()), (run, applied.parts)
                 assert applied.written_bytes == 0, run
-            kept = _held(store, "by_run", RUN_SCHEMA)
+            kept = await asyncio.to_thread(_held, store, "by_run", RUN_SCHEMA)
             assert written == kept.num_rows == 40
         finally:
             await backend.close()
@@ -342,9 +343,9 @@ class TestSettleInputs:
             deleted = _rows("GA", 2, votes=7).select(list(_KEY))
             applied = await backend.apply([ChangePage(KEYS, "results", deleted)])
             assert applied.worker != os.getpid()
-            gone = _held(store, copy_hooks.GONE, SCHEMA)
+            gone = await asyncio.to_thread(_held, store, copy_hooks.GONE, SCHEMA)
             assert gone.equals(_rows("GA", 2, votes=7).sort_by([(c, "ascending") for c in SCHEMA.names]))
-            seen = _held(store, copy_hooks.SEEN, copy_hooks.SEEN_SCHEMA)
+            seen = await asyncio.to_thread(_held, store, copy_hooks.SEEN, copy_hooks.SEEN_SCHEMA)
             # GA, the state the change touched, holds 2 lookup rows (``n + 1``); the first change touched every state
             assert dict(zip(seen["state"].to_pylist(), seen["rows"].to_pylist(), strict=True))["GA"] == 2
         finally:
@@ -377,13 +378,13 @@ class TestSettleInputs:
             lookup = pa.concat_tables([_rows(state, n + 1) for n, state in enumerate(_STATES)])
             # held as one part, and touching no scope (a table held whole names none): nothing is seen yet
             await backend.apply([ChangePage(ROWS, "lookup", lookup)])
-            assert lookup_parts() == {WHOLE_PART}
-            assert _held(store, copy_hooks.SEEN, copy_hooks.SEEN_SCHEMA).num_rows == 0
+            assert await asyncio.to_thread(lookup_parts) == {WHOLE_PART}
+            assert (await asyncio.to_thread(_held, store, copy_hooks.SEEN, copy_hooks.SEEN_SCHEMA)).num_rows == 0
             backend.use_rules({**backend.rules, "lookup": PartRule("lookup", _KEY, scope_column="state")})
             await backend.apply([ChangePage(ROWS, "results", _rows("GA", 3))])
             # the change carried no lookup row: it is still one part, read by GA
-            assert lookup_parts() == {WHOLE_PART}
-            seen = _held(store, copy_hooks.SEEN, copy_hooks.SEEN_SCHEMA)
+            assert await asyncio.to_thread(lookup_parts) == {WHOLE_PART}
+            seen = await asyncio.to_thread(_held, store, copy_hooks.SEEN, copy_hooks.SEEN_SCHEMA)
             assert dict(zip(seen["state"].to_pylist(), seen["rows"].to_pylist(), strict=True)) == {"GA": 2}
         finally:
             await backend.close()
@@ -408,7 +409,7 @@ class TestWholeSettle:
                 [_rows(state, 4, votes=2) for state in _STATES] + [_rows("VA", 3, votes=0, start=10)]
             )
             await backend.apply([ChangePage(ROWS, "results", rows)], whole={"results"})
-            assert _held(store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA).num_rows == 0
+            assert (await asyncio.to_thread(_held, store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)).num_rows == 0
             before = store.current
             assert before is not None
             settled = await backend.settle_whole()
@@ -416,16 +417,16 @@ class TestWholeSettle:
             assert not backend.whole_settle_due
             assert settled.version == f"c-{int(before.name[2:]) + 1}"
             assert store.current is not None and store.current.name == settled.version
-            held = _held(store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)
+            held = await asyncio.to_thread(_held, store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)
             assert dict(zip(held["state"].to_pylist(), held["votes"].to_pylist(), strict=True)) == dict.fromkeys(
                 _STATES, 8
             )
-            results = _held(store, "results", SCHEMA)
+            results = await asyncio.to_thread(_held, store, "results", SCHEMA)
             assert results.num_rows == 20 and pc.min(results["votes"]).as_py() == 2
             assert settled.let_go is not None and settled.let_go.rows == {"results": 3}
             # derived as it applies from here
             await backend.apply([ChangePage(ROWS, "results", _rows("AZ", 1, votes=100, start=50))])
-            held = _held(store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)
+            held = await asyncio.to_thread(_held, store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)
             assert dict(zip(held["state"].to_pylist(), held["votes"].to_pylist(), strict=True))["AZ"] == 108
         finally:
             await backend.close()
@@ -456,7 +457,9 @@ async def test_a_whole_settle_of_100k_rows_keeps_its_budget(store: SharedArrowSt
             began = time.perf_counter()
             assert await backend.settle_whole() is not None
             took.append(time.perf_counter() - began)
-            assert _held(store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA).num_rows == len(states)
+            assert (await asyncio.to_thread(_held, store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)).num_rows == len(
+                states
+            )
         finally:
             await backend.close()
     problem = budget_problem(f"a whole settle of {rows.num_rows} rows", min(took), min(baseline))
@@ -581,16 +584,16 @@ class TestCutByItsScopeFromTheStart:
         backend = await _backend(store, [("results", SCHEMA, declared.rules()["results"])])
         try:
             await backend.apply([ChangePage(ROWS, "results", _rows("VA", 20))])
-            assert sorted(_inodes(store, "results")) == ["VA"]
+            assert sorted(await asyncio.to_thread(_inodes, store, "results")) == ["VA"]
             await backend.apply(
                 [ChangePage(ROWS, "results", pa.concat_tables([_rows(state, 200, start=100) for state in _STATES]))]
             )
-            before = _inodes(store, "results")
+            before = await asyncio.to_thread(_inodes, store, "results")
             await backend.apply([ChangePage(ROWS, "results", _rows("GA", 1, votes=9))])
-            after = _inodes(store, "results")
+            after = await asyncio.to_thread(_inodes, store, "results")
             assert sorted(after) == sorted(_STATES)
             assert {state for state in _STATES if after[state] != before[state]} == {"GA"}
-            assert _held(store, "results", SCHEMA).num_rows == 20 + 1000 + 1
+            assert (await asyncio.to_thread(_held, store, "results", SCHEMA)).num_rows == 20 + 1000 + 1
         finally:
             await backend.close()
 
@@ -605,19 +608,19 @@ class TestCutByItsScopeFromTheStart:
         backend = await _backend(store, [("by_run", RUN_SCHEMA, declared.rules()["by_run"])], declared=declared)
         try:
             await backend.apply([ChangePage(ROWS, "by_run", _run_rows("VA", 1, 20))])
-            assert sorted(_inodes(store, "by_run")) == ["VA"]
+            assert sorted(await asyncio.to_thread(_inodes, store, "by_run")) == ["VA"]
             assert backend.rules["by_run"].run_column is None
             await backend.apply(
                 [ChangePage(ROWS, "by_run", pa.concat_tables([_run_rows(s, r, 100) for s in _STATES for r in (2, 3)]))]
             )
             assert backend.rules["by_run"].run_column == "run_id"
-            assert all(tier_of(part) is not None for part in _inodes(store, "by_run"))
-            before = _inodes(store, "by_run")
+            assert all(tier_of(part) is not None for part in await asyncio.to_thread(_inodes, store, "by_run"))
+            before = await asyncio.to_thread(_inodes, store, "by_run")
             later = await backend.apply([ChangePage(ROWS, "by_run", _run_rows("GA", 4, 1))])
             assert later.rules_changed == frozenset()
-            after = _inodes(store, "by_run")
+            after = await asyncio.to_thread(_inodes, store, "by_run")
             assert all(after[part] == inode for part, inode in before.items() if part in after)
-            assert _held(store, "by_run", RUN_SCHEMA).num_rows == 20 + 1000 + 1
+            assert (await asyncio.to_thread(_held, store, "by_run", RUN_SCHEMA)).num_rows == 20 + 1000 + 1
         finally:
             await backend.close()
 
@@ -631,15 +634,15 @@ class TestCutByItsScopeFromTheStart:
         try:
             rows = pa.concat_tables([_run_rows(s, r, 50) for s in _STATES for r in (1, 2, 3)])
             await backend.apply([ChangePage(ROWS, "by_run", rows)])
-            assert sorted(_inodes(store, "by_run")) == sorted(_STATES)
+            assert sorted(await asyncio.to_thread(_inodes, store, "by_run")) == sorted(_STATES)
             backend.use_rules({"by_run": BY_RUN})
             merged = await backend.merge()
             assert merged is not None and merged.table == "by_run"
-            assert all(tier_of(part) is not None for part in _inodes(store, "by_run"))
-            assert _held(store, "by_run", RUN_SCHEMA).num_rows == rows.num_rows
-            before = _inodes(store, "by_run")
+            assert all(tier_of(part) is not None for part in await asyncio.to_thread(_inodes, store, "by_run"))
+            assert (await asyncio.to_thread(_held, store, "by_run", RUN_SCHEMA)).num_rows == rows.num_rows
+            before = await asyncio.to_thread(_inodes, store, "by_run")
             await backend.apply([ChangePage(ROWS, "by_run", _run_rows("GA", 4, 1))])
-            after = _inodes(store, "by_run")
+            after = await asyncio.to_thread(_inodes, store, "by_run")
             assert all(after[part] == inode for part, inode in before.items() if part in after)
         finally:
             await backend.close()
@@ -654,11 +657,11 @@ class TestCutByItsScopeFromTheStart:
             rows = pa.concat_tables([_run_rows(s, r, 100) for s in _STATES for r in (1, 2)])
             await backend.apply([ChangePage(ROWS, "by_run", rows)], whole={"by_run"})
             assert backend.rules["by_run"].run_column == "run_id"
-            assert all(tier_of(part) is not None for part in _inodes(store, "by_run"))
-            before = _inodes(store, "by_run")
+            assert all(tier_of(part) is not None for part in await asyncio.to_thread(_inodes, store, "by_run"))
+            before = await asyncio.to_thread(_inodes, store, "by_run")
             changed = await backend.apply([ChangePage(ROWS, "by_run", _run_rows("GA", 3, 1))])
             assert changed.rules_changed == frozenset()
-            after = _inodes(store, "by_run")
+            after = await asyncio.to_thread(_inodes, store, "by_run")
             assert all(after[part] == inode for part, inode in before.items() if part in after)
         finally:
             await backend.close()
@@ -693,23 +696,26 @@ class TestCutByItsScopeFromTheStart:
             assert settled is not None
             assert settled.rules_changed == frozenset()
             assert backend.rules[copy_hooks.RUNS].run_column == "run_id"
-            assert all(tier_of(part) is not None for part in _inodes(store, copy_hooks.RUNS))
-            held = _held(store, copy_hooks.RUNS, copy_hooks.RUNS_SCHEMA).num_rows
+            assert all(tier_of(part) is not None for part in await asyncio.to_thread(_inodes, store, copy_hooks.RUNS))
+            held = (await asyncio.to_thread(_held, store, copy_hooks.RUNS, copy_hooks.RUNS_SCHEMA)).num_rows
             assert held == len(_STATES) * runs * 20
-            before = _inodes(store, copy_hooks.RUNS)
+            before = await asyncio.to_thread(_inodes, store, copy_hooks.RUNS)
             row = pa.table(
                 {"state": ["GA"], "run_id": [1], "candidate_id": [0], "votes": [99]}, schema=copy_hooks.RUNS_SCHEMA
             )
             changed = await backend.apply([ChangePage(ROWS, copy_hooks.RUNS, row)])
             assert changed.rules_changed == frozenset()
-            after = _inodes(store, copy_hooks.RUNS)
+            after = await asyncio.to_thread(_inodes, store, copy_hooks.RUNS)
             rewritten = sorted(part for part, inode in before.items() if after.get(part) != inode)
             assert len(rewritten) == 1 and tier_of(rewritten[0]) is not None
             # the one part the row lands in, GA's tier (the settle lands each state's runs as one tier part, as a whole
             # change does): a fifth of the table at both sizes, never the table's every part re-cut
             assert changed.parts == {copy_hooks.RUNS: {rewritten[0]: True}}
-            assert _written_rows(store, changed.version, copy_hooks.RUNS, changed.parts) == runs * 20
-            assert _held(store, copy_hooks.RUNS, copy_hooks.RUNS_SCHEMA).num_rows == held
+            assert (
+                await asyncio.to_thread(_written_rows, store, changed.version, copy_hooks.RUNS, changed.parts)
+                == runs * 20
+            )
+            assert (await asyncio.to_thread(_held, store, copy_hooks.RUNS, copy_hooks.RUNS_SCHEMA)).num_rows == held
         finally:
             await backend.close()
 
@@ -730,8 +736,8 @@ class TestCutByItsScopeFromTheStart:
         )
         try:
             await backend.apply([ChangePage(ROWS, "results", _rows("VA", 5))])
-            assert sorted(_inodes(store, copy_hooks.TOTALS)) == ["VA"]
+            assert sorted(await asyncio.to_thread(_inodes, store, copy_hooks.TOTALS)) == ["VA"]
             await backend.apply([ChangePage(ROWS, "results", _rows("GA", 3))])
-            assert sorted(_inodes(store, copy_hooks.TOTALS)) == ["GA", "VA"]
+            assert sorted(await asyncio.to_thread(_inodes, store, copy_hooks.TOTALS)) == ["GA", "VA"]
         finally:
             await backend.close()

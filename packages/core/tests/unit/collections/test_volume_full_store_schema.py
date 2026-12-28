@@ -263,7 +263,9 @@ async def test_a_state_in_the_copys_columns_is_adopted_with_the_values_the_copy_
         rows = await asyncio.to_thread(shared.rows, STORED)
     finally:
         await shared.close()
-    assert served == {part.pieces[0].part: _body(tmp_path, part.pieces[0].file) for part in (tx, ga)}
+    assert served == {
+        part.pieces[0].part: await asyncio.to_thread(_body, tmp_path, part.pieces[0].file) for part in (tx, ga)
+    }
     assert sum(applied.adopted) == 2, applied.adopted
     # the same rows as an older writer wrote them (the fold's columns): the copy converts and computes them itself
     old = tmp_path / "old"
@@ -447,7 +449,14 @@ async def test_a_small_per_run_tables_pieces_are_taken_as_cut_below_the_tier_flo
         await shared.close()
     assert all(tier_of(name) is not None for name in served)
     assert served.keys() == {piece.part for piece in part.pieces}
-    assert all(_as_written(served[piece.part], _body(tmp_path, piece.file), "run") for piece in part.pieces)
+    assert all(
+        [
+            await asyncio.to_thread(
+                _as_written, served[piece.part], await asyncio.to_thread(_body, tmp_path, piece.file), "run"
+            )
+            for piece in part.pieces
+        ]
+    )
     assert sum(applied.adopted) == len(part.pieces), applied.adopted
     assert sum(applied.listed_from_rows) == len(part.pieces), applied.listed_from_rows
 

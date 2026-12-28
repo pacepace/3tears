@@ -14,6 +14,7 @@ the floor the record's every bucket sets, read in the test from the published ve
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Iterator
 from pathlib import Path
@@ -119,7 +120,7 @@ async def test_a_late_files_row_older_than_an_entry_in_an_old_bucket_is_turned_a
         await world.caught_up()
         await _a_bucket_a_minute(world, range(3, 16))
         assert world.version().buckets() == [bucket(minute) for minute in range(2, 16)]
-        floor = _all_buckets_floor(world, ("S00", 1))
+        floor = await asyncio.to_thread(_all_buckets_floor, world, ("S00", 1))
         assert floor == stamp(2)
 
         world.upsert(RESULTS, [("S00", 1, 99)], minute=1)
@@ -177,7 +178,7 @@ async def test_a_copy_only_clear_at_a_buckets_edge_turns_away_what_it_should_and
         cleared = world.version()
         assert ("S00", 2) not in cleared.rows[RESULTS]
         assert cleared.record == [(bucket(5), 2, "S00", 2, edge)]
-        assert _all_buckets_floor(world, ("S00", 2)) == stamp(6)
+        assert await asyncio.to_thread(_all_buckets_floor, world, ("S00", 2)) == stamp(6)
 
         # a late row at the clear's own stamp: a copy-only clear removes rows at or below it
         late = TableDelta(name=RESULTS, types=TYPES, key=KEY, stamps=True)

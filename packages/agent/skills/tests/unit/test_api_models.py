@@ -249,7 +249,7 @@ class TestCreateSkillRequest:
     """``CreateSkillRequest`` mirrors ``SkillCreateInput`` minus identity."""
 
     def test_constructs_with_editable_fields(self) -> None:
-        req = CreateSkillRequest(name="deploy", summary="ship it")
+        req = CreateSkillRequest(name="deploy", summary="ship it", body="steps")
         assert req.name == "deploy"
         assert req.summary == "ship it"
         # Inherited defaults from SkillCreateInput stay single-sourced.

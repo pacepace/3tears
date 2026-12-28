@@ -8,15 +8,18 @@ failure's own message, which pytest keeps as written.
 from __future__ import annotations
 
 import ast
+import multiprocessing.connection
 import os
+import socket
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from huggingface_hub import constants as hub_constants
 import pytest
 
-from packages.evals.tests.offline_support import GUARD_THREAD, Connect, assert_no_connects
+from packages.evals.tests.offline_support import GUARD_THREAD, Connect, assert_no_connects, refuse_connects
 
 #: frames deeper than any shortened comparison keeps
 _FRAMES = tuple(
@@ -41,6 +44,42 @@ def test_a_refused_connect_fails_with_every_frame_of_its_record() -> None:
     assert "a connect to huggingface.co ('99.86.101.56', 443) from thread 'MainThread'" in said, said
     for frame in _FRAMES:
         assert said.count(frame) == 2, frame
+
+
+def test_the_process_waking_its_own_server_from_an_earlier_test_s_thread_is_no_connect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """core's shared Arrow stopper thread, left running by any earlier test that built a store, connects to that store's
+    own server whenever the store is freed: under the guard that failed whichever offline test was running, and the
+    refusal ended the thread. Here the same connect, made by a thread older than the guard, while it is in."""
+    guarded, answered = threading.Event(), []
+    with multiprocessing.connection.Listener(family="AF_UNIX") as listener:
+
+        def wake() -> None:
+            guarded.wait(30)
+            with multiprocessing.connection.Client(listener.address, family="AF_UNIX") as woken:
+                answered.append(woken.recv())
+
+        stopper = threading.Thread(target=wake, daemon=True)
+        stopper.start()
+        attempts = refuse_connects(monkeypatch)
+        guarded.set()
+        # an accept waits for ever where the connect was refused: serve only one that was made
+        server = threading.Thread(target=lambda: listener.accept().send("awake"), daemon=True)
+        server.start()
+        stopper.join(30)
+    assert_no_connects(attempts)
+    assert answered == ["awake"]
+
+
+def test_any_other_socket_is_still_refused(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """a unix socket elsewhere (a proxy's, a container engine's) can reach past the process, as an IP address does."""
+    attempts = refuse_connects(monkeypatch)
+    with socket.socket(socket.AF_UNIX) as elsewhere, pytest.raises(AssertionError, match="tried a connect"):
+        elsewhere.connect(str(tmp_path / "sock-proxy"))
+    with socket.socket(socket.AF_INET) as provider, pytest.raises(AssertionError, match="tried a connect"):
+        provider.connect_ex(("192.0.2.1", 443))
+    assert [made.address for made in attempts] == [str(tmp_path / "sock-proxy"), ("192.0.2.1", 443)]
 
 
 #: A process that loaded ``huggingface_hub`` (as ``voyageai`` does), then froze the clock with every connect refused,
