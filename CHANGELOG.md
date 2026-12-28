@@ -14,6 +14,20 @@ packages (bumped in lock-step).
 `[project.scripts]` in a merge, so a Claude Code session whose MCP config starts it failed with "Connection closed".
 The script is declared again, and a test checks it is installed. Nothing for a consumer to do but upgrade.
 
+### nats, core: a message whose headers take it past the server's limit is refused, not sent (#1450)
+
+**Fixed.** A NATS server counts a message's headers and payload together against `max_payload`, and closes the
+connection over one that passes it. The client counted the payload alone, so a message within a header block of the
+limit was sent: every subscription and request in flight on that connection was lost, and the caller waited out its
+timeout. Such a message is now refused before it is sent, and the connection stays up. It covers requests, JetStream
+publishes, change-log appends, and KV writes that expect a revision or expire.
+
+**For a consumer.** Near the limit a caller now gets the error a larger payload always gave (`RequestError`,
+`PayloadTooLargeError` or `KvValueTooLargeError`) where it got a timeout. Size a payload a little under
+`NatsClient.max_payload`, not to it. A request refused for its size names a `PayloadTooLargeError` as the cause of its
+`RequestError`, and a change too large for the git store to forward raises `ForwardTooLargeError`, not "the writer
+could not be reached". `3tears` reads that cause, so upgrade it together with `3tears-nats`, as the family always is.
+
 ### evals: an action's parameters refuse the argument combinations its operation refuses
 
 **Fixed:** an eval action's parameter model admitted a combination of arguments that its handler, or the operation it
