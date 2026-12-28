@@ -856,7 +856,7 @@ class RegistryServer:
         # or malformed key must fail startup loudly (the exception propagates out of serve) rather
         # than boot the registry into a silently-broken state.
         proxy_signer = ProxyAssertionSigner.from_secret(resolve_secret(get_proxy_assertion_signing_key_ref()))
-        # the delegated-token key: one key for one purpose, optional until the doors' windows close
+        # the delegated-token key: one key for one purpose, and a registry without it does not start
         delegated_signer = DelegatedTokenSigner.from_secret_ref(get_delegated_token_signing_key_ref())
 
         # the pop replay guard records each per-call proof nonce for single-use enforcement;

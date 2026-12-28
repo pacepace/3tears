@@ -57,6 +57,7 @@ from threetears.registry.client import ToolCallClient, ToolCallError
 from threetears.registry.proxy import CallProxy, ProxyCallResponse
 
 from .copy_entries import uniform_entry
+from .dispatch_auth import DELEGATED_SIGNER
 
 _NS = "test"
 _SERVING_POD = "serving-pod"
@@ -275,6 +276,7 @@ async def _composed[T: TearsTool](*, with_signer: bool, tool: T) -> tuple[ToolCa
         namespace=_NS,
         jwks_provider=lambda: {"keys": build_jwks({"kid-1": hub_pub})["keys"]},
         proxy_signer=proxy_signer if with_signer else None,
+        delegated_signer=DELEGATED_SIGNER,
     )
     proxy_nats = _ProxyNats(server, pod_nats)
     await proxy.start(proxy_nats)  # type: ignore[arg-type]
@@ -664,26 +666,3 @@ class TestTheForwardedCallCarriesADelegatedToken:
         empty = [record for record in caplog.records if "hub JWKS read empty" in record.getMessage()]
         assert len(empty) == 1, "the empty key set was not reported, or was reported per call"
         assert empty[0].levelname == "ERROR"
-
-    @pytest.mark.asyncio
-    async def test_a_delegated_signer_without_a_jwks_provider_warns_that_its_allowance_ends(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """the rollout allowance is deprecated, and says so at construction rather than silently.
-
-        a warning a deployment filters out still reaches an operator: the same text is logged.
-        """
-        from threetears.core.security import DelegatedTokenSigner  # noqa: PLC0415
-
-        delegated_key = Ed25519PrivateKey.generate()
-        delegated = DelegatedTokenSigner(signing_key=delegated_key, kid=jwk_thumbprint(delegated_key.public_key()))
-        with caplog.at_level("WARNING"), pytest.warns(DeprecationWarning, match=r"removed in a future minor release"):
-            CallProxy(
-                ToolCatalog(),
-                AllowAllAuthorizer(),
-                FakeReplayGuard(),
-                limit_guard=AllowAllLimitGuard(),
-                namespace=_NS,
-                delegated_signer=delegated,
-            )
-        assert any("removed in a future minor release" in record.getMessage() for record in caplog.records)

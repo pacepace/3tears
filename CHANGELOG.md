@@ -47,6 +47,25 @@ registers again beside each heartbeat, so an old one is heard for as long as it 
 - `ToolEndpoint.proves_delegation` is a method; the field behind it is `last_undeclared`, and the mark is no longer
   written to the catalog's bucket.
 
+### security: a process without a key it cannot work without does not start
+
+**Breaking.** A missing key was a warning at start, and from 2027-01-05 every call that needs it is refused, one by one,
+by a process that reports itself up. Now the process refuses to start and its error names the setting. A deployment that
+rolls stops at the first such pod and the old ones serve on. A version that refuses reaches a repo only when that repo
+takes 0.102.0: **set the values first, then take the version.**
+
+| Setting | Needed by |
+|---|---|
+| `THREETEARS_HUB_JWKS_ROOT_PUBLIC_KEY` | every process that checks the hub's tokens: the registry, each tool pod and agent, a host's gateway |
+| `THREETEARS_DELEGATED_TOKEN_SIGNING_KEY` (or what `THREETEARS_REGISTRY_DELEGATED_TOKEN_SIGNING_KEY_REF` names) | the registry |
+| the seed that a sender hands to `ServiceEnvelopeSigner.from_secret_ref` | that sender |
+
+- `hub_jwks_root_public_key_from_env()` raises where it returned `None`; `JwksTrust` and `CachedHubJwksProvider` always
+  have a root key. A tool server that is handed its own `jwks_provider` reads no setting.
+- `DelegatedTokenSigner.from_secret_ref(ref)` and `ServiceEnvelopeSigner.from_secret_ref(ref, issuer=, what=)` raise
+  `ValueError` where they returned `None`. The second no longer takes `window`.
+- `CallProxy(delegated_signer=...)` is required. The deprecated allowance for a signer without a `jwks_provider` is gone.
+
 ### mcp: `threetears-mcp` is installed again
 
 **Fixed.** The `threetears-mcp` command (the stdio channel bridge, `threetears-mcp channel`) was lost from 3tears-mcp's

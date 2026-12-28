@@ -61,6 +61,7 @@ from threetears.registry.catalog import CatalogEntry, ToolCatalog, ToolEndpoint
 from threetears.registry.proxy import CallProxy, ProxyCallRequest, ProxyCallResponse
 
 from .copy_entries import uniform_entry
+from .dispatch_auth import DELEGATED_SIGNER
 
 _ISS = "hub"
 _KID = "kid-1"
@@ -263,7 +264,7 @@ class TestProxyConstruction:
         # without a replay guard a captured pop could be replayed verbatim in-window; the guard is a
         # required constructor argument so a guardless (replay-vulnerable) proxy cannot be built.
         with pytest.raises(TypeError):
-            CallProxy(ToolCatalog(), AllowAllAuthorizer())  # type: ignore[call-arg]
+            CallProxy(ToolCatalog(), AllowAllAuthorizer(), delegated_signer=DELEGATED_SIGNER)  # type: ignore[call-arg]
 
 
 class TestDispatchIdentityEnforcement:
@@ -283,6 +284,7 @@ class TestDispatchIdentityEnforcement:
             limit_guard=AllowAllLimitGuard(),
             namespace="test",
             jwks_provider=jwks_provider,
+            delegated_signer=DELEGATED_SIGNER,
         )
         nc = AsyncMock()
         nc.request_raw = AsyncMock(return_value=_tool_reply())
@@ -486,6 +488,7 @@ class TestDispatchToolPodPrincipal:
             limit_guard=AllowAllLimitGuard(),
             namespace="test",
             jwks_provider=jwks_provider,
+            delegated_signer=DELEGATED_SIGNER,
         )
         nc = AsyncMock()
         nc.request_raw = AsyncMock(return_value=_tool_reply())
@@ -656,6 +659,7 @@ class TestDispatchUserAssertion:
             limit_guard=AllowAllLimitGuard(),
             namespace="test",
             jwks_provider=jwks_provider,
+            delegated_signer=DELEGATED_SIGNER,
         )
         nc = AsyncMock()
         nc.request_raw = AsyncMock(return_value=_tool_reply())
@@ -967,6 +971,7 @@ class TestDispatchUserAssertion:
             limit_guard=AllowAllLimitGuard(),
             namespace="test",
             jwks_provider=lambda: jwks,
+            delegated_signer=DELEGATED_SIGNER,
         )
         nc = AsyncMock()
         nc.request_raw = AsyncMock(return_value=_tool_reply())
@@ -1088,6 +1093,7 @@ class TestDispatchReactiveJwksRefresh:
             namespace="test",
             jwks_provider=provider,
             jwks_refresh=provider.refresh_now,
+            delegated_signer=DELEGATED_SIGNER,
         )
         nc = AsyncMock()
         nc.request_raw = AsyncMock(return_value=_tool_reply())
@@ -1184,6 +1190,7 @@ class TestVerificationObservability:
             limit_guard=AllowAllLimitGuard(),
             namespace="test",
             jwks_provider=provider,
+            delegated_signer=DELEGATED_SIGNER,
         )
         nc = AsyncMock()
         nc.request_raw = AsyncMock(return_value=_tool_reply())
@@ -1268,6 +1275,7 @@ class TestDispatchPopEnforcement:
             limit_guard=AllowAllLimitGuard(),
             namespace="test",
             jwks_provider=jwks_provider,
+            delegated_signer=DELEGATED_SIGNER,
         )
         nc = AsyncMock()
         nc.request_raw = AsyncMock(return_value=_tool_reply())
@@ -1509,6 +1517,7 @@ class TestAHostFailureIsAnsweredNotTimedOut:
             limit_guard=AllowAllLimitGuard(),
             namespace="test",
             jwks_provider=lambda: jwks,
+            delegated_signer=DELEGATED_SIGNER,
         )
         nc = AsyncMock()
         nc.request_raw = AsyncMock(return_value=pod_reply if pod_reply is not None else _tool_reply())
@@ -1635,6 +1644,7 @@ class TestAHostFailureIsAnsweredNotTimedOut:
             limit_guard=AllowAllLimitGuard(),
             namespace="test",
             jwks_provider=lambda: jwks,
+            delegated_signer=DELEGATED_SIGNER,
         )
         nc = AsyncMock()
         await proxy.start(nc)
@@ -1690,6 +1700,7 @@ class TestOneAnswerForEveryUnverifiedIdentity:
             limit_guard=AllowAllLimitGuard(),
             namespace="test",
             jwks_provider=lambda: jwks,
+            delegated_signer=DELEGATED_SIGNER,
         )
         nc = AsyncMock()
         nc.request_raw = AsyncMock(return_value=_tool_reply())

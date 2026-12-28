@@ -416,31 +416,22 @@ class TestPinnedSender:
 
 
 class TestSignerFromSecretRef:
-    @staticmethod
-    def _window() -> DoorWindow:
-        return DoorWindow(door="hub.claim_grant", opened=date(2026, 10, 8), required_from=date(2027, 1, 5))
-
     def test_a_provisioned_seed_gives_a_signer(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from threetears.core.security import ServiceEnvelopeSigner
 
         seed, pub = _seed_and_public()
         monkeypatch.setenv("TEST_ENVELOPE_SEED", seed)
         signer = ServiceEnvelopeSigner.from_secret_ref(
-            "env://TEST_ENVELOPE_SEED", issuer="svc", what="TEST_ENVELOPE_SEED", window=self._window()
+            "env://TEST_ENVELOPE_SEED", issuer="svc", what="TEST_ENVELOPE_SEED"
         )
-        assert signer is not None
         assert signer.signing_key.public_key().public_bytes_raw() == pub.public_bytes_raw()
 
-    def test_an_unprovisioned_seed_gives_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_a_sender_without_its_seed_does_not_start(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from threetears.core.security import ServiceEnvelopeSigner
 
         monkeypatch.delenv("TEST_ENVELOPE_SEED", raising=False)
-        assert (
-            ServiceEnvelopeSigner.from_secret_ref(
-                "env://TEST_ENVELOPE_SEED", issuer="svc", what="TEST_ENVELOPE_SEED", window=self._window()
-            )
-            is None
-        )
+        with pytest.raises(ValueError, match="TEST_ENVELOPE_SEED is not set"):
+            ServiceEnvelopeSigner.from_secret_ref("env://TEST_ENVELOPE_SEED", issuer="svc", what="TEST_ENVELOPE_SEED")
 
 
 class TestInProcessLedger:
