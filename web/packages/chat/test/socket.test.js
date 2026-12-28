@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { RELOADED_FOR_KEY, buildOf, openChatSocket, pageBuild, parseFrame, retryDelay, socketUrl } from "../src/index.js";
+import { SOCKET_HANDLERS } from "../src/socket.js";
 
 // a WebSocket stand-in: every one made is kept; the test opens, closes and talks to it
 class FakeSocket {
@@ -26,9 +27,10 @@ class FakeSocket {
     this.readyState = 1;
     this.onopen?.({});
   }
-  drop() {
+  /** @param {{ code?: number, reason?: string, wasClean?: boolean }} [ev] */
+  drop(ev = {}) {
     this.readyState = 3;
-    this.onclose?.({});
+    this.onclose?.(ev);
   }
   /** @param {unknown} f */
   frame(f) {
@@ -170,6 +172,60 @@ test("stop while waiting to reopen cancels the try", () => {
   s.stop();
   assert.equal(timers.due.length, 0);
   assert.equal(FakeSocket.made.length, 1);
+});
+
+test("onClose hears each socket's close event and its attempt number, and reopening goes on", () => {
+  /** @type {[unknown, number][]} */
+  const heard = [];
+  const { s, timers, last } = setup({ onClose: (/** @type {unknown} */ ev, /** @type {number} */ n) => void heard.push([ev, n]) });
+  last().open();
+  last().drop({ code: 1006, reason: "", wasClean: false });
+  timers.run();
+  last().drop({ code: 1011, reason: "busy", wasClean: true });
+  assert.deepEqual(heard, [
+    [{ code: 1006, reason: "", wasClean: false }, 1],
+    [{ code: 1011, reason: "busy", wasClean: true }, 2],
+  ]);
+  assert.equal(s.status, "reconnecting");
+  assert.equal(timers.due.length, 1);
+});
+
+test("onClose returning false stops it: no reopen, status stopped and told, no more callbacks", () => {
+  const seen = [];
+  const { s, timers, last } = setup({
+    onStatus: (/** @type {string} */ st) => seen.push(st),
+    onClose: (/** @type {{ code?: number }} */ ev) => (ev.code === 4401 ? false : undefined),
+    onFrame: () => seen.push("frame"),
+  });
+  last().open();
+  const sock = last();
+  sock.drop({ code: 4401, reason: "identity changed" });
+  sock.frame({ type: "x" });
+  assert.equal(timers.due.length, 0);
+  assert.equal(FakeSocket.made.length, 1);
+  assert.equal(s.status, "stopped");
+  assert.equal(s.send({ type: "message" }), false);
+  assert.deepEqual(seen, ["connected", "stopped"]);
+});
+
+test("an onClose that throws still reopens, and the throw is raised", () => {
+  const { s, timers, last } = setup({
+    onClose: () => {
+      throw new Error("app bug");
+    },
+  });
+  last().open();
+  assert.throws(() => last().drop({ code: 1006 }), /app bug/);
+  assert.equal(s.status, "reconnecting");
+  assert.equal(timers.due.length, 1);
+});
+
+test("every callback the socket reads is in SOCKET_HANDLERS, so a wrapper forwarding that list misses none", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const source = await readFile(new URL("../src/socket.js", import.meta.url), "utf8");
+  const read = new Set([...source.matchAll(/handlers\.(on[A-Za-z]+)/g)].map((m) => m[1]));
+  assert.ok(read.size >= 8, `the scan found too few callbacks: ${[...read]}`);
+  assert.deepEqual([...read].sort(), [...SOCKET_HANDLERS].sort());
 });
 
 test("a page's build is its module scripts, in any order; a page naming none says nothing", () => {

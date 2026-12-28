@@ -53,6 +53,7 @@ Writes are appends of new versions (3tears' versioned append: one COPY a page, n
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -394,7 +395,9 @@ async def read_decisions(l3: Any, record: KeepRecord, table: str, state: str) ->
         types=_DECISION_TYPES,
         page_size=_PAGE,
     )
-    return decode_run_keys(await _joined(pages, DECISION_SCHEMA))
+    read = await _joined(pages, DECISION_SCHEMA)
+    # a state's every decision (hundreds of thousands at a night's size): decoded on a thread, never on the loop
+    return await asyncio.to_thread(decode_run_keys, read)
 
 
 async def read_heads(l3: Any, record: KeepRecord, groups: pa.Table) -> pa.Table:
@@ -422,7 +425,8 @@ async def read_heads(l3: Any, record: KeepRecord, groups: pa.Table) -> pa.Table:
         order_by=_RUN_ORDER,
         types=_DECISION_TYPES,
     )
-    return _decisions(heads)
+    # a row a group, thousands of them: on a thread, as read_spans' rows
+    return await asyncio.to_thread(_decisions, heads)
 
 
 async def read_spans(l3: Any, record: KeepRecord, spans: pa.Table) -> pa.Table:
@@ -461,7 +465,10 @@ async def read_spans(l3: Any, record: KeepRecord, spans: pa.Table) -> pa.Table:
         hi=spans.column("hi").combine_chunks(),
         types=_DECISION_TYPES,
     )
-    return _decisions(read)
+    # Every row read is decoded, so on a thread: Arrow's kernels let the interpreter lock go, and the loop goes on. Of
+    # 120,000 decisions it is ~1 ms of CPU on a quiet host, but it writes fresh pages for every column, and on a virtual
+    # machine that must ask its host for each it held the loop 0.47 s (#1628, 2026-12-21)
+    return await asyncio.to_thread(_decisions, read)
 
 
 def _refuse_overlapping_spans(spans: pa.Table) -> None:

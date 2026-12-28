@@ -4,7 +4,8 @@ Each backend is one WAL database file of this process on ``/dev/shm`` (:mod:`~th
 why a file and not memdb, with the numbers), shared by name within the process as the memdb was, and gone with the
 process. Threads keep their own connections; WAL lets readers read while one writer writes. Every table declares
 its eviction policy (:mod:`threetears.core.eviction`), and the process holds its L1 under one byte budget, evicting
-``EVICTABLE`` rows least recently used first (:mod:`~threetears.core.cache.l1_lru`). Schema is derived
+``EVICTABLE`` rows least recently used first (:mod:`~threetears.core.cache.l1_lru`). A reserve of the volume is
+kept free of the database's growth, so a delete always has room (:meth:`SQLiteBackend.hold_reserve`). Schema is derived
 from SQLAlchemy metadata, with type-aware serialization/deserialization for
 UUID, datetime, date, time, JSON, boolean, vector, bytea and exact NUMERIC columns.
 
@@ -102,6 +103,10 @@ _MMAP_BYTES: Final = 256 * 1024 * 1024
 #: what the WAL is truncated back to after a checkpoint (bytes): the WAL is tmpfs memory too, and SQLite otherwise
 #: leaves it at its largest. 4 MiB is the default autocheckpoint's 1000 pages
 _WAL_KEEP_BYTES: Final = 4 * 1024 * 1024
+#: names the bytes of the L1 volume the database may not grow into; ``0`` holds nothing back
+_L1_RESERVE_ENV: Final = "THREETEARS_L1_RESERVE_BYTES"
+#: the reserve when the variable is unset: a WAL at its kept size, and the checkpoint that moves it into the database
+_RESERVE_BYTES: Final = 2 * _WAL_KEEP_BYTES
 
 #: the type code of an exact ``NUMERIC`` column, before its ``_<scale>`` suffix
 _DECIMAL_CODE = "INTEGER_DECIMAL"
@@ -118,6 +123,26 @@ _ABOVE_EVERY_VALUE: Mapping[str, bool] = MappingProxyType(
 _BELOW_EVERY_VALUE: Mapping[str, bool] = MappingProxyType(
     {"=": False, "!=": True, "<>": True, "<": False, "<=": False, ">": True, ">=": True}
 )
+
+
+def _reserve_from_env() -> int:
+    """the bytes of the L1 volume the database may not grow into: ``THREETEARS_L1_RESERVE_BYTES``, else twice the
+    WAL's kept size.
+
+    :return: bytes; ``0`` holds nothing back
+    :rtype: int
+    :raises ValueError: when the variable is set and not a count of bytes
+    """
+    named = os.environ.get(_L1_RESERVE_ENV)
+    if not named:
+        return _RESERVE_BYTES
+    try:
+        reserve = int(named)
+    except ValueError:
+        raise ValueError(f"{_L1_RESERVE_ENV} must be a number of bytes, 0 or more, got {named!r}") from None
+    if reserve < 0:
+        raise ValueError(f"{_L1_RESERVE_ENV} must be a number of bytes, 0 or more, got {named!r}")
+    return reserve
 
 
 def _decimal_code_scale(col_type: str) -> int | None:
@@ -221,6 +246,15 @@ class SQLiteBackend:
         self._table_keys: Mapping[str, tuple[str, ...]] = MappingProxyType({})
         #: per table, bound on its first read and replaced whole
         self._counters: Mapping[str, TableCounters] = MappingProxyType({})
+        #: the bytes of the volume the database may not grow into, read as the file is opened
+        self._reserve = 0
+        #: the database's page size, read as the file is opened
+        self._page_bytes = 0
+        #: the most pages the database may hold (:meth:`hold_reserve`); ``None`` until first measured. Replaced
+        #: whole; each thread's connection takes it on its next use
+        self._max_pages: int | None = None
+        #: whether a write was last refused at the reserve, so the refusal is said once
+        self._reserve_reached = False
 
     @property
     def store_name(self) -> str:
@@ -272,6 +306,8 @@ class SQLiteBackend:
 
     def _open(self) -> None:
         """take this process's file for the name, make it a WAL database, and join the process's budget."""
+        # read before the file is taken: a reserve that is not a count of bytes refuses the open, with nothing held
+        self._reserve = _reserve_from_env()
         directory = self._directory if self._directory is not None else l1_file.l1_directory()
         self._path = l1_file.acquire(self._db_name, directory)
         try:
@@ -288,6 +324,7 @@ class SQLiteBackend:
         # its last connection: a test suite builds thousands, and /dev/shm is memory
         # collected: a finalizer runs inside whatever the collection interrupted, l1_file's own lock held included
         self._release = weakref.finalize(self, l1_file.collected, self._path)
+        self._page_bytes = int(anchor.execute("PRAGMA page_size").fetchone()[0])
         self.budget.join(self, directory)
 
     def declare(self, table: str, policy: Declared) -> None:
@@ -391,6 +428,9 @@ class SQLiteBackend:
                 sqlite3.register_adapter(uuid_type, str)
             self._initialized = True
 
+        if self._max_pages is None and self._path is not None:
+            self.hold_reserve(self.budget.volume_free(self, self._path.parent))
+
         log.debug(
             "SQLite L1 cache initialized",
             extra={"extra_data": {"table_count": len(self._schema_info), "new_tables": new_tables}},
@@ -408,9 +448,82 @@ class SQLiteBackend:
         if conn is None:
             conn = self._make_connection()
             self._local.conn = conn
+            self._local.max_pages = None
             with self._pool_lock:
                 self._pooled_connections = (*self._pooled_connections, conn)
+        max_pages = self._max_pages
+        if max_pages is not None and self._local.max_pages != max_pages:
+            # SQLite's page limit is a connection's own: each thread's takes the store's on its next use
+            conn.execute(f"PRAGMA max_page_count={max_pages}")
+            self._local.max_pages = max_pages
         return _PooledConnection(conn)
+
+    def hold_reserve(self, free: int | None = None) -> None:
+        """bound the database's growth so a reserve of its volume stays free; blocking (a pragma, and a ``statvfs``
+        when ``free`` is not given): the opener's thread once, the ledger's thread at every measure, and a writer's
+        when its write is refused.
+
+        **Why.** The file is a WAL database. A delete appends frames to the WAL, and a checkpoint grows the database
+        by the frames the WAL holds, so both need free bytes: on a volume with none, every delete and every checkpoint
+        raises ``database or disk is full``, and nothing that would make room can run (measured on a 32 MB volume,
+        2026-12-24: writes, deletes and ``wal_checkpoint`` in every mode all refused at 0 bytes free, until the process
+        ended). So the database stops growing while ``THREETEARS_L1_RESERVE_BYTES`` of the volume are still free.
+
+        **How.** SQLite's own page limit (``PRAGMA max_page_count``): a write that needs a page past it raises the
+        same ``database or disk is full``, a write that fits pages a delete freed is taken, and a delete, which takes
+        no new page, is never refused. The limit is the pages held now plus half of what the volume has free beyond
+        the reserve: half, because a page written is in the WAL before it is in the database, and holds bytes in both
+        until the checkpoint. Each measure moves the limit to what the volume then has.
+
+        :param free: the volume's free bytes as the ledger read them (:meth:`L1Ledger.volume_free`, or its measure);
+            ``None`` reads them here
+        :ptype free: int | None
+        :return: nothing
+        :rtype: None
+        """
+        if self._path is None or not self._initialized or not self._reserve:
+            return
+        if free is None:
+            stat = os.statvfs(self._path.parent)
+            free = stat.f_bavail * stat.f_frsize
+        # the checkpoint still owed grows the database by what the WAL holds, so a WAL larger than the reserve
+        # allows for (one transaction's, before it is truncated back) is held for in the reserve's place
+        held_back = max(self._reserve, self.side_bytes() + _WAL_KEEP_BYTES)
+        room = max(0, free - held_back) // 2
+        [(pages,)] = self.get_connection().execute("PRAGMA page_count").fetchall()
+        self._max_pages = int(pages) + room // self._page_bytes
+        if room >= self._page_bytes:
+            self._reserve_reached = False
+
+    def _room_made(self, refused: sqlite3.OperationalError) -> bool:
+        """whether a write refused for room may be tried again: the page limit, measured again, is higher.
+
+        :param refused: what the write raised
+        :ptype refused: sqlite3.OperationalError
+        :return: ``True`` when the limit rose
+        :rtype: bool
+        """
+        if refused.sqlite_errorcode != sqlite3.SQLITE_FULL or not self._reserve:
+            return False
+        before = self._max_pages
+        self.hold_reserve()
+        after = self._max_pages
+        if before is not None and after is not None and after > before:
+            return True
+        if not self._reserve_reached:
+            self._reserve_reached = True
+            log.error(
+                "L1 volume reserve reached: writes that grow the L1 are refused until rows are deleted",
+                extra={
+                    "extra_data": {
+                        "env": _L1_RESERVE_ENV,
+                        "reserve_bytes": self._reserve,
+                        "store": self._db_name,
+                        "file_bytes": self.file_bytes(),
+                    }
+                },
+            )
+        return False
 
     @staticmethod
     def _pk_columns(primary_key: KeyColumn | KeyColumns) -> KeyColumns:
@@ -513,6 +626,8 @@ class SQLiteBackend:
         :return: how many rows were written
         :rtype: int
         :raises ValueError: when the rows do not all name the same columns
+        :raises sqlite3.OperationalError: ``database or disk is full`` when the rows need more pages than the
+            volume's reserve leaves (:meth:`hold_reserve`); nothing is written
         """
         pk_cols = self._pk_columns(primary_key)
         schema = self._schema_info.get(table, {})
@@ -536,7 +651,13 @@ class SQLiteBackend:
                 f"ON CONFLICT ({', '.join(quote_identifier(c) for c in pk_cols)}) {on_conflict}"
             )
             values = [tuple(self.serialize_value(row[c], schema.get(c, "TEXT")) for c in columns) for row in rows]
-            self._in_write_transaction(lambda conn: conn.executemany(sql, values))
+            try:
+                self._in_write_transaction(lambda conn: conn.executemany(sql, values))
+            except sqlite3.OperationalError as refused:
+                # the page limit is as old as the last measure: the volume may have more room now
+                if not self._room_made(refused):
+                    raise
+                self._in_write_transaction(lambda conn: conn.executemany(sql, values))
             if table in self._evictable:
                 positions = [columns.index(c) for c in pk_cols]
                 self.budget.written(
@@ -1121,6 +1242,8 @@ class SQLiteBackend:
             self._release = None
             self._path = None
         self._initialized = False
+        self._max_pages = None
+        self._reserve_reached = False
         self._schema_info = MappingProxyType({})
         self._policies = MappingProxyType({})
         self._evictable_tables = frozenset()

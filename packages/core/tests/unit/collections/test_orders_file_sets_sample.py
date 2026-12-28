@@ -8,6 +8,7 @@ page, or the page without the sample, turns this file red.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import re
 import textwrap
@@ -51,7 +52,11 @@ async def test_the_sample_runs_and_prints_every_line_the_page_shows(
     """Flips if the sample fails, or prints anything other than what the page says it prints."""
     await _sample().main(tmp_path)
     printed = set(capsys.readouterr().out.splitlines())
-    shown = [line for block in _TEXT.findall(_PAGE.read_text(encoding="utf-8")) for line in block.splitlines()]
+    shown = [
+        line
+        for block in _TEXT.findall(await asyncio.to_thread(_PAGE.read_text, encoding="utf-8"))
+        for line in block.splitlines()
+    ]
     assert len(shown) >= 15, "the page's output blocks were not found"
     missing = [line for line in shown if line not in printed]
     assert not missing, "the page shows lines the sample did not print:\n" + "\n".join(missing)

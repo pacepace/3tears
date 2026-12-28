@@ -13,12 +13,12 @@ from collections.abc import Mapping
 from functools import partial
 from typing import Annotated, Any, get_args
 
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, model_validator
 
 from threetears.evals.actions import render
 from threetears.evals.actions.blind_reads import Rater
 from threetears.evals.actions.catalogue import Action, Caller, ConformanceStage, HappyPathNotApplicable
-from threetears.evals.actions.params import CampaignId, ReadAspect
+from threetears.evals.actions.params import CampaignId, ReadAspect, refused_as_input
 from threetears.evals.kernel.claims.cuts import cut_of
 from threetears.evals.kernel.claims.grading import claim_evidence_digest, criterion_fingerprint, criterion_steps
 from threetears.evals.kernel.claims.grading import grade_tally
@@ -37,8 +37,10 @@ from threetears.evals.ops.claim_reads import (
     claim_read_repeat,
     claim_read_sheet,
     claim_reads_list,
+    refuse_a_claim_draw_not_over_one_source,
+    refuse_a_claim_skip_that_answers,
 )
-from threetears.evals.ops.claim_rechecks import claim_recheck
+from threetears.evals.ops.claim_rechecks import claim_recheck, refuse_a_recheck_not_over_one_source
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import JobsStarted
 from threetears.evals.ops.runs import PERSON_DESCRIPTION
@@ -87,13 +89,39 @@ class ClaimReadCreateParams(EvalBaseModel):
     ] = "truth"
     claim_items: Annotated[
         int | None,
-        Field(ge=1, description="The claims planned in all, spread over the strata; omitted is the default plan."),
+        Field(
+            ge=1,
+            description="The claims planned in all, spread over the strata; omitted is the default plan. Not with "
+            "per_stratum.",
+        ),
     ] = None
     per_stratum: Annotated[
         dict[ClaimStratum, int] | None,
-        Field(description="The claims planned per stratum, fixed now; a stratum left out plans none."),
+        Field(
+            description="The claims planned per stratum, fixed now; a stratum left out plans none. Not with "
+            "claim_items."
+        ),
     ] = None
     read_name: Annotated[str | None, Field(min_length=1, description="What the read is called.")] = None
+
+    @model_validator(mode="after")
+    def _one_source_and_one_plan(self) -> ClaimReadCreateParams:
+        """Refuse a draw naming neither source or both, an aspect without its campaign, or both plans, as the
+        operation does.
+
+        :raises RefusedInput: Naming which.
+        """
+        refused_as_input(
+            lambda: refuse_a_claim_draw_not_over_one_source(
+                self.campaign_id,
+                self.run_ids,
+                aspect=self.read_aspect,
+                planned_items=self.claim_items,
+                planned=self.per_stratum,
+            ),
+            parameters=("campaign_id", "run_ids", "read_aspect", "claim_items", "per_stratum"),
+        )
+        return self
 
 
 class ClaimReadSheetParams(EvalBaseModel):
@@ -117,6 +145,18 @@ class ClaimReadAnswerParams(EvalBaseModel):
         bool, Field(description="The person passes on the item: no verdict or preference. A skip is an answer.")
     ] = False
     answer_reason: Annotated[str, Field(description="The person's own words for the answer, where given.")] = ""
+
+    @model_validator(mode="after")
+    def _a_skip_answers_nothing(self) -> ClaimReadAnswerParams:
+        """Refuse a skip carrying an answer, as the read does.
+
+        :raises RefusedInput: ``skip`` with ``claim_answers``.
+        """
+        refused_as_input(
+            lambda: refuse_a_claim_skip_that_answers(self.item, skipped=self.skip, answers=self.claim_answers),
+            parameters=("skip", "claim_answers"),
+        )
+        return self
 
 
 class ClaimReadParams(EvalBaseModel):
@@ -172,6 +212,18 @@ class ClaimRecheckParams(EvalBaseModel):
         float,
         Field(gt=0, description="The most the re-check may spend, at or below the host's out-of-run cap."),
     ]
+
+    @model_validator(mode="after")
+    def _one_source(self) -> ClaimRecheckParams:
+        """Refuse a re-check naming neither source or both, or an aspect without its campaign, as the operation does.
+
+        :raises RefusedInput: Naming which.
+        """
+        refused_as_input(
+            lambda: refuse_a_recheck_not_over_one_source(self.campaign_id, self.run_ids, aspect=self.read_aspect),
+            parameters=("campaign_id", "run_ids", "read_aspect"),
+        )
+        return self
 
 
 class ClaimReadsListParams(EvalBaseModel):

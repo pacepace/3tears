@@ -12,7 +12,8 @@ module's tests.
 from __future__ import annotations
 
 import pickle
-from collections.abc import Iterator
+import threading
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
 
 import pytest
@@ -536,6 +537,35 @@ async def test_read_spans_hashes_the_spans_not_the_rows_read_at_night_size(
     assert max(hashed, default=0) <= spans_count, (
         f"the read hashed {max(hashed)} values of one column: the rows read ({rows}), not the spans ({spans_count})"
     )
+
+
+async def test_no_read_decodes_its_rows_on_the_loop(monkeypatch: pytest.MonkeyPatch, db: Any) -> None:
+    """Flips if a read of decisions turns its rows' sentinels back to NULL on the event loop: work that grows with the
+    rows read (:func:`decode_run_keys`, two kernels a column), which held a pool runner's loop 0.47 s (#1628)."""
+    decoding: list[int] = []
+    if_else = pc.if_else
+
+    def recorded(*args: Any, **kwargs: Any) -> Any:
+        decoding.append(threading.get_ident())
+        return if_else(*args, **kwargs)
+
+    stored = _stored(_runs(3), kept=[True] * 3)
+    monkeypatch.setattr(keep_record, "read_prefix_ranges_arrow", _Asked(stored))
+    monkeypatch.setattr(keep_record, "read_prefix_heads_arrow", _Asked(stored))
+    _seed(db, _decision("PA", "lsf_feed_race", 1, kept=True, epoch=5))
+    group = _groups("pres")
+    span = group.append_column("lo", pa.array([_T0], pa.int64())).append_column("hi", pa.array([_T0 + 1], pa.int64()))
+    reads: dict[str, Callable[[], Awaitable[Any]]] = {
+        "read_spans": lambda: read_spans(object(), _RECORD, span.cast(SPAN_SCHEMA)),
+        "read_heads": lambda: read_heads(object(), _RECORD, group),
+        "read_decisions": lambda: read_decisions(_L3(db), _RECORD, "lsf_feed_race", "PA"),
+    }
+    for name, read in reads.items():
+        decoding.clear()
+        with monkeypatch.context() as watched:
+            watched.setattr(pc, "if_else", recorded)
+            assert (await read()).num_rows
+        assert decoding and threading.get_ident() not in decoding, f"{name} decoded its rows on the loop"
 
 
 async def test_read_spans_of_no_span_reads_nothing(monkeypatch: pytest.MonkeyPatch) -> None:

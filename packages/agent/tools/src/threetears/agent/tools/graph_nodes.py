@@ -70,6 +70,7 @@ from langchain_core.messages import SystemMessage, ToolMessage
 from threetears.agent.tools.text_window import window_text
 from threetears.agent.tools.chunker import ChunkResult, chunk_content
 from threetears.agent.tools.context import ToolContextManager
+from threetears.interfaces.message_text import message_text
 from threetears.observe import contain, get_logger
 from threetears.search.contracts import SEARCH_RESULTS_METADATA_KEY, SearchResultsMetadata
 
@@ -142,7 +143,7 @@ def create_context_enrichment_node(
             return {"messages": []}
 
         last_msg = messages[-1]
-        content = last_msg.content if hasattr(last_msg, "content") else str(last_msg)
+        content = message_text(last_msg)
 
         if keywords is not None:
             words = set(content.lower().split())
@@ -353,8 +354,10 @@ def create_context_save_node(
             if tool_name is None:
                 tool_name = "unnamed_tool"
 
-            raw = msg.content or ""
-            content: str = raw if isinstance(raw, str) else str(raw)
+            # What is kept here is text a reader searches and the prompt quotes, so a
+            # result of blocks keeps its text blocks. An image's data is no text to
+            # search, and str() of the list would store the list's Python repr.
+            content = message_text(msg)
             # The copy kept here is a window, and it says so first: the whole
             # result is chunked below, so the rest is found by searching those
             # rather than by asking the tool again. The descriptions are of the

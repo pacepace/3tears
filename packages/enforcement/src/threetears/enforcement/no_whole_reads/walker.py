@@ -7629,10 +7629,15 @@ class _ModuleWalk(ast.NodeVisitor):
         (:data:`JUDGED_BY_STATEMENTS`): a helper whose callers are judged otherwise (a statement builder) has its inner
         calls judged in its body, as any function's.
 
+        A function nested in a helper (``read_nearest``'s ``ranked``, the read it asks again) is that helper's body: the
+        helper is the outermost function the walk is in, never the nested one, whose name says nothing. A function
+        nested in any other function is judged as that function's own code, whatever it is named (a closure called
+        ``joined``, a step's name, is no step).
+
         :return: whether it is
         :rtype: bool
         """
-        function = self._function_node
+        function = self._function_nodes[0] if self._function_nodes else None
         return (
             function is not None
             and function.name in JUDGED_BY_STATEMENTS

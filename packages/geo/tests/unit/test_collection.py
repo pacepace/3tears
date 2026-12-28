@@ -9,6 +9,7 @@ agree with each other.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -91,7 +92,9 @@ def _make_collection(
 
     async def _loader(layer: str, version: int, bounds: BoundingBox) -> pa.Table:
         calls.append((layer, version, bounds))
-        return pa.Table.from_pylist(list(source))
+        # on a thread, as a source's read is: 3,000 rows of WKB made into a table on the loop held it 0.254 s on
+        # brooks-14th-mbp (2026-12-08, #1444)
+        return await asyncio.to_thread(pa.Table.from_pylist, list(source))
 
     registry = CollectionRegistry()
     registry.configure(l1_backend=None, l2_client=None, l3_pool=None)
@@ -717,7 +720,13 @@ class TestRowsCrossThroughSharedMemory:
         tile = TileId(z=12, x=812, y=1620)
         bounds = tile_bounds(tile)
         step = (bounds.max_lon - bounds.min_lon) / 4_000
-        rows = [_tract_row(f"t{n}", lon=bounds.min_lon + step * n, lat=bounds.min_lat + 0.001) for n in range(3_000)]
+
+        def made() -> list[dict[str, Any]]:
+            lat = bounds.min_lat + 0.001
+            return [_tract_row(f"t{n}", lon=bounds.min_lon + step * n, lat=lat) for n in range(3_000)]
+
+        # 3,000 polygons are the test's setup, and the tile decoded below its check: neither a turn of its loop
+        rows = await asyncio.to_thread(made)
         collection, _ = _make_collection(tmp_path, rows=rows)
         crossed: list[tuple[Any, ...]] = []
         real_run = ProcessWorkers.run
@@ -731,7 +740,8 @@ class TestRowsCrossThroughSharedMemory:
         built = await collection.compute(("census_tracts", 3, tile.z, tile.x, tile.y))
 
         assert built is not None
-        assert len(mapbox_vector_tile.decode(built["mvt"])["census_tracts"]["features"]) == 3_000
+        tile_layers = await asyncio.to_thread(mapbox_vector_tile.decode, built["mvt"])
+        assert len(tile_layers["census_tracts"]["features"]) == 3_000
         assert _runs("tile", "worker") == before + 1
         assert len(crossed) == 1 and _plain_bytes(crossed[0]) < 64, crossed
         handoff = crossed[0][0]

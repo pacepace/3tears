@@ -22,6 +22,7 @@ the bug is real.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -151,7 +152,7 @@ async def test_an_upsert_of_one_instant_in_the_other_spelling_leaves_one_row(
         rows = (await _rail_rows(10), _export_rows(tmp_path, 11, deleted=True))
     await backend.apply([ChangePage(ROWS, "snaps", rows[0])])
     await backend.apply([ChangePage(ROWS, "snaps", rows[1])])
-    held = _held(store)
+    held = await asyncio.to_thread(_held, store)
     assert held.num_rows == 1, held.to_pylist()
     assert held["votes"].to_pylist() == [11]
     assert held["is_deleted"].to_pylist() == [True]
@@ -165,7 +166,7 @@ async def test_a_delete_named_as_its_epoch_record_names_it_removes_an_export_fil
     await backend.apply([ChangePage(ROWS, "snaps", _export_rows(tmp_path, 10))])
     keys = pa.table({"state": ["VA"], "source_timestamp": [key_text(_AT, instant=True)], "candidate_id": ["1"]})
     await backend.apply([ChangePage(KEYS, "snaps", keys)])
-    held = _held(store)
+    held = await asyncio.to_thread(_held, store)
     assert held.num_rows == 0, held.to_pylist()
 
 
@@ -188,5 +189,5 @@ async def test_a_delete_marker_of_an_arrow_timestamp_key_removes_a_rail_row(
     markers = _saved(tmp_path, delta, "deletes").select(list(_KEY))
     assert markers["source_timestamp"].to_pylist() == ["2026-11-03 23:59:00.000000"]
     await backend.apply([ChangePage(KEYS, "snaps", markers)])
-    held = _held(store)
+    held = await asyncio.to_thread(_held, store)
     assert held.num_rows == 0, held.to_pylist()

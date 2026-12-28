@@ -80,12 +80,24 @@ def test_the_newest_release_s_notes_name_every_minor_it_ships() -> None:
 
 
 def test_the_shipped_versions_reach_what_this_build_writes() -> None:
-    """The walk reads something: each space's shipped versions end at the minor this build writes."""
+    """The walk reads something: each space's history ends at the minor this build writes, and that minor is either
+    shipped by the newest release or named by an earlier release's notes. A release that moves no minor ships none,
+    so its list is empty; the minor it writes is then one an earlier release shipped and noted."""
     releases = tomllib.loads(MIGRATIONS.read_text(encoding="utf-8"))["release"]
-    found = _shipped(_histories(), releases)
+    histories = _histories()
+    found = _shipped(histories, releases)
+    earlier = " ".join(" ".join(release.get("notes", [])) for release in releases[1:])
+    writes = {
+        "core": (versioning.CORE_SCHEMA_VERSION, versioning.CORE_SCHEMA_MINOR),
+        "durable": (versioning.DURABLE_SCHEMA_VERSION, versioning.DURABLE_SCHEMA_MINOR),
+    }
 
-    assert found["core"][-1] == (versioning.CORE_SCHEMA_VERSION, versioning.CORE_SCHEMA_MINOR)
-    assert found["durable"][-1] == (versioning.DURABLE_SCHEMA_VERSION, versioning.DURABLE_SCHEMA_MINOR)
+    for space, current in writes.items():
+        assert histories[space] and histories[space][-1] == current, (space, histories[space][-1:], current)
+        if found[space]:
+            assert found[space][-1] == current, (space, found[space], current)
+        else:
+            assert _named(earlier, space, current), f"no release ships or names {space} {current}"
 
 
 def test_a_version_is_named_only_by_a_note_for_it() -> None:

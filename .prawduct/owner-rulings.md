@@ -7,6 +7,21 @@
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
 
+**2026-12-25 (#1691 rides 0.102.0).** While 0.102.0 was being built, the owner, in the metallm-deploy session: "this
+one too: 3tears 1691 fixes 21 flaky tests". So #1691 (fix flaky tests at their causes, head 51b8e089e) is merged into
+release/0.102.0, and the 2026-12-24 entry on what 0.102.0 carries gains it.
+
+**2026-12-24 (what 0.102.0 carries).** Asked in the metallm-deploy session whether 0.102.0 should hold #1676, #1677,
+#1637, the fix for tool arguments that accept an empty call their code refuses, #1645, #1646, #1651, #1623 to #1625,
+#1685, #1661 and scriob's two asks (a public renderer for the default metrics registry, and a per-attempt close hook
+in `@3tears/web-chat`), holding #1643 for a design talk and leaving #1447 out, the owner: "Yes to both". The
+question's wording is the session's; only the quoted words are the owner's.
+
+**2026-12-23 (the YugabyteDB batch groups go to develop as a pull request).** Asked whether to open a pull request into
+develop for Chunk 05 of the test-speed plan (the tests that share a migrated schema run in one batch on YugabyteDB;
+measured at 34,062 s of test time against 64,891 s ungrouped), the owner: "yes open PR but don't merge it". The
+maintainer merges. The question's wording is the session's; only the quoted words are the owner's.
+
 **2026-12-23 (YugabyteDB runs on a merge, not on every push to a pull request).** Every push to a non-draft pull
 request into develop or main started a whole YugabyteDB run on the shared pool, and four were competing for it for four
 hours. Asked (the session's wording) whether to stop pull-request pushes from starting a YugabyteDB run, the owner:
@@ -77,6 +92,11 @@ operator still sees a provider changing what it takes.
 had held the testament pool for up to 100 minutes. Asked whether to cancel both, and whether CI should cancel such runs
 when a pull request merges, as a small pull request of its own: "1 yes", then "2 yes". Lands in
 `.github/workflows/cancel-closed.yml`.
+
+**2026-12-22 (monad-1 is ours to look after).** Asked to tell monad-1's owner about the YugabyteDB suite's stalls
+there, the owner: "We have to solve this ourselves, those slots were gifted in the condition he not have to manage it.
+What can we fix our side, or in testament?" So a fault that shows on a lent runner is fixed in this repo or in
+testament, and its owner is not asked to act.
 
 **2026-12-22 (the unit suite's retry goes back).** Asked whether to restore the retry in #1558 and #1447: "Yes retry
 back in both, after confirming it does not in fact hide flaky tests. I think the opposite is true: without the retry,

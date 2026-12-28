@@ -135,6 +135,18 @@ def _parts(store: SharedArrowStore) -> dict[str, Path]:
     return dict(held_parts(store.root, current.name, "lsf"))
 
 
+def _part_rows(path: Path) -> pa.Table:
+    """a part's file read whole: the async tests call it on a thread, never on the loop."""
+    with pa.memory_map(str(path)) as mapped:
+        return pa.ipc.open_file(mapped).read_all()
+
+
+def _lsf_rows(store: SharedArrowStore, version: str) -> int:
+    """the rows ``lsf`` holds in ``version``: a mapped read, so the async tests call it on a thread."""
+    with read_version(store.root, version) as mapped:
+        return int(mapped.tables["lsf"].num_rows)
+
+
 def _by_state(store: SharedArrowStore) -> dict[str, list[str]]:
     """each state's tiers the current version holds."""
     found: dict[str, list[str]] = {}
@@ -224,11 +236,13 @@ async def test_a_start_of_the_nights_runs_holds_a_bounded_number_of_tiers_a_stat
     backend = _backend(store, merges=merges)
     try:
         await backend.apply([ChangePage(ROWS, "lsf", rows)], whole={"lsf"})
-        tiers = _by_state(store)
+        tiers = await asyncio.to_thread(_by_state, store)
         assert sorted(tiers) == sorted(_STATES)
         assert max(len(held) for held in tiers.values()) <= TIER_TARGET
-        assert _files(store) <= _START_FILES, f"{_files(store)} files a version"
-        assert _files(store) == len(_STATES) + 1
+        assert await asyncio.to_thread(_files, store) <= _START_FILES, (
+            f"{await asyncio.to_thread(_files, store)} files a version"
+        )
+        assert await asyncio.to_thread(_files, store) == len(_STATES) + 1
         assert await backend.merge() is None
         assert await _holds(store, rows)
     finally:
@@ -242,12 +256,12 @@ async def test_a_change_appending_a_thousand_runs_adds_a_part_a_state_not_a_run(
     backend = _backend(store)
     try:
         await backend.apply([ChangePage(ROWS, "lsf", await _rows_of(range(_RUNS // 2)))], whole={"lsf"})
-        before = {state: len(held) for state, held in _by_state(store).items()}
+        before = {state: len(held) for state, held in (await asyncio.to_thread(_by_state, store)).items()}
         later = await _rows_of(range(_RUNS // 2, _RUNS))
         await backend.apply([ChangePage(ROWS, "lsf", later)])
-        after = _by_state(store)
+        after = await asyncio.to_thread(_by_state, store)
         assert all(len(after[state]) <= before[state] + 1 for state in _STATES), after
-        assert _files(store) <= len(_STATES) * (TIER_TARGET + 1) + 1
+        assert await asyncio.to_thread(_files, store) <= len(_STATES) * (TIER_TARGET + 1) + 1
         assert await _holds(store, await _rows_of(range(_RUNS)))
     finally:
         await backend.close()
@@ -271,7 +285,7 @@ async def test_a_state_given_runs_past_the_tier_limit_holds_the_limit_and_the_co
             run = _RUNS + extra
             new = _one(state, run)
             pages = [ChangePage(ROWS, "lsf", new)]
-            held = _by_state(store)[state]
+            held = (await asyncio.to_thread(_by_state, store))[state]
             newest = max(held, key=_first_run)
             tier = tier_of(newest)
             assert tier is not None
@@ -282,7 +296,7 @@ async def test_a_state_given_runs_past_the_tier_limit_holds_the_limit_and_the_co
                 gone.append(key)
             applied = await backend.apply(pages)
             expected.append(new)
-            after = _by_state(store)[state]
+            after = (await asyncio.to_thread(_by_state, store))[state]
             assert len(after) <= TIER_LIMIT, f"{len(after)} tiers of {state} after run {run}"
             if len(held) == TIER_LIMIT:
                 # the newest tier rewritten under its new name, its held name dropped, nothing else written
@@ -293,11 +307,11 @@ async def test_a_state_given_runs_past_the_tier_limit_holds_the_limit_and_the_co
                 (into,) = written
                 stretched = tier_of(into)
                 assert stretched is not None and stretched[2] == tier[2] and stretched[3] == _FIRST_RUN + run
-        assert len(_by_state(store)[state]) == TIER_LIMIT
+        assert len((await asyncio.to_thread(_by_state, store))[state]) == TIER_LIMIT
         merged = await backend.merge()
         assert merged is not None and merged.table == "lsf"
-        assert len(_by_state(store)[state]) == TIER_TARGET
-        assert len(_by_state(store)[state]) < TIER_MERGE_AT
+        assert len((await asyncio.to_thread(_by_state, store))[state]) == TIER_TARGET
+        assert len((await asyncio.to_thread(_by_state, store))[state]) < TIER_MERGE_AT
         assert await backend.merge() is None
         assert await _holds(store, pa.concat_tables(expected), gone)
     finally:
@@ -321,8 +335,7 @@ async def test_a_one_run_change_rewrites_its_states_tier_holding_the_run_alone(s
         (part,) = moved.parts["lsf"]
         tier = tier_of(part)
         assert tier is not None and tier[0] == state and tier[2] <= _FIRST_RUN + old_run <= tier[3]
-        with pa.memory_map(str(_parts(store)[part])) as mapped:
-            rewritten = pa.ipc.open_file(mapped).read_all()
+        rewritten = await asyncio.to_thread(_part_rows, (await asyncio.to_thread(_parts, store))[part])
         assert rewritten.nbytes <= TIER_BYTES + run_bytes, f"{rewritten.nbytes} bytes rewritten for one run"
         votes = rewritten.filter(pc.equal(rewritten["run_id"], _FIRST_RUN + old_run))["votes"]
         assert pc.all(pc.equal(votes, 7)).as_py()
@@ -353,8 +366,7 @@ async def test_a_start_of_the_nights_runs_takes_at_most_half_again_the_table_hel
                 await backend.apply([ChangePage(ROWS, "lsf", rows)], whole={"lsf"})
                 current = store.current
                 assert current is not None
-                with read_version(store.root, current.name) as mapped:
-                    return int(mapped.tables["lsf"].num_rows)
+                return await asyncio.to_thread(_lsf_rows, store, current.name)
             finally:
                 await backend.close()
                 # each start's 50 MiB let go before the next, so the host's memory holds one start's files, not six

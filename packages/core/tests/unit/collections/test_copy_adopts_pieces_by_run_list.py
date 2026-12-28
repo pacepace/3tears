@@ -121,7 +121,7 @@ async def _seed_and_back_fill(
     )
     await copy.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=stage)])
     with shared.store.lease() as version:
-        served = held_parts(shared.store.root, version.name, _TABLE)
+        served = await asyncio.to_thread(held_parts, shared.store.root, version.name, _TABLE)
     rows = await asyncio.to_thread(shared.rows, _TABLE, ["run", "race", "votes"])
     return piece, served, rows, shared
 
@@ -141,7 +141,7 @@ async def test_a_piece_whose_range_overlaps_a_held_part_but_whose_runs_are_new_i
         assert applied.lines[-1]["pieces_listed_from_rows"] == 1, applied.lines[-1]
         assert piece.part in served, sorted(served)
         assert [name for name in served if name != piece.part and tier_scope(name) == "TX"], "the held part stays"
-        adopted = pa.ipc.open_file(pa.memory_map(str(served[piece.part]))).read_all()
+        adopted = await asyncio.to_thread(lambda: pa.ipc.open_file(pa.memory_map(str(served[piece.part]))).read_all())
         listed = run_list_of(adopted.schema.metadata)
         assert listed is not None and listed.column("run").to_pylist() == even
         assert listed.column("rows").to_pylist() == [_RACES] * len(even)

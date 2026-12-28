@@ -34,6 +34,8 @@ design notes
   (``[r async for r in oplog.replay(...)]``) returns rather than hanging
   on a live subscription. A ``from_seq`` past the end yields nothing. A replay that
   cannot reach that head raises :class:`OpLogError` rather than ending as if it had.
+- **Nothing ages out.** The stream sets no ``max_age``, ``max_msgs`` or ``max_bytes``: an op leaves only
+  when its owner says no reader needs it again (:meth:`trim`), never because it is old.
 - Stream names cannot contain dots; the ``(repo, branch)`` segments are
   sanitized (``.`` -> ``-``) and namespace-prefixed, mirroring
   :func:`threetears.nats.subjects.sanitize_subject_segment`.
@@ -60,7 +62,7 @@ from threetears.observe import contain, get_logger
 
 from threetears.nats._publish import publish_bounded, run_bounded
 from threetears.nats.client import DEFAULT_JETSTREAM_PUBLISH_TIMEOUT
-from threetears.nats.errors import OpLogError, OpLogSequenceConflict, PublishTimeoutError
+from threetears.nats.errors import OpLogError, OpLogSequenceConflict, OpLogTrimmedError, PublishTimeoutError
 from threetears.nats.own_consumer import delivered_by_own_consumer, random_consumer_name
 from threetears.nats.raw_errors import api_description, api_err_code
 from threetears.nats.subjects import Subjects
@@ -463,6 +465,42 @@ class OpLog:
         return int(info.state.last_seq)
 
     # ------------------------------------------------------------------
+    # trim (drop what no reader needs again)
+    # ------------------------------------------------------------------
+
+    async def trim(self, *, keep_from: int) -> None:
+        """drop every op below ``keep_from``; ``keep_from`` and every op after it stay.
+
+        One JetStream purge up to, not including, ``keep_from``: the stream's ``first_seq`` becomes ``keep_from``
+        and its ``last_seq`` does not move, so an append's expected-last-sequence is unchanged and the numbering
+        carries on. A :meth:`replay` from below ``keep_from`` is refused after it (:class:`OpLogError`, "purged or
+        trimmed"). Trimming to a sequence the stream has already dropped past changes nothing.
+
+        The caller decides what no reader needs again: a ``keep_from`` past the head (``last_seq + 1`` or more)
+        empties the stream.
+
+        :param keep_from: the first sequence to keep (1-based); 1 keeps everything
+        :ptype keep_from: int
+        :return: None
+        :rtype: None
+        :raises ValueError: if keep_from < 1
+        :raises OpLogError: on transport / purge failure
+        """
+        if keep_from < 1:
+            # nats-py sends no ``seq`` for 0, and a purge without one drops the whole stream
+            raise ValueError(f"keep_from must be >= 1, got {keep_from}")
+        js = self._client.jetstream_context()
+        try:
+            # bounded for the reason last_seq gives: it runs on a live path (after a push, under the caller's lock)
+            await run_bounded(
+                lambda: js.purge_stream(self._stream, seq=keep_from),
+                timeout=DEFAULT_JETSTREAM_PUBLISH_TIMEOUT.total_seconds(),
+                what=f"op-log purge on {self._stream}",
+            )
+        except _BOUNDED_CALL_FAILURES as exc:  # re-raised as the typed OpLogError
+            raise OpLogError(f"op-log trim failed: stream={self._stream} keep_from={keep_from}: {exc!r}") from exc
+
+    # ------------------------------------------------------------------
     # replay (ordered, terminating)
     # ------------------------------------------------------------------
 
@@ -480,7 +518,8 @@ class OpLog:
         each) before the head read up front has been delivered raise :class:`OpLogError` instead,
         after every op delivered so far has been yielded; so does a ``from_seq`` below the
         stream's first sequence, before anything is yielded, since the ops in between were purged
-        or trimmed. A short replay read as complete corrupts materialise and failover.
+        or trimmed (:class:`OpLogTrimmedError`, which names both sequences). A short replay read
+        as complete corrupts materialise and failover.
 
         The consumer is named at random and a fetched message counts only when it carries that
         consumer's ack reply: any client in the account can get bytes delivered onto the fetch
@@ -509,10 +548,13 @@ class OpLog:
         if from_seq < first_seq:
             # the ops from from_seq up to first_seq are no longer in the stream (purged, trimmed):
             # replaying what is left would hand the consumer a log with its start missing.
-            raise OpLogError(
+            raise OpLogTrimmedError(
                 f"op-log replay cannot start at {from_seq}: stream={self._stream} holds seqs "
                 f"{first_seq}..{last_seq}; {from_seq}..{first_seq - 1} were purged or trimmed. To recover, delete "
-                f"the stream so the next OpLog.open makes it again; the ops it still holds are lost"
+                f"the stream so the next OpLog.open makes it again; the ops it still holds are lost",
+                from_seq=from_seq,
+                first_seq=first_seq,
+                last_seq=last_seq,
             )
 
         consumer = random_consumer_name(_REPLAY_CONSUMER_PREFIX)

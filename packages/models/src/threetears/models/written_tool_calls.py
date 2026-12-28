@@ -52,6 +52,7 @@ from langchain_core.messages.tool import tool_call, tool_call_chunk
 from langchain_core.tools import BaseTool
 from uuid_utils import uuid7
 
+from threetears.interfaces.message_text import message_text
 from threetears.models.tool_name_translation import mangle_tool_name
 from threetears.models.tool_name_validation import is_valid_tool_name
 from threetears.observe import get_logger
@@ -603,29 +604,13 @@ def resolved_written_calls(text: str, bound_names: Sequence[str]) -> list[ToolCa
     return resolved
 
 
-def _message_text(content: Any) -> str:
-    """The text of a message's content: the string, or its text blocks joined.
-
-    :param content: ``AIMessage.content``
-    :ptype content: Any
-    :return: the text
-    :rtype: str
-    """
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "".join(
-            block.get("text", "") if isinstance(block, dict) and block.get("type") == "text" else ""
-            for block in content
-        )
-    return ""
-
-
 def _stripped_content(content: Any, prose: str) -> Any:
     """``content`` with its text replaced by ``prose``: a string, or the blocks with one text block.
 
-    In block form the first text block keeps its place and its other keys, holding ``prose``, and
-    every other text block goes; with no prose left there is no text block. Non-text blocks stay.
+    In block form the first text item keeps its place, holding ``prose`` (a text block keeps its other keys, a bare
+    string stays a string), and every other text item goes; with no prose left there is none. A text item is what
+    :func:`~threetears.interfaces.message_text.message_text` reads: a bare string or a ``{"type": "text"}`` block.
+    Non-text blocks stay.
 
     :param content: ``AIMessage.content``
     :ptype content: Any
@@ -639,9 +624,9 @@ def _stripped_content(content: Any, prose: str) -> Any:
     out: list[Any] = []
     placed = False
     for block in content:
-        if isinstance(block, dict) and block.get("type") == "text":
+        if isinstance(block, str) or (isinstance(block, dict) and block.get("type") == "text"):
             if not placed and prose:
-                out.append({**block, "text": prose})
+                out.append(prose if isinstance(block, str) else {**block, "text": prose})
             placed = True
             continue
         out.append(block)
@@ -671,7 +656,7 @@ def promote_written_tool_calls(
     :return: the promoted calls; empty when nothing was promoted
     :rtype: list[ToolCall]
     """
-    text = _message_text(message.content)
+    text = message_text(message)
     made = bool(message.tool_calls or getattr(message, "tool_call_chunks", None))
     calls = None if made else resolved_written_calls(text, bound_names)
     if calls is None:
