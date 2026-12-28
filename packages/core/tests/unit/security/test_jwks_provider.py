@@ -35,7 +35,7 @@ def _reply(jwks: dict[str, Any]) -> bytes:
     return json.dumps(signed).encode("utf-8")
 
 
-def _client(reply: dict[str, Any] | None = None, *, error: Exception | None = None) -> MagicMock:
+def _client(reply: dict[str, Any] = _JWKS, *, error: Exception | None = None) -> MagicMock:
     nc = MagicMock()
     if error is not None:
         nc.request_raw = AsyncMock(side_effect=error)
