@@ -770,6 +770,25 @@ go. A render that raises names its page and width.
 **Documentation:** `WebBudget.page_chars` says that, under a cost cap, a page in text wider than four bytes a character
 can stop the web check at the criterion's hold: the claims left are skipped, never lost.
 
+### evals: what six names a host builds or calls now do
+
+No signature moves. Each is a change a host may see where it uses the name.
+
+- **`WriterEval`** files its campaign with the readings a promotion is held back by (the pass rate, the writer's own
+  measures, and each dimension the page is judged on) and with the number of batches it may launch. A candidate shown
+  worse on any of those readings is now held back, and a verdict allows for being read after each batch. The run fails
+  with `NotFoundError` when its template was removed meanwhile. Refusals print a cap or a budget as it was set.
+- **`WriterResult`** prints a measure as the campaign page does, so a figure may show fewer decimals (0.4 for 0.43). A
+  test that matches the printed text takes the new form.
+- **`SetGrader`** never matches or credits an entity marked `declined`: the grade lists it in `declined_names`. Nothing
+  changes for a host whose extractor does not mark them (`mark_declined`, off by default).
+- **`RecordedWebSearch`**: when two cells search one query at once, both get the pages the recording holds. A search the
+  recording lacks fails its cell even when the runner catches the refusal.
+- **`ScheduleTicker`** prints the day cap in its refusal as it was set.
+- **`ScheduleBars`** no longer refuses a blank `behavior` or a `window` under 2 when it is built: `schedule_create` and
+  `schedule_update` refuse them. A stored schedule that holds one now reads, and its window counts as 2, where one such
+  schedule stopped its whole scope. A host that built `ScheduleBars` to validate input calls the operation instead.
+
 ### evals tooling: the statistics simulations are run by choice, and no tag waits on them
 
 **Removed, for maintainers only:** the committed statistics certificate, its staleness rule,
