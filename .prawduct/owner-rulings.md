@@ -58,6 +58,9 @@ replaces the 2026-11-09 ruling that heads state the joint 95%, which is true of 
 Built under `build-plan-evals-more-than-luck.md`. Not covered: a push, a merge into `evals/main`, `develop` or `main`, or
 a tag.
 
+**2026-12-25 (#1691 rides 0.102.0).** While 0.102.0 was being built, the owner, in the metallm-deploy session: "this
+one too: 3tears 1691 fixes 21 flaky tests". So #1691 (fix flaky tests at their causes, head 51b8e089e) is merged into
+release/0.102.0, and the 2026-12-24 entry on what 0.102.0 carries gains it.
 
 **2026-12-24 (a drop inside the accepted margin does not fail a build).** Asked "If a version is shown to be a little
 worse, but also shown to be within the drop you said you'd accept, should the build still pass?", with the page to say
@@ -119,6 +122,12 @@ committed certificate, its staleness rule and the tag check are removed and the 
 2026-12-23 ruling that a tag is held to the deciding files. Housekeeping is approved too: a
 backlog item for the flaky `test_delta_fold.py` test, and deleting the merged remote branches. Not covered: a merge into
 develop or main, a tag, or a paid run.
+
+**2026-12-24 (what 0.102.0 carries).** Asked in the metallm-deploy session whether 0.102.0 should hold #1676, #1677,
+#1637, the fix for tool arguments that accept an empty call their code refuses, #1645, #1646, #1651, #1623 to #1625,
+#1685, #1661 and scriob's two asks (a public renderer for the default metrics registry, and a per-attempt close hook
+in `@3tears/web-chat`), holding #1643 for a design talk and leaving #1447 out, the owner: "Yes to both". The
+question's wording is the session's; only the quoted words are the owner's.
 
 **2026-12-23 (a tag is held to the deciding files).** Relayed by the Discodon session, which recorded it in its own
 rulings (0371f2442). The owner asked whether certification serves a real purpose. Discodon showed: claims failed only on
@@ -198,16 +207,6 @@ titles are not quoted in new instruction text; the page's layout and printed tit
 Landed in `writing.md` (the headline) and `editor.md` on `evals/report-editor-reversal-1675`. Not ruled by the owner,
 the session's own reading of #1675's "Done when": a finding that reverses an earlier one blocks nothing, in place of a
 third revision.
-
-**2026-12-25 (#1691 rides 0.102.0).** While 0.102.0 was being built, the owner, in the metallm-deploy session: "this
-one too: 3tears 1691 fixes 21 flaky tests". So #1691 (fix flaky tests at their causes, head 51b8e089e) is merged into
-release/0.102.0, and the 2026-12-24 entry on what 0.102.0 carries gains it.
-
-**2026-12-24 (what 0.102.0 carries).** Asked in the metallm-deploy session whether 0.102.0 should hold #1676, #1677,
-#1637, the fix for tool arguments that accept an empty call their code refuses, #1645, #1646, #1651, #1623 to #1625,
-#1685, #1661 and scriob's two asks (a public renderer for the default metrics registry, and a per-attempt close hook
-in `@3tears/web-chat`), holding #1643 for a design talk and leaving #1447 out, the owner: "Yes to both". The
-question's wording is the session's; only the quoted words are the owner's.
 
 **2026-12-23 (the YugabyteDB batch groups go to develop as a pull request).** Asked whether to open a pull request into
 develop for Chunk 05 of the test-speed plan (the tests that share a migrated schema run in one batch on YugabyteDB;
@@ -291,12 +290,6 @@ easily be chance) explained once, with a short page one and folded caveats, and 
 test staying for automatic decisions. The owner: "Fantastic, please also be sure this kind of thinking and logic is in the instructions used for
 the report, so we don't just do a one time fix of this particular report", then "Yes this is a huge improvement / Yes to using luck figure".
 Built under `build-plan-evals-report-luck.md`. Not granted: merging into `evals/main`, `develop` or `main`, or a tag.
-**2026-12-18 (#1587: a new nominated_by value ships as a minor).** `GradedClaim.nominated_by` is a closed vocabulary, and
-the versioning rule makes a new member a major; a core major is a baseline reset that refuses and deletes every stored core
-document, Discodon's included. Asked whether `nominated_by="criterion"` (a claim a criterion opted in with
-`WebBudget.nominate = "uncited"` sent to the web check) ships as core minor 15.39, a bounded exception under which a 15.38
-build refuses, by name, only a trace graded under the opt-in, or as a core major, the owner: "Minor 15.39". The exception
-covers this value only; MIGRATIONS, the versioning ledger and the CHANGELOG say which read it is false for.
 
 **2026-12-22 (a tenant's own name in its create and rename audit details; relayed).** Relayed by the scriob session,
 not heard directly in the session that recorded it: a tenant's own name, an admin-chosen organization name, may appear
@@ -437,6 +430,13 @@ evals line takes v0.98.0", and the line is still on 0.97.0. Chunk 04's verify-re
 (rev-20261218T223952Z-9404a1dd's fixes) therefore runs with `--force` past those two failures, and the Discodon tag `.32`
 follows. This is the session's reading of the two statements, not new owner words. Any other red still stops the commit
 and the tag.
+
+**2026-12-18 (#1587: a new nominated_by value ships as a minor).** `GradedClaim.nominated_by` is a closed vocabulary, and
+the versioning rule makes a new member a major; a core major is a baseline reset that refuses and deletes every stored core
+document, Discodon's included. Asked whether `nominated_by="criterion"` (a claim a criterion opted in with
+`WebBudget.nominate = "uncited"` sent to the web check) ships as core minor 15.39, a bounded exception under which a 15.38
+build refuses, by name, only a trace graded under the opt-in, or as a core major, the owner: "Minor 15.39". The exception
+covers this value only; MIGRATIONS, the versioning ledger and the CHANGELOG say which read it is false for.
 
 **2026-12-18 (#1587: ask 1 before item 3).** Asked whether item 3 (an uncited claim the judge did not doubt is re-asked
 against its entity's key facts before the web decides it) is built before ask 1 (the undetermined share split by cause),

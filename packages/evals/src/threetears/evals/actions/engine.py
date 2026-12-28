@@ -3167,8 +3167,8 @@ def _engine_actions() -> tuple[Action, ...]:
             result=CampaignLine,
             handler=_campaign_update,
             render=render.render_model,
-            # Names the control, the change a remedy step leaves to its taker (name_control, and a confirmation's
-            # campaign once its runs join), so the step's call completed from this example is one the action takes.
+            # Names the control, the change a remedy step leaves to its taker (name_control), so the step's call
+            # completed from this example is one the action takes.
             # Beside a description, since a declaration is frozen once the campaign holds the run a control is from.
             example={
                 "campaign_id": campaign_id,
