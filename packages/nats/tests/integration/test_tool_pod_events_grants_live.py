@@ -278,7 +278,7 @@ async def test_a_pods_events_reach_only_the_agents_granted_that_pod() -> None:
             message = await asyncio.wait_for(received.get(), timeout=_WAIT)
             assert message.data == b"the second delivery"
             await message.ack_sync(timeout=_WAIT)
-            await agent.raw.flush()
+            await agent.flush(timeout=_WAIT)
             assert received.empty()
 
             # === REFUSED by the grant: another pod's subtree, and every route around the filter =====
@@ -400,7 +400,7 @@ async def test_an_agent_receives_its_own_call_updates_and_no_other_callers() -> 
                 await received.put(msg.data)
 
             await agent.raw.subscribe(own.path, cb=_update)
-            await agent.raw.flush()
+            await agent.flush(timeout=_WAIT)
             await registry.publish_raw(subject=own, payload=b'{"seq": 1, "progress": 1.0}')
             assert await asyncio.wait_for(received.get(), timeout=_WAIT) == b'{"seq": 1, "progress": 1.0}'
 
