@@ -949,9 +949,8 @@ async def _read_carrier(
         )
     if not 200 <= response.status_code < 300:
         reason, next_step = _status_reason(response)
-        # an undecodable body the transport did not say it received leaves no fact to keep, as for a 2xx (_undecodable)
-        unrecordable = response.content_undecodable is not None and response.received_sha1_base32 is None
-        if unrecordable:
+        # an undecodable body with no received bytes to record leaves no fact to keep, as for a 2xx (_undecodable)
+        if _unrecorded_why(arrival) is not None:
             return _Unread(EXTRACTION_STATUS_FAILED, reason, next_step, response=response)
         digested = await _digested(arrival, workers)
         if isinstance(digested, _Unread):
@@ -1093,19 +1092,41 @@ def _undecodable(arrival: _Arrival) -> _Unread:
 
     :param arrival: the carrier as it arrived
     :ptype arrival: _Arrival
-    :return: the failure, with the received facts when the transport stated them
+    :return: the failure, with the received facts when there are some to record
     :rtype: _Unread
     """
     response = arrival.response
     reason = f"the page's bytes could not be decoded: {response.content_undecodable}"
     next_step = "try again later, or find the same facts elsewhere"
-    if response.received_sha1_base32 is None:
-        # a transport that names an undecodable body owes what it received; one that does not leaves no fact to keep
-        reason = f"{reason} (the transport did not say what it received)"
-        return _Unread(EXTRACTION_STATUS_FAILED, reason, next_step, response=response)
+    unrecorded = _unrecorded_why(arrival)
+    if unrecorded is not None:
+        return _Unread(EXTRACTION_STATUS_FAILED, f"{reason} ({unrecorded})", next_step, response=response)
     return _Unread(
         EXTRACTION_STATUS_FAILED, reason, next_step, response=response, records=(arrival.record(reason=reason),)
     )
+
+
+def _unrecorded_why(arrival: _Arrival) -> str | None:
+    """Why a carrier whose bytes did not decode leaves no record; None when it leaves one, or its bytes decoded.
+
+    With no body, a record of a carrier is the bytes it received (:class:`FetchRecord`'s one served record without body
+    facts): only bytes that crossed the wire as served, and that the transport stated, are those. A renderer's answer
+    never crossed the wire, whatever received facts it carries.
+
+    :param arrival: the carrier as it arrived
+    :ptype arrival: _Arrival
+    :return: why there is nothing to record, or None
+    :rtype: str | None
+    """
+    response = arrival.response
+    if response.content_undecodable is None:
+        return None
+    if arrival.acquisition != "served":
+        return "a rendered page has no received bytes to record"
+    if response.received_sha1_base32 is None:
+        # a transport that names an undecodable body owes what it received; one that does not leaves no fact to keep
+        return "the transport did not say what it received"
+    return None
 
 
 def _record_from_elsewhere(absorbed: tuple[tuple[str, str, str, str, str], ...], read_in: tuple[str, int]) -> None:
@@ -1570,6 +1591,9 @@ async def _robots_verdict(
         return True, None
     if not 200 <= response.status_code < 300:
         return False, f"the server answered {response.status_code}"
+    if response.content_undecodable is not None:
+        # the body stands for nothing: parsed, it is a file of no rules, which allows every page
+        return False, f"it could not be decoded: {response.content_undecodable}"
 
     parser = RobotFileParser()
     parser.parse(response.body.decode("utf-8", errors="replace").splitlines())

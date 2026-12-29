@@ -173,11 +173,22 @@ class BlindAnswer(EvalDocumentModel, CoreShapeModel):
 
         :raises ValueError: Naming which.
         """
-        if self.skipped and (self.verdicts or self.prefer is not None):
-            raise ValueError(f"the answer to item {self.item!r} is skipped, so it carries no verdict or preference")
+        skip_answers_nothing(self.item, skipped=self.skipped, answered=bool(self.verdicts) or self.prefer is not None)
         if self.made_by == "person" and (self.reviewer_served_model or self.reviewer_effort):
             raise ValueError("a person's answer names no served model or effort; those are a model's")
         return self
+
+
+def skip_answers_nothing(item: str, *, skipped: bool, answered: bool) -> None:
+    """Refuse a skip that carries a verdict or a preference: a skip is an answer of its own, of nothing.
+
+    :param item: The item answered.
+    :param skipped: Whether the rater passed on it.
+    :param answered: Whether the answer gives a verdict or a preference.
+    :raises ValueError: ``skipped`` with ``answered``.
+    """
+    if skipped and answered:
+        raise ValueError(f"the answer to item {item!r} is skipped, so it carries no verdict or preference")
 
 
 class BlindSample(EvalDocumentModel, CoreShapeModel):

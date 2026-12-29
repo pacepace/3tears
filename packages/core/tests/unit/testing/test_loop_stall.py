@@ -100,6 +100,43 @@ def test_a_turn_held_past_the_limit_fails_the_test_naming_the_function_that_held
     assert "host factor 1.00" in out
 
 
+_WALL_CLOCK_PINNED = f"""
+import time
+
+import pytest
+
+
+def hold_the_loop_with_cpu(seconds):
+    began = time.thread_time()
+    while time.thread_time() - began < seconds:
+        sum(range(1000))
+
+
+@pytest.fixture(autouse=True)
+def _pinned(monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 1_000_000_000.0)
+
+
+async def test_spins_on_the_loop():
+    hold_the_loop_with_cpu({STALL_LIMIT_SECONDS * 2})
+
+
+async def test_quiet_after_a_stall():
+    pass
+"""
+
+
+def test_a_stall_is_judged_under_a_pinned_wall_clock(pytester: pytest.Pytester) -> None:
+    """Flips if the guard places a stall in its test by the wall clock: testament serves the unit suite's tests a pinned
+    one (``.testament.toml``'s ``[suites.default.pin]``), so every stall read as an earlier phase's and was dropped, and
+    the guard failed nothing on the pool from 2026-12-22 to 12-24."""
+    _host_at(pytester, 1.0)
+    pytester.makepyfile(test_subject=_WALL_CLOCK_PINNED)
+    result = pytester.runpytest_subprocess(*_PLUGIN, "-q", "-p", "no:randomly")
+    result.assert_outcomes(passed=1, failed=1)
+    assert "FAILED test_subject.py::test_spins_on_the_loop" in result.stdout.str()
+
+
 def test_the_guard_fails_a_stall_on_an_xdist_worker(pytester: pytest.Pytester) -> None:
     """Flips if a worker does not load the guard, or its failure does not reach the controller's report."""
     result = _run(pytester, "-q", "-n", "2", "-p", "xdist")
@@ -417,6 +454,14 @@ async def test_a_failed_import_that_holds_the_loop():
         pass
 
 
+async def test_a_failed_import_whose_own_import_held_the_loop():
+    await asyncio.sleep(0)
+    try:
+        import raises_after_a_holder  # noqa: F401
+    except ImportError:
+        pass
+
+
 async def test_a_turn_that_holds_the_loop_after_its_first_imports():
     await asyncio.sleep(0)
     import imports_a_holder  # noqa: F401
@@ -428,8 +473,9 @@ async def test_a_turn_that_holds_the_loop_after_its_first_imports():
 def test_a_modules_first_import_is_not_counted_and_the_rest_of_the_turn_is(pytester: pytest.Pytester) -> None:
     """Flips if a first import's CPU is charged to the turn that ran it (whether ``import`` or
     ``importlib.import_module``, after an import that failed), if an import that raised is taken off (it runs again at
-    every attempt, so it is no first import), or if an import inside an import is taken off twice: the last test's own
-    hold (1.6 x the limit) passes once its nested import's 1 x the limit comes off twice."""
+    every attempt, so it is no first import), if the module such an import had loaded before it raised is charged (it
+    stays loaded, so only the first test to reach it would pay: #1557), or if an import inside an import is taken off
+    twice: the last test's own hold (1.6 x the limit) passes once its nested import's 1 x the limit comes off twice."""
     _host_at(pytester, 1.0)
     hold = _HOLDS_AT_IMPORT.replace("SECONDS", repr(STALL_LIMIT_SECONDS * 2))
     pytester.makepyfile(
@@ -437,11 +483,13 @@ def test_a_modules_first_import_is_not_counted_and_the_rest_of_the_turn_is(pytes
         holds_too=hold,
         holds_inside=_HOLDS_AT_IMPORT.replace("SECONDS", repr(STALL_LIMIT_SECONDS)),
         imports_a_holder="import holds_inside  # noqa: F401\n",
+        holds_before_a_raise=hold,
+        raises_after_a_holder="import holds_before_a_raise  # noqa: F401\n\nraise ImportError('a missing extra')\n",
         holds_then_raises=hold + "\nraise ImportError('a missing optional dependency, after the hold')\n",
         test_subject=_FIRST_IMPORTS,
     )
     result = pytester.runpytest_subprocess(*_PLUGIN, "-q", "-p", "no:randomly")
-    result.assert_outcomes(passed=3, failed=2)
+    result.assert_outcomes(passed=4, failed=2)
     out = result.stdout.str()
     assert "FAILED test_subject.py::test_a_failed_import_that_holds_the_loop" in out
     assert "FAILED test_subject.py::test_a_turn_that_holds_the_loop_after_its_first_imports" in out

@@ -65,6 +65,7 @@ HERE_FILES=(
     packages/datasources/tests/integration/test_transaction_redshift_live.py
     packages/evals/tests/test_onramp_isolation.py
     packages/datasources/tests/integration/test_warehouse_arrow_types_redshift_live.py
+    packages/models/tests/live/test_claude_cli_images_live.py
     packages/models/tests/live/test_claude_cli_structured_output_live.py
     packages/nats/tests/integration/test_lame_duck_handover_live.py
     packages/scrape/tests/integration/test_operator_pipe_sidecar.py

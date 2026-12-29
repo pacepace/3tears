@@ -5390,8 +5390,9 @@ class NatsChangeLog:
             # read as a failed call, an outage): the same record is refused every time. The limit is read only to
             # report it, never measured against here (as_payload_too_large says why)
             limit = self._client.max_payload
+            over = "over" if limit is None or len(value) > limit else "which with its headers is over"
             raise KvValueTooLargeError(
-                f"change log {self._stream} refused an append: the record is {len(value)} bytes, over the broker's "
+                f"change log {self._stream} refused an append: the record is {len(value)} bytes, {over} the broker's "
                 f"max_payload of {limit if limit is not None else 'unknown'} bytes",
                 bucket=self._bucket,
                 size=len(value),

@@ -15,12 +15,16 @@ that installs the check lives in the integration suite; it touches NATS connect 
 from __future__ import annotations
 
 import json
+import time
+from datetime import timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from threetears.core.security.identity_token import build_jwks, generate_signing_keypair, jwk_thumbprint
-from threetears.core.security.jwks_provider import CachedHubJwksProvider
+from threetears.core.security.jwks_provider import HUB_JWKS_ISSUER, CachedHubJwksProvider
+from threetears.core.security.jwks_trust import JWKS_STATEMENT_FIELD, sign_jwks_statement
 from threetears.nats.errors import RequestError
 from threetears.observe import HealthCheck, HealthServer, HealthTier
 
@@ -70,8 +74,13 @@ class TestRegistryJwksReadinessGate:
         nc = MagicMock()
         # the first fetch FAILS (Hub responder not up yet) so the cache stays empty + un-warmed;
         # the second fetch succeeds and warms it.
-        nc.request_raw = AsyncMock(side_effect=[RequestError("hub down"), json.dumps(_JWKS).encode("utf-8")])
-        provider = CachedHubJwksProvider(nc, request_timeout_seconds=1.0)
+        root = Ed25519PrivateKey.generate()
+        statement = sign_jwks_statement(
+            _JWKS["keys"], signing_key=root, issuer=HUB_JWKS_ISSUER, now=int(time.time()), ttl=timedelta(minutes=5)
+        )
+        reply = json.dumps({**_JWKS, JWKS_STATEMENT_FIELD: statement}).encode("utf-8")
+        nc.request_raw = AsyncMock(side_effect=[RequestError("hub down"), reply])
+        provider = CachedHubJwksProvider(nc, request_timeout_seconds=1.0, root_public_key=root.public_key())
         server = _health_server(provider)
 
         await provider.refresh()  # first fetch fails -> NOT warmed

@@ -2,9 +2,16 @@
 artifact: build-plan
 version: 1
 scope: test-speed
-branch: chore/test-speed-develop
+branch: chore/yugabyte-suite-cost
 base: develop
 partition: "Chunks 01-04 in parallel: 01 by the main session on chore/test-speed; 02, 03 and 04 each by one Opus builder in an isolated worktree reset to chore/test-speed's tip after this plan's commit. The main session integrates their branches, runs the Critic per chunk and the boundary suite. Landing (owner rulings 2026-12-15, one lineage; fold the cacheability PRs; #1461's two parts): built first on chore/test-speed from evals/main, the work moved to chore/test-speed-develop, cut from develop, which also folds #1410 and #1492 (test cacheability) and #1461's develop part, and goes to develop as one PR the owner has reviewed; evals/main takes this branch by merge, with its evals-only pieces, and chore/test-speed is retired unmerged. Chunks 05 and 06 follow in a later session, after 01-02 land (06 per the ruling's order). Chunk 07 (owner ruling 2026-12-15, testament areas) by one Opus builder in an isolated worktree once Chunk 01's review clears, since it changes the same gate script. Chunk 08 (owner rulings 2026-12-15, tier-2 footprints and lazy __dir__) by one Opus builder in an isolated worktree from 884c39f8e; it touches conftest.py, tests/clock_isolation.py and the lazy packages' __init__s, which no other chunk does."
+governed_by:
+  - artifact: owner-rulings
+    dispositions:
+      - "2026-12-15 test speed → conforms: the plan carries out that day's approved recommendations"
+  - artifact: project-preferences
+    dispositions:
+      - "tests are contracts (AGENTS.md) → conforms: no assertion, input or tolerance is dropped; a test is grouped, made cheaper or run apart, never made to prove less"
 last_validated: 2026-12-15
 ---
 
@@ -127,8 +134,32 @@ test-speed PR review).
 
 ### Chunk 05 (later session): the YugabyteDB suite's per-test cost
 
-- Profile `agent/memory`, `agent/wake` and `agent/acl` integration files on YugabyteDB (median 36 s a test against
+- Profile the `packages/agent/memory`, `packages/agent/wake` and `packages/agent/acl` integration files on YugabyteDB (median 36 s a test against
   0.13 s on PostgreSQL) through `tests/pg_template.py`'s kept-schema path; cut the cost at its cause.
+- Measured 2026-12-22, on `packages/agent/memory`:
+  - The cost is repeated setup: 78% of the suite's test time over seven days, and 34,605 s of setup against 76 s of calls
+    in nine ordinary tests. One run went out in 269 batches, 240 of them of one test, and each batch starts a
+    cluster and migrates a schema (about 75 s; about 240 s on monad-1). First lever to try: tests that share the
+    session's schema travel in one batch (`xdist_group` under `--dist loadgroup`, or a file's tests kept together).
+  - monad-1's reds in this suite are slowness, not a fault in a test: its disk takes about 16 ms a forced write (0.5 ms
+    on most runners), so a setup runs to testament's stall bound (300 s, or 3x the usual time). testament #1484 scales
+    that bound by runner.
+  - Refuted: a thread limit (861 of 4096 at most), and `--num_cpus`.
+  - Built 2026-12-22 and measured 2026-12-23: in a run naming YugabyteDB the tests taking `applied_schema` carry an
+    `xdist_group` (their test directory and one of four, picked by the file's path), the suite runs under
+    `--dist loadgroup`, and the per-package group is left off there (`tests/require_services.py`, `conftest.py`,
+    `.testament.toml`). The mark is added `tryfirst`: testament reads the groups in the same hook, and a mark added
+    after it groups nothing (the first measurement was void for that; its test fails without `tryfirst`).
+    Whole suite, against the same day's ungrouped nightly run of develop: 34,062 s of test time against
+    64,891 s, 353 batches against 492, and 33 minutes of wall time with the pool to itself (71 minutes ungrouped and
+    alone on 2026-12-17). 244 batches still hold one test: tests that migrate a schema of their own, and the `conn`
+    fixtures of `packages/agent/acl` and `packages/agent/wake`, which are the next lever.
+    Two tests failed in that run, both on monad-1 and neither from the grouping: one ran to the 600 s limit (monad-1's
+    slowness, above; it passed alone in 384 s), the other is #1577 (it fails alone, and from a develop tree, only on
+    monad-1).
+  - Do not retry `--never_fsync=true`. It took monad-1's ordinary tests from a median of 242 s to 183 s, but a `DROP
+    SCHEMA ... CASCADE` then sometimes hung in its commit (`TransactionCommit`, `FinishTransaction` in flight for over
+    200 s, its timeout 720 s) on brooks-14th-mbp and brooks-5950x; the same two tests had 54 passes and no hang without it.
 
 ### Chunk 06 (later session, after 01-02): production-size and render tests at the boundary
 

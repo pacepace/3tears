@@ -8,6 +8,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from pydantic import ValidationError
 from langchain_core.tools import BaseTool
 
 from threetears.agent.tools.todo import (
@@ -153,15 +154,26 @@ class TestInputSchemas:
         assert inp.list_name == "Todo List"
 
     def test_a_todo_is_named_in_every_list_unless_one_is_given(self) -> None:
-        for schema in (CompleteTodoInput, UpdateTodoInput, RemoveTodoInput):
-            inp = schema(title="Buy milk")
+        for inp in (
+            CompleteTodoInput(title="Buy milk"),
+            UpdateTodoInput(title="Buy milk", is_completed=True),
+            RemoveTodoInput(title="Buy milk"),
+        ):
             assert inp.list_name is None and inp.todo_id is None
 
-    def test_update_todo_optional_fields(self) -> None:
-        inp = UpdateTodoInput(title="Buy milk")
-        assert inp.new_title is None
-        assert inp.is_completed is None
-        assert inp.new_list_name is None
+    @pytest.mark.parametrize("change", [{"new_title": "x"}, {"is_completed": False}, {"new_list_name": "Later"}])
+    def test_update_todo_takes_any_one_change(self, change: dict[str, Any]) -> None:
+        inp = UpdateTodoInput.model_validate({"title": "Buy milk", **change})
+        assert {k: getattr(inp, k) for k in ("new_title", "is_completed", "new_list_name") if k in change} == change
+
+    def test_the_schema_the_model_reads_says_each_rule(self) -> None:
+        properties = UpdateTodoInput.model_json_schema()["properties"]
+        for field in ("todo_id", "title"):
+            assert properties[field]["description"].endswith(" Give at least one of todo_id and title.")
+        for field in ("new_title", "is_completed", "new_list_name"):
+            assert properties[field]["description"].endswith(
+                " Give at least one of new_title, is_completed and new_list_name."
+            )
 
 
 # -- Tool factory -------------------------------------------------------------
@@ -334,16 +346,25 @@ class TestLoadTodoTools:
         result = await update.ainvoke({"title": "Nope", "new_title": "Yes"})
         assert result.startswith('[NO CHANGE] update_todo: no todo matching "Nope"')
 
-    async def test_an_update_that_names_no_change_is_an_error(self, tools: list[BaseTool]) -> None:
+    async def test_an_update_that_names_no_change_is_refused_by_its_schema(self, tools: list[BaseTool]) -> None:
         await _add(tools, "Old name")
-        result = await _find_tool(tools, "update_todo").ainvoke({"title": "Old name"})
-        assert result.startswith("[TOOL ERROR] update_todo: nothing to change was given")
+        with pytest.raises(
+            ValidationError,
+            match="none of new_title, is_completed or new_list_name was given. "
+            "Give at least one of new_title, is_completed and new_list_name.",
+        ):
+            await _find_tool(tools, "update_todo").ainvoke({"title": "Old name"})
 
     async def test_a_blank_new_title_is_refused_and_the_todo_keeps_its_title(
         self, tools: list[BaseTool], storage: InMemoryTodoStorage
     ) -> None:
         await _add(tools, "Old name")
-        result = await _find_tool(tools, "update_todo").ainvoke({"title": "Old name", "new_title": "   "})
+        # a blank title alone is no change, which the schema refuses; beside a change, the tool refuses it
+        with pytest.raises(ValidationError, match="none of new_title, is_completed or new_list_name was given"):
+            await _find_tool(tools, "update_todo").ainvoke({"title": "Old name", "new_title": "   "})
+        result = await _find_tool(tools, "update_todo").ainvoke(
+            {"title": "Old name", "new_title": "   ", "is_completed": True}
+        )
         assert result.startswith("[TOOL ERROR] update_todo: new_title is blank")
         assert _titles(storage) == ["Old name"]
 
@@ -531,9 +552,17 @@ class TestATodoIsNamedOnce:
         result = await _find_tool(tools, "remove_todo").ainvoke({"todo_id": "the first one"})
         assert result.startswith("[TOOL ERROR] remove_todo: 'the first one' is not a todo id")
 
-    async def test_a_call_that_names_nothing_is_refused(self, tools: list[BaseTool]) -> None:
-        result = await _find_tool(tools, "complete_todo").ainvoke({})
-        assert result == "[TOOL ERROR] complete_todo: say which todo: give todo_id or title."
+    @pytest.mark.parametrize("name", ["complete_todo", "update_todo", "remove_todo"])
+    @pytest.mark.parametrize("call", [{}, {"todo_id": "  ", "title": ""}])
+    async def test_a_call_that_names_no_todo_is_refused_by_its_schema(
+        self, tools: list[BaseTool], storage: InMemoryTodoStorage, name: str, call: dict[str, str]
+    ) -> None:
+        await _add(tools, "Keep me")
+        with pytest.raises(
+            ValidationError, match="none of todo_id or title was given. Give at least one of todo_id and title."
+        ):
+            await _find_tool(tools, name).ainvoke({**call, "new_title": "x"} if name == "update_todo" else call)
+        assert _titles(storage) == ["Keep me"]
 
 
 # -- Snapshot callback --------------------------------------------------------

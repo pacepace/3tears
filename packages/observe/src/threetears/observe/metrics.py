@@ -34,17 +34,20 @@ import time
 from typing import Any, Callable, TypeVar, overload
 
 from threetears.observe.build_once import BuildOnce
+from threetears.observe.logging import get_logger
 
 try:
-    from prometheus_client import Counter, Gauge, Histogram
+    from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, Gauge, Histogram, generate_latest
 
     _prometheus_available = True
 except ImportError:  # NOSILENT: the prometheus extra is optional; every instrument is a no-op without it
     _prometheus_available = False
 
-__all__ = ["counter", "gauge", "histogram", "metered"]
+__all__ = ["counter", "gauge", "histogram", "metered", "render_metrics"]
 
 F = TypeVar("F", bound=Callable[..., Any])
+
+log = get_logger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -295,6 +298,50 @@ def gauge(
     :rtype: Any
     """
     return _get_or_create_instrument("gauge", name, description, label_names)
+
+
+#: the content type ``render_metrics`` answers with when ``prometheus_client`` is absent: an empty plain-text
+#: body, so a ``/metrics`` route still answers well-formed
+_FALLBACK_CONTENT_TYPE = "text/plain; charset=utf-8"
+
+#: the one WARNING :func:`render_metrics` gives a process without prometheus_client, said at its first render: every
+#: scrape after answers the same empty body, so once is enough to find, and more would fill the log a scrape a minute
+_RENDERED_EMPTY: BuildOnce[str, bool] = BuildOnce()
+
+
+def _say_rendered_empty() -> bool:
+    """log that ``/metrics`` answers an empty body because the prometheus extra is not installed.
+
+    :return: ``True``, the mark that it has been said
+    :rtype: bool
+    """
+    log.warning(
+        "render_metrics answers an empty body: prometheus_client is not installed, so no metric is recorded or "
+        "served; install 3tears-observe[prometheus]",
+        extra={"extra_data": {"content_type": _FALLBACK_CONTENT_TYPE}},
+    )
+    return True
+
+
+def render_metrics() -> tuple[str, bytes]:
+    """Render the default registry, where :func:`counter`, :func:`histogram`, :func:`gauge` and :func:`metered` register.
+
+    Returned as ``(content_type, body)`` in prometheus' text exposition format, the shape
+    :class:`threetears.observe.health.HealthServer`'s ``metrics_provider`` takes, so a host serves its
+    ``/metrics`` route without importing ``prometheus_client`` itself. Without ``prometheus_client`` it
+    returns a plain-text empty body, and logs one WARNING saying so, at the first render.
+
+    An :class:`threetears.observe.inflight.InflightRequestsGauge` keeps a registry of its own, and a
+    :class:`~threetears.observe.CallMetrics` given that registry joins it: neither is in this body, and the
+    gauge's own ``render`` serves them.
+
+    :return: the exposition content type and body
+    :rtype: tuple[str, bytes]
+    """
+    if not _prometheus_available:
+        _RENDERED_EMPTY.get("render_metrics", _say_rendered_empty)
+        return (_FALLBACK_CONTENT_TYPE, b"")
+    return (CONTENT_TYPE_LATEST, generate_latest(REGISTRY))
 
 
 # ---------------------------------------------------------------------------

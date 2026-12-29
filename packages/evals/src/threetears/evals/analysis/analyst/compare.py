@@ -166,12 +166,29 @@ def refuse_arms(report_input: ReportInput, arms: Sequence[str], count: Sequence[
             parameters=("arm_ids",),
             valid_values=held,
         )
+    refuse_an_arm_count(arms, count, action, held=held)
+
+
+def refuse_an_arm_count(
+    arms: Sequence[str], count: Sequence[int], action: str, *, held: Sequence[str] | None = None
+) -> None:
+    """Refuse ``arm_ids`` naming the wrong number of arms, or an arm twice: the rule over the arms named alone, which
+    ``arms_compare``'s and ``settle_cases``'s parameters hold too (:func:`refuse_arms` holds it with the snapshot).
+
+    :param arms: The arms named, each read to its id.
+    :param count: The numbers of arms the call may name.
+    :param action: The action, as a refusal names it.
+    :param held: The snapshot's arms, which the remedy lists; None where the snapshot is not read yet.
+    :raises RefusedInput: Either.
+    """
     if len(arms) not in count or len(set(arms)) != len(arms):
         wanted = " or ".join(_COUNT_WORDS[number] for number in count)
         fault = "names one arm twice" if len(set(arms)) != len(arms) else "names another number of arms"
         raise RefusedInput(
             f"{action} reads {wanted} distinct arms, and arm_ids {fault}",
-            remedy=f"name {wanted} distinct arms by id: {_listed(held)}",
+            remedy=f"name {wanted} distinct arms by id: {_listed(held)}"
+            if held is not None
+            else f"name {wanted} distinct arms by id, as campaign_overview lists them",
             parameters=("arm_ids",),
             valid_values=held,
         )

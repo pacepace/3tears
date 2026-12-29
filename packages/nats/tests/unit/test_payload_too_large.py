@@ -21,10 +21,9 @@ These tests assert:
   server has said otherwise, and never substitutes ``nats-py``'s own 1 MB
   pre-connect default.
 
-**No integration test at the real limit is owed here, and that is deliberate.**
-Driving it would need a broker with a known ``max_payload`` and a megabyte of
-traffic to assert what these fakes already pin -- the classification, not the
-enforcement, which is nats-py's and is already tested there.
+These fakes pin the classification. Where the limit falls, a message's headers
+included, is held against a real server by
+``test_headers_count_toward_the_limit_live``.
 """
 
 from __future__ import annotations

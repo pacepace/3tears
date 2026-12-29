@@ -38,7 +38,7 @@ class PageWorkers(Protocol):
         :return: its answer: plain data
         :rtype: Any
         :raises concurrent.futures.process.BrokenProcessPool: when its worker died; Extract records the read failed,
-            "try again"
+            "try again", and the standalone transport raises it as ``TransportFailed``, "try again"
         :raises Exception: what the job raised, as the job raised it
         """
         ...

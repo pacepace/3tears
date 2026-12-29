@@ -452,8 +452,11 @@ A test belongs in `loop_timing` when its verdict rests on this host's time: a `H
 `best_tree_cpu_interleaved()` on a real clock, a loop-lateness baseline by `bare_loop_lateness_beside()`, or a hand-timed
 ratio or budget. A CPU clock skips the time a process waits for a core, yet the pool's oversubscribed runners stretched the CPU
 of the same work 1.4-3x (2026-11-26). Each of those helpers refuses to start in a test not marked `loop_timing`
-(`tests/timing_suite.py`). A test that times itself on a bare `time.perf_counter()` or `time.monotonic()` is held to it
-by reading its source (`tests/speed_budgets.py`): unmarked, it fails when it asserts a measured time under a multiple
+(`tests/timing_suite.py`). A hold of a few milliseconds bound by `cpu_gaps_while()` is taken through
+`own_hold()` (`packages/core/tests/own_hold_support.py`), which passes if any one of three windows of the same work is
+under the limit (owner ruling, 2026-12-24): the host's own time charged to one window's gap is not the code's, and a
+hold the code makes is in every window. A test that times itself on a bare `time.perf_counter()` or
+`time.monotonic()` is held to it by reading its source (`tests/speed_budgets.py`): unmarked, it fails when it asserts a measured time under a multiple
 of another (`large < 2 * small`) or under a budget below a second. A seconds-scale hang cap (`< 2.0` on a timeout path),
 a lower bound and a poll loop's deadline are left alone. Counting the work in place of timing it is right only
 where the count catches every way the claim could break: a count of the calls a kernel is handed misses a
@@ -843,6 +846,7 @@ process's `db_container` is then a one-node YugabyteDB cluster of its own, start
 | URL | `postgresql://yugabyte:yugabyte@<address>:5433/test`: YSQL authentication on, as in production |
 | start | about 7 s alone; a batch's tests then share the cluster, as they share a Postgres |
 | per runner | at most 4 batches at once (`max_batches_per_runner`): each cluster is about 0.7 GB resident, capped at 3 GB |
+| batches | the tests that take a package's migrated schema (`applied_schema`) carry an `xdist_group`, at most four a test directory, and the suite runs under `--dist loadgroup`, so a group shares one batch and one migration (`tests/require_services.py`). A test that migrates a schema of its own carries none |
 
 A run on YugabyteDB proves the database, so `tests/require_services.py` leaves out what a second engine cannot change:
 the integration tests that never reach `db_container` (directly or through a fixture over it), and those marked
@@ -931,13 +935,11 @@ follows the client's major. On the pool the image carries 16, and a missing tool
 results, state the pass count AND the remaining skips with their reasons -- "integration green"
 on its own is not a report.
 
-## The live Claude CLI batch: structured output and the session pool
+## The live Claude CLI batch
 
 `./scripts/test-live-claude-cli.sh` makes real calls through the real Claude CLI on a
-subscription (`packages/models/tests/live/`): a batch of structured calls that must all answer in
-their schema, and the session pool's live proofs -- a reused pooled CLI shows the next call
-nothing of the last, and one pooled CLI switches between system prompts, each checked to have run
-on the pool. A change to `providers/claude_cli.py` or `claude_cli_pool.py` is covered by it.
+subscription: the files in `packages/models/tests/live/` the script names, each of which says in its
+own docstring what only a real CLI shows. A change to `providers/claude_cli.py` or `claude_cli_pool.py` is covered by it.
 `test.sh` collects these tests and skips them:
 it needs a subscription token (`CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`) and spends
 real usage, so it is opt-in (`THREETEARS_LIVE_CLAUDE_CLI=1`, which the script sets). Every other

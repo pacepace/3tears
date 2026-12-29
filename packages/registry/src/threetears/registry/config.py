@@ -291,8 +291,7 @@ def get_delegated_token_signing_key_ref() -> str:
     env var: ``THREETEARS_REGISTRY_DELEGATED_TOKEN_SIGNING_KEY_REF`` (a ``scheme://locator`` secret
     reference); defaults to ``env://THREETEARS_DELEGATED_TOKEN_SIGNING_KEY``. A key of its own, not
     the proxy-assertion key: the hub publishes its public half in the JWKS the doors trust. When the
-    reference does not resolve, the registry mints no delegated token and tool pods keep acting with
-    their caller's own tokens until the doors' windows close.
+    reference does not resolve, the registry does not start.
 
     :return: the secret reference
     :rtype: str

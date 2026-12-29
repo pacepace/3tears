@@ -15,6 +15,7 @@ nothing is listed; a result grown over many small pieces reads back as the same 
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -143,8 +144,8 @@ async def test_a_scopes_full_asks_for_its_own_bytes_never_every_scopes_files(
     copy = NightCopy(store, night_parts)
     writer = FileSetWriter(tmp_path / "files", workers=workers, handoff=store)
     with store.lease(copy.version):
-        whole = _every_scopes(store, copy.version)
-        own = _va_own(store, copy.version)
+        whole = await asyncio.to_thread(_every_scopes, store, copy.version)
+        own = await asyncio.to_thread(_va_own, store, copy.version)
         done = await _va_full(writer, copy)
     # the one room asked of the store up front: VA's own parts and the spare (the old read asked every scope's files)
     assert store.asked == [own + _SPARE], (store.asked, own, whole)
@@ -154,7 +155,7 @@ async def test_a_scopes_full_asks_for_its_own_bytes_never_every_scopes_files(
     )
     assert own + _SPARE < _WHOLE_SHARE * whole
     assert 0 < done.written_bytes <= done.reserved_bytes <= own + _SPARE
-    assert _live_version(tmp_path / "files", "VA") == 1
+    assert await asyncio.to_thread(_live_version, tmp_path / "files", "VA") == 1
 
 
 async def test_a_store_more_than_half_full_writes_the_cut_its_old_reservation_was_refused(
@@ -166,8 +167,8 @@ async def test_a_store_more_than_half_full_writes_the_cut_its_old_reservation_wa
     copy = NightCopy(store, night_parts)
     writer = FileSetWriter(tmp_path / "files", workers=workers, handoff=store)
     with store.lease(copy.version):
-        whole = _every_scopes(store, copy.version)
-        own = _va_own(store, copy.version)
+        whole = await asyncio.to_thread(_every_scopes, store, copy.version)
+        own = await asyncio.to_thread(_va_own, store, copy.version)
         room = whole // 2
         assert 2 * (own + _SPARE) < room < whole + _SPARE, (own, room, whole)
         held = _held_to(store, room)
@@ -180,7 +181,7 @@ async def test_a_store_more_than_half_full_writes_the_cut_its_old_reservation_wa
             store.discard(held)
     assert done.read.rows_written > 0
     assert done.reserved_bytes < room
-    assert _live_version(tmp_path / "files", "VA") == 1
+    assert await asyncio.to_thread(_live_version, tmp_path / "files", "VA") == 1
     assert store.status()["slots_open"] == 0
 
 
@@ -193,7 +194,7 @@ async def test_a_store_without_room_for_the_cuts_own_rows_refuses_it_naming_the_
     copy = NightCopy(store, night_parts)
     writer = FileSetWriter(tmp_path / "files", workers=workers, handoff=store)
     with store.lease(copy.version):
-        own = _va_own(store, copy.version)
+        own = await asyncio.to_thread(_va_own, store, copy.version)
         held = _held_to(store, own // 2)
         refused = store.refused
         try:
@@ -203,7 +204,7 @@ async def test_a_store_without_room_for_the_cuts_own_rows_refuses_it_naming_the_
             store.discard(held)
     print(f"refused: {full.value}")  # noqa: T201
     assert store.refused == refused + 1
-    assert _live_version(tmp_path / "files", "VA") is None
+    assert await asyncio.to_thread(_live_version, tmp_path / "files", "VA") is None
     assert store.status()["slots_open"] == 0
     assert store.status()["pieces_open"] == 0
 
@@ -221,7 +222,7 @@ async def test_a_result_grown_over_many_pieces_reads_back_as_the_rows_written_in
         for name, scope in TABLES
     )
     with store.lease(copy.version):
-        whole = _every_scopes(store, copy.version)
+        whole = await asyncio.to_thread(_every_scopes, store, copy.version)
         grown_before = store.status()["pieces_grown"]
         pieced = store.reserve_pieces(64 << 10, grow_to=whole + _SPARE)
         answer = await workers.run(

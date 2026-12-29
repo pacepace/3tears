@@ -177,7 +177,7 @@ class TestAReloadNeverDelaysAnApply:
         assert max(during) < max(1.0, 5 * max(before)), (before, during)
         gate.touch()
         applied = await reload.done
-        assert len(_held(copy.store, "results")) == 100
+        assert len(await asyncio.to_thread(_held, copy.store, "results")) == 100
         assert applied.rows == 100
 
 
@@ -194,10 +194,10 @@ class TestAChangeDuringAReload:
             [ChangePage(KEYS, "results", _rows("NC", range(5, 6), 0).select(["state", "office_key", "candidate_id"]))],
             mark=5,
         )
-        assert _held(copy.store, "results")[("VA", 0)] == 7
+        assert (await asyncio.to_thread(_held, copy.store, "results"))[("VA", 0)] == 7
         gate.touch()
         await reload.done
-        held = _held(copy.store, "results")
+        held = await asyncio.to_thread(_held, copy.store, "results")
         assert held[("VA", 0)] == 7
         assert held[("NC", 900)] == 9
         assert ("NC", 5) not in held
@@ -205,7 +205,7 @@ class TestAChangeDuringAReload:
         assert held[("VA", 1)] == 100
         assert len(held) == 40 - 1 + 1
         # a change since the reload published a newer mark: the reload's older one is not published over it
-        assert _mark(copy.store) == 5
+        assert await asyncio.to_thread(_mark, copy.store) == 5
 
     async def test_too_many_changes_during_a_reload_fail_it_and_publish_nothing(
         self, store: SharedArrowStore, tmp_path: Path
@@ -221,7 +221,7 @@ class TestAChangeDuringAReload:
             with pytest.raises(ReloadOverrun):
                 await reload.done
             assert store.current is not None and store.current.name == last.version
-            assert len(_held(store, "results")) == 10
+            assert len(await asyncio.to_thread(_held, store, "results")) == 10
             assert copy.reloads.status().failed == 1
         finally:
             gate.touch()
@@ -250,12 +250,12 @@ class TestOrder:
             before, published, behind = await first, await reload.done, await after
             assert _number(before.version) + 1 == _number(published.version)
             assert _number(published.version) + 1 == _number(behind.version)
-            held = _held(store, "results")
+            held = await asyncio.to_thread(_held, store, "results")
             # the change before the reload is replaced by it; the one after lands on it
             assert ("VA", 600) not in held
             assert held[("VA", 700)] == 4
             assert len(held) == 21
-            assert _mark(store) == 4
+            assert await asyncio.to_thread(_mark, store) == 4
             assert copy.lane.status().reloads == 1
         finally:
             apply_gate.touch()
@@ -278,7 +278,7 @@ class TestADeadReloadWorker:
             await copy.lane.apply([_page("NC", range(0, 1), 2, "other")])
             again = await copy.reloads.reload([_page("VA", range(0, 20), 100)])
             await again.done
-            assert len(_held(store, "results")) == 20
+            assert len(await asyncio.to_thread(_held, store, "results")) == 20
             status = copy.reloads.status()
             assert (status.restarts, status.failed, status.reloads) == (1, 1, 1)
         finally:
@@ -298,7 +298,7 @@ class TestCancel:
         gate.touch()
         await copy.lane.drained()
         assert copy.store.current is not None and copy.store.current.name == current.name
-        assert len(_held(copy.store, "results")) == 20
+        assert len(await asyncio.to_thread(_held, copy.store, "results")) == 20
         assert copy.reloads.status().cancelled == 1
 
     async def test_cancelling_a_staged_reload_before_its_turn_publishes_nothing(
@@ -321,7 +321,7 @@ class TestCancel:
                 await reload.done
             await copy.lane.drained()
             assert store.current is not None and store.current.name == last.version
-            assert len(_held(store, "results")) == 10
+            assert len(await asyncio.to_thread(_held, store, "results")) == 10
             assert copy.lane.status().reloads == 0
         finally:
             apply_gate.touch()
@@ -336,19 +336,21 @@ class TestPerScope:
             await copy.lane.apply([_page("VA", range(0, 10), 1), _page("NC", range(0, 10), 1)])
             current = store.current
             assert current is not None
-            nc = held_parts(store.root, current.name, "results")["NC"]
+            nc = (await asyncio.to_thread(held_parts, store.root, current.name, "results"))["NC"]
             reload = await copy.reloads.reload(
                 [_page("VA", range(5, 8), 100)], scopes={"results": ReloadScope("state", frozenset({"VA"}))}
             )
             applied = await reload.done
             assert set(applied.parts["results"]) == {"VA"}
-            held = _held(store, "results")
+            held = await asyncio.to_thread(_held, store, "results")
             assert {key: votes for key, votes in held.items() if key[0] == "VA"} == {("VA", n): 100 for n in (5, 6, 7)}
             assert sum(1 for key in held if key[0] == "NC") == 10
             published = store.current
             assert published is not None
             # NC's part is the version before's own file, never rewritten
-            assert held_parts(store.root, published.name, "results")["NC"].stat().st_ino == nc.stat().st_ino
+            assert (await asyncio.to_thread(held_parts, store.root, published.name, "results"))[
+                "NC"
+            ].stat().st_ino == nc.stat().st_ino
         finally:
             await _closed(copy)
 
@@ -362,7 +364,7 @@ class TestPerScope:
                 [_page("NC", range(3, 5), 50, "small")], scopes={"small": ReloadScope("state", frozenset({"NC"}))}
             )
             await reload.done
-            held = _held(store, "small")
+            held = await asyncio.to_thread(_held, store, "small")
             assert {key: votes for key, votes in held.items() if key[0] == "NC"} == {("NC", 3): 50, ("NC", 4): 50}
             assert sum(1 for key in held if key[0] == "VA") == 10
         finally:
@@ -377,7 +379,7 @@ class TestPerScope:
             )
             with pytest.raises(ValueError, match="rows of other values"):
                 await reload.done
-            assert len(_held(store, "results")) == 10
+            assert len(await asyncio.to_thread(_held, store, "results")) == 10
         finally:
             await _closed(copy)
 
@@ -406,12 +408,12 @@ class TestPerScope:
             copy.backend.use_rules({**copy.backend.rules, table: now})
             gate.touch()
             await reload.done
-            held = _held(store, table)
+            held = await asyncio.to_thread(_held, store, table)
             assert {key: votes for key, votes in held.items() if key[0] == "NC"} == {("NC", 3): 50, ("NC", 4): 50}
             assert {key: votes for key, votes in held.items() if key[0] == "VA"} == {("VA", n): 1 for n in range(10)}
             # a change after it lands in the rule now
             await copy.lane.apply([_page("NC", range(4, 6), 7, table)])
-            held = _held(store, table)
+            held = await asyncio.to_thread(_held, store, table)
             assert {key: votes for key, votes in held.items() if key[0] == "NC"} == {
                 ("NC", 3): 50,
                 ("NC", 4): 7,

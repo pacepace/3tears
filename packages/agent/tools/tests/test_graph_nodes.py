@@ -66,6 +66,26 @@ class TestContextEnrichmentNode:
         assert "Found 1 items" in result["messages"][0].content
 
     @pytest.mark.asyncio
+    async def test_a_message_of_parts_is_searched_by_its_text(self) -> None:
+        """a message whose content is a list of blocks is searched by its text, not by the list's repr."""
+        searched: list[str] = []
+
+        async def searcher(text: str) -> list[dict[str, str]]:
+            searched.append(text)
+            return [{"title": "XSS"}]
+
+        node = create_context_enrichment_node(
+            entity_searcher=searcher,
+            entity_formatter=lambda e: f"Found {len(e)} items",
+            keywords=frozenset({"vulnerability"}),
+        )
+        image = {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
+        message = HumanMessage(content=[{"type": "text", "text": "any vulnerability here"}, image])
+        result = await node({"messages": [message]})
+        assert searched == ["any vulnerability here"]
+        assert len(result["messages"]) == 1
+
+    @pytest.mark.asyncio
     async def test_skips_when_no_entities(self) -> None:
         """Returns empty messages when searcher finds nothing."""
 
@@ -253,6 +273,22 @@ class TestContextSaveNode:
         assert note.startswith("[characters 0-100 of 200") and "search them for the rest" in note
         assert "offset=" not in note, "nobody can ask this node for the next part"
         assert call_kwargs.kwargs["short_desc"] == "x" * 100, "the description is of the result, not of the note"
+
+    @pytest.mark.asyncio
+    async def test_a_result_of_blocks_is_saved_as_its_text(self) -> None:
+        """A result of content blocks is kept as its text blocks, never the list's repr or an image's data."""
+        mock_cm = AsyncMock()
+        mock_cm.save_tool_result = AsyncMock(return_value="ctx-blocks")
+        node = create_context_save_node(context_manager=mock_cm, saveable_tools=frozenset({"web_fetch"}))
+        blocks: list[str | dict[str, Any]] = [
+            {"type": "text", "text": "The page says "},
+            {"type": "image", "base64": "QUJD", "mime_type": "image/png"},
+            {"type": "text", "text": "hello."},
+        ]
+        await node({"messages": [ToolMessage(content=blocks, tool_call_id="tc1", name="web_fetch")]})
+        kwargs = mock_cm.save_tool_result.call_args.kwargs
+        assert kwargs["result"] == "The page says hello."
+        assert kwargs["short_desc"] == "The page says hello."
 
     @pytest.mark.asyncio
     async def test_empty_messages_returns_empty(self) -> None:

@@ -1,14 +1,14 @@
-"""the registry builds its host identity ONCE, hands every factory its token, and releases it on shutdown.
+"""the registry builds its host identity ONCE, hands it to every factory, and releases it on shutdown.
 
-The host mints the token this process presents on its L3 reads, and keeps it fresh with a refresh
-loop. Three properties, each of which used to live in host module state instead:
+The host mints the token this process presents to it, holds the key the token names, and keeps the token
+fresh with a refresh loop. Three properties, each of which used to live in host module state instead:
 
 1. **one identity per process.** The rbac stack, the pod authenticator and the limit guard each
-   build an L3 backend and all three present the same identity. The server asks the host for it
-   once and hands the same token provider to each factory, so the host cannot run three
+   build an L3 backend, the usage emitter publishes, and all four present the same identity. The
+   server asks the host for it once and hands the same one to each factory, so the host cannot run three
    handshakes and three refresh loops against one principal;
-2. **a provider, never a value.** Each factory receives the identity's BOUND ``token``, so a token
-   the host re-mints reaches every backend with no rewiring;
+2. **the identity, never a value read from it.** A factory handed the token alone could prove nothing,
+   and one handed today's token would present an expired one within the hour;
 3. **the server owns the lifecycle.** ``shutdown`` closes the identity after everything that
    reads through it is stopped and before the connection drains, so the refresh loop stops with
    the process that started it rather than outliving it.
@@ -26,26 +26,19 @@ from threetears.registry import server as server_module
 from threetears.registry.auth import AllowAllAuthorizer, RegistryIdentity
 from threetears.registry.server import RegistryServer
 
+from .identity_double import HostIdentity
 
-# parity-with: threetears.registry.auth.RegistryIdentity
-class _FakeRegistryIdentity:
-    """a host identity that records what the server did with it.
+
+class _FakeRegistryIdentity(HostIdentity):
+    """a host identity that records when the server closed it.
 
     :param events: the shared ordered log the test reads the shutdown order from
     :ptype events: list[str]
     """
 
     def __init__(self, events: list[str]) -> None:
+        super().__init__(token="host.minted.token")
         self.events = events
-        self.closed = 0
-
-    def token(self) -> str | None:
-        """the current token.
-
-        :return: a fixed token
-        :rtype: str | None
-        """
-        return "host.minted.token"
 
     async def close(self) -> None:
         """record the close.
@@ -53,7 +46,7 @@ class _FakeRegistryIdentity:
         :return: nothing
         :rtype: None
         """
-        self.closed += 1
+        await super().close()
         self.events.append("identity.close")
 
 
@@ -69,11 +62,11 @@ def _nats_client() -> MagicMock:
 
 
 class TestOneIdentityPerProcess:
-    """the identity is built once and every factory that reads L3 receives its bound token."""
+    """the identity is built once and every factory receives that one, whole."""
 
     @pytest.mark.asyncio
-    async def test_every_factory_gets_the_one_identitys_bound_token(self) -> None:
-        """built once, and the same provider reaches the rbac, pod, limit and usage-emitter factories."""
+    async def test_every_factory_gets_the_one_identity(self) -> None:
+        """built once, and the same object reaches the rbac, pod, limit and usage-emitter factories."""
         identity = _FakeRegistryIdentity([])
         identity_factory = AsyncMock(return_value=identity)
         rbac_factory = AsyncMock(return_value=AllowAllAuthorizer())
@@ -99,14 +92,10 @@ class TestOneIdentityPerProcess:
 
         identity_factory.assert_awaited_once_with(nc)
         for factory in (rbac_factory, pod_factory, limit_factory, usage_factory):
-            factory.assert_awaited_once_with(nc, identity.token)
-            assert factory.await_args is not None
-            provider = factory.await_args.args[1]
-            # the BOUND method, not the token it returns today: a re-mint must reach the backend.
-            assert provider.__self__ is identity
+            factory.assert_awaited_once_with(nc, identity)
 
     @pytest.mark.asyncio
-    async def test_without_an_identity_factory_the_factories_get_no_provider(self) -> None:
+    async def test_without_an_identity_factory_the_factories_get_none(self) -> None:
         """the pure-3tears / dev shape: nothing to present, and each factory decides what that means."""
         rbac_factory = AsyncMock(return_value=AllowAllAuthorizer())
         server = RegistryServer(
@@ -162,7 +151,7 @@ class TestShutdownReleasesTheIdentity:
         identity_factory.assert_not_awaited()
 
     def test_the_fake_is_a_registry_identity(self) -> None:
-        """the protocol is runtime-checkable, so a host object missing ``close`` is caught here."""
+        """the protocol is runtime-checkable, so a host object missing its key or ``close`` is caught here."""
         assert isinstance(_FakeRegistryIdentity([]), RegistryIdentity)
 
 

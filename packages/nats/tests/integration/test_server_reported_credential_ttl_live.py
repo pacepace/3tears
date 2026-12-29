@@ -45,6 +45,7 @@ from threetears.nats import (
     account_public_key,
     decode_auth_request,
     generate_account_seed,
+    round_trip,
 )
 from threetears.nats.credential_renewal import REAUTH_MARGIN_SECONDS
 from threetears.nats.subject_permissions import SERVER_USER_INFO_SUBJECT
@@ -171,7 +172,7 @@ async def test_the_server_reports_the_minted_lifetime_and_the_renewal_runs_on_it
                 await msg.respond(bytes(msg.data))
 
             await admin.subscribe(_ECHO, cb=_on_echo)
-            await admin.flush()
+            await round_trip(admin)
             await admin.jetstream().create_key_value(bucket=_BUCKET, direct=True)
 
             pod = await NatsClient.connect(

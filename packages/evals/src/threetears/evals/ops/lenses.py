@@ -36,6 +36,7 @@ from threetears.evals.analysis.reads import (
     RunLister,
     bisect_runs,
     compare_two_runs,
+    export_cursor,
     export_results,
     frontier,
     history,
@@ -117,6 +118,39 @@ def _lister(host: EvalHost) -> RunLister:
     return listed
 
 
+def read_predicted_cost(
+    predicted_cost: CostEstimate | LaunchEstimate | Mapping[str, Any],
+) -> CostEstimate | LaunchEstimate:
+    """``predicted_cost`` read as exactly one of the two estimates, each of which forbids the other's fields, never
+    sniffed: :func:`scope_pivot`'s rule over it, which ``scope_pivot``'s parameters hold too.
+
+    :raises ValidationFailedError: It is neither a launch estimate nor a cost estimate.
+    """
+    try:
+        return _PREDICTED_COST.validate_python(
+            predicted_cost if isinstance(predicted_cost, Mapping) else predicted_cost.model_dump(mode="json")
+        )
+    except ValidationError as e:
+        raise ValidationFailedError(
+            f"predicted_cost is neither a launch estimate nor a cost estimate: {e}",
+            remedy="pass a launch_estimate answer, or a cost estimate of planned arms",
+        ) from e
+
+
+def refuse_launched_runs_without_an_estimate(predicted_cost: object, launched_run_ids: Sequence[str] | None) -> None:
+    """Refuse an estimate's launched runs named with no estimate to set them against: :func:`scope_pivot`'s rule over
+    its arguments, which ``scope_pivot``'s parameters hold too.
+
+    :raises ValidationFailedError: ``launched_run_ids`` names runs and ``predicted_cost`` is None.
+    """
+    if predicted_cost is None and launched_run_ids:
+        raise ValidationFailedError(
+            "launched_run_ids names the runs an estimate's launch made, and no predicted_cost was given to set "
+            "them against",
+            remedy="pass the launch's estimate as predicted_cost beside them, or drop launched_run_ids",
+        )
+
+
 def scope_pivot(
     host: EvalHost,
     scope_id: str,
@@ -152,25 +186,10 @@ def scope_pivot(
         :func:`~threetears.evals.analysis.pivot` — or ``predicted_cost`` is neither estimate, or the scope is past
         :data:`~threetears.evals.analysis.reads.PIVOT_READ_BUDGET` and ``subject_id`` does not narrow it to runs that fit.
     """
+    refuse_launched_runs_without_an_estimate(predicted_cost, launched_run_ids)
     plan: list[PlannedCost] | None = None
     if predicted_cost is not None:
-        try:
-            # Validated as exactly one of the two shapes — each forbids the other's fields — never sniffed.
-            estimate = _PREDICTED_COST.validate_python(
-                predicted_cost if isinstance(predicted_cost, Mapping) else predicted_cost.model_dump(mode="json")
-            )
-        except ValidationError as e:
-            raise ValidationFailedError(
-                f"predicted_cost is neither a launch estimate nor a cost estimate: {e}",
-                remedy="pass a launch_estimate answer, or a cost estimate of planned arms",
-            ) from e
-        plan = estimate.planned_costs(launched_run_ids)
-    elif launched_run_ids:
-        raise ValidationFailedError(
-            "launched_run_ids names the runs an estimate's launch made, and no predicted_cost was given to set "
-            "them against",
-            remedy="pass the launch's estimate as predicted_cost beside them, or drop launched_run_ids",
-        )
+        plan = read_predicted_cost(predicted_cost).planned_costs(launched_run_ids)
     return pivot(
         host.storage,
         scope_id,
@@ -264,6 +283,17 @@ def scope_frontier(
             profile=host.profile,
         )
     )
+
+
+def refuse_an_export_start_no_page_has(
+    run_ids: Sequence[str] | None, after_run_id: str | None, after_case_id: str | None
+) -> None:
+    """Refuse a page start no page of the export has: :func:`scope_export`'s rule over its arguments
+    (:func:`~threetears.evals.analysis.export_results`), which ``scope_export``'s parameters hold too.
+
+    :raises ValidationFailedError: A case to start after with no run; or a run that is not one of the runs named.
+    """
+    export_cursor(run_ids, after_run_id, after_case_id)
 
 
 def scope_export(

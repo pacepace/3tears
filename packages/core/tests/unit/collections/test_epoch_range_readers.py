@@ -505,8 +505,24 @@ class _CountingStampedDb(RangeDb):
         return rows
 
 
+@pytest.fixture
+def _million_stamped() -> _CountingStampedDb:
+    """1,000,000 rows of the stamped table over all 16 buckets, stamped long before a 5-row commit in CA (four rows and a
+    gone one, stamped ``_COMMIT_FLOOR + 3`` to ``+ 9``), and a later row in every bucket. Built synchronously, as
+    :func:`_million` is: on the test's loop the bulk insert held it 0.28 s on a busy host."""
+    db = _CountingStampedDb()
+    db.bulk_stamped("S", 1_000_000, _FLOOR - 10_000_000)
+    for at, (run, bucket) in zip((3, 4, 6, 8), (("a", 1), ("b", 5), ("c", 9), ("d", 13)), strict=True):
+        db.stamped("CA", run, bucket, _COMMIT_FLOOR + at)
+    db.stamped("CA", "e", 2, _COMMIT_FLOOR + 9, gone=True)
+    later = ((int(_UNTIL.timestamp() * 1000) + 5_000) << 15) + 1
+    for bucket in range(RESTORE_BUCKETS):
+        db.stamped("NV", f"late{bucket}", bucket, later)
+    return db
+
+
 async def test_a_stamped_table_s_bracket_reads_the_commit_s_rows_never_the_table_s_at_a_million_rows(
-    tmp_path: Path,
+    tmp_path: Path, _million_stamped: _CountingStampedDb
 ) -> None:
     """Flips if the writer's bracket read for a stamped table (plan T9b: the read a rebuild past the log and an owed
     ``keys`` file share, ``delta_recreate._bracket_keys``) reads anything but the restore index's 16 bucket ranges of
@@ -523,14 +539,7 @@ async def test_a_stamped_table_s_bracket_reads_the_commit_s_rows_never_the_table
     - the 16 ``(epoch_bucket, epoch)`` ranges, one statement a bucket, each ``epoch_bucket = $1 AND epoch`` between
       the bracket's floor and ceiling: 5 rows in all, the commit's; never the 1,000,000.
     A stamped table has no scope epochs: none read."""
-    db = _CountingStampedDb()
-    db.bulk_stamped("S", 1_000_000, _FLOOR - 10_000_000)
-    for at, (run, bucket) in zip((3, 4, 6, 8), (("a", 1), ("b", 5), ("c", 9), ("d", 13)), strict=True):
-        db.stamped("CA", run, bucket, _COMMIT_FLOOR + at)
-    db.stamped("CA", "e", 2, _COMMIT_FLOOR + 9, gone=True)
-    later = ((int(_UNTIL.timestamp() * 1000) + 5_000) << 15) + 1
-    for bucket in range(RESTORE_BUCKETS):
-        db.stamped("NV", f"late{bucket}", bucket, later)
+    db = _million_stamped
     s_min, s_max = _COMMIT_FLOOR + 3, _COMMIT_FLOOR + 9
     table = FollowedTable(
         name=STAMPED,

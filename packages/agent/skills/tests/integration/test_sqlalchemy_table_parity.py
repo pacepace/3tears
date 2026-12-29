@@ -51,8 +51,11 @@ def _build_runner() -> MigrationRunner:
     return runner
 
 
-def _factory_metadata() -> sa.MetaData:
+@pytest.fixture
+def metadata() -> sa.MetaData:
     """Build a metadata carrying both factory tables.
+
+    A sync fixture: declaring the tables is Python over every column, the test's setup and never a turn of its loop.
 
     :return: metadata with ``agent_skills`` + ``agent_skill_invocations``
     :rtype: sa.MetaData
@@ -63,8 +66,7 @@ def _factory_metadata() -> sa.MetaData:
     return metadata
 
 
-async def test_the_factories_build_what_the_migrations_build(pg_url: str) -> None:
-    metadata = _factory_metadata()
+async def test_the_factories_build_what_the_migrations_build(pg_url: str, metadata: sa.MetaData) -> None:
     migrated, emitted = await migrated_and_emitted(pg_url, _build_runner(), [metadata.tables[name] for name in _TABLES])
 
     assert emitted == migrated

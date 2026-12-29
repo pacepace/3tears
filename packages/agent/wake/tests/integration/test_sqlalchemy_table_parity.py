@@ -93,12 +93,15 @@ def _build_runner() -> MigrationRunner:
     return runner
 
 
-def _factory_metadata() -> sa.MetaData:
+@pytest.fixture
+def metadata() -> sa.MetaData:
     """Build a metadata carrying the agent-skills + wake factory tables.
 
     Registration order matters for FK resolution: agent_skills (FK
     target) before the wake tables; agent_wake_schedules +
     webhook_subscriptions (FK targets of wake_fires) before wake_fires.
+
+    A sync fixture: declaring the tables is Python over every column, the test's setup and never a turn of its loop.
 
     :return: metadata with all five tables registered
     :rtype: sa.MetaData
@@ -113,8 +116,7 @@ def _factory_metadata() -> sa.MetaData:
     return metadata
 
 
-async def test_the_factories_build_what_the_migrations_build(pg_url: str) -> None:
-    metadata = _factory_metadata()
+async def test_the_factories_build_what_the_migrations_build(pg_url: str, metadata: sa.MetaData) -> None:
     migrated, emitted = await migrated_and_emitted(
         pg_url,
         _build_runner(),
