@@ -160,11 +160,11 @@ class TestOrder:
             outcomes = await asyncio.gather(*(lane.apply([_vote(n), _vote(n, candidate=n)], mark=n) for n in range(40)))
             numbers = [_number(applied.version) for applied in outcomes]
             assert numbers == list(range(numbers[0], numbers[0] + 40))
-            held = _held(store, "results")
+            held = await asyncio.to_thread(_held, store, "results")
             assert held.num_rows == 40
             votes = dict(zip(held["candidate_id"].to_pylist(), held["votes"].to_pylist(), strict=True))
             assert votes == {1: 39, **{n: n for n in range(40) if n != 1}}
-            assert _mark(store) == 39
+            assert await asyncio.to_thread(_mark, store) == 39
             status = lane.status()
             assert (status.applied, status.failed, status.queued) == (40, 0, 0)
             assert status.waits > 0
@@ -222,8 +222,8 @@ class TestBackPressure:
             gate.touch()
             first, second, last = await applying, await queued, await waiting
             assert _number(first.version) < _number(second.version) < _number(last.version)
-            assert _mark(store) == 4
-            assert _held(store, "results")["votes"].to_pylist() == [4]
+            assert await asyncio.to_thread(_mark, store) == 4
+            assert (await asyncio.to_thread(_held, store, "results"))["votes"].to_pylist() == [4]
         finally:
             gate.touch()
             await lane.close()
@@ -267,7 +267,11 @@ class TestMerges:
             # each state's runs 1-10 merged into one tier; 11 and the newest, 12, parts of their own: each its change's
             # arrival part (order C5), marked with the publish that made it, so compared by scope, level and range
             for state in ("NC", "VA"):
-                parts = {name for name in held_parts(store.root, current.name, "runs") if name.startswith(state)}
+                parts = {
+                    name
+                    for name in await asyncio.to_thread(held_parts, store.root, current.name, "runs")
+                    if name.startswith(state)
+                }
                 assert tier_part(state, 1, 1, 10) in parts
                 assert {tier_of(name) for name in parts} == {(state, 1, 1, 10), (state, 0, 11, 11), (state, 0, 12, 12)}
             status = lane.status()
@@ -280,7 +284,7 @@ class TestMerges:
             assert len(numbers) == 12
             published = set(range(_number(outcomes[0].version), _number(current.name) + 1))
             assert len(published - numbers) == status.merge_rounds
-            held = _held(store, "runs")
+            held = await asyncio.to_thread(_held, store, "runs")
             assert held.num_rows == 12 * 40
             assert pc.max(held["run_id"]).as_py() == 12
         finally:
@@ -302,7 +306,7 @@ class TestADeadWorker:
             assert not dies.exists()
             assert applied.worker not in (before.worker, os.getpid())
             assert _number(applied.version) == _number(before.version) + 1
-            assert _held(store, "results")["votes"].to_pylist() == [2]
+            assert (await asyncio.to_thread(_held, store, "results"))["votes"].to_pylist() == [2]
             assert lane.status().restarts == 1
         finally:
             await lane.close()

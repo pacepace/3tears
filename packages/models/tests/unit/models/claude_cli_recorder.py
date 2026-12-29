@@ -57,11 +57,14 @@ class CliInput:
     """One call as the CLI received it.
 
     :ivar options: the ``ClaudeAgentOptions`` the SDK client was built with
-    :ivar query: the query text sent to the CLI
+    :ivar query: the query text sent to the CLI; with content blocks, the text of the first one
+    :ivar content: the content blocks of the one user message sent, when the query was sent as
+        messages rather than as text; ``None`` for a text query
     """
 
     options: Any
     query: str
+    content: list[dict[str, Any]] | None = None
 
     @property
     def system_prompt(self) -> str | None:
@@ -98,9 +101,19 @@ class _FakeSDKClient:
     async def __aexit__(self, *_exc: Any) -> None:
         return None
 
-    async def query(self, prompt: str, session_id: str = "default") -> None:
+    async def query(self, prompt: Any, session_id: str = "default") -> None:
         del session_id
-        _FakeSDKClient.received.append(CliInput(options=self._options, query=prompt))
+        if isinstance(prompt, str):
+            _FakeSDKClient.received.append(CliInput(options=self._options, query=prompt))
+            return
+        sent = [message async for message in prompt]
+        again = [message async for message in prompt]
+        assert again == sent, "a second read of the prompt, as a retry handed it would make, sent something else"
+        assert len(sent) == 1, f"a call sends one user message, not {len(sent)}"
+        [message] = sent
+        assert message["type"] == "user" and message["message"]["role"] == "user", message
+        content = message["message"]["content"]
+        _FakeSDKClient.received.append(CliInput(options=self._options, query=content[0]["text"], content=content))
 
     async def receive_response(self) -> AsyncIterator[Any]:
         from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock  # noqa: PLC0415

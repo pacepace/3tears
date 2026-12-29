@@ -1051,7 +1051,7 @@ class RegistrationHandler:
                 date_last_heartbeat=now,
                 verified_publisher=standing.verified,
                 holder_jkt=standing.holder_jkt,
-                proves_delegation=proves_delegation and standing.verified and bool(standing.holder_jkt),
+                last_undeclared=None if proves_delegation and standing.verified and standing.holder_jkt else now,
             )
             # output_schema is not carried on the manifest today, so every copy announces none.
             endpoint.announce(

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import signal
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Iterator
@@ -152,6 +153,39 @@ print(json.dumps({
 """
 
 
+#: seconds past which the child is hung: past the 120 s it ends itself at, short of the 300 s a pool runner cuts a
+#: silent test at with nothing said of the child
+_CHILD_HUNG_SECONDS = 180.0
+
+
+def _first_read() -> str:
+    """what the child running :data:`_FIRST_READ` printed; a child that hangs fails the test saying where it stood.
+
+    The child ends itself at 120 s, yet one was still being waited for at 300 s (brooks-5950x, 2026-12-22): it hung
+    before it armed that, or it had ended and something else held its output open. Told to abort, a living child writes
+    every thread's stack (``-X faulthandler`` arms that as the interpreter starts); one that had ended has a return
+    code already."""
+    with subprocess.Popen(  # noqa: S603
+        [sys.executable, "-X", "faulthandler", "-c", _FIRST_READ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as child:
+        try:
+            out, err = child.communicate(timeout=_CHILD_HUNG_SECONDS)
+        except subprocess.TimeoutExpired:
+            ended = child.poll()
+            child.send_signal(signal.SIGABRT)
+            try:
+                _, said = child.communicate(timeout=10)
+            except subprocess.TimeoutExpired as still:
+                child.kill()
+                said = f"nothing more, its output held open: {still.stderr!r}"
+            pytest.fail(f"the child hung {_CHILD_HUNG_SECONDS:.0f} s (return code before the abort: {ended}): {said}")
+    assert child.returncode == 0, err
+    return out
+
+
 def test_a_parquet_file_is_read_natively_never_through_the_dataset_machinery() -> None:
     """an export's files are read with the native parquet reader over their bytes: the dataset machinery a
     ``pq.read_table`` goes through is never imported (its first import, on a reader thread, holds the interpreter
@@ -159,9 +193,7 @@ def test_a_parquet_file_is_read_natively_never_through_the_dataset_machinery() -
     held the event loop 0.1 s (cobalt prod, 2026-10-31). Where startup already imported pyarrow.dataset (core's
     shared_arrow does, on the main thread, when duckdb is installed: no lazy imports), the read still imports nothing
     of pyarrow's and never calls the dataset machinery, which is refused for the read."""
-    done = subprocess.run([sys.executable, "-c", _FIRST_READ], capture_output=True, text=True, check=False)  # noqa: S603
-    assert done.returncode == 0, done.stderr
-    seen = json.loads(done.stdout.strip().splitlines()[-1])
+    seen = json.loads(_first_read().strip().splitlines()[-1])
     assert seen["after"] == seen["before"], seen
     assert seen["imported_by_the_read"] == [], seen
     assert seen["dataset_calls"] == 0, seen

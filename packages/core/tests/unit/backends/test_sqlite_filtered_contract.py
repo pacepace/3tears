@@ -11,6 +11,7 @@ from packages.core.tests.filtered_contract import (
     FILTERED_SCHEMAS,
     NOTES,
     FilteredDeleteContract,
+    FilteredDeletePages,
     FilteredReadContract,
 )
 from threetears.core.backends import SqliteL3Backend, l3_store
@@ -34,6 +35,12 @@ class TestTheSqliteStoreReadsByAFilter(FilteredReadContract):
 
 class TestTheSqliteStoreDeletesByAFilter(FilteredDeleteContract):
     """the filtered delete, on SQLite."""
+
+
+class TestTheSqliteStoreHoldsAPageOfWhatItDeletes(FilteredDeletePages):
+    """the filtered delete's pages, on SQLite: a thousand keys a read."""
+
+    page = 1000
 
 
 class TestAReadOfMoreRowsThanAPage:

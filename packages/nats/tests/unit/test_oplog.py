@@ -743,3 +743,53 @@ class TestReadingTellsABugFromABrokerFailure:
             async for _ in _make_oplog(js).replay(from_seq=1):  # type: ignore[arg-type]
                 pass
         assert js.psub.unsubscribed is True
+
+
+# ----------------------------------------------------------------------
+# trim
+# ----------------------------------------------------------------------
+
+
+# parity-exempt: fakes the external nats JetStreamContext; records each purge_stream call and raises what the test scripts
+class _PurgeJetStream:
+    def __init__(self, *, error: BaseException | None = None) -> None:
+        self.purges: list[tuple[str, dict[str, Any]]] = []
+        self._error = error
+
+    async def purge_stream(self, name: str, **kwargs: Any) -> bool:
+        self.purges.append((name, kwargs))
+        if self._error is not None:
+            raise self._error
+        return True
+
+
+class TestTrimming:
+    async def test_a_trim_purges_up_to_not_including_the_sequence_kept(self) -> None:
+        js = _PurgeJetStream()
+        oplog = _make_oplog(js)  # type: ignore[arg-type]
+        await oplog.trim(keep_from=7)
+        assert js.purges == [(oplog.stream, {"seq": 7})]
+
+    @pytest.mark.parametrize("keep_from", [0, -1])
+    async def test_a_trim_below_one_is_refused_before_any_purge(self, keep_from: int) -> None:
+        # nats-py sends no seq for 0, and a purge without one empties the stream
+        js = _PurgeJetStream()
+        with pytest.raises(ValueError, match="keep_from must be >= 1"):
+            await _make_oplog(js).trim(keep_from=keep_from)  # type: ignore[arg-type]
+        assert js.purges == []
+
+    async def test_an_unanswered_purge_is_an_oplogerror(self) -> None:
+        oplog = _make_oplog(_PurgeJetStream(error=NatsTimeoutError()))  # type: ignore[arg-type]
+        with pytest.raises(OpLogError, match="op-log trim failed"):
+            await oplog.trim(keep_from=3)
+
+    async def test_a_refused_purge_is_an_oplogerror(self) -> None:
+        refused = APIError(code=404, err_code=10059, description="stream not found")
+        oplog = _make_oplog(_PurgeJetStream(error=refused))  # type: ignore[arg-type]
+        with pytest.raises(OpLogError, match="op-log trim failed"):
+            await oplog.trim(keep_from=3)
+
+    async def test_a_bug_in_the_purge_propagates(self) -> None:
+        oplog = _make_oplog(_PurgeJetStream(error=_BUG))  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="a bug in the call"):
+            await oplog.trim(keep_from=3)

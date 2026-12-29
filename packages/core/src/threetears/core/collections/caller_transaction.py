@@ -79,6 +79,16 @@ Usage::
         async with CallerTransaction(conn):
             await conn.execute(...)
             await collection.save_entity(entity, conn=conn)
+
+**YugabyteDB may refuse the transaction with a conflict** (``asyncpg.SerializationError``, 40001), at a write or, on a
+versioned table, at the touch of its scopes just before the COMMIT: every writer of a scope locks the same row there,
+and one that loses the database's own 60 re-runs of the statement is refused (``backends.sql._LOAD_CONFLICT_ATTEMPTS``
+says how often that was measured). The block cannot run its body again, so the refusal is raised to the caller, the
+transaction rolled back and its keys evicted. A caller whose body is safe to run again (it reads what it decides on
+inside the block) runs the whole block through :func:`~threetears.core.utils.retry_serialization_conflicts`, as a
+load's own transactions do. PostgreSQL under READ COMMITTED raises no such refusal for these writes. A pod whose
+connection is the L3 broker's sees the same error when the hub's reply names its ``sqlstate``; from a hub that does not,
+it is the ``DataLayerUnavailableError`` every other refused statement is, and nothing runs it again.
 """
 
 from __future__ import annotations

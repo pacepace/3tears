@@ -112,7 +112,7 @@ async def _running_registry(
 
     :param nats_url: the bus
     :ptype nats_url: str
-    :param monkeypatch: supplies the proxy-assertion signing key the registry requires to start
+    :param monkeypatch: supplies the keys the registry requires to start
     :ptype monkeypatch: pytest.MonkeyPatch
     :param version: the release version the server is constructed with
     :ptype version: str | None
@@ -127,6 +127,10 @@ async def _running_registry(
     """
     seed = base64.urlsafe_b64encode(Ed25519PrivateKey.generate().private_bytes_raw()).decode("ascii")
     monkeypatch.setenv("THREETEARS_PROXY_ASSERTION_SIGNING_KEY", seed)
+    delegated_seed = base64.urlsafe_b64encode(Ed25519PrivateKey.generate().private_bytes_raw()).decode("ascii")
+    monkeypatch.setenv("THREETEARS_DELEGATED_TOKEN_SIGNING_KEY", delegated_seed)
+    hub_root = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    monkeypatch.setenv("THREETEARS_HUB_JWKS_ROOT_PUBLIC_KEY", base64.b64encode(hub_root).decode("ascii"))
     namespace = namespace if namespace is not None else f"lifecycle{uuid7().hex[-12:]}"
     async with await NatsClient.connect(
         nats_url=nats_url, nats_subject_namespace=namespace, client_name="bucket-declarer"

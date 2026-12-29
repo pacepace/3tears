@@ -338,4 +338,6 @@ class McpToolGrantCollection(SchemaBackedCollection[McpToolGrantEntity]):
             "test_load_all_grants_is_reached_only_at_the_cold_start_and_a_whole_table_change",
             speed="packages/mcp/tests/integration/test_multi_pod_rbac.py::test_load_all_grants_speed_at_real_size",
         )
-        return [dict(row) for row in rows]
+        # a resolved backend's rows are dicts of their own already: copying each again took a tenth of this read. A raw
+        # pool assigned to the collection answers its driver's records
+        return [row if isinstance(row, dict) else dict(row) for row in rows]

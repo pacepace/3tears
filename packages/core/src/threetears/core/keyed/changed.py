@@ -32,7 +32,6 @@ none rewritten in place.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime
@@ -51,6 +50,7 @@ from threetears.core.keyed._filters import (
     live_read,
     narrowing,
 )
+from threetears.core._inline_drive import off_loop
 from threetears.core.keyed.counts import SQL_DIALECT_ATTRIBUTE, Dialect
 from threetears.core.keyed.held import Held, HeldArrow, HeldMapping
 from threetears.core.keyed.held import hash_bytes as _hash_bytes
@@ -699,7 +699,7 @@ async def _read_changed(
         if pattern.keys is None and arrow_types is not None:
             # a key with every part NULL (none of a production key's): its few rows made the table on a thread
             nulled = await keyset_rows(conn, relation, columns=arrow_columns, by=pinned, order=order, where=where)
-            tables.append(await asyncio.to_thread(_rail_arrow_table, nulled, read_types or arrow_types))
+            tables.append(await off_loop(_rail_arrow_table, nulled, read_types or arrow_types))
             continue
         if pattern.keys is None:
             rows.extend(await keyset_rows(conn, relation, columns=read_columns, by=pinned, order=order, where=where))
@@ -754,9 +754,7 @@ async def _read_changed(
             moved_groups=moved_groups,
             moved_group_rows=moved_group_rows,
             table=(
-                await asyncio.to_thread(
-                    _stamped_table, tables, read_types, arrow_types, key_columns, kinds, answered_hashes
-                )
+                await off_loop(_stamped_table, tables, read_types, arrow_types, key_columns, kinds, answered_hashes)
                 if read_types is not None
                 else _joined_tables(tables, arrow_types)
             ),

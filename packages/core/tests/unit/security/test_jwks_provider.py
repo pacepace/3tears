@@ -4,33 +4,49 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from datetime import timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from threetears.core.security.identity_token import build_jwks, generate_signing_keypair, jwk_thumbprint
 from threetears.nats.errors import RequestError
 
-from threetears.core.security.jwks_provider import CachedHubJwksProvider
+from threetears.core.security.jwks_provider import HUB_JWKS_ISSUER, CachedHubJwksProvider
+from threetears.core.security.jwks_trust import JWKS_STATEMENT_FIELD, sign_jwks_statement
 
 # a real key named by its RFC 7638 thumbprint, as every platform issuer names its keys: a reply
 # whose kid is not its key's thumbprint is refused whole.
 _HUB_KEY = generate_signing_keypair()[1]
 _JWKS: dict[str, Any] = build_jwks({jwk_thumbprint(_HUB_KEY): _HUB_KEY})
 
+_HUB_ROOT = Ed25519PrivateKey.generate()
 
-def _client(reply: dict[str, Any] | None = None, *, error: Exception | None = None) -> MagicMock:
+
+def _reply(jwks: dict[str, Any]) -> bytes:
+    """the hub's reply: ``jwks`` under the statement its root signs, without which the keys are refused."""
+    signed = dict(jwks)
+    if "keys" in jwks:
+        signed[JWKS_STATEMENT_FIELD] = sign_jwks_statement(
+            jwks["keys"], signing_key=_HUB_ROOT, issuer=HUB_JWKS_ISSUER, now=int(time.time()), ttl=timedelta(minutes=5)
+        )
+    return json.dumps(signed).encode("utf-8")
+
+
+def _client(reply: dict[str, Any] = _JWKS, *, error: Exception | None = None) -> MagicMock:
     nc = MagicMock()
     if error is not None:
         nc.request_raw = AsyncMock(side_effect=error)
     else:
-        nc.request_raw = AsyncMock(return_value=json.dumps(reply).encode("utf-8"))
+        nc.request_raw = AsyncMock(return_value=_reply(reply))
     return nc
 
 
 def _provider(nc: MagicMock, **kwargs: Any) -> CachedHubJwksProvider:
-    """build a provider; the request timeout is required (sourced from config in production)."""
-    return CachedHubJwksProvider(nc, request_timeout_seconds=1.0, **kwargs)
+    """build a provider; the request timeout and the hub's root are required (sourced from config in production)."""
+    return CachedHubJwksProvider(nc, request_timeout_seconds=1.0, root_public_key=_HUB_ROOT.public_key(), **kwargs)
 
 
 class TestCachedHubJwksProvider:
@@ -61,7 +77,7 @@ class TestCachedHubJwksProvider:
     @pytest.mark.asyncio
     async def test_failed_refresh_keeps_last_good(self) -> None:
         nc = MagicMock()
-        nc.request_raw = AsyncMock(return_value=json.dumps(_JWKS).encode("utf-8"))
+        nc.request_raw = AsyncMock(return_value=_reply(_JWKS))
         provider = _provider(nc)
         await provider.refresh()
         assert provider() == _JWKS
@@ -75,11 +91,11 @@ class TestCachedHubJwksProvider:
         # a shape-valid but EMPTY keyset verifies NOTHING; it must not warm (readiness would lie)
         # and must not clobber a good cache -- treat it like a transient blip.
         nc = MagicMock()
-        nc.request_raw = AsyncMock(return_value=json.dumps(_JWKS).encode("utf-8"))
+        nc.request_raw = AsyncMock(return_value=_reply(_JWKS))
         provider = _provider(nc)
         await provider.refresh()
         assert provider.is_warmed is True
-        nc.request_raw = AsyncMock(return_value=json.dumps({"keys": []}).encode("utf-8"))
+        nc.request_raw = AsyncMock(return_value=_reply({"keys": []}))
         await provider.refresh()
         assert provider() == _JWKS  # last-good kept, NOT replaced with the empty keyset
         assert provider.is_warmed is True  # a working cache is not un-warmed by an empty reply
@@ -103,9 +119,7 @@ class TestCachedHubJwksProvider:
         # interval instead of waiting an hour. under enforce an empty cache rejects every call, so a
         # slow warm is a multi-minute outage -- this is the regression guard for that.
         nc = MagicMock()
-        nc.request_raw = AsyncMock(
-            side_effect=[RequestError("hub responder not up yet"), json.dumps(_JWKS).encode("utf-8")]
-        )
+        nc.request_raw = AsyncMock(side_effect=[RequestError("hub responder not up yet"), _reply(_JWKS)])
         provider = _provider(nc, refresh_interval_seconds=3600, initial_retry_interval_seconds=0.01)
         await provider.start()  # initial refresh fails -> cache empty, not warmed
         assert provider() == {"keys": []}
@@ -123,7 +137,7 @@ class TestCachedHubJwksProvider:
                 RequestError("hub responder not up yet"),
                 RequestError("still not up"),
                 RequestError("still not up"),
-                json.dumps(_JWKS).encode("utf-8"),
+                _reply(_JWKS),
             ]
         )
         provider = _provider(nc, refresh_interval_seconds=3600, initial_retry_interval_seconds=0.01)
@@ -142,7 +156,7 @@ class TestCachedHubJwksProvider:
         # once warmed, the loop uses the long steady interval -- a single fetch is enough and there
         # is no busy fast-retry afterwards (the side_effect would raise StopAsyncIteration on a 2nd).
         nc = MagicMock()
-        nc.request_raw = AsyncMock(side_effect=[json.dumps(_JWKS).encode("utf-8")])
+        nc.request_raw = AsyncMock(side_effect=[_reply(_JWKS)])
         provider = _provider(nc, refresh_interval_seconds=3600, initial_retry_interval_seconds=0.01)
         await provider.start()  # one successful fetch -> warmed -> steady 3600s loop
         assert provider() == _JWKS
@@ -179,7 +193,7 @@ class TestReactiveRefresh:
     @pytest.mark.asyncio
     async def test_refresh_now_fetches_and_returns_true(self) -> None:
         nc = MagicMock()
-        nc.request_raw = AsyncMock(return_value=json.dumps(_JWKS).encode("utf-8"))
+        nc.request_raw = AsyncMock(return_value=_reply(_JWKS))
         provider = _provider(nc)
         ran = await provider.refresh_now()
         assert ran is True
@@ -197,7 +211,7 @@ class TestReactiveRefresh:
         async def _slow_request(*_a: Any, **_k: Any) -> bytes:
             fetches["n"] += 1
             await asyncio.sleep(0.01)  # hold the in-flight refresh so the others queue on the lock
-            return json.dumps(_JWKS).encode("utf-8")
+            return _reply(_JWKS)
 
         nc.request_raw = _slow_request
         provider = _provider(nc, reactive_min_interval_seconds=60.0)
@@ -208,7 +222,7 @@ class TestReactiveRefresh:
     @pytest.mark.asyncio
     async def test_rate_limit_suppresses_a_second_refresh_in_window(self) -> None:
         nc = MagicMock()
-        nc.request_raw = AsyncMock(return_value=json.dumps(_JWKS).encode("utf-8"))
+        nc.request_raw = AsyncMock(return_value=_reply(_JWKS))
         provider = _provider(nc, reactive_min_interval_seconds=60.0)
         assert await provider.refresh_now() is True
         # a second trigger inside the window is suppressed -> no second Hub fetch (flood protection).
@@ -218,7 +232,7 @@ class TestReactiveRefresh:
     @pytest.mark.asyncio
     async def test_rate_limit_allows_again_after_window(self) -> None:
         nc = MagicMock()
-        nc.request_raw = AsyncMock(return_value=json.dumps(_JWKS).encode("utf-8"))
+        nc.request_raw = AsyncMock(return_value=_reply(_JWKS))
         provider = _provider(nc, reactive_min_interval_seconds=0.01)
         assert await provider.refresh_now() is True
         await asyncio.sleep(0.05)  # window elapsed
@@ -240,7 +254,7 @@ class TestRefreshLoopUnkillable:
         async def _request(*_a: Any, **_k: Any) -> bytes:
             if seq:
                 raise seq.pop(0)  # type: ignore[misc]
-            return json.dumps(_JWKS).encode("utf-8")
+            return _reply(_JWKS)
 
         nc.request_raw = _request
         provider = _provider(nc, refresh_interval_seconds=0.01, initial_retry_interval_seconds=0.01)

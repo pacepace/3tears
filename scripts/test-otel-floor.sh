@@ -62,6 +62,7 @@ uv run --isolated --no-project --python 3.14 \
         -c "$OBSERVE_DIR/pyproject.toml" \
         --import-mode=importlib \
         -o asyncio_mode=auto \
+        -o asyncio_default_fixture_loop_scope=function \
         -p no:cacheprovider \
         "$OBSERVE_DIR/tests/test_otel_internals.py" \
         "$OBSERVE_DIR/tests/test_setup.py" \

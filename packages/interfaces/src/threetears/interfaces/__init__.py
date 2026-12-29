@@ -15,6 +15,8 @@ One module per domain:
   package alone, recorded where it was given effect, in ``packages/evals/pyproject.toml``'s dependency comment, and
   not in ``.prawduct/owner-rulings.md``), with the process's one store of
   learned facts.
+- :mod:`threetears.interfaces.message_text` -- the text of a chat message's reply, its text blocks only, read
+  by every package that parses or shows a model's answer.
 - :mod:`threetears.interfaces.errors` -- an error that crosses a process boundary as itself. Its
   mixin, :class:`PicklesWhole`, is defined here: the search leaf's floor (D24,
   ``packages/search/tests/test_import_cost.py``) permits this ``__init__`` and the media tree, both of

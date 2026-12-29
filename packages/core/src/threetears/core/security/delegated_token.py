@@ -242,34 +242,31 @@ class DelegatedTokenSigner:
     kid: str
 
     @classmethod
-    def from_secret_ref(cls, ref: str) -> DelegatedTokenSigner | None:
-        """the signer from its seed's secret reference, or ``None`` while it is not provisioned.
+    def from_secret_ref(cls, ref: str) -> DelegatedTokenSigner:
+        """the signer from its seed's secret reference; a registry without the seed does not start.
 
-        Unprovisioned, the registry mints no delegated token and a tool pod acts with the caller's
-        own tokens, as before; the doors accept that until their windows close.
+        A tool pod reaches the platform's doors for its caller with the token this signs, and with
+        nothing else.
 
         :param ref: the secret reference (``scheme://locator``) to the base64 seed
         :ptype ref: str
-        :return: the signer, or ``None``
-        :rtype: DelegatedTokenSigner | None
-        :raises ValueError: when the referenced secret is not a 32-byte seed
+        :return: the signer
+        :rtype: DelegatedTokenSigner
+        :raises ValueError: when the reference resolves to nothing, or not to a 32-byte seed
         """
-        signer: DelegatedTokenSigner | None = None
         try:
             secret = resolve_secret(ref)
-        except SecretResolutionError:
-            log.warning(
-                "the delegated-token signing key is not provisioned: tool pods keep acting with their "
-                "caller's own tokens until the doors' windows close"
-            )
-        else:
-            text = secret.get_secret_value().strip().replace("+", "-").replace("/", "_")
-            try:
-                key = Ed25519PrivateKey.from_private_bytes(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
-            except ValueError:
-                raise ValueError("the delegated-token signing key is not a base64 32-byte Ed25519 seed") from None
-            signer = cls(signing_key=key, kid=jwk_thumbprint(key.public_key()))
-        return signer
+        except SecretResolutionError as exc:
+            raise ValueError(
+                f"the delegated-token signing key is not provisioned ({ref}), so no tool pod could act for its "
+                "caller. Set it to a base64 32-byte Ed25519 seed whose public half the hub pins"
+            ) from exc
+        text = secret.get_secret_value().strip().replace("+", "-").replace("/", "_")
+        try:
+            key = Ed25519PrivateKey.from_private_bytes(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
+        except ValueError:
+            raise ValueError("the delegated-token signing key is not a base64 32-byte Ed25519 seed") from None
+        return cls(signing_key=key, kid=jwk_thumbprint(key.public_key()))
 
     def mint(
         self,

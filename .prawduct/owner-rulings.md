@@ -6,6 +6,22 @@
      earlier one is a new entry naming the one it replaces, by its date and subject, never by
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
+**2026-12-29 (develop goes into evals/main, and #1447's maintainer is asked for a version).** Told that `evals/main` failed
+one YugabyteDB nightly test whose fix (#1577) is in `develop`, and that #1447 is red on the version check alone, and asked
+two questions, each with yes recommended. (1) "May I bring `develop` into `evals/main` and push it?", with the note that
+`evals/main` would also fail the version check until the next minor version: "yes please do". (2) "May I comment on #1447 to
+ask the maintainer for the next minor version and a fresh look?": "yes please do". The questions' wording is the session's.
+Not covered: a merge of #1447 or any other pull request, a push to `develop` or `main`, a version bump, or a tag.
+
+**2026-12-28 (v0.102.0's two late pull requests, the red tests, and monad-1).** Shown that v0.102.0 was in develop
+without #1695 (security) and #1702, that develop was red, and that #1689, #1692 and #1447 conflicted with it, and asked
+three numbered questions. (1) Comment on #1695 and #1702 asking the maintainer to merge them before v0.102.0 goes to
+`main`, and add #1702's changelog line: "yes". (2) Find why the NATS live test failed, refresh #1447 and fix the
+conflicts in #1689 and #1692, pushing to the pull request branches only: "yes please". (3) Stop `monad-1` running the
+YugabyteDB suite until #1521 is fixed: "yes, but this may need work from @testament to either debug or exclude
+monad-1". The questions' wording is the session's; only the quoted words are the owner's. Not covered: a merge into
+develop, `main` or evals/main, or a tag.
+
 **2026-12-26 (one subject a cell, which may be a group; no host's specifics in the engine).** Asked "Should the engine keep to
 one subject per test, where the subject may be a pair?", with yes recommended and nothing built until a host has a real case,
 the owner: "Yes to all", and then "A subject may be a group, not just a pair. But it's the same thing". On evals of two
@@ -58,6 +74,9 @@ replaces the 2026-11-09 ruling that heads state the joint 95%, which is true of 
 Built under `build-plan-evals-more-than-luck.md`. Not covered: a push, a merge into `evals/main`, `develop` or `main`, or
 a tag.
 
+**2026-12-25 (#1691 rides 0.102.0).** While 0.102.0 was being built, the owner, in the metallm-deploy session: "this
+one too: 3tears 1691 fixes 21 flaky tests". So #1691 (fix flaky tests at their causes, head 51b8e089e) is merged into
+release/0.102.0, and the 2026-12-24 entry on what 0.102.0 carries gains it.
 
 **2026-12-24 (a drop inside the accepted margin does not fail a build).** Asked "If a version is shown to be a little
 worse, but also shown to be within the drop you said you'd accept, should the build still pass?", with the page to say
@@ -119,6 +138,18 @@ committed certificate, its staleness rule and the tag check are removed and the 
 2026-12-23 ruling that a tag is held to the deciding files. Housekeeping is approved too: a
 backlog item for the flaky `test_delta_fold.py` test, and deleting the merged remote branches. Not covered: a merge into
 develop or main, a tag, or a paid run.
+
+**2026-12-24 (a loop hold of a few milliseconds is judged by the best of three; relayed).** Relayed by the coordinating
+session, not heard directly in the session that recorded it. Asked whether a test that bounds a loop hold of a few
+milliseconds may pass if any one of three runs of the same work is under the limit, the owner: "yes, again as a PR to
+open but not merge". No limit changes: a hold the code makes is in all three. Landed in `own_hold()`
+(`packages/core/tests/own_hold_support.py`) and `docs/testing.md`.
+
+**2026-12-24 (what 0.102.0 carries).** Asked in the metallm-deploy session whether 0.102.0 should hold #1676, #1677,
+#1637, the fix for tool arguments that accept an empty call their code refuses, #1645, #1646, #1651, #1623 to #1625,
+#1685, #1661 and scriob's two asks (a public renderer for the default metrics registry, and a per-attempt close hook
+in `@3tears/web-chat`), holding #1643 for a design talk and leaving #1447 out, the owner: "Yes to both". The
+question's wording is the session's; only the quoted words are the owner's.
 
 **2026-12-23 (a tag is held to the deciding files).** Relayed by the Discodon session, which recorded it in its own
 rulings (0371f2442). The owner asked whether certification serves a real purpose. Discodon showed: claims failed only on
@@ -199,6 +230,11 @@ Landed in `writing.md` (the headline) and `editor.md` on `evals/report-editor-re
 the session's own reading of #1675's "Done when": a finding that reverses an earlier one blocks nothing, in place of a
 third revision.
 
+**2026-12-23 (the YugabyteDB batch groups go to develop as a pull request).** Asked whether to open a pull request into
+develop for Chunk 05 of the test-speed plan (the tests that share a migrated schema run in one batch on YugabyteDB;
+measured at 34,062 s of test time against 64,891 s ungrouped), the owner: "yes open PR but don't merge it". The
+maintainer merges. The question's wording is the session's; only the quoted words are the owner's.
+
 **2026-12-23 (YugabyteDB runs on a merge, not on every push to a pull request).** Every push to a non-draft pull
 request into develop or main started a whole YugabyteDB run on the shared pool, and four were competing for it for four
 hours. Asked (the session's wording) whether to stop pull-request pushes from starting a YugabyteDB run, the owner:
@@ -276,12 +312,6 @@ easily be chance) explained once, with a short page one and folded caveats, and 
 test staying for automatic decisions. The owner: "Fantastic, please also be sure this kind of thinking and logic is in the instructions used for
 the report, so we don't just do a one time fix of this particular report", then "Yes this is a huge improvement / Yes to using luck figure".
 Built under `build-plan-evals-report-luck.md`. Not granted: merging into `evals/main`, `develop` or `main`, or a tag.
-**2026-12-18 (#1587: a new nominated_by value ships as a minor).** `GradedClaim.nominated_by` is a closed vocabulary, and
-the versioning rule makes a new member a major; a core major is a baseline reset that refuses and deletes every stored core
-document, Discodon's included. Asked whether `nominated_by="criterion"` (a claim a criterion opted in with
-`WebBudget.nominate = "uncited"` sent to the web check) ships as core minor 15.39, a bounded exception under which a 15.38
-build refuses, by name, only a trace graded under the opt-in, or as a core major, the owner: "Minor 15.39". The exception
-covers this value only; MIGRATIONS, the versioning ledger and the CHANGELOG say which read it is false for.
 
 **2026-12-22 (a tenant's own name in its create and rename audit details; relayed).** Relayed by the scriob session,
 not heard directly in the session that recorded it: a tenant's own name, an admin-chosen organization name, may appear
@@ -311,6 +341,11 @@ operator still sees a provider changing what it takes.
 had held the testament pool for up to 100 minutes. Asked whether to cancel both, and whether CI should cancel such runs
 when a pull request merges, as a small pull request of its own: "1 yes", then "2 yes". Lands in
 `.github/workflows/cancel-closed.yml`.
+
+**2026-12-22 (monad-1 is ours to look after).** Asked to tell monad-1's owner about the YugabyteDB suite's stalls
+there, the owner: "We have to solve this ourselves, those slots were gifted in the condition he not have to manage it.
+What can we fix our side, or in testament?" So a fault that shows on a lent runner is fixed in this repo or in
+testament, and its owner is not asked to act.
 
 **2026-12-22 (the unit suite's retry goes back).** Asked whether to restore the retry in #1558 and #1447: "Yes retry
 back in both, after confirming it does not in fact hide flaky tests. I think the opposite is true: without the retry,
@@ -417,6 +452,13 @@ evals line takes v0.98.0", and the line is still on 0.97.0. Chunk 04's verify-re
 (rev-20261218T223952Z-9404a1dd's fixes) therefore runs with `--force` past those two failures, and the Discodon tag `.32`
 follows. This is the session's reading of the two statements, not new owner words. Any other red still stops the commit
 and the tag.
+
+**2026-12-18 (#1587: a new nominated_by value ships as a minor).** `GradedClaim.nominated_by` is a closed vocabulary, and
+the versioning rule makes a new member a major; a core major is a baseline reset that refuses and deletes every stored core
+document, Discodon's included. Asked whether `nominated_by="criterion"` (a claim a criterion opted in with
+`WebBudget.nominate = "uncited"` sent to the web check) ships as core minor 15.39, a bounded exception under which a 15.38
+build refuses, by name, only a trace graded under the opt-in, or as a core major, the owner: "Minor 15.39". The exception
+covers this value only; MIGRATIONS, the versioning ledger and the CHANGELOG say which read it is false for.
 
 **2026-12-18 (#1587: ask 1 before item 3).** Asked whether item 3 (an uncited claim the judge did not doubt is re-asked
 against its entity's key facts before the web decides it) is built before ask 1 (the undetermined share split by cause),

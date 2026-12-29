@@ -16,6 +16,7 @@ test then works on a second volume, or on the source's own.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from collections.abc import AsyncIterator
@@ -159,18 +160,20 @@ def _staged(directory: Path) -> list[str]:
 
 async def test_a_cut_brought_in_whole_file_by_file_is_the_writers_bytes(tmp_path: Path, source: Path) -> None:
     target = tmp_path / "target"
-    files = _files(source)
+    files = await asyncio.to_thread(_files, source)
     assert any(name == "live.json" for name, _ in files) and any(name.startswith("firsts/") for name, _ in files)
     for name, data in files:
         assert _whole(target, name, data) == FileSetImport("written", len(data)), name
-    assert _files(target) == files
+    assert await asyncio.to_thread(_files, target) == files
     assert _staged(file_set_dir(target, _SET, _CUT)) == []
     assert read_live_record(target, _SET, _CUT) == read_live_record(source, _SET, _CUT)
 
 
 async def test_a_file_brought_in_parts_lands_once_whole(tmp_path: Path, source: Path) -> None:
     target = tmp_path / "target"
-    name, data = next((name, data) for name, data in _files(source) if name == "full/0-0.arrow")
+    name, data = next(
+        (name, data) for name, data in await asyncio.to_thread(_files, source) if name == "full/0-0.arrow"
+    )
     digest = hashlib.sha256(data).hexdigest()
     third = len(data) // 3
     final = file_set_dir(target, _SET, _CUT) / name
@@ -184,13 +187,15 @@ async def test_a_file_brought_in_parts_lands_once_whole(tmp_path: Path, source: 
     assert not final.exists()
     assert part(third, 2 * third) == FileSetImport("partial", 2 * third)
     assert part(2 * third, len(data)) == FileSetImport("written", len(data))
-    assert final.read_bytes() == data
+    assert await asyncio.to_thread(final.read_bytes) == data
     assert _staged(file_set_dir(target, _SET, _CUT)) == []
 
 
 async def test_a_piece_at_the_wrong_offset_answers_partial_and_appends_nothing(tmp_path: Path, source: Path) -> None:
     target = tmp_path / "target"
-    name, data = next((name, data) for name, data in _files(source) if name == "full/0-0.arrow")
+    name, data = next(
+        (name, data) for name, data in await asyncio.to_thread(_files, source) if name == "full/0-0.arrow"
+    )
     digest = hashlib.sha256(data).hexdigest()
     half = len(data) // 2
 
@@ -207,12 +212,12 @@ async def test_a_piece_at_the_wrong_offset_answers_partial_and_appends_nothing(t
         target, _SET, _CUT, name, sha256=digest, size=len(data), offset=0, data=b""
     ) == FileSetImport("partial", half)
     assert part(half, len(data)) == FileSetImport("written", len(data))
-    assert (file_set_dir(target, _SET, _CUT) / name).read_bytes() == data
+    assert await asyncio.to_thread((file_set_dir(target, _SET, _CUT) / name).read_bytes) == data
 
 
 async def test_a_file_brought_in_again_answers_same_and_is_not_touched(tmp_path: Path, source: Path) -> None:
     target = tmp_path / "target"
-    name, data = next((name, data) for name, data in _files(source) if name.startswith("d/"))
+    name, data = next((name, data) for name, data in await asyncio.to_thread(_files, source) if name.startswith("d/"))
     assert _whole(target, name, data).state == "written"
     final = file_set_dir(target, _SET, _CUT) / name
     before = final.stat()
@@ -226,14 +231,14 @@ async def test_other_bytes_under_a_taken_name_answer_differs_and_the_file_is_unt
     tmp_path: Path, source: Path
 ) -> None:
     target = tmp_path / "target"
-    name, data = next((name, data) for name, data in _files(source) if name.startswith("d/"))
+    name, data = next((name, data) for name, data in await asyncio.to_thread(_files, source) if name.startswith("d/"))
     assert _whole(target, name, data).state == "written"
     final = file_set_dir(target, _SET, _CUT) / name
     before = final.stat()
     other = data + b"other"
     assert _whole(target, name, other) == FileSetImport("differs", len(data))
     after = final.stat()
-    assert final.read_bytes() == data
+    assert await asyncio.to_thread(final.read_bytes) == data
     assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
 
 
@@ -263,7 +268,9 @@ def test_a_name_the_writer_never_writes_is_refused(tmp_path: Path, name: str) ->
 
 async def test_bytes_that_are_not_the_digest_are_discarded_and_refused(tmp_path: Path, source: Path) -> None:
     target = tmp_path / "target"
-    name, data = next((name, data) for name, data in _files(source) if name == "full/0-0.arrow")
+    name, data = next(
+        (name, data) for name, data in await asyncio.to_thread(_files, source) if name == "full/0-0.arrow"
+    )
     wrong = hashlib.sha256(b"another file").hexdigest()
     with pytest.raises(FileSetImportDigestError):
         import_file_set_part(target, _SET, _CUT, name, sha256=wrong, size=len(data), offset=0, data=data)
@@ -276,7 +283,7 @@ async def test_bytes_that_are_not_the_digest_are_discarded_and_refused(tmp_path:
 
 async def test_a_record_naming_a_file_not_there_is_refused_until_it_is(tmp_path: Path, source: Path) -> None:
     target = tmp_path / "target"
-    files = dict(_files(source))
+    files = dict(await asyncio.to_thread(_files, source))
     record = files["versions/0.json"]
     directory = file_set_dir(target, _SET, _CUT)
     with pytest.raises(FileSetImportMissingError):
@@ -307,13 +314,13 @@ async def test_a_record_naming_a_file_not_there_is_refused_until_it_is(tmp_path:
         offset=0,
         data=b"",
     ) == FileSetImport("written", len(record))
-    assert (directory / "versions" / "0.json").read_bytes() == record
+    assert await asyncio.to_thread((directory / "versions" / "0.json").read_bytes) == record
     assert _staged(directory) == []
 
 
 async def test_a_first_views_record_naming_a_file_not_there_is_refused(tmp_path: Path, source: Path) -> None:
     target = tmp_path / "target"
-    files = dict(_files(source))
+    files = dict(await asyncio.to_thread(_files, source))
     with pytest.raises(FileSetImportMissingError):
         _whole(target, f"firsts/{_LAST}.json", files[f"firsts/{_LAST}.json"])
     assert not (file_set_dir(target, _SET, _CUT) / "firsts" / f"{_LAST}.json").exists()
@@ -323,7 +330,7 @@ async def test_live_json_lands_only_with_its_files_and_record_and_only_where_non
     tmp_path: Path, source: Path
 ) -> None:
     target = tmp_path / "target"
-    files = _files(source)
+    files = await asyncio.to_thread(_files, source)
     live = dict(files)["live.json"]
     directory = file_set_dir(target, _SET, _CUT)
     for name, data in files:
@@ -341,7 +348,7 @@ async def test_live_json_lands_only_with_its_files_and_record_and_only_where_non
     (directory / "live.json").write_bytes(held)
     before = (directory / "live.json").stat()
     assert _whole(target, "live.json", live) == FileSetImport("differs", len(held))
-    assert (directory / "live.json").read_bytes() == held
+    assert await asyncio.to_thread((directory / "live.json").read_bytes) == held
     assert (directory / "live.json").stat().st_ino == before.st_ino
     (directory / "live.json").unlink()
     # its bytes stayed staged from the refusal: a piece from the start is no piece at the staged end, and a call
@@ -357,13 +364,13 @@ async def test_live_json_lands_only_with_its_files_and_record_and_only_where_non
         offset=len(live),
         data=b"",
     ) == FileSetImport("written", len(live))
-    assert (directory / "live.json").read_bytes() == live
+    assert await asyncio.to_thread((directory / "live.json").read_bytes) == live
     assert _staged(directory) == []
 
 
 async def test_live_json_naming_a_time_block_not_there_is_refused(tmp_path: Path, source: Path) -> None:
     target = tmp_path / "target"
-    files = _files(source)
+    files = await asyncio.to_thread(_files, source)
     for name, data in files:
         if name != "live.json":
             _whole(target, name, data)
@@ -437,10 +444,10 @@ async def test_a_first_view_read_refuses_any_name_not_a_first_views(source: Path
 async def test_a_cut_whose_listing_records_positions_is_never_removed(writer: FileSetWriter, tmp_path: Path) -> None:
     await _night(writer, positions=True)
     root = tmp_path / "source"
-    before = _files(root)
+    before = await asyncio.to_thread(_files, root)
     with pytest.raises(CutRecordsPositionsError):
         remove_cut(root, _SET, _CUT)
-    assert _files(root) == before
+    assert await asyncio.to_thread(_files, root) == before
     assert sorted(path.name for path in file_set_dir(root, _SET, _CUT).parent.iterdir()) == [_CUT]
 
 
@@ -454,7 +461,7 @@ async def test_a_cut_without_positions_is_removed_whole(source: Path) -> None:
     assert not directory.exists()
     # nothing set aside is left beside the cuts, and the other cut is as it was
     assert sorted(path.name for path in directory.parent.iterdir()) == ["GA"]
-    assert (sibling / "live.json").read_bytes() == b"{}"
+    assert await asyncio.to_thread((sibling / "live.json").read_bytes) == b"{}"
 
 
 def test_a_cut_that_is_not_there_is_answered_absent(tmp_path: Path) -> None:
@@ -465,7 +472,7 @@ def test_a_cut_that_is_not_there_is_answered_absent(tmp_path: Path) -> None:
 
 async def test_a_reader_that_opened_a_file_before_the_removal_reads_it_whole(source: Path) -> None:
     path = file_set_dir(source, _SET, _CUT) / "full" / "0-0.arrow"
-    data = path.read_bytes()
+    data = await asyncio.to_thread(path.read_bytes)
     with path.open("rb") as reader:
         reader.read(1)
         assert remove_cut(source, _SET, _CUT).removed

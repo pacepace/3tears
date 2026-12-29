@@ -3074,7 +3074,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         key = tuple(row.get(column) for column in columns)
         entity_id = key if len(key) > 1 else key[0]
         try:
-            l1.upsert(self.table_name, row, primary_key)
+            l1.upsert(self.table_name, self._l1_kept_row(row), primary_key)
         except NonFiniteNumericError as exc:
             l1.delete_by_id(self.table_name, self.normalize_pk(entity_id), primary_key)
             # no L1 copy: every read of the row is served from L3
@@ -3086,6 +3086,18 @@ class BaseCollection(ABC, Generic[EntityT]):
                     extra={"extra_data": {"table": self.table_name, "key": f"{entity_id}", "error": f"{exc}"}},
                 )
         return entity_id
+
+    def _l1_kept_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        """``row`` as L1 keeps it: as a read of it answers from any tier. The row unchanged here; a collection whose
+        stores read a value back in another form than a write gave it answers that form, so the process that wrote
+        the row reads it from its L1 as every other process reads it from L2 or L3.
+
+        :param row: the row a write, a read or a swap keeps
+        :ptype row: dict[str, Any]
+        :return: the row to keep
+        :rtype: dict[str, Any]
+        """
+        return row
 
     def _keeps_off_loop(self, row: dict[str, Any]) -> bool:
         """whether a read writes ``row`` into L1 on a worker thread rather than on the event loop.

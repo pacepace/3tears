@@ -100,7 +100,7 @@ const socket = useChatSocket(ready ? socketUrl("/api/v1/ws") : null, {
   onError: (f) => showProblem(f.message),
   onFrame: (f) => line.apply(f),                                 // turn_line and the app's own frames
 }, { reload: { when: () => !busy && !composer.value.trim() } });
-socket.status;                                                   // connecting, connected, reconnecting
+socket.status;                                                   // connecting, connected, reconnecting, stopped
 socket.send({ type: "message", content: text }) || showOffline(); // false: it went nowhere
 ```
 
@@ -111,10 +111,11 @@ tell"); the default is `pageBuild()`. Also `retryDelay(tries)`, `buildOf(html)`,
 | Handler | Called with |
 |---|---|
 | `onOpen()` | every (re)open: ask what is current, the page may have been away |
-| `onStatus(status)` | `connecting`, `connected`, `reconnecting` |
+| `onStatus(status)` | `connecting`, `connected`, `reconnecting`, `stopped` |
 | `onConnected`, `onStream`, `onResponse`, `onError` | the frame of that type |
 | `onFrame` | any other frame (`turn_line`, the app's own) |
 | `onStale()` | the server's pages are a newer build (once) |
+| `onClose(event, attempt)` | each socket's close (`code`, `reason`, `wasClean`) and its number, from 1; return `false` to reopen no more (a close code that says retrying is pointless), and the status becomes `stopped` |
 
 ## The turn line
 

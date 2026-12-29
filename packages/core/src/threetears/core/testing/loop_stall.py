@@ -21,9 +21,14 @@ synchronous socket read on the loop), and a loop that does not run its callbacks
 through :func:`~threetears.core.testing._interpreter_internals.timed_first_imports`. A first import is paid once a
 process, by whichever test first reaches the module: in a batch of tests, which one that is depends on what ran
 before it, never on the code under test, so counting it fails tests at random. A second import is a lookup in
-``sys.modules`` and is never taken off, nor is an import that raised (it leaves nothing in ``sys.modules``, so each
-attempt runs again), so no recurring hold hides in it (owner ruling 2026-12-15, first imports and
-the loop-stall guard). A stall names the import seconds it did not count.
+``sys.modules`` and is never taken off, nor is an import that raised (its name is not left in ``sys.modules``, so each
+attempt runs again; the modules it loaded before it raised are, and theirs is), so no recurring hold hides in it
+(owner ruling 2026-12-15, first imports and the loop-stall guard). A stall names the import seconds it did not count.
+
+**A stall is put to its test by the monotonic clock**, never the wall clock. ``.testament.toml`` pins the unit suite's
+wall clock (``[suites.default.pin]``): a ``time.time()`` read here, inside the test, answered the pinned time, weeks
+before the phase pytest had stamped with the real one, and every stall was dropped as an earlier phase's. From the
+pin's landing (2026-12-22) to 2026-12-24 the guard failed no test of that suite on the pool.
 
 **How the culprit is named.** A watcher thread looks at each loop thread every :data:`_SAMPLE_EVERY_SECONDS`, reading
 its CPU clock (:mod:`~threetears.core.testing._thread_clock`); a turn running longer than that has its thread's stack
@@ -201,6 +206,7 @@ class _Stall:
     """one turn past the limit: how long it held the loop, when it ended, and what held it."""
 
     seconds: float
+    #: when it ended, on the monotonic clock (the wall clock may be pinned: the module's docstring)
     ended: float
     thread_name: str
     handle: str
@@ -377,7 +383,7 @@ class _Guard:
         self._stalls.append(
             _Stall(
                 seconds=seconds,
-                ended=time.time(),
+                ended=time.monotonic(),
                 thread_name=turn.thread_name,
                 handle=handle,
                 culprit=culprit_text,
@@ -415,11 +421,9 @@ class _Guard:
                     del samples[: len(samples) - _SAMPLES_KEPT]
             frames = None
 
-    def taken(self, until: float) -> list[_Stall]:
-        """the stalls that ended by ``until``, taken off the guard."""
-        taken = [stall for stall in self._stalls if stall.ended <= until]
-        if taken:
-            self._stalls = [stall for stall in self._stalls if stall.ended > until]
+    def taken(self) -> list[_Stall]:
+        """the stalls seen since they were last taken, taken off the guard."""
+        taken, self._stalls = self._stalls, []
         return taken
 
 
@@ -549,11 +553,14 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]) ->
     :return: the phase's report
     :rtype: Generator[None, Any, Any]
     """
+    # the phase has just ended, ``call.duration`` after it began (pytest times it on a duration clock): its stalls are
+    # placed in it on the monotonic clock, read before the other plugins make their reports
+    began = time.monotonic() - call.duration
     report: pytest.TestReport = yield
     guard = item.config.stash.get(_GUARD_KEY, None)
     if guard is None:
         return report
-    taken = [stall for stall in guard.taken(call.stop) if stall.ended >= call.start]
+    taken = [stall for stall in guard.taken() if stall.ended >= began]
     if not taken:
         return report
     limit = _limit_of(item, guard)

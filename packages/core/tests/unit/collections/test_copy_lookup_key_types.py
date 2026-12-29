@@ -17,6 +17,7 @@ follower's reads (``copy_reads.QueriedReads.rows_of_keys``):
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -145,9 +146,9 @@ async def test_a_found_numeric_row_is_the_row_the_copy_holds(reads: QueriedReads
 async def test_the_copy_stores_each_canonical_key_in_one_spelling(reads: QueriedReads, store: SharedArrowStore) -> None:
     """Flips if the apply keeps the rail's spelling: the copy holds ``1.50`` as ``1.5``, a UUID lower-cased, once, as
     the change is applied; a column not named canonical (``note``) as it came."""
-    assert _held(store, "prices", "price") == ["1.5", "1.5", "10"]
-    assert _held(store, "people", "person_id") == [_UUID]
-    assert _held(store, "prices", "note") == ["il-1.5", "va-1.5", "va-10"]
+    assert await asyncio.to_thread(_held, store, "prices", "price") == ["1.5", "1.5", "10"]
+    assert await asyncio.to_thread(_held, store, "people", "person_id") == [_UUID]
+    assert await asyncio.to_thread(_held, store, "prices", "note") == ["il-1.5", "va-1.5", "va-10"]
 
 
 def test_a_lookup_respells_only_its_asked_keys(monkeypatch: pytest.MonkeyPatch) -> None:

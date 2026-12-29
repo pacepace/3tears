@@ -23,7 +23,7 @@ A digest over extracted text is a third fact, and none of these may be compared 
 (a host's client that always decodes) states none, and the record then carries no archive key rather than a false
 one. A rendered page and a provider's text have none either: neither arrived as wire bytes.
 
-**A body the transport could not decode** (an unknown coding, bytes that do not match the header) is recorded as what
+**A body the transport could not decode** (a coding it lacks, bytes that do not match the header) is recorded as what
 was received, with the reason, and no body facts: no decoded body is invented.
 
 **Every step from bytes to text is named and versioned** (:class:`Converter`), so text can be traced to what made it,

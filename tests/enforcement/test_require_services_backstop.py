@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 _TESTS = """
@@ -258,3 +260,126 @@ def test_a_postgres_run_holds_every_test_but_the_yugabyte_only_one(
         monkeypatch.setenv("THREETEARS_TEST_ENGINE", engine)
     result = _database_session(pytester)
     result.assert_outcomes(passed=4, deselected=1)
+
+
+_SHARED_OR_NOT = """
+import pytest
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def db_container():
+    return "postgresql://either"
+
+
+@pytest.fixture
+def applied_schema(db_container):
+    return db_container
+
+
+@pytest.fixture
+def pool(applied_schema):
+    return applied_schema
+
+
+def test_takes_the_shared_schema(applied_schema):
+    pass
+
+
+def test_through_a_fixture_over_it(pool):
+    pass
+
+
+def test_migrates_its_own(db_container):
+    pass
+"""
+
+_SAY_THE_GROUPS = '''
+pytest_plugins = ["tests.require_services"]
+
+
+class Pool:
+    """reads the groups where testament does: a plugin registered as pytest configures, in this same hook"""
+
+    def pytest_collection_modifyitems(self, items):
+        for item in items:
+            print("GROUPS", item.name, [mark.args[0] for mark in item.iter_markers("xdist_group")])
+
+
+def pytest_configure(config):
+    config.pluginmanager.register(Pool(), "pool")
+'''
+
+
+def _groups(pytester: pytest.Pytester) -> dict[str, str]:
+    """each test's ``xdist_group`` marks as testament reads them, in a session of tests that share a migrated schema and
+    one that does not. A mark added after testament's plugin has read them groups nothing on the pool."""
+    pytester.makeconftest(_SAY_THE_GROUPS)
+    pytester.makeini("[pytest]\nmarkers =\n    integration: needs a service\n    xdist_group: one batch\n")
+    pytester.makepyfile(test_sharing=_SHARED_OR_NOT)
+    result = pytester.runpytest_inprocess("-p", "no:cacheprovider", "-p", "no:asyncio", "-s", "test_sharing.py")
+    result.assert_outcomes(passed=3)
+    said = [line.split(" ", 2) for line in result.outlines if line.startswith("GROUPS ")]
+    return {name: groups for _, name, groups in said}
+
+
+def test_on_yugabyte_the_tests_sharing_a_schema_are_one_group_and_the_others_none(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a test taking the shared schema, directly or through a fixture over it, loses its group (the pool then
+    migrates a schema for it alone), or if a test that migrates its own is held to one."""
+    monkeypatch.setenv("THREETEARS_TEST_ENGINE", "yugabyte")
+    groups = _groups(pytester)
+    assert groups["test_takes_the_shared_schema"] == groups["test_through_a_fixture_over_it"] != "[]"
+    assert groups["test_migrates_its_own"] == "[]"
+
+
+def test_on_postgres_no_test_is_grouped_by_its_schema(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a PostgreSQL run, where each test's copy of a schema costs a fraction of a second, is held to groups."""
+    monkeypatch.delenv("THREETEARS_TEST_ENGINE", raising=False)
+    assert set(_groups(pytester).values()) == {"[]"}
+
+
+def _groups_after_both_hooks(pytester: pytest.Pytester, session: pytest.Config) -> dict[str, list[str]]:
+    """each test's ``xdist_group`` marks once the root conftest's hook and this plugin's have both run, in the order
+    pytest runs them: what the pool reads for a real session, where both are loaded. The root conftest is taken from
+    the running session's plugins, which is where pytest loaded it."""
+    from tests import require_services
+
+    root_conftest = str(Path(__file__).resolve().parents[2] / "conftest.py")
+    loaded = session.pluginmanager.get_plugins()
+    (root,) = [plugin for plugin in loaded if getattr(plugin, "__file__", "") == root_conftest]
+
+    pytester.makeini("[pytest]\nmarkers =\n    integration: needs a service\n    xdist_group: one batch\n")
+    items = pytester.getitems(_SHARED_OR_NOT)
+    require_services.pytest_collection_modifyitems(items[0].config, items)
+    root.pytest_collection_modifyitems(items)
+    return {item.name: [mark.args[0] for mark in item.iter_markers("xdist_group")] for item in items}
+
+
+def test_on_yugabyte_the_root_conftest_adds_no_package_group_over_the_schema_groups(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, pytestconfig: pytest.Config
+) -> None:
+    """Flips if the root conftest gives a test its package's group in a run naming YugabyteDB: under the suite's
+    ``--dist loadgroup`` a whole package would then be one batch, and a test that migrates its own schema would stop
+    spreading."""
+    monkeypatch.setenv("THREETEARS_TEST_ENGINE", "yugabyte")
+    groups = _groups_after_both_hooks(pytester, pytestconfig)
+    shared = groups["test_takes_the_shared_schema"]
+    assert len(shared) == 1 and shared == groups["test_through_a_fixture_over_it"]
+    assert groups["test_migrates_its_own"] == []
+
+
+def test_on_postgres_every_test_carries_its_package_s_group_and_no_other(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, pytestconfig: pytest.Config
+) -> None:
+    """Flips if the per-package group is lost off YugabyteDB (the unit suite's workers would then share a package's
+    tests), or if a schema group is added beside it."""
+    monkeypatch.delenv("THREETEARS_TEST_ENGINE", raising=False)
+    groups = _groups_after_both_hooks(pytester, pytestconfig)
+    assert len(groups) == 3
+    assert all(len(marks) == 1 for marks in groups.values())
+    assert len({marks[0] for marks in groups.values()}) == 1, "one module's tests are one package's"

@@ -201,7 +201,7 @@ class TestLookupByPart:
         assert answer.probed_rows == 2 * _RUNS_A_PART * _ROWS_A_RUN
         found = await _answer(answer)
         assert found.num_rows == 4
-        assert found.equals(_whole_read(store, "results", keys, _RESULTS_KEY))
+        assert found.equals(await asyncio.to_thread(_whole_read, store, "results", keys, _RESULTS_KEY))
 
     async def test_a_second_lookup_of_the_version_decodes_no_run_list_again(
         self, store: SharedArrowStore, queries: CopyQueries
@@ -228,7 +228,9 @@ class TestLookupByPart:
         keys = _results_keys([("S11", _runs_of(4)[0], 1), ("S11", _runs_of(9)[0], 2)])
         answer = await queries.lookup("results", keys, _RESULTS_KEY, scope="state", run="run_id", locator=None)
         assert answer.probed_parts == (_per_run_name("S11", 4), _per_run_name("S11", 9))
-        assert (await _answer(answer)).equals(_whole_read(store, "results", keys, _RESULTS_KEY))
+        assert (await _answer(answer)).equals(
+            await asyncio.to_thread(_whole_read, store, "results", keys, _RESULTS_KEY)
+        )
 
     async def test_a_table_a_part_a_state_reads_the_keys_states_parts(
         self, store: SharedArrowStore, queries: CopyQueries
@@ -242,7 +244,9 @@ class TestLookupByPart:
         answer = await queries.lookup("results", keys, _RESULTS_KEY, scope="state", run=None, locator=None)
         assert answer.probed_parts == ("S03", "VA")
         assert answer.probed_rows == 2 * _RUNS_A_PART * _ROWS_A_RUN
-        assert (await _answer(answer)).equals(_whole_read(store, "results", keys, _RESULTS_KEY))
+        assert (await _answer(answer)).equals(
+            await asyncio.to_thread(_whole_read, store, "results", keys, _RESULTS_KEY)
+        )
 
     async def test_race_keys_without_the_state_read_their_located_parts(
         self, store: SharedArrowStore, queries: CopyQueries
@@ -265,7 +269,7 @@ class TestLookupByPart:
         assert answer.probed_rows == 2 * _RUNS_A_PART * _ROWS_A_RUN
         found = await _answer(answer)
         assert found.num_rows > 0
-        assert found.equals(_whole_read(store, "races", keys, _RACES_KEY))
+        assert found.equals(await asyncio.to_thread(_whole_read, store, "races", keys, _RACES_KEY))
 
     async def test_a_scoped_lookup_naming_no_scope_and_no_locator_is_refused(
         self, store: SharedArrowStore, queries: CopyQueries

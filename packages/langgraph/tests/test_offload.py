@@ -16,6 +16,7 @@ covers the framework half of Path-1 / 2a:
 from __future__ import annotations
 
 import dataclasses
+import json
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -608,6 +609,63 @@ class TestOffloadMiddlewareSeam:
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
         with pytest.raises(GraphBubbleUp):
             await _run_seam(state, config)
+
+
+class _BlocksTool:
+    """a tool whose result is a list of content blocks, as an MCP tool's text-and-image answer is."""
+
+    def __init__(self, name: str, blocks: list[Any]) -> None:
+        self.name = name
+        self._blocks = blocks
+
+    async def ainvoke(self, args: Any, config: Any = None) -> list[Any]:
+        """return the canned blocks regardless of args."""
+        return self._blocks
+
+
+class TestOffloadBlockContent:
+    """a tool result that is a list of blocks is weighed and stored whole, never as a Python repr."""
+
+    @pytest.mark.asyncio
+    async def test_text_blocks_are_offloaded_as_their_text(self) -> None:
+        """text blocks reach the offloader as their joined text, not the list's repr."""
+        blocks: list[Any] = [{"type": "text", "text": "a" * 60}, {"type": "text", "text": "b" * 60}]
+        offloader = _FakeOffloader(handle="h1", summary="stored")
+        config = _config(
+            _BlocksTool("scan", blocks), offloader=offloader, threshold=100, conversation_id=uuid4(), user_id=uuid4()
+        )
+        result = await _run_seam({"messages": [_ai_with_tool_call("scan")]}, config)
+        assert offloader.calls[0]["content"] == "a" * 60 + "b" * 60
+        assert result["messages"][0].content == "stored\n\n[ctx:h1]"
+
+    @pytest.mark.asyncio
+    async def test_an_image_block_counts_toward_the_threshold_and_is_stored(self) -> None:
+        """a short text beside a large image is offloaded on the image's weight, and every block is kept."""
+        image = {"type": "image", "base64": "Q" * 500, "mime_type": "image/png"}
+        blocks: list[Any] = [{"type": "text", "text": "a chart"}, image]
+        offloader = _FakeOffloader(handle="h2", summary="stored")
+        config = _config(
+            _BlocksTool("scan", blocks), offloader=offloader, threshold=100, conversation_id=uuid4(), user_id=uuid4()
+        )
+        result = await _run_seam({"messages": [_ai_with_tool_call("scan")]}, config)
+        assert len(offloader.calls) == 1, "the image's weight puts the result over the threshold"
+        assert json.loads(offloader.calls[0]["content"]) == blocks
+        assert result["messages"][0].content == "stored\n\n[ctx:h2]"
+
+    @pytest.mark.asyncio
+    async def test_blocks_under_the_threshold_stay_blocks(self) -> None:
+        """a small block result is not rewritten: the model still gets its blocks."""
+        blocks: list[Any] = [
+            {"type": "text", "text": "tiny"},
+            {"type": "image", "base64": "QQ", "mime_type": "image/png"},
+        ]
+        offloader = _FakeOffloader()
+        config = _config(
+            _BlocksTool("scan", blocks), offloader=offloader, threshold=1000, conversation_id=uuid4(), user_id=uuid4()
+        )
+        result = await _run_seam({"messages": [_ai_with_tool_call("scan")]}, config)
+        assert result["messages"][0].content == blocks
+        assert offloader.calls == []
 
 
 class TestOffloadHelpers:

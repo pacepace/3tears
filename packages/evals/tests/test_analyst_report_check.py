@@ -594,7 +594,14 @@ def _served(tool: MountedTool) -> list[str]:
 #: served before: ``primary_readings`` alone, in the input and in ``campaign_create`` and ``campaign_update``.
 #: Moved again when a margin came to be said as the drop you accept. Diffed against the text served before: the sentence on
 #: what a margin is, in ``campaign_create``'s detail and in its and ``campaign_update``'s ``aspects``.
-_EVALS_BYTES = "62069baf49db61bd0607c3a05e96fe94ddac4e53f9a118a6b1bdfd5c512f8fa1"
+#: The evals tool moved again when an action's parameters came to refuse what its operation refuses of the arguments
+#: alone: the rule sentences written into parameter descriptions (claim_items and per_stratum "Not with" the other,
+#: schedule "Name exactly one of the two", cursor read "with the filters that page was read with",
+#: second_judge_config_ids naming each dim ``<context>.<dim>``), in the input schema and on each help page listing them,
+#: and the two patterns the schema states (bars_overridden's items, built_by). And campaign_create's example declares a
+#: floor and campaign_update's names the control, beside a description, the values a remedy step leaves to its taker.
+#: Diffed against the text served before: nothing else moved.
+_EVALS_BYTES = "ac53ce0b1a85af29a8a1baf05822de3aec881862a57350b8ffa0d8dd3d4d63c4"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
@@ -669,7 +676,10 @@ _EVALS_BYTES = "62069baf49db61bd0607c3a05e96fe94ddac4e53f9a118a6b1bdfd5c512f8fa1
 #: The editor's and the analyst's moved again when a called gap came to be said in one word (owner ruling, 2026-12-25).
 #: Diffed against the text served before: the grammar's ``tag`` line, whose tags are "shown", "likely, not shown", "could be
 #: chance" and "a lead", and, in the editor's cut alone, the ``contrast.`` line, whose example verdict reads "shown worse".
-_EDITOR_BYTES = "4e41a874465ce4392a375efeba3f7195ac86deb647181997adc4ae17a012b88b"
+#: The editor's and the analyst's moved again when arm_ids came to refuse an arm named twice: its description says
+#: "none named twice" (the editor's input schema, and arms_compare's and settle_cases's help pages in both). Diffed
+#: against the text served before: nothing else moved.
+_EDITOR_BYTES = "91bae5f86cbed393b39df21d4e86f9b13f1f4b46ec7aa55030700d06330559b1"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -707,7 +717,9 @@ _ANALYST_ACTIONS_BEFORE = [
 #: Moved again for ``caveats_list``'s and ``settle_cases``'s details (see _EDITOR_BYTES).
 #: Moved again for ``contrasts_list``'s interval (see _EDITOR_BYTES).
 #: Moved again for the ``tag`` line (see _EDITOR_BYTES).
-_ANALYST_BYTES = "7c13f3c2396296bf363919c77939e8d303a6dc315c6911f6bdbd8c0356adc221"
+#: Moved again when arm_ids came to refuse an arm named twice: arms_compare's and settle_cases's help pages say "none
+#: named twice".
+_ANALYST_BYTES = "e19352e8c23331af9130e342caf6e518e98376e795c4fca14087d6bc497a1d82"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:

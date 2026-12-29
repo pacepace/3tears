@@ -188,7 +188,9 @@ async def test_a_store_layout_part_is_served_as_the_writers_own_bytes(tmp_path: 
         rows = await asyncio.to_thread(shared.rows, _TABLE)
     finally:
         await shared.close()
-    assert served == {part.part: _body(tmp_path, part) for part in parts}, "each served part is the writer's bytes"
+    assert served == {part.part: await asyncio.to_thread(_body, tmp_path, part) for part in parts}, (
+        "each served part is the writer's bytes"
+    )
     assert sum(applied.adopted) == len(parts) and not any(applied.resorted), (applied.adopted, applied.resorted)
     assert rows == sorted(
         [("TX", g, g * 10) for g in (1, 3, 9)] + [("GA", g, g * 10) for g in (2, 5)] + [("NC", 7, 70)]
@@ -212,8 +214,10 @@ async def test_old_and_store_layout_parts_load_side_by_side(tmp_path: Path) -> N
     finally:
         await shared.close()
     assert rows == sorted([("TX", 1, 10), ("TX", 2, 20), ("GA", 4, 40), ("GA", 9, 90), ("NC", 3, 30)])
-    assert served["TX"] == _body(tmp_path, new)
-    assert served["NC"] != _body(tmp_path, plain), "a part of no layout is converted (written anew), as before"
+    assert served["TX"] == await asyncio.to_thread(_body, tmp_path, new)
+    assert served["NC"] != await asyncio.to_thread(_body, tmp_path, plain), (
+        "a part of no layout is converted (written anew), as before"
+    )
     assert sum(applied.adopted) == 1 and sum(applied.resorted) == 1, (applied.adopted, applied.resorted)
 
 
@@ -221,7 +225,7 @@ async def test_a_damaged_store_layout_part_fails_the_load(tmp_path: Path) -> Non
     """Flips if a store-layout part whose bytes no longer match its checksum is served: taken as is, it is hashed as
     it is copied, and a mismatch fails the load."""
     part = _new_part(tmp_path, "TX", [1, 2, 3])
-    raw = bytearray((tmp_path / part.whole_file).read_bytes())
+    raw = bytearray(await asyncio.to_thread((tmp_path / part.whole_file).read_bytes))
     at = raw.find(b"\x0a\x00\x00\x00\x00\x00\x00\x00")  # a value of votes (10) in the batch's body
     assert at > 0
     raw[at] = 0x0B

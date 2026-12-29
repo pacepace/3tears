@@ -118,6 +118,15 @@ from threetears.core.backends.schema_sql import (
     decode_vector as _decode_vector,
 )
 from threetears.core.backends.schema_sql import (
+    default_literal as _default_literal,
+)
+from threetears.core.backends.schema_sql import (
+    default_value as _default_value,
+)
+from threetears.core.backends.schema_sql import (
+    read_string_list as _read_string_list,
+)
+from threetears.core.backends.schema_sql import (
     encode_jsonb as encode_jsonb,
 )
 from threetears.core.backends.schema_sql import (
@@ -190,6 +199,8 @@ from threetears.core.serialization import resolve_base_type
 from threetears.core.sql_fragments import quote_identifier
 from threetears.core.step_timing import StepTimings
 from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy
+from threetears.core.utils._run_again import committing_in_parts
+from threetears.core.utils.serialization_retry import retry_serialization_conflicts
 from threetears.interfaces.keyed.filters import Fragment
 from threetears.interfaces.keyed.keys import (
     DeclaredIndex,
@@ -342,6 +353,12 @@ _CLEANUP_PLAN_TEST: Final = (
 #: millisecond, under a thread's round trip (0.72 ms, the proxy's ``READ_ON_THREAD_BYTES``), so a page this small
 #: stays on the loop
 _COERCE_ON_THREAD_VALUES: Final = 4096
+
+#: the runs of a load's replaced prefixes' delete before YugabyteDB's conflict is raised, and the wait before the
+#: second, in seconds (doubled each time): as a load's own transactions (``backends.sql._LOAD_CONFLICT_ATTEMPTS`` says
+#: why and what was measured), whose scopes it touches too
+_REPLACED_CONFLICT_ATTEMPTS: Final = 5
+_REPLACED_CONFLICT_FIRST_WAIT: Final = 0.1
 
 
 def _coerced_page(
@@ -1398,8 +1415,7 @@ class Column:
                     f"Column(name={self.name!r}): foreign_key must be a 2-tuple of "
                     f"non-empty strings (ref_table, ref_col); got {self.foreign_key!r}",
                 )
-        # 7. server_default: no cross-field restriction (any string
-        #    accepted). No validator.
+        # 7. server_default: a raw Postgres expression, any string accepted, but for the two types in 12.
         # 8. precision/scale only valid with NUMERIC_TYPE.
         if (self.precision is not None or self.scale is not None) and self.column_type != NUMERIC_TYPE:
             raise ValueError(
@@ -1429,6 +1445,44 @@ class Column:
                 )
             if self.max_length < 1:
                 raise ValueError(f"Column(name={self.name!r}): max_length must be positive; got {self.max_length}")
+        # 12. a date or string-list column's server_default is a constant every store can keep.
+        if self.server_default is not None and self.column_type in (DATE_TYPE, STRING_LIST_TYPE):
+            _refuse_unkept_default(self)
+
+
+def _refuse_unkept_default(column: Column) -> None:
+    """refuse a date or string-list column's ``server_default`` that some store would take and then misread.
+
+    WHY at declaration: the SQLite store keeps a date as its ISO text and a string list as JSON text, and BigQuery a
+    string list as an array that holds no default, so an expression Postgres alone reads (``now()``, a non-empty
+    array) is stored where no read can turn it back. A date takes a quoted ISO date (``'2026-11-03'``): today's
+    date depends on a zone the column does not hold, so ``now()`` and ``CURRENT_DATE`` are refused, as a write of
+    an instant is. A string list takes only the empty list (``'{}'``, ``ARRAY[]::text[]``), which every store
+    answers for a row holding none.
+
+    :param column: the column, its ``server_default`` set
+    :ptype column: Column
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when the default is not such a constant
+    """
+    expression = column.server_default or ""
+    if expression.strip().upper() == "NULL":
+        return
+    shape = "a quoted ISO date ('2026-11-03')" if column.column_type == DATE_TYPE else "the empty list ('{}')"
+    literal = _default_literal(expression)
+    if literal is None:
+        raise ValueError(
+            f"Column(name={column.name!r}): a {column.column_type} column's server_default is {shape}, which every "
+            f"store keeps; {expression!r} is an expression only Postgres reads"
+        )
+    try:
+        _default_value(column, literal)
+    except ValueError as exc:
+        raise ValueError(
+            f"Column(name={column.name!r}): a {column.column_type} column's server_default is {shape}; "
+            f"{expression!r} is not: {exc}"
+        ) from exc
 
 
 def l2_order_columns() -> list[Column]:
@@ -2783,9 +2837,10 @@ class TableSchema:
         key's columns as its tail (``Index("t_by_state", "state", "geo", *primary_key)``).
 
         Only a plain ascending btree index is chosen: not a partial one (it holds only its ``where``'s rows), one
-        of another access method, one with a descending column or an operator class. When no index is led by
-        the filters (none pinned, or none such), the primary key. On a tie the primary key wins, then the index
-        declared first.
+        of another access method, one with a descending column or an operator class. Nor one whose columns after
+        the lead hold a nullable column: the cursor compares each paged column, which a null never meets, so the
+        rows past a row holding one would be lost. When no index is led by the filters (none pinned, or none
+        such), the primary key. On a tie the primary key wins, then the index declared first.
 
         A set filter (``= ANY``) pins nothing: its column is read in order, as the index orders it.
 
@@ -2808,10 +2863,22 @@ class TableSchema:
         best, order = 0, self._pk_columns
         for columns in candidates:
             led = next((place for place, column in enumerate(columns) if column not in fixed), len(columns))
-            # a lead that pins every column leaves nothing to page on: one row, read by the key
-            if best < led < len(columns):
+            # a lead that pins every column leaves nothing to page on: one row, read by the key. The cursor that
+            # starts the next page compares each paged column, which no null meets, so a column a row may hold
+            # no value in is never paged on: every row past such a row would be lost
+            if best < led < len(columns) and all(self._never_null(column) for column in columns[led:]):
                 best, order = led, tuple(columns[led:])
         return order
+
+    def _never_null(self, name: str) -> bool:
+        """whether no row holds a null in the column ``name``: a key column, or one declared not nullable.
+
+        :param name: the column
+        :ptype name: str
+        :return: whether it is never null
+        :rtype: bool
+        """
+        return name in self._pk_columns or not self._by_name[name].nullable
 
     def hashed_lead_array(self, order: Sequence[str]) -> str | None:
         """the SQL array type of ``order``'s first column when a keyset read on ``order`` pages a hashed lead: when
@@ -4780,6 +4847,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             could not; the rows are loaded and this process's caches dropped
         :raises DeltaFileRefusedError: when the table opts in to delta files and no ``delta`` is given: the store
             copies the files itself, so no row passes through this process to be saved in one
+        :raises DataLayerUnavailableError: when L3 is out of reach, or the database refused a step of the load with a
+            conflict or a deadlock every time it was run: the delete of the prefixes it replaces, or one of its
+            transactions. Never ``asyncpg.SerializationError`` or ``asyncpg.DeadlockDetectedError``, which would say
+            that nothing landed: whatever committed before the refusal stays
         :raises LoadPrefixesTooLargeError: with a ``delta``, when the load's key prefixes and its copy-only drops pass
             :data:`~threetears.core.collections.epoch_change.LOAD_KEY_PREFIXES_MAX_BYTES`; nothing is sent, the
             replaced prefixes' delete included
@@ -5218,6 +5289,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :return: nothing
         :rtype: None
         :raises ValueError: when the store opens no connection of its own, or as :meth:`delete_prefixes`
+        :raises DataLayerUnavailableError: when the database refused the delete with a conflict or a deadlock every
+            time it was run
         """
         acquire = getattr(store, "acquire", None)
         if acquire is None:
@@ -5225,15 +5298,30 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"{type(self).__name__}.load_files: the store of {self.table_name} opens no connection to delete the "
                 f"prefixes the load replaces on"
             )
-        async with acquire() as conn, CallerTransaction(conn, timeout_ms=timeout_ms) as transaction:
-            if write_version is not None:
-                transaction.note_write_version(write_version)
-            declared = self.schema.row_epoch
-            if lane is not None and declared is not None and declared.epochs is not None:
-                transaction.take_lane(declared.epochs, lane_mark(lane, ""))
-            # the load's write version on each run marker of a versioned table, as on its rows: a load that dies after
-            # this commit leaves markers no reader obeying the rule counts until their state commits (CountCut)
-            await self.delete_prefixes(replaces, conn=conn, source_version=write_version)
+
+        async def deleted() -> CallerTransaction:
+            async with acquire() as conn, CallerTransaction(conn, timeout_ms=timeout_ms) as transaction:
+                if write_version is not None:
+                    transaction.note_write_version(write_version)
+                declared = self.schema.row_epoch
+                if lane is not None and declared is not None and declared.epochs is not None:
+                    transaction.take_lane(declared.epochs, lane_mark(lane, ""))
+                # the load's write version on each run marker of a versioned table, as on its rows: a load that dies
+                # after this commit leaves markers no reader obeying the rule counts until their state commits (CountCut)
+                await self.delete_prefixes(replaces, conn=conn, source_version=write_version)
+            return transaction
+
+        # its touch of the scopes meets every other writer's just before the COMMIT, so YugabyteDB may refuse it with a
+        # conflict; nothing of a refused one stays in L3, and the delete stamps anew, so the whole of it is run again
+        # refused every time, it is a step of a load, which raises one type whichever step was refused
+        with committing_in_parts(f"a load of {self.table_name!r}, deleting the prefixes it replaces,"):
+            transaction = await retry_serialization_conflicts(
+                deleted,
+                attempts=_REPLACED_CONFLICT_ATTEMPTS,
+                first_wait=_REPLACED_CONFLICT_FIRST_WAIT,
+                what="the delete of the prefixes a load replaces",
+                extra={"table": self.table_name},
+            )
         if on_commit is not None and transaction.delta_files:
             _hand_commit(on_commit, transaction.delta_files, transaction.committed_generations)
 
@@ -6789,6 +6877,25 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             max_rows=1,
             conn=conn,
         )
+
+    def _l1_kept_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        """``row`` as L1 keeps it: each string-list column as every store reads it back
+        (:func:`~threetears.core.backends.schema_sql.read_string_list`, the read paths' one rule), so a row saved
+        holding no list reads back the empty list from the saving process's L1, as it does from L2 and L3.
+
+        :param row: the row a write, a read or a swap keeps
+        :ptype row: dict[str, Any]
+        :return: the row, a copy when a string-list column changed
+        :rtype: dict[str, Any]
+        """
+        names = self.__dict__.get("_string_list_names")
+        if names is None:
+            names = tuple(column.name for column in self.schema.columns if column.column_type == STRING_LIST_TYPE)
+            self.__dict__["_string_list_names"] = names
+        held = [name for name in names if name in row]
+        if not held:
+            return row
+        return {**row, **{name: _read_string_list(row[name]) for name in held}}
 
     def serialize(self, data: dict[str, Any]) -> bytes:
         """serialize row dict to JSON bytes for L2 storage.

@@ -165,12 +165,20 @@ class TestToolEndpoint:
         restored = ToolEndpoint.from_dict(data)
         assert restored.status == "unavailable"
 
-    def test_a_copy_loaded_back_keeps_the_pods_key_and_its_delegation_mark(self) -> None:
-        """a registry that loads its catalog delegates to the pods it delegated to before."""
-        original = ToolEndpoint(pod_id="pod-001", verified_publisher=True, holder_jkt="jkt-1", proves_delegation=True)
+    def test_a_copy_loaded_back_keeps_the_pods_key_and_waits_a_window_to_withhold_the_agents_token(self) -> None:
+        """a stored row knows the pod's key, and cannot know which of its replicas are alive now."""
+        now = datetime.now(UTC)
+        window = timedelta(seconds=45)
+        original = ToolEndpoint(
+            pod_id="pod-001", verified_publisher=True, holder_jkt="jkt-1", last_undeclared=now - timedelta(days=1)
+        )
+        assert original.proves_delegation(now=now, ttl=window)
+
         restored = ToolEndpoint.from_dict(json.loads(json.dumps(original.to_dict())))
+
         assert restored.holder_jkt == "jkt-1"
-        assert restored.proves_delegation is True
+        assert not restored.proves_delegation(now=now, ttl=window)
+        assert restored.proves_delegation(now=now + timedelta(seconds=60), ttl=window)
 
     def test_a_copy_written_before_the_key_was_kept_loads_without_one(self) -> None:
         """a row an older registry wrote reads as a copy whose key is unknown."""
@@ -183,7 +191,7 @@ class TestToolEndpoint:
         }
         restored = ToolEndpoint.from_dict(data)
         assert restored.holder_jkt is None
-        assert restored.proves_delegation is False
+        assert not restored.proves_delegation()
 
 
 # -- CatalogEntry tests --
@@ -267,7 +275,6 @@ class TestCatalogEntry:
             "date_last_heartbeat",
             "verified_publisher",
             "holder_jkt",
-            "proves_delegation",
             "definitions",
         }
 
@@ -426,7 +433,6 @@ class TestToolCatalogCRUD:
         held = _make_entry(pod_id="pod-001")
         incoming = _make_entry(pod_id="pod-001")
         incoming.endpoints[0].holder_jkt = "jkt-2"
-        incoming.endpoints[0].proves_delegation = True
         await catalog.register(held)
         await catalog.register(incoming)
         entry = catalog.get("threetears.calculator@1.0.0")
@@ -434,7 +440,6 @@ class TestToolCatalogCRUD:
         copy = entry.get_endpoint("pod-001")
         assert copy is not None
         assert copy.holder_jkt == "jkt-2"
-        assert copy.proves_delegation is True
 
     @pytest.mark.asyncio
     async def test_register_merges_endpoints_from_different_pods(self) -> None:

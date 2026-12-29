@@ -28,6 +28,7 @@ from uuid import UUID
 
 import asyncpg
 import pytest
+from pydantic import ValidationError
 from uuid_utils import uuid7
 
 from threetears.agent.skills.collections import (
@@ -337,7 +338,7 @@ class TestSkillLifecycle:
         self,
         pool_with_schema: asyncpg.Pool,
     ) -> None:
-        """The tool's check fires before the DB CHECK constraint can."""
+        """The tool's schema refuses it before the DB CHECK constraint can."""
         agent_id = _new_uuid()
         user_id = _new_uuid()
         skills, _ = _build_collections(pool_with_schema)
@@ -348,10 +349,9 @@ class TestSkillLifecycle:
             skills_collection=skills,
             registry=registry,
         )
-        out = await create_tool.ainvoke(
-            {"name": "empty", "summary": "nothing"},
-        )
-        assert "[TOOL ERROR]" in out
+        with pytest.raises(ValidationError, match="Give at least one of body, tool_additions and tool_restrictions."):
+            await create_tool.ainvoke({"name": "empty", "summary": "nothing"})
+        assert await skills.find_by_name_for_user(agent_id=agent_id, user_id=user_id, name="empty") is None
 
     async def test_delete_under_l1_cache_returns_success_message(
         self,
@@ -775,8 +775,8 @@ class TestToolCallSkillPersistence:
             {"name": "errors", "summary": "s", "tool": "loki.query", "arguments": {"q": "error"}}
         )
         assert made.startswith("[skill:"), made
-        refused = await create_tool.ainvoke({"name": "both", "summary": "s", "body": "x", "tool": "loki.query"})
-        assert "not both" in refused
+        with pytest.raises(ValidationError, match="never both"):
+            await create_tool.ainvoke({"name": "both", "summary": "s", "body": "x", "tool": "loki.query"})
 
         body_skill = await create_tool.ainvoke({"name": "steps", "summary": "s", "body": "do it"})
         body_id = body_skill.split("[skill:")[1].split("]")[0]

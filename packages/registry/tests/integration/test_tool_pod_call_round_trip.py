@@ -46,6 +46,7 @@ from threetears.core.tool_wire import CallRequest
 from threetears.core.namespaces import build_tool_namespace_name
 from threetears.core.security import (
     PLATFORM_CUSTOMER_SENTINEL,
+    DelegatedTokenSigner,
     IdentityClaims,
     access_token_hash,
     build_jwks,
@@ -272,6 +273,7 @@ async def test_a_tool_pod_calls_a_tool_through_the_real_proxy_with_no_user(nats_
     ):
         received: list[CallRequest] = []
         tool_sub = await _serve_fake_tool(registry_nc, received)
+        delegated_key = Ed25519PrivateKey.generate()
         proxy = CallProxy(
             await _catalog(),
             _authorizer_granting(pod_id, namespace_id),
@@ -279,6 +281,9 @@ async def test_a_tool_pod_calls_a_tool_through_the_real_proxy_with_no_user(nats_
             limit_guard=AllowAllLimitGuard(),
             namespace=_NS,
             jwks_provider=lambda: jwks,
+            delegated_signer=DelegatedTokenSigner(
+                signing_key=delegated_key, kid=jwk_thumbprint(delegated_key.public_key())
+            ),
         )
         await proxy.start(registry_nc)
         await asyncio.sleep(0.2)  # let both subscriptions register

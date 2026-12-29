@@ -130,15 +130,15 @@ async def test_declaring_flips_allow_direct_on_a_live_bucket(nats_container: str
             await nc.raw.subscribe("$JS.API.DIRECT.GET.KV_fliptest-coll", cb=_record),
             await nc.raw.subscribe("$JS.API.DIRECT.GET.KV_fliptest-coll.>", cb=_record),
         ]
-        await nc.raw.flush()
+        await nc.flush(timeout=10.0)
         assert (await rebound.get("before")).value == b"1"
-        await nc.raw.flush()
+        await nc.flush(timeout=10.0)
         await asyncio.sleep(0.2)
         assert direct_reads, "nats-py's handle read over the body-carried STREAM.MSG.GET form, not DIRECT.GET"
 
         direct_reads.clear()
         assert await bucket.get(key="before") == b"1"
-        await nc.raw.flush()
+        await nc.flush(timeout=10.0)
         await asyncio.sleep(0.2)
         assert direct_reads, "the wrapper's bucket read over the body-carried STREAM.MSG.GET form, not DIRECT.GET"
         for spy in spies:
