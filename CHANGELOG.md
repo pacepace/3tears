@@ -8,6 +8,62 @@ packages (bumped in lock-step).
 
 ## v0.102.0 -- 2026-12-24
 
+### registry: every L3 pool of a registry process proves its requests, not the rbac stack's alone
+
+**Fixed.** The hub's `l3` door requires a proof from 2027-01-05. Every L3 pool of a registry process now carries it, the
+ones behind the host's pod authenticator and limit guard too.
+
+**Breaking**, for a host of the registry server:
+
+- Every factory that takes an identity is now handed the identity itself: `(nc, identity: RegistryIdentity | None)` for
+  the pod authenticator, the limit guard and the usage emitter. They were handed its bound `token`. A factory that took
+  `identity_token` renames the argument and reads `identity.token()` where it needs the token, on each use, since the
+  token is minted again in place.
+- `RegistryIdentity` has `pop_key()`, the key the current token names. `ProvingRegistryIdentity` is removed: an
+  identity that cannot prove is none.
+- `registry_l3_backend(nc, subject_namespace=..., identity=...)` (new, `threetears.registry.rbac_stack`) builds the
+  L3 pool of a registry process, the rbac stack's too. A host builds its pools with it, not with
+  `NatsProxyL3Backend(...)`.
+- `build_registry_rbac_stack` takes `identity=` in place of `identity_token=` and `pop_key=`.
+- No identity, one without a token, or one without a key is refused at start with `RegistryIdentityUnavailableError`
+  (`require_registry_identity`).
+- `IdentityTokenProvider` and `LegacyUsageEmitterFactory` are removed, and with them the usage emitter factory that
+  takes the NATS client alone.
+
+### registry: a pod that rolls onto a registration key keeps its calls
+
+**Fixed.** The registry kept one `proves_delegation` mark for a pod id, and each replica's registration overwrote it. All
+replicas of a Deployment share the pod id, and the broker picks which of them takes a call. So as soon as one new
+replica was heard, calls went out without the agent's own tokens, and those that landed on an old replica were refused
+with `IDENTITY_REFUSED` until the roll was over. The agent's tokens are now left out only when no registration without
+the mark was heard within `THREETEARS_REGISTRY_DEFINITION_TTL` (45 s), the window a definition lives by: every replica
+registers again beside each heartbeat, so an old one is heard for as long as it lives. Nothing changes on the wire.
+
+- **Roll the registry before the first pod that gains a `registration_key`.** An older registry still refuses calls
+  during such a roll.
+- A registry cannot know which replicas are alive until it has listened for one window. For that long after its start,
+  and after a pod's first registration, a declaring pod is sent the delegation beside the agent's tokens.
+- `ToolEndpoint.proves_delegation` is a method; the field behind it is `last_undeclared`, and the mark is no longer
+  written to the catalog's bucket.
+
+### security: a process without a key it cannot work without does not start
+
+**Breaking.** A missing key was a warning at start. Now the process refuses to start and its error names the setting. A
+deployment that rolls stops at the first such pod and the old ones serve on. A version that refuses reaches a repo only
+when that repo takes 0.102.0: **set the values first, then take the version.**
+
+| Setting | Needed by |
+|---|---|
+| `THREETEARS_HUB_JWKS_ROOT_PUBLIC_KEY` | every process that checks the hub's tokens: the registry, each tool pod and agent, a host's gateway |
+| `THREETEARS_DELEGATED_TOKEN_SIGNING_KEY` (or what `THREETEARS_REGISTRY_DELEGATED_TOKEN_SIGNING_KEY_REF` names) | the registry |
+| the seed that a sender hands to `ServiceEnvelopeSigner.from_secret_ref` | that sender |
+
+- `hub_jwks_root_public_key_from_env()` raises where it returned `None`; `JwksTrust` and `CachedHubJwksProvider` always
+  have a root key. A tool server that is handed its own `jwks_provider` reads no setting.
+- `DelegatedTokenSigner.from_secret_ref(ref)` and `ServiceEnvelopeSigner.from_secret_ref(ref, issuer=, what=)` raise
+  `ValueError` where they returned `None`. The second no longer takes `window`.
+- `CallProxy(delegated_signer=...)` is required. The deprecated allowance for a signer without a `jwks_provider` is gone.
+
 ### mcp: `threetears-mcp` is installed again
 
 **Fixed.** The `threetears-mcp` command (the stdio channel bridge, `threetears-mcp channel`) was lost from 3tears-mcp's

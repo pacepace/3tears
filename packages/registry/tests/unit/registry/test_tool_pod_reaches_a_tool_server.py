@@ -18,30 +18,25 @@ from __future__ import annotations
 
 from threetears.core.testing.replay_guard import FakeReplayGuard
 
-import asyncio
 import base64
 import json
 import itertools
 import time
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid7
 
 import pytest
-from pydantic import BaseModel
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import SecretStr
 from threetears.agent.tools.base_tool import CONFLICT, MCPToolDefinition, TearsTool, ToolResult
-from threetears.agent.tools.call_scope import current_scope
-from threetears.core.tool_wire import CallRequest
 from threetears.agent.tools.server import ToolServer
 from threetears.core.security import (
     PLATFORM_CUSTOMER_SENTINEL,
     TOOL_PROXY_ASSERTION_UNVERIFIED,
     IdentityClaims,
     ProxyAssertionSigner,
-    access_token_hash,
     build_jwks,
     canonical_call_hash,
     generate_signing_keypair,
@@ -49,7 +44,7 @@ from threetears.core.security import (
     make_pop_proof,
     sign_identity_token,
 )
-from threetears.nats import IncomingMessage, Subject, set_default_namespace
+from threetears.nats import set_default_namespace
 
 from threetears.registry.auth import AllowAllAuthorizer, AllowAllLimitGuard
 from threetears.registry.catalog import ToolCatalog, ToolEndpoint
@@ -57,55 +52,16 @@ from threetears.registry.client import ToolCallClient, ToolCallError
 from threetears.registry.proxy import CallProxy, ProxyCallResponse
 
 from .copy_entries import uniform_entry
+from .dispatch_auth import DELEGATED_SIGNER
+from .in_process_call_path import TOOL, VERSION, CallerNats, HolderKeySigner, PodNats, ProxyNats, ScopeRecordingTool
 
 _NS = "test"
 _SERVING_POD = "serving-pod"
-_TOOL = "probe.echo"
-_VERSION = "1.0"
 
 
 @pytest.fixture(autouse=True)
 def _bind_namespace() -> None:
     set_default_namespace(_NS)
-
-
-class _Signer:
-    """the SDK ``PopSigner`` shape over a holder key."""
-
-    def __init__(self, holder_key: Ed25519PrivateKey) -> None:
-        self._holder_key = holder_key
-
-    def sign(self, *, access_token: str, tool_name: str, arguments: dict[str, Any], correlation_id: str | None) -> str:
-        return make_pop_proof(
-            holder_key=self._holder_key,
-            access_token_hash=access_token_hash(access_token),
-            body_hash=canonical_call_hash(tool_name, arguments, correlation_id),
-            nonce=str(uuid7()),
-            iat=int(time.time()),
-        )
-
-
-class _ScopeRecordingTool(TearsTool):
-    """echoes its arguments and records the call scope's context it ran under."""
-
-    def __init__(self) -> None:
-        self.contexts: list[Any] = []
-        self.pod_marks: list[bool] = []
-
-    async def execute(self, **kwargs: Any) -> ToolResult:
-        scope = current_scope()
-        self.contexts.append(scope.context if scope is not None else None)
-        self.pod_marks.append(scope.principal_is_tool_pod if scope is not None else False)
-        return ToolResult(success=True, content=json.dumps(kwargs))
-
-    def mcp_schema(self) -> MCPToolDefinition:
-        return MCPToolDefinition(name=_TOOL, version=_VERSION, description="echo", input_schema={"type": "object"})
-
-    def mcp_name(self) -> str:
-        return _TOOL
-
-    def mcp_version(self) -> str:
-        return _VERSION
 
 
 class _RefusingTool(TearsTool):
@@ -127,93 +83,13 @@ class _RefusingTool(TearsTool):
         )
 
     def mcp_schema(self) -> MCPToolDefinition:
-        return MCPToolDefinition(name=_TOOL, version=_VERSION, description="refuses", input_schema={"type": "object"})
+        return MCPToolDefinition(name=TOOL, version=VERSION, description="refuses", input_schema={"type": "object"})
 
     def mcp_name(self) -> str:
-        return _TOOL
+        return TOOL
 
     def mcp_version(self) -> str:
-        return _VERSION
-
-
-# parity-exempt: subset stand-in for NatsClient exposing only the publish_reply the pod's handler answers on
-class _PodNats:
-    #: the broker's message cap the pod checks a reply against (16 MiB, the platform's)
-    max_payload = 16 * 1024 * 1024
-
-    def __init__(self) -> None:
-        self.replies: list[Any] = []
-        #: audit events the pod persists to JetStream; its own list, apart from the replies tests assert on
-        self.jetstream_published: list[tuple[Any, bytes]] = []
-
-    async def publish_reply(self, *, reply_subject: str, message: Any) -> None:
-        self.replies.append(message)
-
-    async def jetstream_publish(
-        self, *, subject: Any, payload: bytes, timeout: Any = None, headers: Any = None
-    ) -> None:
-        del timeout, headers
-        self.jetstream_published.append((subject, payload))
-
-
-# parity-exempt: subset stand-in for NatsClient: the proxy's forward hop delivered in-process to a real ToolServer
-class _ProxyNats:
-    """delivers the proxy's forwarded bytes to the real pod and hands its reply bytes back."""
-
-    def __init__(self, server: ToolServer, pod_nats: _PodNats) -> None:
-        self._server = server
-        self._pod_nats = pod_nats
-        self.forwarded: list[CallRequest] = []
-        self.replies: list[Any] = []
-
-    async def subscribe(self, **_kwargs: Any) -> Any:
-        return object()
-
-    async def unsubscribe(self, _sub: Any) -> None:
-        return None
-
-    async def request_raw(self, *, subject: Subject, payload: bytes, timeout: timedelta) -> bytes:
-        del timeout
-        self.forwarded.append(CallRequest.model_validate_json(payload))
-        before = len(self._pod_nats.replies)
-        await self._server.handle_call(
-            IncomingMessage(data=payload, reply_subject="_INBOX.proxy", subject=subject.path)
-        )
-        reply: BaseModel = self._pod_nats.replies[before]
-        return reply.model_dump_json().encode("utf-8")
-
-    async def publish_reply(self, *, reply_subject: str, message: Any) -> None:
-        del reply_subject
-        self.replies.append(message)
-
-
-# parity-exempt: subset stand-in for NatsClient: the caller's typed request delivered in-process to the real proxy
-class _CallerNats:
-    def __init__(self, proxy: CallProxy, proxy_nats: _ProxyNats, *, conversation_id: UUID | None = None) -> None:
-        self._proxy = proxy
-        self._proxy_nats = proxy_nats
-        self._conversation_id = conversation_id
-
-    async def request(self, *, subject: Subject, message: Any, response_type: Any, timeout: timedelta) -> Any:
-        del timeout
-        if self._conversation_id is not None:
-            # an agent's call carries its conversation; the proof covers the body, not the context
-            message = message.model_copy(
-                update={"context": message.context.model_copy(update={"conversation_id": self._conversation_id})}
-            )
-        before = len(self._proxy_nats.replies)
-        await self._proxy.handle_call(
-            IncomingMessage(
-                data=message.model_dump_json().encode("utf-8"), reply_subject="_INBOX.caller", subject=subject.path
-            )
-        )
-        # ``handle_call`` spawns the dispatch as a task; let it run to its reply.
-        for _ in range(100):
-            if len(self._proxy_nats.replies) > before:
-                break
-            await asyncio.sleep(0)
-        reply = self._proxy_nats.replies[before]
-        return response_type.model_validate_json(reply.model_dump_json())
+        return VERSION
 
 
 def _pod_token(priv: Any, *, pod_id: UUID, holder_key: Ed25519PrivateKey, customer_claim: str) -> str:
@@ -238,9 +114,9 @@ async def _catalog() -> ToolCatalog:
     catalog = ToolCatalog()
     await catalog.register(
         uniform_entry(
-            tool_name=_TOOL,
-            tool_version=_VERSION,
-            full_name=f"{_TOOL}@{_VERSION}",
+            tool_name=TOOL,
+            tool_version=VERSION,
+            full_name=f"{TOOL}@{VERSION}",
             description="echo",
             input_schema={"type": "object", "properties": {}},
             endpoints=[ToolEndpoint(pod_id=_SERVING_POD, status="available")],
@@ -250,7 +126,7 @@ async def _catalog() -> ToolCatalog:
     return catalog
 
 
-async def _composed[T: TearsTool](*, with_signer: bool, tool: T) -> tuple[ToolCallClient, T, _ProxyNats, UUID]:
+async def _composed[T: TearsTool](*, with_signer: bool, tool: T) -> tuple[ToolCallClient, T, ProxyNats, UUID]:
     """wire caller -> real proxy -> real pod serving ``tool`` in process; returns the client, the tool, the hop, the pod id."""
     hub_priv, hub_pub = generate_signing_keypair()
     seed = base64.urlsafe_b64encode(Ed25519PrivateKey.generate().private_bytes_raw()).decode("ascii")
@@ -258,7 +134,7 @@ async def _composed[T: TearsTool](*, with_signer: bool, tool: T) -> tuple[ToolCa
     # the pod verifies BOTH the hub's token and the proxy's assertion off one JWKS carrying both keys
     combined = {"keys": [*build_jwks({"kid-1": hub_pub})["keys"], *proxy_signer.public_jwks()["keys"]]}
 
-    pod_nats = _PodNats()
+    pod_nats = PodNats()
     server = ToolServer(
         nats_client=pod_nats,  # type: ignore[arg-type]
         pod_id=_SERVING_POD,
@@ -275,18 +151,19 @@ async def _composed[T: TearsTool](*, with_signer: bool, tool: T) -> tuple[ToolCa
         namespace=_NS,
         jwks_provider=lambda: {"keys": build_jwks({"kid-1": hub_pub})["keys"]},
         proxy_signer=proxy_signer if with_signer else None,
+        delegated_signer=DELEGATED_SIGNER,
     )
-    proxy_nats = _ProxyNats(server, pod_nats)
+    proxy_nats = ProxyNats(server, pod_nats)
     await proxy.start(proxy_nats)  # type: ignore[arg-type]
 
     pod_id = uuid7()
     holder_key = Ed25519PrivateKey.generate()
     token = _pod_token(hub_priv, pod_id=pod_id, holder_key=holder_key, customer_claim=PLATFORM_CUSTOMER_SENTINEL)
     client = ToolCallClient(
-        _CallerNats(proxy, proxy_nats),
+        CallerNats(proxy, proxy_nats),
         principal_id=pod_id,
         identity_token=lambda: token,
-        pop_signer=_Signer(holder_key),
+        pop_signer=HolderKeySigner(holder_key),
     )
     return client, tool, proxy_nats, pod_id
 
@@ -294,9 +171,9 @@ async def _composed[T: TearsTool](*, with_signer: bool, tool: T) -> tuple[ToolCa
 class TestTheComposedPath:
     @pytest.mark.asyncio
     async def test_a_tool_pods_call_is_signed_by_the_proxy_and_runs_on_the_real_pod(self) -> None:
-        client, tool, hop, pod_id = await _composed(with_signer=True, tool=_ScopeRecordingTool())
+        client, tool, hop, pod_id = await _composed(with_signer=True, tool=ScopeRecordingTool())
 
-        reply = await client.call(_TOOL, _VERSION, {"text": "hi"})
+        reply = await client.call(TOOL, VERSION, {"text": "hi"})
 
         assert isinstance(reply, ProxyCallResponse)
         assert reply.success is True
@@ -317,10 +194,10 @@ class TestTheComposedPath:
     @pytest.mark.asyncio
     async def test_without_the_proxy_signer_the_pod_refuses_the_same_call(self) -> None:
         """the A/B: the shipped failure was an unsigned forward, and the pod is bound to refuse one."""
-        client, tool, hop, _pod_id = await _composed(with_signer=False, tool=_ScopeRecordingTool())
+        client, tool, hop, _pod_id = await _composed(with_signer=False, tool=ScopeRecordingTool())
 
         with pytest.raises(ToolCallError) as excinfo:
-            await client.call(_TOOL, _VERSION, {"text": "hi"})
+            await client.call(TOOL, VERSION, {"text": "hi"})
 
         assert excinfo.value.error_code == TOOL_PROXY_ASSERTION_UNVERIFIED
         assert hop.forwarded[0].proxy_assertion is None
@@ -335,7 +212,7 @@ class TestAToolsOwnRefusalCode:
         client, _tool, hop, _pod_id = await _composed(with_signer=True, tool=_RefusingTool(CONFLICT))
 
         with pytest.raises(ToolCallError) as excinfo:
-            await client.call(_TOOL, _VERSION, {})
+            await client.call(TOOL, VERSION, {})
 
         assert excinfo.value.error_code == "CONFLICT"
         assert "changed by someone else" in str(excinfo.value)
@@ -348,7 +225,7 @@ class TestAToolsOwnRefusalCode:
         client, _tool, _hop, _pod_id = await _composed(with_signer=True, tool=_RefusingTool(None))
 
         with pytest.raises(ToolCallError) as excinfo:
-            await client.call(_TOOL, _VERSION, {})
+            await client.call(TOOL, VERSION, {})
 
         # the client's own placeholder for a failure the answer did not name
         assert excinfo.value.error_code == "UNKNOWN"
@@ -372,7 +249,7 @@ class TestAToolsOwnFailureDetail:
         client, _tool, hop, _pod_id = await _composed(with_signer=True, tool=tool)
 
         with pytest.raises(ToolCallError) as excinfo:
-            await client.call(_TOOL, _VERSION, {})
+            await client.call(TOOL, VERSION, {})
 
         error = excinfo.value
         assert error.metadata == {"error_code": "x"}
@@ -388,7 +265,7 @@ class TestAToolsOwnFailureDetail:
         client, _tool, _hop, _pod_id = await _composed(with_signer=True, tool=tool)
 
         with pytest.raises(ToolCallError) as excinfo:
-            await client.call(_TOOL, _VERSION, {})
+            await client.call(TOOL, VERSION, {})
 
         assert excinfo.value.error_code == "CONFLICT"
         assert excinfo.value.metadata == {"error_code": "x"}
@@ -397,9 +274,9 @@ class TestAToolsOwnFailureDetail:
     @pytest.mark.asyncio
     async def test_a_success_still_returns_the_reply_and_raises_nothing(self) -> None:
         """the A/B: the same path answering success hands back the reply, its content as the tool returned it."""
-        client, _tool, _hop, _pod_id = await _composed(with_signer=True, tool=_ScopeRecordingTool())
+        client, _tool, _hop, _pod_id = await _composed(with_signer=True, tool=ScopeRecordingTool())
 
-        reply = await client.call(_TOOL, _VERSION, {"text": "hi"})
+        reply = await client.call(TOOL, VERSION, {"text": "hi"})
 
         assert reply.success is True
         assert json.loads(reply.content) == {"text": "hi"}
@@ -418,7 +295,7 @@ class TestTheForwardedCallCarriesADelegatedToken:
         conversation: UUID | None = None,
         proxy_jwks: Callable[[dict[str, Any]], Callable[[], dict[str, Any]]] | None = None,
         calls: int = 1,
-    ) -> tuple[_ProxyNats, Any, Any, _ScopeRecordingTool]:
+    ) -> tuple[ProxyNats, Any, Any, ScopeRecordingTool]:
         from threetears.core.security import DelegatedTokenSigner, RegistrationKey  # noqa: PLC0415
 
         hub_priv, hub_pub = generate_signing_keypair()
@@ -436,9 +313,9 @@ class TestTheForwardedCallCarriesADelegatedToken:
         catalog = ToolCatalog()
         await catalog.register(
             uniform_entry(
-                tool_name=_TOOL,
-                tool_version=_VERSION,
-                full_name=f"{_TOOL}@{_VERSION}",
+                tool_name=TOOL,
+                tool_version=VERSION,
+                full_name=f"{TOOL}@{VERSION}",
                 description="echo",
                 input_schema={"type": "object", "properties": {}},
                 endpoints=[
@@ -446,14 +323,15 @@ class TestTheForwardedCallCarriesADelegatedToken:
                         pod_id=_SERVING_POD,
                         status="available",
                         holder_jkt=jwk_thumbprint(pod_key.public_key()) if pod_key is not None else None,
-                        proves_delegation=declares,
+                        # a pod whose every replica declares was heard for longer than one window
+                        last_undeclared=datetime.now(UTC) - timedelta(days=1 if declares else 0),
                     )
                 ],
                 timeout_seconds=5.0,
             )
         )
-        pod_nats = _PodNats()
-        tool = _ScopeRecordingTool()
+        pod_nats = PodNats()
+        tool = ScopeRecordingTool()
         server = ToolServer(
             nats_client=pod_nats,  # type: ignore[arg-type]
             pod_id=_SERVING_POD,
@@ -476,27 +354,25 @@ class TestTheForwardedCallCarriesADelegatedToken:
             proxy_signer=proxy_signer,
             delegated_signer=delegated,
         )
-        hop = _ProxyNats(server, pod_nats)
+        hop = ProxyNats(server, pod_nats)
         await proxy.start(hop)  # type: ignore[arg-type]
         caller_key = Ed25519PrivateKey.generate()
         caller = uuid7()
         token = _pod_token(hub_priv, pod_id=caller, holder_key=caller_key, customer_claim=PLATFORM_CUSTOMER_SENTINEL)
         client = ToolCallClient(
-            _CallerNats(proxy, hop, conversation_id=conversation),
+            CallerNats(proxy, hop, conversation_id=conversation),
             principal_id=caller,
             identity_token=lambda: token,
-            pop_signer=_Signer(caller_key),
+            pop_signer=HolderKeySigner(caller_key),
         )
         for _ in range(calls):
-            await client.call(_TOOL, _VERSION, {"text": "hi"})
+            await client.call(TOOL, VERSION, {"text": "hi"})
         return hop, jwks, caller, tool
 
     @pytest.mark.asyncio
     async def test_the_pod_can_act_as_its_caller_only_with_its_own_key(self) -> None:
         from threetears.core.security import (  # noqa: PLC0415
             DelegatedTokenError,
-            canonical_call_hash,
-            make_pop_proof,
             verify_door_caller,
         )
         from threetears.core.security.pop import access_token_hash  # noqa: PLC0415
@@ -663,26 +539,3 @@ class TestTheForwardedCallCarriesADelegatedToken:
         empty = [record for record in caplog.records if "hub JWKS read empty" in record.getMessage()]
         assert len(empty) == 1, "the empty key set was not reported, or was reported per call"
         assert empty[0].levelname == "ERROR"
-
-    @pytest.mark.asyncio
-    async def test_a_delegated_signer_without_a_jwks_provider_warns_that_its_allowance_ends(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """the rollout allowance is deprecated, and says so at construction rather than silently.
-
-        a warning a deployment filters out still reaches an operator: the same text is logged.
-        """
-        from threetears.core.security import DelegatedTokenSigner  # noqa: PLC0415
-
-        delegated_key = Ed25519PrivateKey.generate()
-        delegated = DelegatedTokenSigner(signing_key=delegated_key, kid=jwk_thumbprint(delegated_key.public_key()))
-        with caplog.at_level("WARNING"), pytest.warns(DeprecationWarning, match=r"removed in a future minor release"):
-            CallProxy(
-                ToolCatalog(),
-                AllowAllAuthorizer(),
-                FakeReplayGuard(),
-                limit_guard=AllowAllLimitGuard(),
-                namespace=_NS,
-                delegated_signer=delegated,
-            )
-        assert any("removed in a future minor release" in record.getMessage() for record in caplog.records)

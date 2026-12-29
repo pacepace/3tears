@@ -20,6 +20,7 @@ Now:
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 from typing import Any
 from unittest.mock import AsyncMock
 from uuid import UUID
@@ -582,4 +583,10 @@ class TestTheVerifiedPodsKeyIsRemembered:
             )
             entry = catalog.get("pentest.sqlmap@1.0.0")
             copy = entry.get_endpoint(_PENTEST_POD) if entry is not None else None
-            assert copy is not None and copy.proves_delegation is expected
+            assert copy is not None
+            # past the first window, in which no pod counts as heard whole
+            copy.last_undeclared = copy.date_last_heartbeat - timedelta(days=1)
+            await _register(
+                handler, nc, declaring(_manifest(_PENTEST_POD, ("pentest.sqlmap", "sqlmap"), token="pentest-token"))
+            )
+            assert copy.proves_delegation() is expected

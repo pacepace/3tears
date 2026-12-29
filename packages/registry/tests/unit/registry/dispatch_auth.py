@@ -23,7 +23,7 @@ from uuid import UUID, uuid4
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from threetears.core.tool_wire import CallContext
 
-from threetears.core.security import canonical_call_hash
+from threetears.core.security import DelegatedTokenSigner, canonical_call_hash
 from threetears.core.security.identity_token import (
     IdentityClaims,
     build_jwks,
@@ -37,6 +37,7 @@ from threetears.registry.catalog import ToolCatalog
 from threetears.registry.proxy import CallProxy, ProxyCallRequest
 
 __all__ = [
+    "DELEGATED_SIGNER",
     "DEFAULT_AGENT_ID",
     "DEFAULT_CORRELATION_ID",
     "DEFAULT_CUSTOMER_ID",
@@ -51,6 +52,9 @@ __all__ = [
 # whose thumbprint binds every token's ``cnf`` (so the per-call pop proves possession of it).
 _HUB_PRIV, _HUB_PUB = generate_signing_keypair()
 HUB_JWKS: dict[str, Any] = build_jwks({"kid-1": _HUB_PUB})
+_DELEGATED_KEY = Ed25519PrivateKey.generate()
+#: the registry's delegated-token key; the hub of these tests does not publish it unless a test says so.
+DELEGATED_SIGNER = DelegatedTokenSigner(signing_key=_DELEGATED_KEY, kid=jwk_thumbprint(_DELEGATED_KEY.public_key()))
 _HOLDER_KEY = Ed25519PrivateKey.generate()
 _HOLDER_CNF = jwk_thumbprint(_HOLDER_KEY.public_key())
 
@@ -89,7 +93,7 @@ def make_proxy(
         pop_replay_guard if pop_replay_guard is not None else FakeReplayGuard(),
         limit_guard if limit_guard is not None else AllowAllLimitGuard(),
         jwks_provider=jwks_provider,
-        **kwargs,
+        **{"delegated_signer": DELEGATED_SIGNER, **kwargs},
     )
 
 

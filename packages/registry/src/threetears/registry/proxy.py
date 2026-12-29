@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
-import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -381,6 +380,7 @@ class CallProxy:
         authorizer: AgentToolAuthorizer,
         pop_replay_guard: "ReplayLedger",
         limit_guard: LimitGuard,
+        delegated_signer: DelegatedTokenSigner,
         namespace: str = "3tears",
         timeout: float | None = None,
         routing_strategy: RoutingStrategy | None = None,
@@ -389,7 +389,6 @@ class CallProxy:
         proxy_signer: "ProxyAssertionSigner | None" = None,
         usage_emitter: EndpointUsageEmitter | None = None,
         inflight_gauge: InflightRequestsGauge | None = None,
-        delegated_signer: DelegatedTokenSigner | None = None,
     ) -> None:
         """initialize call proxy.
 
@@ -454,12 +453,9 @@ class CallProxy:
             unsigned (the binding is inert until the proxy key is provisioned)
         :ptype proxy_signer: ProxyAssertionSigner | None
         :param delegated_signer: mints each forwarded call a delegated token for its pod, bound to
-            the pod's key, the call's deadline and the doors a call may reach; ``None`` mints none,
-            and the pod keeps acting with the caller's own tokens until the doors' windows close.
-            Wired without a ``jwks_provider``, a declaring pod keeps the agent's token beside the
-            delegation; that allowance is deprecated (a ``DeprecationWarning`` at construction) and
-            is removed in a future minor release, after which the token is withheld as for an unreadable JWKS
-        :ptype delegated_signer: DelegatedTokenSigner | None
+            the pod's key, the call's deadline and the doors a call may reach; REQUIRED, since a pod
+            reaches those doors with nothing else
+        :ptype delegated_signer: DelegatedTokenSigner
         :param usage_emitter: post-call usage-emit seam; ``None`` (the safe default)
             emits nothing. when present, the proxy calls
             :meth:`EndpointUsageEmitter.emit` fire-and-forget after the tool pod
@@ -491,14 +487,6 @@ class CallProxy:
         self._jwks_refresh = jwks_refresh
         self._proxy_signer = proxy_signer
         self._delegated_signer = delegated_signer
-        if delegated_signer is not None and jwks_provider is None:
-            message = (
-                "CallProxy has a delegated_signer but no jwks_provider, so a pod that declares it proves "
-                "the delegation still receives the agent's token; this allowance is removed in a future minor "
-                "release, after which the token is withheld as it is for an unreadable or empty JWKS"
-            )
-            warnings.warn(message, DeprecationWarning, stacklevel=2)
-            log.warning(message)
         # a guard sized for a smaller future tolerance than this proxy accepts would let a replayed
         # proof stamped at the edge through its wipe check; refuse it here, at startup.
         pop_replay_guard.require_covers(ISSUE_TIME_FUTURE_TOLERANCE)
@@ -2256,40 +2244,37 @@ class CallProxy:
         read. Withheld, the worst case is a call the pod refuses because it cannot verify the
         delegation: a visible failure, where the other way was a silent credential exposure.
 
-        With no ``jwks_provider`` at all the token is still kept, a rollout allowance that is
-        deprecated (the constructor warns) and removed in a future minor release.
-
         :return: whether the agent's token and user assertion are withheld
         :rtype: bool
         """
+        assert self._jwks_provider is not None  # a call without one was refused before it came here
         withheld = False
-        if self._delegated_signer is not None and self._jwks_provider is not None:
-            try:
-                published = _published_kids(self._jwks_provider())
-            except Exception as exc:  # prawduct:allow prawduct/broad-except -- an unreadable JWKS withholds the agent's token, the closed side; logged with its traceback below
+        try:
+            published = _published_kids(self._jwks_provider())
+        except Exception as exc:  # prawduct:allow prawduct/broad-except -- an unreadable JWKS withholds the agent's token, the closed side; logged with its traceback below
+            withheld = True
+            if not self._jwks_unreadable_logged:
+                self._jwks_unreadable_logged = True
+                contain(
+                    exc,
+                    log=log,
+                    what="hub JWKS unreadable; declaring pods are sent the delegation without the agent's "
+                    "token, and a pod that cannot verify it will refuse the call",
+                    extra={"detail": str(exc)},
+                    level="error",
+                )
+        else:
+            if not published:
                 withheld = True
                 if not self._jwks_unreadable_logged:
                     self._jwks_unreadable_logged = True
-                    contain(
-                        exc,
-                        log=log,
-                        what="hub JWKS unreadable; declaring pods are sent the delegation without the agent's "
-                        "token, and a pod that cannot verify it will refuse the call",
-                        extra={"detail": str(exc)},
-                        level="error",
+                    log.error(
+                        "hub JWKS read empty; declaring pods are sent the delegation without the agent's "
+                        "token, and a pod that cannot verify it will refuse the call"
                     )
             else:
-                if not published:
-                    withheld = True
-                    if not self._jwks_unreadable_logged:
-                        self._jwks_unreadable_logged = True
-                        log.error(
-                            "hub JWKS read empty; declaring pods are sent the delegation without the agent's "
-                            "token, and a pod that cannot verify it will refuse the call"
-                        )
-                else:
-                    withheld = self._delegated_signer.kid in published
-                    self._jwks_unreadable_logged = False
+                withheld = self._delegated_signer.kid in published
+                self._jwks_unreadable_logged = False
         return withheld
 
     def _with_delegation(
@@ -2297,11 +2282,12 @@ class CallProxy:
     ) -> ProxyCallRequest:
         """``request`` with a delegated token for ``pod_id`` on its context, when one can be minted.
 
-        Minted only for a call with a context, a signer, and a pod whose key the registry learned
-        from its verified registration; otherwise the request goes as it came. A pod that declared it
-        proves the delegation (``proves_delegation`` on its verified registration) is sent the
-        delegation in place of the agent's own token and user assertion, so it never holds either;
-        any other pod gets the delegation beside them, as before. The proxy assertion is minted over
+        Minted only for a call with a context and a pod whose key the registry learned
+        from its verified registration; otherwise the request goes as it came. A pod whose every live
+        replica declares that it proves the delegation
+        (:meth:`~threetears.registry.catalog.ToolEndpoint.proves_delegation`) is sent the delegation
+        in place of the agent's own token and user assertion, so it never holds either; any other pod
+        gets the delegation beside them. The proxy assertion is minted over
         the call body, which the context does not enter, so changing the context changes nothing it
         signs.
 
@@ -2317,11 +2303,11 @@ class CallProxy:
         :rtype: ProxyCallRequest
         """
         context = request.context
-        entry = self._catalog.get(f"{request.tool_name}@{request.tool_version}") if self._delegated_signer else None
+        entry = self._catalog.get(f"{request.tool_name}@{request.tool_version}")
         endpoint = entry.get_endpoint(pod_id) if entry is not None else None
         holder = endpoint.holder_jkt if endpoint is not None else None
         result = request
-        if context is not None and self._delegated_signer is not None and holder:
+        if context is not None and holder:
             token = self._delegated_signer.mint(
                 agent_id=str(principal.principal_id),
                 pod_id=pod_id,
@@ -2333,7 +2319,7 @@ class CallProxy:
                 conversation_id=str(context.conversation_id) if context.conversation_id is not None else None,
             )
             forwarded: dict[str, str | None] = {"delegated_token": token}
-            if endpoint is not None and endpoint.proves_delegation and self._withholds_agent_token():
+            if endpoint is not None and endpoint.proves_delegation() and self._withholds_agent_token():
                 forwarded |= {"identity_token": None, "user_identity_token": None}
             result = request.model_copy(update={"context": context.model_copy(update=forwarded)})
         return result

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import time
 from collections.abc import Iterable
 
@@ -10,6 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 
 from threetears.core.security import (
     DelegatedTokenError,
+    DelegatedTokenSigner,
     ProofAbsentError,
     build_jwks,
     canonical_call_hash,
@@ -136,6 +138,17 @@ def test_minting_past_the_maximum_or_for_no_door_is_refused() -> None:
         _delegated(now=now, deadline=now + 7200)
     with pytest.raises(ValueError, match="at least one door"):
         _delegated(doors=())
+
+
+class TestTheRegistrysSeed:
+    def test_a_provisioned_seed_gives_the_signer(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TEST_DELEGATED_SEED", base64.b64encode(_REGISTRY.private_bytes_raw()).decode("ascii"))
+        assert DelegatedTokenSigner.from_secret_ref("env://TEST_DELEGATED_SEED").kid == jwk_thumbprint(_REGISTRY_PUB)
+
+    def test_a_registry_without_the_seed_does_not_start(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("TEST_DELEGATED_SEED", raising=False)
+        with pytest.raises(ValueError, match=r"not provisioned \(env://TEST_DELEGATED_SEED\)"):
+            DelegatedTokenSigner.from_secret_ref("env://TEST_DELEGATED_SEED")
 
 
 class TestThePodVerifiesItsOwnDelegation:

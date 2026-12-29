@@ -125,6 +125,7 @@ class TestThumbprintIsKid:
             request_timeout_seconds=1.0,
             statement_switch=_switch(required=False),
             thumbprint_switch=_switch(required=True, window=THUMBPRINT_WINDOW),
+            root_public_key=_ROOT.public_key(),
         )
         await provider.refresh()
         await provider.refresh()
@@ -139,6 +140,7 @@ class TestThumbprintIsKid:
             request_timeout_seconds=1.0,
             statement_switch=_switch(required=False),
             thumbprint_switch=thumbprint,
+            root_public_key=_ROOT.public_key(),
         )
         await provider.refresh()
         assert _kids(provider) == {"a-pre-thumbprint-kid"}
@@ -190,6 +192,7 @@ class TestAddOnlyMerge:
             ),
             request_timeout_seconds=1.0,
             statement_switch=_switch(required=False),
+            root_public_key=_ROOT.public_key(),
         )
         await provider.refresh()
         await provider.refresh()  # the forgery, accepted while the window is open
@@ -317,15 +320,6 @@ class TestForgedRepliesAtTheProvider:
         await provider.refresh()
         verify_identity_token(_token(_HUB_SIGNING, _HUB_KID), jwks=provider(), issuer="aibots-hub")
 
-    async def test_with_the_door_required_and_no_root_given_every_reply_is_refused(self) -> None:
-        provider = CachedHubJwksProvider(
-            _client(_reply(_keys(_HUB_PUBLIC), signed_by=_ROOT)),
-            request_timeout_seconds=1.0,
-            statement_switch=_switch(required=True),
-        )
-        await provider.refresh()
-        assert provider.is_warmed is False
-
 
 class TestNoDowngrade:
     """once the hub has signed a reply, an unsigned one is refused, inside the window too."""
@@ -381,14 +375,16 @@ class TestTheWindow:
 
 
 class TestRootKeyFromTheEnvironment:
-    def test_unset_is_none(self) -> None:
-        assert hub_jwks_root_public_key_from_env({}) is None
+    @pytest.mark.parametrize("environ", [{}, {HUB_JWKS_ROOT_PUBLIC_KEY_ENV: " "}])
+    def test_unset_does_not_start_and_says_which_setting(self, environ: dict[str, str]) -> None:
+        with pytest.raises(ValueError, match=rf"{HUB_JWKS_ROOT_PUBLIC_KEY_ENV} is not set"):
+            hub_jwks_root_public_key_from_env(environ)
 
     def test_a_base64url_key_is_read(self) -> None:
         raw = _ROOT.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
         encoded = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
         key = hub_jwks_root_public_key_from_env({HUB_JWKS_ROOT_PUBLIC_KEY_ENV: encoded})
-        assert key is not None and jwk_thumbprint(key) == jwk_thumbprint(_ROOT.public_key())
+        assert jwk_thumbprint(key) == jwk_thumbprint(_ROOT.public_key())
 
     def test_the_standard_base64_form_is_read_too(self) -> None:
         raw = _ROOT.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
@@ -411,7 +407,12 @@ class TestNoAttackerTimedRefresh:
             return _reply(_keys(_HUB_PUBLIC))
 
         nc.request_raw = AsyncMock(side_effect=slow_fetch)
-        provider = CachedHubJwksProvider(nc, request_timeout_seconds=1.0, statement_switch=_switch(required=False))
+        provider = CachedHubJwksProvider(
+            nc,
+            request_timeout_seconds=1.0,
+            statement_switch=_switch(required=False),
+            root_public_key=_ROOT.public_key(),
+        )
 
         ran = await asyncio.gather(*(provider.refresh_now() for _ in range(100)))
 
@@ -475,6 +476,7 @@ class TestTheReplyShape:
             _client(f'{{"keys": {bad}}}'.encode("utf-8")),
             request_timeout_seconds=1.0,
             statement_switch=_switch(required=False),
+            root_public_key=_ROOT.public_key(),
         )
         await provider.refresh()
         assert provider() == {"keys": []}
@@ -637,11 +639,12 @@ class TestAReplyStampedBehindAddsOnly:
         assert jwk_thumbprint(new) in trust.keyring
 
 
-class TestTheMissingRootIsSaid:
-    def test_a_provider_built_without_a_root_key_warns_naming_the_date(self, caplog: pytest.LogCaptureFixture) -> None:
-        with caplog.at_level("WARNING"):
-            CachedHubJwksProvider(_client(), request_timeout_seconds=1.0, statement_switch=_switch(required=False))
-        assert any("no pinned root key" in r.getMessage() and "2027-01-05" in r.getMessage() for r in caplog.records)
+class TestAProviderNeedsTheRoot:
+    def test_a_process_not_given_the_root_does_not_start(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """whatever the day: a pod that started without it would refuse each call while it reports itself up."""
+        monkeypatch.delenv(HUB_JWKS_ROOT_PUBLIC_KEY_ENV, raising=False)
+        with pytest.raises(ValueError, match=rf"{HUB_JWKS_ROOT_PUBLIC_KEY_ENV} is not set"):
+            CachedHubJwksProvider(_client(), request_timeout_seconds=1.0)
 
 
 class TestAKidIsBoundOnlyToGenuineMaterial:
