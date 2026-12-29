@@ -20,6 +20,10 @@ message. A schema rejection the CLI reads back, which an error carries and no im
 
 **Consumers:** images sent to a subscription model now reach it. A round without one is sent as text, as before.
 
+**New in the live batch:** `test_claude_cli_images_live.py` sends pictures through the real CLI and requires the
+model to read back the word and colour drawn in each; `scripts/test-live-claude-cli.sh` runs it beside the structured
+batch, so the release workflow checks it on the tagged commit.
+
 ## v0.102.0 -- 2026-12-24
 
 ### mcp: `threetears-mcp` is installed again

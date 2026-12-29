@@ -17,6 +17,9 @@ Either scheme may be in any case. The prompt can be read more than once, so a re
 same message. A schema rejection the CLI reads back, which an error carries with no image after it, names an image
 it held as `[an image, not attached]`. A round without an image is sent as plain text, as before.
 
+A live test (`test_claude_cli_images_live.py`, in `scripts/test-live-claude-cli.sh`) sends pictures through the real
+CLI and requires the model to read back the word and colour drawn in each.
+
 ## Consumer note
 A consumer that sent images to a subscription model got an answer that never saw them; it now gets one that does,
 or a `ValueError` for an image the route cannot carry. One that relied on the placeholder text has nothing left to
