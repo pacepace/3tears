@@ -6,6 +6,13 @@
      earlier one is a new entry naming the one it replaces, by its date and subject, never by
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
+**2026-12-29 (develop goes into evals/main, and #1447's maintainer is asked for a version).** Told that `evals/main` failed
+one YugabyteDB nightly test whose fix (#1577) is in `develop`, and that #1447 is red on the version check alone, and asked
+two questions, each with yes recommended. (1) "May I bring `develop` into `evals/main` and push it?", with the note that
+`evals/main` would also fail the version check until the next minor version: "yes please do". (2) "May I comment on #1447 to
+ask the maintainer for the next minor version and a fresh look?": "yes please do". The questions' wording is the session's.
+Not covered: a merge of #1447 or any other pull request, a push to `develop` or `main`, a version bump, or a tag.
+
 **2026-12-28 (v0.102.0's two late pull requests, the red tests, and monad-1).** Shown that v0.102.0 was in develop
 without #1695 (security) and #1702, that develop was red, and that #1689, #1692 and #1447 conflicted with it, and asked
 three numbered questions. (1) Comment on #1695 and #1702 asking the maintainer to merge them before v0.102.0 goes to
