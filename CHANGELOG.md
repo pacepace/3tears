@@ -891,11 +891,99 @@ build may hold such claims as `lost`, and a re-judge that finishes its web step 
 
 ## v0.102.0 -- 2026-12-24
 
+### models: an image in a subscription model's round reaches the model as an image
+
+**Fixed:** the Claude subscription (CLI) route wrote every image block into its text query as
+`[image_url content omitted]`, so the model answered without the picture while `get_capabilities` said it could see.
+A round holding images is now one user message: the flattened query, then each image under the label the query names
+it by (`[image N]`). `image_url` blocks (a base64 data URI or an http(s) URL, as `format_image_block` builds) and
+`image` blocks (an Anthropic `source`, `base64` + `mime_type`, `source_type: "base64"` + `data`, or `url`) become
+Anthropic image blocks; either scheme may be in any case. An image in any other shape, or in a leading system
+message, raises `ValueError`. The prompt can be read more than once, so a retry handed the same one sends the same
+message. A schema rejection the CLI reads back, which an error carries and no image follows, names an image it held as
+`[an image, not attached]`.
+
+**Consumers:** images sent to a subscription model now reach it. A round without one is sent as text, as before.
+
+**New in the live batch:** `test_claude_cli_images_live.py` sends pictures through the real CLI and requires the
+model to read back the word and colour drawn in each; `scripts/test-live-claude-cli.sh` runs it beside the structured
+batch, so the release workflow checks it on the tagged commit.
+
+### registry: every L3 pool of a registry process proves its requests, not the rbac stack's alone
+
+**Fixed.** The hub's `l3` door requires a proof from 2027-01-05. Every L3 pool of a registry process now carries it, the
+ones behind the host's pod authenticator and limit guard too.
+
+**Breaking**, for a host of the registry server:
+
+- Every factory that takes an identity is now handed the identity itself: `(nc, identity: RegistryIdentity | None)` for
+  the pod authenticator, the limit guard and the usage emitter. They were handed its bound `token`. A factory that took
+  `identity_token` renames the argument and reads `identity.token()` where it needs the token, on each use, since the
+  token is minted again in place.
+- `RegistryIdentity` has `pop_key()`, the key the current token names. `ProvingRegistryIdentity` is removed: an
+  identity that cannot prove is none.
+- `registry_l3_backend(nc, subject_namespace=..., identity=...)` (new, `threetears.registry.rbac_stack`) builds the
+  L3 pool of a registry process, the rbac stack's too. A host builds its pools with it, not with
+  `NatsProxyL3Backend(...)`.
+- `build_registry_rbac_stack` takes `identity=` in place of `identity_token=` and `pop_key=`.
+- No identity, one without a token, or one without a key is refused at start with `RegistryIdentityUnavailableError`
+  (`require_registry_identity`).
+- `IdentityTokenProvider` and `LegacyUsageEmitterFactory` are removed, and with them the usage emitter factory that
+  takes the NATS client alone.
+
+### registry: a pod that rolls onto a registration key keeps its calls
+
+**Fixed.** The registry kept one `proves_delegation` mark for a pod id, and each replica's registration overwrote it. All
+replicas of a Deployment share the pod id, and the broker picks which of them takes a call. So as soon as one new
+replica was heard, calls went out without the agent's own tokens, and those that landed on an old replica were refused
+with `IDENTITY_REFUSED` until the roll was over. The agent's tokens are now left out only when no registration without
+the mark was heard within `THREETEARS_REGISTRY_DEFINITION_TTL` (45 s), the window a definition lives by: every replica
+registers again beside each heartbeat, so an old one is heard for as long as it lives. Nothing changes on the wire.
+
+- **Roll the registry before the first pod that gains a `registration_key`.** An older registry still refuses calls
+  during such a roll.
+- A registry cannot know which replicas are alive until it has listened for one window. For that long after its start,
+  and after a pod's first registration, a declaring pod is sent the delegation beside the agent's tokens.
+- `ToolEndpoint.proves_delegation` is a method; the field behind it is `last_undeclared`, and the mark is no longer
+  written to the catalog's bucket.
+
+### security: a process without a key it cannot work without does not start
+
+**Breaking.** A missing key was a warning at start. Now the process refuses to start and its error names the setting. A
+deployment that rolls stops at the first such pod and the old ones serve on. A version that refuses reaches a repo only
+when that repo takes 0.102.0: **set the values first, then take the version.**
+
+| Setting | Needed by |
+|---|---|
+| `THREETEARS_HUB_JWKS_ROOT_PUBLIC_KEY` | every process that checks the hub's tokens: the registry, each tool pod and agent, a host's gateway |
+| `THREETEARS_DELEGATED_TOKEN_SIGNING_KEY` (or what `THREETEARS_REGISTRY_DELEGATED_TOKEN_SIGNING_KEY_REF` names) | the registry |
+| the seed that a sender hands to `ServiceEnvelopeSigner.from_secret_ref` | that sender |
+
+- `hub_jwks_root_public_key_from_env()` raises where it returned `None`; `JwksTrust` and `CachedHubJwksProvider` always
+  have a root key. A tool server that is handed its own `jwks_provider` reads no setting.
+- `DelegatedTokenSigner.from_secret_ref(ref)` and `ServiceEnvelopeSigner.from_secret_ref(ref, issuer=, what=)` raise
+  `ValueError` where they returned `None`. The second no longer takes `window`.
+- `CallProxy(delegated_signer=...)` is required. The deprecated allowance for a signer without a `jwks_provider` is gone.
+
 ### mcp: `threetears-mcp` is installed again
 
 **Fixed.** The `threetears-mcp` command (the stdio channel bridge, `threetears-mcp channel`) was lost from 3tears-mcp's
 `[project.scripts]` in a merge, so a Claude Code session whose MCP config starts it failed with "Connection closed".
 The script is declared again, and a test checks it is installed. Nothing for a consumer to do but upgrade.
+
+### nats, core: a message whose headers take it past the server's limit is refused, not sent (#1450)
+
+**Fixed.** A NATS server counts a message's headers and payload together against `max_payload`, and closes the
+connection over one that passes it. The client counted the payload alone, so a message within a header block of the
+limit was sent: every subscription and request in flight on that connection was lost, and the caller waited out its
+timeout. Such a message is now refused before it is sent, and the connection stays up. It covers requests, JetStream
+publishes, change-log appends, and KV writes that expect a revision or expire.
+
+**For a consumer.** Near the limit a caller now gets the error a larger payload always gave (`RequestError`,
+`PayloadTooLargeError` or `KvValueTooLargeError`) where it got a timeout. Size a payload a little under
+`NatsClient.max_payload`, not to it. A request refused for its size names a `PayloadTooLargeError` as the cause of its
+`RequestError`, and a change too large for the git store to forward raises `ForwardTooLargeError`, not "the writer
+could not be reached". `3tears` reads that cause, so upgrade it together with `3tears-nats`, as the family always is.
 
 ### evals: an action's parameters refuse the argument combinations its operation refuses
 
@@ -1013,6 +1101,10 @@ failure, and two ways a decoding failure escaped untyped (#1623, #1624, #1625):
   decoded page away as corrupt. Another member now starts only where the rest begins `1f 8b`; anything else ends the
   body, as zlib and httpx's decoder treat it. A member that begins `1f 8b` and does not decode still fails the read.
   Bytes after a `deflate` stream's end are still refused, as before.
+- **A read's byte cap bounds what each content coding hands the next, not only the decoded body.** A body coded twice
+  (`Content-Encoding: gzip, gzip`) could decode to a small page and still cost far more than the cap allows, because
+  zero padding, empty gzip members and stray bytes between the two codings leave no output and were never counted. Such
+  a read is now refused with `LocalCapExceeded`, and a response naming more than five codings is undecodable, with why.
 - **A provider's error answer whose body does not decode reaches the adapter as its status.** `StandaloneTransport.request`
   raised a plain `TransportFailed` for any undecodable body, so a 401, 429 or 5xx lost its status and `Retry-After`
   (a 429 became `TransportFailed`, not `RateLimited`). It now raises only for a 2xx; a non-2xx comes back with its

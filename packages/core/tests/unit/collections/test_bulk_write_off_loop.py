@@ -25,7 +25,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Final
 from unittest.mock import MagicMock
 
 import pyarrow as pa
@@ -49,7 +49,9 @@ from threetears.core.collections.schema_backed import (
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
-from threetears.core.testing.loop_lateness import Gap, cpu_gaps_while, longest_hold, turn_holds
+from threetears.core.testing.loop_lateness import Gap, cpu_gaps_while, turn_holds
+
+from packages.core.tests.own_hold_support import own_hold
 
 #: the 11-03 state that held the loop: 33,786 rows
 _REAL = 33_786
@@ -369,6 +371,10 @@ def _plan_dropped(rows: list[dict[str, Any]]) -> float:
         gc.enable()
 
 
+#: the readings of the plan's drop alone (:func:`_plan_dropped`) whose least is taken: a host's moment only lengthens one
+_PLAN_READINGS: Final = 3
+
+
 class _LastFetchHub(_ReturningHub):
     """:class:`_ReturningHub` that marks, in ``turns`` (:func:`turn_holds`' list), the turn the delete's last
     statement's rows were answered in: the turns after it are the delete's end, its rows laid on the transaction."""
@@ -678,7 +684,8 @@ class TestAListenerHearsEveryKeyOnTheLoop:
 @pytest.mark.loop_timing
 class TestTheLoopRunsWhileARealSizeWriteIsSaved:
     """Each hold is counted in CPU, the loop's own turn or the thread it waited on (``cpu_gaps_while``): a host's load
-    lengthens the wall time of a gap, never what the process spent in it."""
+    lengthens the wall time of a gap, never what the process spent in it. And each is the write's own, in every window
+    of the same write (``own_hold``): a moment of the host's, charged to one window's gap, is not."""
 
     @pytest.mark.parametrize("how", ["save_arrow", "save_rows"])
     async def test_a_ticker_is_never_held_while_33786_rows_are_written(self, how: str) -> None:
@@ -699,7 +706,7 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
             else:
                 await collection.save_rows(rows, conn=conn)
 
-        wall, held = longest_hold(await _written(save, door=how == "save_arrow"))
+        wall, held = await own_hold(lambda: _written(save, door=how == "save_arrow"), bound=bound)
         assert held < bound, (
             f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while "
             f"{_REAL:,} rows were written with {how} (the per-row steps take {one_pass * 1000:.1f} ms of CPU here)"
@@ -716,7 +723,7 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
         async def delete(collection: Any, conn: Any) -> None:
             await collection.delete_rows(keys, conn=conn)
 
-        wall, held = longest_hold(await _written(delete, door=False))
+        wall, held = await own_hold(lambda: _written(delete, door=False), bound=bound)
         assert held < bound, (
             f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while "
             f"{_REAL:,} keys were deleted (the per-key steps take {one_pass * 1000:.1f} ms of CPU here)"
@@ -729,17 +736,19 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
         # the old write called the listeners a key at a time on the loop, every key in one stretch, as the write
         # evicted it and again as the commit settled it; 5 ms at the least, a GIL switch interval
         bound = max(0.005, one_pass / 2)
-        holders = tuple(_Holder() for _ in range(_HOLDERS))
 
         async def save(collection: Any, conn: Any) -> None:
             await collection.save_arrow(table, conn=conn)
 
-        wall, held = longest_hold(
-            await _written(save, door=True, listeners=tuple(holder.changed for holder in holders))
-        )
-        for holder in holders:
-            await holder.settled()
-            assert holder.heard >= 2 * _REAL, "a holder did not hear every key as written and as settled"
+        async def heard() -> list[Gap]:
+            holders = tuple(_Holder() for _ in range(_HOLDERS))
+            gaps = await _written(save, door=True, listeners=tuple(holder.changed for holder in holders))
+            for holder in holders:
+                await holder.settled()
+                assert holder.heard >= 2 * _REAL, "a holder did not hear every key as written and as settled"
+            return gaps
+
+        wall, held = await own_hold(heard, bound=bound)
         assert held < bound, (
             f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while a "
             f"listened collection wrote {_REAL:,} rows (hearing the keys takes {one_pass * 1000:.1f} ms of CPU here)"
@@ -762,7 +771,9 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
         async def delete(collection: Any, conn: Any) -> None:
             await collection.delete_rows(keys, conn=conn)
 
-        wall, held = longest_hold(await _written(delete, door=False, hub=_ReturningHub(replies), kind=_Kept))
+        wall, held = await own_hold(
+            lambda: _written(delete, door=False, hub=_ReturningHub(replies), kind=_Kept), bound=bound
+        )
         assert held < bound, (
             f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while "
             f"{_REAL:,} keys were deleted returning their rows (the per-row steps take {one_pass * 1000:.1f} ms of CPU "
@@ -773,25 +784,31 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
         rows = await asyncio.to_thread(_rows)
         replies = await asyncio.to_thread(_returning_replies, rows)
         keys = await asyncio.to_thread(lambda: [_key(row) for row in range(_REAL)])
-        dropped = await asyncio.to_thread(_plan_dropped, rows)
+        dropped = await asyncio.to_thread(lambda: min(_plan_dropped(rows) for _ in range(_PLAN_READINGS)))
         # the old delete dropped its plan (the bound keys, the callers' keys under them, the statements' key arrays)
         # in the turn its last statement's rows came back, 1.5 ms, and the rows by key, the keys' enrollments and a
         # copy of the restated rows in the next, 1.3 ms, against 1.2-1.3 ms for the plan alone here (a 10-core Apple
         # host, 2026-12-19; 12.5 ms in one gap on a busy CI runner). Each is freed on a thread now, the longest turn
-        # after the last fetch 0.2 ms; half the plan's drop is a step back. A turn is the loop thread's own CPU, so a
-        # host's load, or a worker's CPU, never lands in it
+        # after the last fetch 0.6-0.9 ms, the write's ordinary half-millisecond stretch; half the plan's drop is a step
+        # back. A turn is the loop thread's own CPU, so a host's load, or a worker's CPU, never lands in it, but a moment
+        # of the host's can: the turn judged is the one in each window of the same delete (own_hold), and the plan's
+        # drop its least over a few, 2.2 ms where a busy host read up to 5.5: twelve windows held 0.5-1.15 ms at most, and
+        # 2.4-4.5 ms with the plan dropped on the loop
         bound = dropped / 2
-        with turn_holds() as turns:
-            hub = _LastFetchHub(replies, turns)
 
-            async def delete(collection: Any, conn: Any) -> None:
-                await collection.delete_rows(keys, conn=conn)
+        async def delete(collection: Any, conn: Any) -> None:
+            await collection.delete_rows(keys, conn=conn)
 
-            await _written(delete, door=False, hub=hub, kind=_Kept)
-        assert hub.last is not None, "the delete's last statement was never answered"
-        held, what = max(turns[hub.last :], default=(0.0, ""))
+        async def turns_after_the_last_fetch() -> list[Gap]:
+            with turn_holds() as turns:
+                hub = _LastFetchHub(replies, turns)
+                await _written(delete, door=False, hub=hub, kind=_Kept)
+            assert hub.last is not None, "the delete's last statement was never answered"
+            return [(held, held) for held, _ in turns[hub.last :]]
+
+        _, held = await own_hold(turns_after_the_last_fetch, bound=bound)
         assert held < bound, (
             f"a turn of the loop held it {held * 1000:.2f} ms of CPU after the last of {len(replies)} statements of a "
-            f"{_REAL:,}-key delete returned its rows ({what}); dropping the delete's plan alone takes "
+            f"{_REAL:,}-key delete returned its rows; dropping the delete's plan alone takes "
             f"{dropped * 1000:.2f} ms here"
         )

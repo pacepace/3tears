@@ -1,4 +1,4 @@
-"""The live Claude CLI batch: structured output and the session pool, on the real CLI and a subscription.
+"""Structured output and the session pool on the real Claude CLI and a subscription (part of the live batch).
 
 Two things only a real CLI shows. A batch of structured calls must all answer in their schema; and
 the session pool must hand a reused CLI to the next call with nothing of the last one in it, and

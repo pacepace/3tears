@@ -15,7 +15,7 @@ refused when it is older than the newest one already verified by more than
 :data:`MAX_STATEMENT_LIFETIME`, so a stored genuine reply cannot be replayed to bring back a key the
 publisher has rotated out.
 
-**The window, and no downgrade.** A reply without a statement the verifier can check is
+**The window, and no downgrade.** A reply without a statement is
 :attr:`ReplyTrust.UNVERIFIED`, taken only while the door's dated window is open. Once the
 publisher has signed one reply, an unsigned one is refused as a downgrade: the publisher signs from
 then on. This only tightens. Its cost, recorded: a publisher rolling out the signing release should
@@ -426,7 +426,7 @@ class ReplyTrust(StrEnum):
     REFUSED = "refused"
     #: its statement verified under the pinned root
     VERIFIED = "verified"
-    #: no statement the verifier could check, taken because the door's window is still open
+    #: no statement, taken because the door's window is still open
     UNVERIFIED = "unverified"
 
 
@@ -453,8 +453,8 @@ class JwksTrust:
     :ptype door: str
     :param issuer: the ``iss`` the publisher's statement names
     :ptype issuer: str
-    :param root_public_key: the publisher's pinned root key, or ``None`` when this verifier has none
-    :ptype root_public_key: Ed25519PublicKey | None
+    :param root_public_key: the publisher's pinned root key
+    :ptype root_public_key: Ed25519PublicKey
     :param statement_switch: the switch of the door's statement window
     :ptype statement_switch: DoorProofSwitch
     :param thumbprint_switch: the switch of the thumbprint window
@@ -468,7 +468,7 @@ class JwksTrust:
         *,
         door: str,
         issuer: str,
-        root_public_key: Ed25519PublicKey | None,
+        root_public_key: Ed25519PublicKey,
         statement_switch: DoorProofSwitch,
         thumbprint_switch: DoorProofSwitch,
         keyring: JwksKeyring | None = None,
@@ -482,15 +482,6 @@ class JwksTrust:
         #: the newest verified statement's issue time; set once the publisher has signed a reply,
         #: after which an unsigned one is a downgrade
         self._newest_statement_iat: int | None = None
-        if root_public_key is None:
-            required_from = statement_switch.window.required_from.isoformat()
-            log.warning(
-                "%s verifier has no pinned root key: it cannot check the publisher's statement, and refuses "
-                "every reply from %s",
-                door,
-                required_from,
-                extra={"extra_data": {"door": door, "required_from": required_from}},
-            )
 
     @property
     def keyring(self) -> JwksKeyring:
@@ -521,13 +512,7 @@ class JwksTrust:
                 "%s reply refused: %s",
                 self._door,
                 judgement.reason,
-                extra={
-                    "extra_data": {
-                        "door": self._door,
-                        "reason": judgement.reason,
-                        "root_configured": self._root is not None,
-                    }
-                },
+                extra={"extra_data": {"door": self._door, "reason": judgement.reason}},
             )
         else:
             merge = self._keyring.adopt(
@@ -548,24 +533,18 @@ class JwksTrust:
         judgement: ReplyJudgement
         if not isinstance(keys, list):
             judgement = ReplyJudgement(ReplyTrust.REFUSED, "keys is not a list", cause="malformed")
-        elif isinstance(statement, str) and self._root is not None:
+        elif isinstance(statement, str):
             judgement = self._judge_statement(statement, keys)
         elif self._newest_statement_iat is not None:
             judgement = ReplyJudgement(
                 ReplyTrust.REFUSED, "no statement, after the publisher has signed one", cause="downgrade"
             )
         else:
-            if isinstance(statement, str):
-                log.warning(
-                    "%s reply carries a statement this verifier cannot check: it has no pinned root key",
-                    self._door,
-                    extra={"extra_data": {"door": self._door}},
-                )
             judgement = self._judge_unverified(keys)
         return judgement
 
     def _judge_statement(self, statement: str, keys: list[Any]) -> ReplyJudgement:
-        """the verdict on a reply carrying a statement this verifier can check.
+        """the verdict on a reply carrying a statement.
 
         :param statement: the statement
         :ptype statement: str
@@ -574,7 +553,6 @@ class JwksTrust:
         :return: the verdict
         :rtype: ReplyJudgement
         """
-        assert self._root is not None  # the caller checked
         judgement = ReplyJudgement(ReplyTrust.VERIFIED)
         try:
             claims = verify_jwks_statement(statement, keys, root_public_key=self._root, issuer=self._issuer)
@@ -597,7 +575,7 @@ class JwksTrust:
         return judgement
 
     def _judge_unverified(self, keys: list[Any]) -> ReplyJudgement:
-        """the verdict on a reply this verifier cannot authenticate, through both windows.
+        """the verdict on a reply without a statement, through both windows.
 
         :param keys: the reply's keys
         :ptype keys: list[Any]
@@ -608,9 +586,7 @@ class JwksTrust:
         statement_outcome = self._statement_switch.judge(presented=False, claimed_sender=self._issuer)
         mismatches = thumbprint_mismatches(keys)
         if statement_outcome is ProofOutcome.REFUSED_WITHOUT_PROOF:
-            judgement = ReplyJudgement(
-                ReplyTrust.REFUSED, "no statement this verifier can check, and the door requires one", cause="unsigned"
-            )
+            judgement = ReplyJudgement(ReplyTrust.REFUSED, "no statement, and the door requires one", cause="unsigned")
         elif mismatches:
             outcome = self._thumbprint_switch.judge(presented=False, claimed_sender=self._issuer)
             if outcome is ProofOutcome.REFUSED_WITHOUT_PROOF:
@@ -690,17 +666,26 @@ def jwks_keys(document: Mapping[str, Any]) -> list[dict[str, Any]]:
     return list(keys) if isinstance(keys, list) else []
 
 
-def hub_jwks_root_public_key_from_env(environ: Mapping[str, str] | None = None) -> Ed25519PublicKey | None:
-    """the hub's pinned JWKS root key from :data:`HUB_JWKS_ROOT_PUBLIC_KEY_ENV`, or ``None`` when unset.
+def hub_jwks_root_public_key_from_env(environ: Mapping[str, str] | None = None) -> Ed25519PublicKey:
+    """the hub's pinned JWKS root key from :data:`HUB_JWKS_ROOT_PUBLIC_KEY_ENV`; a process without it does not start.
+
+    Every process that checks the hub's tokens reads the hub's key set, and takes a reply only under
+    this key: without it every call it is sent would be refused, one by one, while it reports itself up.
 
     :param environ: the environment to read; the process environment when not given
     :ptype environ: Mapping[str, str] | None
-    :return: the public key, or ``None`` when this pod was given none
-    :rtype: Ed25519PublicKey | None
-    :raises ValueError: when the entry is set but is not a base64 32-byte Ed25519 public key
+    :return: the public key
+    :rtype: Ed25519PublicKey
+    :raises ValueError: when the entry is unset, or is not a base64 32-byte Ed25519 public key
     """
     raw = (os.environ if environ is None else environ).get(HUB_JWKS_ROOT_PUBLIC_KEY_ENV, "").strip()
-    return root_public_key_from_text(raw, what=HUB_JWKS_ROOT_PUBLIC_KEY_ENV) if raw else None
+    if not raw:
+        raise ValueError(
+            f"{HUB_JWKS_ROOT_PUBLIC_KEY_ENV} is not set, so this process could verify no token and would refuse "
+            "every call. Set it to the public half of the hub's JWKS root key (base64), the same value on every "
+            "process that checks the hub's tokens"
+        )
+    return root_public_key_from_text(raw, what=HUB_JWKS_ROOT_PUBLIC_KEY_ENV)
 
 
 def root_public_key_from_text(raw: str, *, what: str) -> Ed25519PublicKey:

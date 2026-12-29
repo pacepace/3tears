@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
-# Run the live Claude CLI batch -- structured output and the session pool -- and
+# Run the live Claude CLI batch -- structured output, the session pool, and images -- and
 # record that it ran.
 #
 # Usage: CLAUDE_CODE_OAUTH_TOKEN=<token> ./scripts/test-live-claude-cli.sh [extra pytest args...]
@@ -14,7 +14,8 @@ cd "$REPO_ROOT"
 # of structured calls that must all answer in their schema, the same shapes with
 # thinking off on a model that refuses a disabled thinking parameter
 # (claude-sonnet-5-6), and the pool's live proofs -- a reused pooled CLI shows the
-# next call nothing of the last, and one pooled CLI switches between system prompts. Every other test of the subscription
+# next call nothing of the last, and one pooled CLI switches between system prompts; and
+# (test_claude_cli_images_live.py) a picture sent through the CLI that the model must read back. Every other test of the subscription
 # route and of claude_cli_pool fakes the CLI's messages, which is how 0.55.0
 # shipped with a third of one consumer's structured calls failing. The release
 # workflow runs this on the tagged commit before it builds anything (release.yml's
@@ -44,7 +45,8 @@ mkdir -p "$EVIDENCE_DIR"
 
 STATUS=0
 THREETEARS_LIVE_CLAUDE_CLI=1 uv run --frozen pytest \
-    packages/models/tests/live/test_claude_cli_structured_output_live.py -rs \
+    packages/models/tests/live/test_claude_cli_structured_output_live.py \
+    packages/models/tests/live/test_claude_cli_images_live.py -rs \
     ${1+"$@"} 2>&1 | tee "$OUTPUT" || STATUS=$?
 
 COMMIT="$(git rev-parse HEAD)"

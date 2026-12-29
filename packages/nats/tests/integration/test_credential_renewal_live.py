@@ -59,6 +59,7 @@ from threetears.nats import (
     account_public_key,
     decode_auth_request,
     generate_account_seed,
+    round_trip,
 )
 from threetears.nats.credential_renewal import REAUTH_MARGIN_SECONDS
 from threetears.nats.kv_watch import KvKeyUpdate
@@ -217,7 +218,7 @@ async def test_a_renewal_loses_nothing_in_flight(caplog: pytest.LogCaptureFixtur
                 await msg.respond(b"answer:" + bytes(msg.data))
 
             await admin.subscribe(_QUERY_SUBJECT, cb=_on_query)
-            await admin.flush()
+            await round_trip(admin)
 
             admin_js = admin.jetstream()
             admin_kv = await admin_js.create_key_value(bucket=_BUCKET, direct=True)
@@ -311,7 +312,7 @@ async def test_a_renewal_loses_nothing_in_flight(caplog: pytest.LogCaptureFixtur
                 await asyncio.wait_for(resolver.renewal_started.wait(), timeout=_WAIT)
                 await admin.publish(f"{_EVENTS}.window", b"during-window")
                 await admin_kv.put(_KEY, b"during")
-                await admin.flush()
+                await round_trip(admin)
                 await asyncio.sleep(_WINDOW_SECONDS)
                 gate.set()
                 await asyncio.wait_for(resolver.renewal_admitted.wait(), timeout=_WAIT)
@@ -327,7 +328,7 @@ async def test_a_renewal_loses_nothing_in_flight(caplog: pytest.LogCaptureFixtur
                 answer_owed.set()
                 await admin.publish(f"{_EVENTS}.after", b"after-renewal")
                 await admin_kv.put(_KEY, b"after")
-                await admin.flush()
+                await round_trip(admin)
 
                 assert await asyncio.wait_for(query, timeout=_WAIT) == b"answer:q1"
                 reply = await asyncio.wait_for(owed, timeout=_WAIT)
@@ -346,7 +347,7 @@ async def test_a_renewal_loses_nothing_in_flight(caplog: pytest.LogCaptureFixtur
                 assert replaced.is_closed, "the replaced connection was never retired"
                 await admin_kv.put(_KEY, b"retired")
                 await admin.publish(f"{_EVENTS}.final", b"after-retirement")
-                await admin.flush()
+                await round_trip(admin)
                 await asyncio.wait_for(watch_saw[b"retired"].wait(), timeout=_WAIT)
                 assert await bucket.get(key=_KEY) == b"retired"
                 second = await pod.request_raw(
@@ -355,7 +356,7 @@ async def test_a_renewal_loses_nothing_in_flight(caplog: pytest.LogCaptureFixtur
                 assert second == b"answer:q2"
 
                 stop_stream.set()
-                await admin.flush()
+                await round_trip(admin)
                 for _ in range(100):
                     if b"after-retirement" in received and all(body in received for body in published):
                         break
@@ -438,7 +439,7 @@ def _callout_off_the_loop(uri: str, account_seed: bytes) -> Iterator[None]:
             await msg.respond((await responder.build_response(request)).encode())
 
         await callout.subscribe("$SYS.REQ.USER.AUTH", cb=_on_auth)
-        await callout.flush()
+        await round_trip(callout)
         ready.set()
         while not done.is_set():
             await asyncio.sleep(0.05)
@@ -611,7 +612,7 @@ async def _stress(*, establish: Any = None, second_subscription: bool = False) -
             await stream
             await pod_stream
             await pod.flush()
-            await admin.flush()
+            await round_trip(admin)
             # a message not lost arrives; one still arriving has not stopped: wait while either stream still
             # moves, and stop only once nothing has arrived for a few seconds
             # bounded overall too: a pod that keeps trickling or wedges fails here, with what is outstanding

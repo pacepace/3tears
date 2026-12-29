@@ -31,10 +31,12 @@ from threetears.core.collections.epoch_change import ChangedRow, EpochChange
 from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.tenancy import epoch_change_key
 from threetears.core.testing.kv import FakeChangeLog, FakeNatsClient
-from threetears.core.testing.loop_lateness import cpu_gaps_while, longest_hold
+from threetears.core.testing.loop_lateness import Gap, cpu_gaps_while
 from threetears.epoch import EpochGenerationReader, EpochGenerationSource
 from threetears.epoch.generation import EPOCH_CHANGES_BUCKET
 from threetears.nats.subjects import set_default_namespace
+
+from packages.core.tests.own_hold_support import own_hold
 
 _TABLE = "off_loop_results"
 _OTHER = "off_loop_other"
@@ -128,14 +130,19 @@ class TestAWalkPastTheInlineBoundAnswersAsOneAtATime:
 
 
 async def _held(work: Callable[[], Awaitable[Any]]) -> tuple[float, float]:
-    """the longest gap of a ticker on the loop while ``work`` ran: its wall and the process's CPU over it. The
-    collector is held for the window (as the refill's test holds it): what this measures is the work's own hold."""
-    await asyncio.to_thread(gc.collect)
-    gc.disable()
-    try:
-        return longest_hold(await cpu_gaps_while(work))
-    finally:
-        gc.enable()
+    """the longest gap of a ticker on the loop ``work`` itself made (:func:`own_hold`): its wall and the process's CPU
+    over it. The collector is held for each window (as the refill's test holds it): what this measures is the work's own
+    hold."""
+
+    async def window() -> list[Gap]:
+        await asyncio.to_thread(gc.collect)
+        gc.disable()
+        try:
+            return await cpu_gaps_while(work)
+        finally:
+            gc.enable()
+
+    return await own_hold(window, bound=_HOLD_BOUND)
 
 
 # bounds its own time on the host (cpu_gaps_while): run apart, never beside other work (tests/timing_suite.py)

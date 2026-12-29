@@ -6,6 +6,15 @@
      earlier one is a new entry naming the one it replaces, by its date and subject, never by
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
+**2026-12-28 (v0.102.0's two late pull requests, the red tests, and monad-1).** Shown that v0.102.0 was in develop
+without #1695 (security) and #1702, that develop was red, and that #1689, #1692 and #1447 conflicted with it, and asked
+three numbered questions. (1) Comment on #1695 and #1702 asking the maintainer to merge them before v0.102.0 goes to
+`main`, and add #1702's changelog line: "yes". (2) Find why the NATS live test failed, refresh #1447 and fix the
+conflicts in #1689 and #1692, pushing to the pull request branches only: "yes please". (3) Stop `monad-1` running the
+YugabyteDB suite until #1521 is fixed: "yes, but this may need work from @testament to either debug or exclude
+monad-1". The questions' wording is the session's; only the quoted words are the owner's. Not covered: a merge into
+develop, `main` or evals/main, or a tag.
+
 **2026-12-26 (one subject a cell, which may be a group; no host's specifics in the engine).** Asked "Should the engine keep to
 one subject per test, where the subject may be a pair?", with yes recommended and nothing built until a host has a real case,
 the owner: "Yes to all", and then "A subject may be a group, not just a pair. But it's the same thing". On evals of two
@@ -122,6 +131,12 @@ committed certificate, its staleness rule and the tag check are removed and the 
 2026-12-23 ruling that a tag is held to the deciding files. Housekeeping is approved too: a
 backlog item for the flaky `test_delta_fold.py` test, and deleting the merged remote branches. Not covered: a merge into
 develop or main, a tag, or a paid run.
+
+**2026-12-24 (a loop hold of a few milliseconds is judged by the best of three; relayed).** Relayed by the coordinating
+session, not heard directly in the session that recorded it. Asked whether a test that bounds a loop hold of a few
+milliseconds may pass if any one of three runs of the same work is under the limit, the owner: "yes, again as a PR to
+open but not merge". No limit changes: a hold the code makes is in all three. Landed in `own_hold()`
+(`packages/core/tests/own_hold_support.py`) and `docs/testing.md`.
 
 **2026-12-24 (what 0.102.0 carries).** Asked in the metallm-deploy session whether 0.102.0 should hold #1676, #1677,
 #1637, the fix for tool arguments that accept an empty call their code refuses, #1645, #1646, #1651, #1623 to #1625,

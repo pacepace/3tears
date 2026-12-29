@@ -58,7 +58,7 @@
 
 [[release]]
 version = "unreleased"
-since = "v0.101.0"
+since = "v0.102.0"
 summary = """
 In 3tears-evals a report's first screen is a drawn table and a strip of what to do, an aspect may declare the checks
 that make a pass, a trial whose pass is not known is never read as one, and every rerun size is for the test that reads
