@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import io
 import os
+import re
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from threetears.models import DEFAULT_CHAT_MODEL, format_image_block
+from threetears.models.providers.claude_cli import is_subscription_token
 
 _ENABLED = os.environ.get("THREETEARS_LIVE_CLAUDE_CLI") == "1"
 _TOKEN = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
@@ -80,10 +82,27 @@ def _asking(word: str, colour: str, question: str = _ASK) -> HumanMessage:
     )
 
 
+def _names(answer: str, *words: str) -> bool:
+    """whether ``answer`` holds each of ``words`` as a whole word, in any case.
+
+    :param answer: the model's answer
+    :ptype answer: str
+    :param words: the words it must hold
+    :ptype words: str
+    :return: whether it holds them all
+    :rtype: bool
+    """
+    return all(re.search(rf"\b{re.escape(word)}\b", answer, re.IGNORECASE) for word in words)
+
+
 def _require_the_route() -> None:
     """fail, never skip, when the run was opted in without what the route needs."""
     if not _TOKEN:
         pytest.fail("THREETEARS_LIVE_CLAUDE_CLI=1 but CLAUDE_CODE_OAUTH_TOKEN is not set")
+    if not is_subscription_token(_TOKEN):
+        # the factory routes by the token's kind: an API key would send these calls to the Messages API, which
+        # takes images on its own, and the CLI route under test would never run
+        pytest.fail("CLAUDE_CODE_OAUTH_TOKEN is not a subscription token, so the calls would not go through the CLI")
     try:
         import claude_agent_sdk  # noqa: F401, PLC0415
         import langchain_claude_code  # noqa: F401, PLC0415
@@ -102,8 +121,8 @@ async def test_the_model_reads_a_picture_sent_through_the_cli_invoked_and_stream
         merged = chunk if merged is None else merged + chunk  # type: ignore[assignment]
     streamed = str(merged.content if merged is not None else "")
 
-    assert "ZEBRA" in invoked.upper() and "RED" in invoked.upper(), f"invoked: {invoked!r}"
-    assert "MANGO" in streamed.upper() and "BLUE" in streamed.upper(), f"streamed: {streamed!r}"
+    assert _names(invoked, "ZEBRA", "red"), f"invoked: {invoked!r}"
+    assert _names(streamed, "MANGO", "blue"), f"streamed: {streamed!r}"
 
 
 async def test_the_model_tells_an_earlier_picture_from_the_current_one() -> None:
@@ -125,5 +144,5 @@ async def test_the_model_tells_an_earlier_picture_from_the_current_one() -> None
         ).content
     )
 
-    assert "MANGO" in answer.upper() and "BLUE" in answer.upper(), f"answer: {answer!r}"
-    assert "ZEBRA" not in answer.upper(), f"answered for the earlier picture: {answer!r}"
+    assert _names(answer, "MANGO", "blue"), f"answer: {answer!r}"
+    assert not _names(answer, "ZEBRA"), f"answered for the earlier picture: {answer!r}"
