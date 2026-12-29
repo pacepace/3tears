@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.102.0 -- 2026-12-24
+
 ### models: an image in a subscription model's round reaches the model as an image
 
 **Fixed:** the Claude subscription (CLI) route wrote every image block into its text query as
@@ -23,8 +25,6 @@ message. A schema rejection the CLI reads back, which an error carries and no im
 **New in the live batch:** `test_claude_cli_images_live.py` sends pictures through the real CLI and requires the
 model to read back the word and colour drawn in each; `scripts/test-live-claude-cli.sh` runs it beside the structured
 batch, so the release workflow checks it on the tagged commit.
-
-## v0.102.0 -- 2026-12-24
 
 ### registry: every L3 pool of a registry process proves its requests, not the rbac stack's alone
 
