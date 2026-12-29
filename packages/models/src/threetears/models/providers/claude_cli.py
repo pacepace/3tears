@@ -181,6 +181,19 @@ Read from the Agent SDK (``_internal/transport/subprocess_cli.py``) and the bund
   at the effort sent. The cheapest effort stands in for the no thinking the caller asked for. A call
   that gives no thinking at all keeps ``high``.
 
+An image reaches the model as an image. The query used to be text alone, so an image block in any
+message was written into it as ``[image_url content omitted]``: the call succeeded and the model
+answered without the picture, while the model's capabilities said it could see. The CLI reads a user
+message's content as Anthropic content blocks, so a round holding images is sent as ONE user message
+whose content is the flattened query, then each image under its own label (:func:`_query_content`).
+Where the query text had the image it says ``[image N]``, and the image follows under that label,
+so the model can tell which picture each message carried. LangChain's image shapes (``image_url``
+with a data URI or a URL, and ``image`` with ``base64``, ``url`` or an Anthropic ``source``) become
+Anthropic image blocks (:func:`_cli_image`); an image block in any other shape, or an image in a
+leading system message, which the CLI takes as text, raises :class:`ValueError` rather than reaching
+the model as a sentence about a picture. A round with no image is still sent as plain text. The
+prompt can be read more than once, so a retry handed the same one sends the same message.
+
 """
 
 from __future__ import annotations
@@ -424,7 +437,72 @@ def is_subscription_token(credential: str) -> bool:
     return credential.startswith(OAUTH_TOKEN_PREFIX)
 
 
-def _content_text(content: Any) -> str:
+#: The data URI an ``image_url`` block carries its bytes in: ``data:<media type>;base64,<data>``.
+_DATA_URI = re.compile(r"\Adata:(?P<media_type>[\w.+-]+/[\w.+-]+);base64,(?P<data>.+)\Z", re.DOTALL | re.IGNORECASE)
+
+#: How a query names an image it carries; the image follows the query under the same label.
+_IMAGE_LABEL = "[image {n}]"
+
+#: How text that carries no image names one it held: the text says the picture is absent rather
+#: than pointing at a label nothing follows.
+_IMAGE_NOT_ATTACHED = "[an image, not attached]"
+
+
+def _image_source(url: str) -> dict[str, Any]:
+    """The Anthropic image source for a data URI or a URL.
+
+    :param url: a ``data:<media type>;base64,<data>`` URI, or an ``http(s)`` URL, either scheme in
+        any case
+    :ptype url: str
+    :return: a ``base64`` or ``url`` source
+    :rtype: dict[str, Any]
+    :raises ValueError: when ``url`` is neither, so no image reaches the model as anything else
+    """
+    if (found := _DATA_URI.match(url)) is not None:
+        return {"type": "base64", "media_type": found["media_type"].lower(), "data": found["data"]}
+    if url[:8].lower().startswith(("https://", "http://")):
+        return {"type": "url", "url": url}
+    raise ValueError(f"an image block's URL is neither a base64 data URI nor an http(s) URL: {url[:40]!r}")
+
+
+def _cli_image(block: dict[str, Any]) -> dict[str, Any] | None:
+    """The Anthropic image block for one of LangChain's image blocks; ``None`` for any other block.
+
+    The shapes read: ``{"type": "image_url", "image_url": {"url": ...}}`` (or the URL as a bare
+    string), which :func:`threetears.models.preprocessing.format_image_block` builds;
+    ``{"type": "image", "source": {...}}``, Anthropic's own; and LangChain's standard
+    ``{"type": "image", "base64": ..., "mime_type": ...}``, ``{"type": "image", "url": ...}`` and
+    ``{"type": "image", "source_type": "base64", "data": ..., "mime_type": ...}``.
+
+    :param block: a content block
+    :ptype block: dict[str, Any]
+    :return: the Anthropic image block, or ``None`` when ``block`` is not an image
+    :rtype: dict[str, Any] | None
+    :raises ValueError: when ``block`` is an image in a shape not read here
+    """
+    kind = block.get("type")
+    if kind == "image_url":
+        image_url = block.get("image_url")
+        url = image_url.get("url") if isinstance(image_url, dict) else image_url
+        if not isinstance(url, str):
+            raise ValueError("an image_url block carries no URL")
+        return {"type": "image", "source": _image_source(url)}
+    if kind != "image":
+        return None
+    if isinstance(source := block.get("source"), dict):
+        return {"type": "image", "source": dict(source)}
+    mime_type = block.get("mime_type")
+    data = block.get("base64") or (block.get("data") if block.get("source_type") == "base64" else None)
+    if isinstance(data, str) and isinstance(mime_type, str):
+        return {"type": "image", "source": {"type": "base64", "media_type": mime_type, "data": data}}
+    if isinstance(url := block.get("url"), str):
+        return {"type": "image", "source": _image_source(url)}
+    raise ValueError(f"an image block in a shape the Claude CLI route does not read: keys {sorted(block)}")
+
+
+def _content_text(
+    content: Any, images: list[dict[str, Any]] | None = None, *, images_not_attached: bool = False
+) -> str:
     """The text of a message's content, whether it is a string or a list of content blocks.
 
     The base class did ``str(msg.content)``. On a caller that caches prompts the content is a list
@@ -433,8 +511,16 @@ def _content_text(content: Any) -> str:
 
     :param content: a LangChain message's ``content``
     :ptype content: Any
-    :return: the text, blocks joined by blank lines; a non-text block is named, not dumped
+    :param images: where an image block goes, as an Anthropic image block, when the text is for the
+        query; the text then says ``[image N]`` where it was. ``None`` for text the CLI takes as text
+        alone (the system prompt), where an image raises
+    :ptype images: list[dict[str, Any]] | None
+    :param images_not_attached: for text read back from the CLI and attached to nothing (a schema
+        rejection an error carries): an image is written as :data:`_IMAGE_NOT_ATTACHED`
+    :ptype images_not_attached: bool
+    :return: the text, blocks joined by blank lines; any other non-text block is named, not dumped
     :rtype: str
+    :raises ValueError: on an image block when ``images`` is ``None``, or in a shape not read
     """
     if isinstance(content, str):
         return content
@@ -447,6 +533,16 @@ def _content_text(content: Any) -> str:
         elif isinstance(block, dict):
             if block.get("type") == "text" or "text" in block:
                 parts.append(str(block.get("text", "")))
+            elif (image := _cli_image(block)) is not None:
+                if images_not_attached:
+                    parts.append(_IMAGE_NOT_ATTACHED)
+                    continue
+                if images is None:
+                    raise ValueError(
+                        "an image in a system message cannot reach the model: the Claude CLI takes it as text"
+                    )
+                images.append(image)
+                parts.append(_IMAGE_LABEL.format(n=len(images)))
             else:
                 parts.append(f"[{block.get('type', 'non-text')} content omitted]")
     return "\n\n".join(part for part in parts if part)
@@ -546,7 +642,7 @@ def _section(heading: str, tag: str, body: str) -> str:
     return f"{heading}\n<{tag}>\n{body}\n</{tag}>"
 
 
-def _render_turn(message: BaseMessage, called: dict[str, str]) -> str:
+def _render_turn(message: BaseMessage, called: dict[str, str], images: list[dict[str, Any]]) -> str:
     """One message of the conversation as a delimited turn.
 
     An assistant turn keeps its tool calls as ``[Tool calls: name(args)]``. A tool result is named by
@@ -557,11 +653,13 @@ def _render_turn(message: BaseMessage, called: dict[str, str]) -> str:
     :ptype message: BaseMessage
     :param called: tool name by tool-call id, from every assistant message in the round
     :ptype called: dict[str, str]
+    :param images: where the turn's images go, in order (:func:`_content_text`)
+    :ptype images: list[dict[str, Any]]
     :return: the turn
     :rtype: str
     """
     role = next((r for kind, r in _TURN_ROLES.items() if isinstance(message, kind)), message.type)
-    text = _content_text(message.content)
+    text = _content_text(message.content, images)
     named = ""
     if isinstance(message, AIMessage) and message.tool_calls:
         calls = ", ".join(f"{tc['name']}({json.dumps(tc['args'], default=str)})" for tc in message.tool_calls)
@@ -572,7 +670,7 @@ def _render_turn(message: BaseMessage, called: dict[str, str]) -> str:
     return f'<prompt-turn role="{role}"{named}>\n{_inert(text)}\n</prompt-turn>'
 
 
-def _flatten_round(messages: Sequence[BaseMessage]) -> tuple[str, str | None]:
+def _flatten_round(messages: Sequence[BaseMessage]) -> tuple[str | list[dict[str, Any]], str | None]:
     """One round of messages as the CLI's single query and its system prompt.
 
     The system prompt is the stable part of the leading system messages (see
@@ -589,10 +687,12 @@ def _flatten_round(messages: Sequence[BaseMessage]) -> tuple[str, str | None]:
     instruction, and each earlier turn sits inside its own tags. A round with no message from the
     person has no current message, and everything after the system prompt is history.
 
+    A round holding images is sent as content blocks rather than text (:func:`_query_content`).
+
     :param messages: the round
     :ptype messages: Sequence[BaseMessage]
-    :return: ``(query_text, system_prompt)``
-    :rtype: tuple[str, str | None]
+    :return: ``(query, system_prompt)``: the query as text, or as content blocks when it carries images
+    :rtype: tuple[str | list[dict[str, Any]], str | None]
     """
     lead = 0
     while lead < len(messages) and isinstance(messages[lead], SystemMessage):
@@ -618,19 +718,76 @@ def _flatten_round(messages: Sequence[BaseMessage]) -> tuple[str, str | None]:
         current = conversation[first_person : last_person + 1]
         progress = conversation[last_person + 1 :]
 
+    images: list[dict[str, Any]] = []
     sections: list[str] = []
     if variable:
         sections.append(_section(_CONTEXT_HEADING, "prompt-context", _inert(variable)))
     if history:
-        turns = "\n\n".join(_render_turn(m, called) for m in history)
+        turns = "\n\n".join(_render_turn(m, called, images) for m in history)
         sections.append(_section(_HISTORY_HEADING, "prompt-history", turns))
     if progress:
-        turns = "\n\n".join(_render_turn(m, called) for m in progress)
+        turns = "\n\n".join(_render_turn(m, called, images) for m in progress)
         sections.append(_section(_PROGRESS_HEADING, "prompt-progress", turns))
     if current:
-        request = "\n\n".join(_content_text(m.content) for m in current)
+        request = "\n\n".join(_content_text(m.content, images) for m in current)
         sections.append(_section(_CURRENT_HEADING, "prompt-current-message", _inert(request)))
-    return "\n\n".join(sections), (stable or None)
+    query = "\n\n".join(sections)
+    return (_query_content(query, images) if images else query), (stable or None)
+
+
+def _query_content(query: str, images: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The query and its images as one user message's content blocks.
+
+    The query comes first, whole, and each image follows under the label the query names it by, so
+    the sections keep their order and the model can match each picture to the message it came in.
+
+    :param query: the flattened query text
+    :ptype query: str
+    :param images: the round's images as Anthropic image blocks, in the order the query names them
+    :ptype images: Sequence[dict[str, Any]]
+    :return: the content blocks
+    :rtype: list[dict[str, Any]]
+    """
+    content: list[dict[str, Any]] = [{"type": "text", "text": query}]
+    for n, image in enumerate(images, start=1):
+        content.extend(({"type": "text", "text": _IMAGE_LABEL.format(n=n)}, image))
+    return content
+
+
+class _UserMessage:
+    """Content blocks as the one user message the SDK writes to the CLI.
+
+    The SDK sends a string query as a user message whose content is that string; content blocks go
+    the same way, through its stream of message dicts. Each read of the stream starts again, so
+    whoever reads it twice -- a retry handed the same prompt -- sends the message again, where a
+    generator would send nothing the second time.
+    """
+
+    def __init__(self, content: list[dict[str, Any]]) -> None:
+        """
+        :param content: the user message's content blocks
+        :ptype content: list[dict[str, Any]]
+        """
+        self._content = content
+
+    async def __aiter__(self) -> AsyncIterator[dict[str, Any]]:
+        """the stream, holding the one message.
+
+        :return: the stream
+        :rtype: AsyncIterator[dict[str, Any]]
+        """
+        yield {"type": "user", "message": {"role": "user", "content": self._content}, "parent_tool_use_id": None}
+
+
+def _cli_prompt(query: str | list[dict[str, Any]]) -> str | _UserMessage:
+    """What ``client.query`` is given for ``query``: the text itself, or one user message of blocks.
+
+    :param query: the query from :func:`_flatten_round`
+    :ptype query: str | list[dict[str, Any]]
+    :return: the SDK's prompt
+    :rtype: str | _UserMessage
+    """
+    return query if isinstance(query, str) else _UserMessage(query)
 
 
 def _answers_only_in_schema(options: Any, bound_tools: Sequence[BaseTool]) -> bool:
@@ -915,7 +1072,11 @@ def _built_subscription_model_cls() -> type:
             # which the base class's own `_wrap_langchain_tool -> Callable[..., Any]` signature doesn't
             # account for -- a stub gap in langchain-claude-code itself.
 
-        def _convert_messages(self, messages: list[BaseMessage]) -> tuple[str, str | None]:
+        # widens the supertype's query from str: the base class hands it, unread, to `_aquery`, which this
+        # class overrides, and `_cli_stream` sends it itself; both send content blocks as one user message
+        def _convert_messages(  # type: ignore[override]
+            self, messages: list[BaseMessage]
+        ) -> tuple[str | list[dict[str, Any]], str | None]:
             """The CLI's query text and its system prompt, from LangChain messages.
 
             Returns the STABLE part of the system prompt as the system prompt and carries
@@ -926,8 +1087,8 @@ def _built_subscription_model_cls() -> type:
 
             :param messages: the conversation
             :ptype messages: list[BaseMessage]
-            :return: ``(query_text, system_prompt)``
-            :rtype: tuple[str, str | None]
+            :return: ``(query, system_prompt)``, the query as content blocks when it carries images
+            :rtype: tuple[str | list[dict[str, Any]], str | None]
             """
             return _flatten_round(messages)
 
@@ -1020,15 +1181,15 @@ def _built_subscription_model_cls() -> type:
 
         async def _aquery(
             self,
-            prompt: str,
+            prompt: str | list[dict[str, Any]],
             config: Any = None,
             run_manager: AsyncCallbackManagerForLLMRun | None = None,
             **kwargs: Any,
         ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
             """The base class's non-streaming query, on a pooled CLI, with tool calls handed back.
 
-            :param prompt: the query text
-            :ptype prompt: str
+            :param prompt: the query, as text or as content blocks when it carries images
+            :ptype prompt: str | list[dict[str, Any]]
             :param config: the runnable config
             :ptype config: Any
             :param run_manager: the callback manager
@@ -1051,7 +1212,7 @@ def _built_subscription_model_cls() -> type:
             attempts = _StructuredAttempts()
             served: str | None = None
             async with self._cli_client(options, pooled=not session_id) as client:
-                await client.query(prompt)
+                await client.query(_cli_prompt(prompt))
                 async for msg in client.receive_response():
                     if isinstance(msg, AssistantMessage):
                         # A failure the CLI met is sent as a message whose text is the notice.
@@ -1190,7 +1351,7 @@ def _built_subscription_model_cls() -> type:
             served: str | None = None
 
             async with self._cli_client(options, pooled=not session_id) as client:
-                await client.query(prompt)
+                await client.query(_cli_prompt(prompt))
 
                 async for msg in client.receive_response():
                     if isinstance(msg, StreamEvent):
@@ -1327,7 +1488,7 @@ class _StructuredAttempts:
         for block in message.content:
             if isinstance(block, ToolResultBlock) and block.is_error and block.tool_use_id in self._inputs:
                 self.rejected_output = self._inputs[block.tool_use_id]
-                self.rejection = _content_text(block.content) or None
+                self.rejection = _content_text(block.content, images_not_attached=True) or None
                 self.rejected = (*self.rejected, self.rejected_output)
 
 

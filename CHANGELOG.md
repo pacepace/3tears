@@ -6,6 +6,24 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### models: an image in a subscription model's round reaches the model as an image
+
+**Fixed:** the Claude subscription (CLI) route wrote every image block into its text query as
+`[image_url content omitted]`, so the model answered without the picture while `get_capabilities` said it could see.
+A round holding images is now one user message: the flattened query, then each image under the label the query names
+it by (`[image N]`). `image_url` blocks (a base64 data URI or an http(s) URL, as `format_image_block` builds) and
+`image` blocks (an Anthropic `source`, `base64` + `mime_type`, `source_type: "base64"` + `data`, or `url`) become
+Anthropic image blocks; either scheme may be in any case. An image in any other shape, or in a leading system
+message, raises `ValueError`. The prompt can be read more than once, so a retry handed the same one sends the same
+message. A schema rejection the CLI reads back, which an error carries and no image follows, names an image it held as
+`[an image, not attached]`.
+
+**Consumers:** images sent to a subscription model now reach it. A round without one is sent as text, as before.
+
+**New in the live batch:** `test_claude_cli_images_live.py` sends pictures through the real CLI and requires the
+model to read back the word and colour drawn in each; `scripts/test-live-claude-cli.sh` runs it beside the structured
+batch, so the release workflow checks it on the tagged commit.
+
 ## v0.102.0 -- 2026-12-24
 
 ### registry: every L3 pool of a registry process proves its requests, not the rbac stack's alone
