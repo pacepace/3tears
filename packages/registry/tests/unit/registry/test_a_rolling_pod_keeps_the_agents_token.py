@@ -45,12 +45,10 @@ from threetears.registry.config import get_definition_ttl
 from threetears.registry.proxy import CallProxy
 from threetears.registry.registration import RegistrationHandler
 
-from .test_tool_pod_reaches_a_tool_server import _CallerNats, _PodNats, _ProxyNats, _ScopeRecordingTool, _Signer
+from .in_process_call_path import TOOL, VERSION, CallerNats, HolderKeySigner, PodNats, ProxyNats, ScopeRecordingTool
 
 _NS = "test"
 _POD = "rolling-pod"
-_TOOL = "probe.echo"
-_VERSION = "1.0"
 _BEAT_SECONDS = 15.0
 
 
@@ -86,12 +84,12 @@ class _HubVerifier:
         return ("tools.probe",)
 
 
-class _QuickTool(_ScopeRecordingTool):
+class _QuickTool(ScopeRecordingTool):
     """short enough to be answered on the inbox: how a long call's result travels is not what is asked here."""
 
     def mcp_schema(self) -> MCPToolDefinition:
         return MCPToolDefinition(
-            name=_TOOL, version=_VERSION, description="echo", input_schema={"type": "object"}, timeout_seconds=5.0
+            name=TOOL, version=VERSION, description="echo", input_schema={"type": "object"}, timeout_seconds=5.0
         )
 
 
@@ -109,7 +107,7 @@ class _RegistryNats:
 
 
 # parity-exempt: subset stand-in for NatsClient: a pod's registrations handed to every registry, as the broker does
-class _Bus(_PodNats):
+class _Bus(PodNats):
     def __init__(self, registries: list[_Registry]) -> None:
         super().__init__()
         self._registries = registries
@@ -224,7 +222,7 @@ class _World:
         """
         assertion = self._token(person=person)
 
-        class _ForAPerson(_CallerNats):
+        class _ForAPerson(CallerNats):
             async def request(self, *, subject: Subject, message: Any, response_type: Any, timeout: Any) -> Any:
                 context = message.context.model_copy(update={"user_identity_token": assertion})
                 return await super().request(
@@ -234,16 +232,16 @@ class _World:
                     timeout=timeout,
                 )
 
-        hop = _ProxyNats(replica.server, replica.bus)
+        hop = ProxyNats(replica.server, replica.bus)
         await registry.proxy.start(hop)  # type: ignore[arg-type]
         token = self._token(person=None)
         client = ToolCallClient(
             _ForAPerson(registry.proxy, hop, conversation_id=self.conversation),
             principal_id=self.agent,
             identity_token=lambda: token,
-            pop_signer=_Signer(self.agent_key),
+            pop_signer=HolderKeySigner(self.agent_key),
         )
-        await client.call(_TOOL, _VERSION, {"text": "hi"})
+        await client.call(TOOL, VERSION, {"text": "hi"})
         sent = hop.forwarded[0].context
         assert sent is not None
         assert sent.delegated_token, "a pod whose key is known always gets the delegation"
@@ -361,7 +359,7 @@ async def test_a_registry_that_loads_its_catalog_mid_roll_waits_to_hear_every_re
     before = await world.registry()
     old, new = _Replica(world, new=False), _Replica(world, new=True)
     await _beats(clock, old, new, seconds=_window())
-    stored = before.catalog.get(f"{_TOOL}@{_VERSION}")
+    stored = before.catalog.get(f"{TOOL}@{VERSION}")
     assert stored is not None
 
     after = await world.registry()
