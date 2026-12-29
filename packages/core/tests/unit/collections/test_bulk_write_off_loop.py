@@ -25,7 +25,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Final
 from unittest.mock import MagicMock
 
 import pyarrow as pa
@@ -369,6 +369,10 @@ def _plan_dropped(rows: list[dict[str, Any]]) -> float:
         return time.thread_time() - started
     finally:
         gc.enable()
+
+
+#: the readings of the plan's drop alone (:func:`_plan_dropped`) whose least is taken: a host's moment only lengthens one
+_PLAN_READINGS: Final = 3
 
 
 class _LastFetchHub(_ReturningHub):
@@ -780,25 +784,31 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
         rows = await asyncio.to_thread(_rows)
         replies = await asyncio.to_thread(_returning_replies, rows)
         keys = await asyncio.to_thread(lambda: [_key(row) for row in range(_REAL)])
-        dropped = await asyncio.to_thread(_plan_dropped, rows)
+        dropped = await asyncio.to_thread(lambda: min(_plan_dropped(rows) for _ in range(_PLAN_READINGS)))
         # the old delete dropped its plan (the bound keys, the callers' keys under them, the statements' key arrays)
         # in the turn its last statement's rows came back, 1.5 ms, and the rows by key, the keys' enrollments and a
         # copy of the restated rows in the next, 1.3 ms, against 1.2-1.3 ms for the plan alone here (a 10-core Apple
         # host, 2026-12-19; 12.5 ms in one gap on a busy CI runner). Each is freed on a thread now, the longest turn
-        # after the last fetch 0.2 ms; half the plan's drop is a step back. A turn is the loop thread's own CPU, so a
-        # host's load, or a worker's CPU, never lands in it
+        # after the last fetch 0.6-0.9 ms, the write's ordinary half-millisecond stretch; half the plan's drop is a step
+        # back. A turn is the loop thread's own CPU, so a host's load, or a worker's CPU, never lands in it, but a moment
+        # of the host's can: the turn judged is the one in each window of the same delete (own_hold), and the plan's
+        # drop its least over a few, 2.2 ms where a busy host read up to 5.5: twelve windows held 0.5-1.15 ms at most, and
+        # 2.4-4.5 ms with the plan dropped on the loop
         bound = dropped / 2
-        with turn_holds() as turns:
-            hub = _LastFetchHub(replies, turns)
 
-            async def delete(collection: Any, conn: Any) -> None:
-                await collection.delete_rows(keys, conn=conn)
+        async def delete(collection: Any, conn: Any) -> None:
+            await collection.delete_rows(keys, conn=conn)
 
-            await _written(delete, door=False, hub=hub, kind=_Kept)
-        assert hub.last is not None, "the delete's last statement was never answered"
-        held, what = max(turns[hub.last :], default=(0.0, ""))
+        async def turns_after_the_last_fetch() -> list[Gap]:
+            with turn_holds() as turns:
+                hub = _LastFetchHub(replies, turns)
+                await _written(delete, door=False, hub=hub, kind=_Kept)
+            assert hub.last is not None, "the delete's last statement was never answered"
+            return [(held, held) for held, _ in turns[hub.last :]]
+
+        _, held = await own_hold(turns_after_the_last_fetch, bound=bound)
         assert held < bound, (
             f"a turn of the loop held it {held * 1000:.2f} ms of CPU after the last of {len(replies)} statements of a "
-            f"{_REAL:,}-key delete returned its rows ({what}); dropping the delete's plan alone takes "
+            f"{_REAL:,}-key delete returned its rows; dropping the delete's plan alone takes "
             f"{dropped * 1000:.2f} ms here"
         )
