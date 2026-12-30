@@ -6,6 +6,15 @@
      earlier one is a new entry naming the one it replaces, by its date and subject, never by
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
+**2026-12-30 (Discodon is asked to pin evals/main's tip, and one paid report is written in dev).** Told that evals are ready
+for Discodon production by a pin and need no merge into develop, what Discodon has to change with the move, and that no live
+model has written a report with the report writer's nine changed instructions, and asked two questions, each with yes
+recommended. (1) "May I ask the Discodon session to move its pin to `439b68085`, with the three items above?", with the note
+that it goes through Discodon's dev and full checks first and that the production release still needs the owner's go: "yes".
+(2) "May it generate one paid report in dev on a real campaign before release, capped at $10?": "yes". The questions' wording
+is the session's. Not covered: Discodon's production release, a second paid report or a paid eval run, a push to
+`evals/main`, `develop` or `main`, a merge of any pull request, or a tag.
+
 **2026-12-29 (develop goes into evals/main, and #1447's maintainer is asked for a version).** Told that `evals/main` failed
 one YugabyteDB nightly test whose fix (#1577) is in `develop`, and that #1447 is red on the version check alone, and asked
 two questions, each with yes recommended. (1) "May I bring `develop` into `evals/main` and push it?", with the note that
