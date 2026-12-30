@@ -43,7 +43,9 @@ Decided here, each the builder's inference for the review to show the owner:
   generator cannot go on past the analysis that raised.
 - **Archiving, deleting and reading the report of an analysis that does not read are still refused**, by its own read. The
   refusal reaches the caller, but it cannot be removed, and the report read's is the model's raw error where the version
-  or a field is what is wrong. As it was before this branch; filed as an issue.
+  or a field is what is wrong. As it was before this branch; filed as #1718.
+- **Accepted from the review:** a draft that does not read is listed with no findings and not as a draft, which the
+  descriptions of `findings` and `draft` do not say. Its line opens on the need to regenerate.
 
 ## Chunks
 

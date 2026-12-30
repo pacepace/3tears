@@ -18,7 +18,7 @@ by `report_read`.
 
 **Fixed.** A report whose frozen snapshot had lost a part failed `report_read`, and the same three listings where its
 headline holds a figure. `report_read` now gives the code-only page and says to regenerate, as for any report that no longer
-reads, and `campaigns_list` says the same of its campaign.
+reads. A listing says so of its campaign only where it had to read the snapshot; one whose words were kept lists by them.
 
 **Fixed.** The first listing after the upgrade, which reads each older analysis whole, read four in one statement. Where that
 passed a host's statement limit it kept none of them, and every later listing began at the same four. Each is read alone and
