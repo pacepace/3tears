@@ -1619,7 +1619,8 @@ def campaign_archive(host: EvalHost, campaign_id: str, scope_id: str, *, archive
 class _HeldAnalysis(NamedTuple):
     """A stored analysis as a listing reads it: its head, what is kept of its evidence, its report document's words
     where the document reads, else why it does not (both None for a retired writer's, which links none), and why the
-    analysis itself does not read, in which case nothing is said of its evidence; None where it reads."""
+    analysis itself does not read, in which case nothing is said of its evidence or its document, and neither is read;
+    None where it reads."""
 
     head: AnalysisHead
     listed: ListedAnalysis
@@ -1675,7 +1676,7 @@ def _held_analyses(host: EvalHost, rows: Sequence[Mapping[str, Any]], scope_id: 
         if listed.another_shape(head.id) is not None:
             # Evidence of a shape this build does not read says nothing here, whatever an earlier build kept of it.
             listed = listed.model_copy(update={"evidence": None, "corrupt": None})
-        if head.report_doc_id is not None:
+        if head.report_doc_id is not None and head.id not in refused:
             if kept_doc is None or docs.get(head.report_doc_id, REPORT_DOC_SCHEMA_VERSION) != REPORT_DOC_SCHEMA_VERSION:
                 doc, unread = _read_report_doc(host, head.report_doc_id, scope_id)
             elif head.report_doc_id not in docs:

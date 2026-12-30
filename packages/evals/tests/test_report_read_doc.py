@@ -41,6 +41,7 @@ from packages.evals.tests.ops_support import (
     generate,
     ops_fixture,
     settled,
+    words_kept,
 )
 from packages.evals.tests.report_support import stored_plan_analysis
 from packages.evals.tests.page_contract_support import parsed, what_runs
@@ -345,7 +346,7 @@ async def test_a_report_whose_snapshot_lost_a_part_stops_no_listing_and_says_why
     assert analysis.report_doc_id is not None
     record = _stored_record(store, analysis.report_doc_id)
     store.upsert({**record, "doc": {**record["doc"], "headline": "The control costs {cost.nothing} less."}})
-    kept = _stored_record(store, analysis.id)
+    kept = await words_kept(store, analysis.id)
     store.upsert({field: value for field, value in kept.items() if field != LISTED_FIELD})
     _no_longer_reads(store, fixture, analysis.report_doc_id, "snapshot_unjoined")
 

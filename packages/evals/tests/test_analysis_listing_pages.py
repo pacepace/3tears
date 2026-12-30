@@ -47,7 +47,7 @@ from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.factories import analysed_aspect, empty_bundle, make_analysis, make_campaign
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.off_loop import off_loop
-from packages.evals.tests.ops_support import TOYHOST_SCOPE, generate, ops_fixture, settled
+from packages.evals.tests.ops_support import TOYHOST_SCOPE, generate, ops_fixture, settled, words_kept
 
 SCOPE = "uni-1"
 CAMPAIGN = "campaign-paged"
@@ -254,6 +254,8 @@ async def test_a_generated_report_is_listed_from_the_first_reading_no_evidence_n
     (job,) = (await generate(fixture.host, fixture.campaign.id)).jobs
     status = await settled(fixture.host, job.job_id)
     assert (status.state, status.status) == ("completed", "stored"), status
+    assert status.analysis_id is not None
+    await words_kept(counted.inner, status.analysis_id)
     host = fixture.host.eval_host
 
     for listing in (
@@ -265,6 +267,26 @@ async def test_a_generated_report_is_listed_from_the_first_reading_no_evidence_n
         assert counted.evidence_reads() == []
         assert counted.shipped < 64 * 1024, counted.reads
         assert "eval_report_snapshot_part" not in {doc_type for _, doc_type, _ in counted.reads}
+
+
+async def test_a_generated_report_of_another_version_is_listed_without_reading_its_document_or_snapshot() -> None:
+    """After a version bump every stored analysis is one, and the snapshot is read whole for a headline's figure keys."""
+    counted = _ReadsCounted(InMemoryDocumentStore())
+    fixture = off_loop(ops_fixture, store=counted)
+    (job,) = (await generate(fixture.host, fixture.campaign.id)).jobs
+    status = await settled(fixture.host, job.job_id)
+    assert status.analysis_id is not None
+    row = await words_kept(counted.inner, status.analysis_id)
+    doc = counted.inner.get(row["report_doc_id"], TOYHOST_SCOPE)
+    assert doc is not None
+    counted.inner.upsert({**doc, "doc": {**doc["doc"], "headline": "The control costs {cost.nothing} less."}})
+    counted.inner.upsert({**row, "schema_version": 999})
+    counted.clear()
+
+    (line,) = off_loop(analyses_list, fixture.host.eval_host, fixture.campaign.id, TOYHOST_SCOPE).analyses
+
+    assert "schema_version is 999" in (line.needs_regeneration or "")
+    assert not {"eval_report_doc", "eval_report_snapshot"} & {doc_type for _, doc_type, _ in counted.reads}
 
 
 @pytest.mark.parametrize("make_store", STORES)

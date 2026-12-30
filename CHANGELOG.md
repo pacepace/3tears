@@ -10,11 +10,15 @@ packages (bumped in lock-step).
 
 **Fixed.** A stored analysis this build cannot read (a field or a version it does not know, or parts that do not join)
 failed `campaigns_list`, `analyses_list` and `analyses_undescribable` whole, though `campaigns_list` said it "fails nothing
-else". So did a report whose frozen snapshot had lost a part, and there `report_read` failed too. Each is now listed as
-needing regeneration, with why, beside every other. Nothing is written to an analysis found not to read, since another build
+else". It is now listed as needing regeneration, with why, beside every other. Nothing is written to it, since another build
 may read it. `analyses_undescribable` names such analyses in a new field, `unreadable`, and no longer counts them in
 `analyses_read`. A listing does not look for such faults in evidence it has no need to read: an analysis whose words were
-kept when it was stored is listed by them, and a fault in its evidence alone is met by `report_read`.
+kept when it was stored is listed by them, and a fault in what its row does not hold (in its parts, for a large one) is met
+by `report_read`.
+
+**Fixed.** A report whose frozen snapshot had lost a part failed `report_read`, and the same three listings where its
+headline holds a figure. `report_read` now gives the code-only page and says to regenerate, as for any report that no longer
+reads, and `campaigns_list` says the same of its campaign.
 
 **Fixed.** The first listing after the upgrade, which reads each older analysis whole, read four in one statement. Where that
 passed a host's statement limit it kept none of them, and every later listing began at the same four. Each is read alone and
