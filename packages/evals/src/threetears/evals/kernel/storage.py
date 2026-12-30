@@ -209,10 +209,6 @@ _RESULT_KEY_EXCLUDED: Final = (
 #: whole at once.
 READINGS_PAGE: Final[int] = 1000
 
-#: The most whole analyses a walk of analyses by id asks the store for in one read (:meth:`EvalStorage.iter_analyses`).
-#: Each carries every aspect's frozen bundle, so a page is what the walk holds whole at once, however many it names.
-ANALYSES_PAGE: Final[int] = 4
-
 #: The judge's prose a result carries outside any list, which no reading carries
 #: (:class:`~threetears.evals.kernel.result_reading.ResultReading`): its narration and the reserved axes' reasoning.
 _READING_PROSE: Final = ("judge_reasoning", "transcript_score.reasoning", "outcome_score.reasoning")
@@ -1729,6 +1725,7 @@ class EvalStorage:
     def load_analysis(self, analysis_id: str, scope_id: str) -> EvalAnalysis | None:
         """Load an analysis by id within a scope, joined from its parts when it is stored in parts.
 
+        :raises ValidationError: It does not read under this build's model.
         :raises UnreadableRecordError: Its parts do not join (one is missing or altered).
         """
         data = self._of_type(EvalAnalysis, self._store.get(analysis_id, scope_id))
@@ -1810,27 +1807,6 @@ class EvalStorage:
         items = self._store.by_doc_type("eval_analysis", scope_id, campaign_id=campaign_id)
         joined = [self._joined(item, scope_id) for item in sorted(items, key=_analysis_order, reverse=True)]
         return self._hydrate_all(EvalAnalysis, joined)
-
-    def iter_analyses(self, analysis_ids: Sequence[str], scope_id: str, /) -> Iterator[EvalAnalysis]:
-        """The named analyses whole, in the order named, read :data:`ANALYSES_PAGE` at a time.
-
-        Each page is read when the walk reaches it, so a walk holds one page of whole analyses, never every one. An
-        analysis that is not stored is not yielded.
-
-        :param analysis_ids: The analyses.
-        :param scope_id: The scope they live in.
-        :return: The analyses.
-        :raises ValidationError: A stored analysis does not read under this build's model, when its page is read.
-        """
-        for start in range(0, len(analysis_ids), ANALYSES_PAGE):
-            page = analysis_ids[start : start + ANALYSES_PAGE]
-            place = {analysis_id: index for index, analysis_id in enumerate(page)}
-            rows = self._store.get_many("eval_analysis", page, scope_id)
-            rows.sort(key=lambda row: place.get(str(row.get("id")), len(place)))
-            analyses = self._hydrate_all(EvalAnalysis, [self._joined(row, scope_id) for row in rows])
-            # Dropped before the page is handed out, so the walk holds one page's analyses and no copy of their rows.
-            del rows
-            yield from analyses
 
     def list_analysis_heads_page(
         self,

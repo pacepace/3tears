@@ -65,7 +65,7 @@ from threetears.evals.kernel.report_doc import (
     report_session_id,
 )
 from threetears.evals.kernel.report_snapshot import EvalReportSnapshot
-from threetears.evals.kernel.storage import EvalStorage
+from threetears.evals.kernel.storage import EvalStorage, UnreadableRecordError
 
 __all__ = [
     "StoredReportPage",
@@ -429,7 +429,7 @@ def read_report_doc(
         raise NotFoundError("report document", report_doc_id, remedy=remedy)
     try:
         snapshot = storage.load_report_snapshot(record.snapshot_id, scope_id)
-    except ValidationError as unread:
+    except (ValidationError, UnreadableRecordError) as unread:
         raise _unread(report_doc_id, f"was written from snapshot {record.snapshot_id}, which does not read") from unread
     if snapshot is None:
         raise _unread(report_doc_id, f"was written from snapshot {record.snapshot_id}, which is gone")
@@ -472,7 +472,7 @@ def stored_headline(storage: EvalStorage, record: EvalReportDoc) -> str:
         return headline
     try:
         snapshot = storage.load_report_snapshot(record.snapshot_id, record.scope_id)
-    except ValidationError as unread:
+    except (ValidationError, UnreadableRecordError) as unread:
         raise _unread(record.id, f"was written from snapshot {record.snapshot_id}, which does not read") from unread
     if snapshot is None:
         raise _unread(record.id, f"was written from snapshot {record.snapshot_id}, which is gone")

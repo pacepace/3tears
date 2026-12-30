@@ -11,8 +11,10 @@ Contracts held here, on the memory store and the SQLite store alike, by what is 
 - **no evidence is read**: once an analysis keeps its words, ``analyses_list``, ``analyses_undescribable`` and
   ``campaigns_list`` ship no analysis whole, no part of one stored in parts, and validate none; the bytes they ship do
   not grow with the analysis;
-- **one stored before that is read whole once**: the first listing that reaches it reads it, a few at a time, says what
-  it says now, and keeps the words, so the next listing reads none; nobody runs a step;
+- **one stored before that is read whole once**: the first listing that reaches it reads it, alone, says what it says
+  now, and keeps the words before the next is read, so the next listing reads none and one the store stopped part-way
+  is gone on with; nobody runs a step;
+- **one that does not read stops no other**: it is listed as needing regeneration, with why, and nothing is kept of it;
 - **bounded heap**: that first listing never holds every analysis at once;
 - **what is kept follows the evidence**: an analysis written again keeps none of the old words, words kept under another
   version are worked out again, and reading an analysis whole never sees them;
@@ -34,8 +36,7 @@ import pytest
 from threetears.evals.analysis.report.campaign.answer_blocks import retired_generation
 from threetears.evals.kernel import EvalStorage
 from threetears.evals.kernel.campaign import EvalAnalysis, RunIndexEntry
-from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
-from threetears.evals.kernel.storage import ANALYSES_PAGE
+from threetears.evals.kernel.errors import NotFoundError, StorageError, ValidationFailedError
 from threetears.evals.kernel.stored_parts import LISTED_FIELD, STORED_PART_BYTES
 from threetears.evals.ops import analyses_list, analyses_undescribable, campaigns_list
 from threetears.evals.ops.analysis import analysis_archive
@@ -46,7 +47,7 @@ from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.factories import analysed_aspect, empty_bundle, make_analysis, make_campaign
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.off_loop import off_loop
-from packages.evals.tests.ops_support import TOYHOST_SCOPE, generate, ops_fixture, settled
+from packages.evals.tests.ops_support import TOYHOST_SCOPE, generate, ops_fixture, settled, words_kept
 
 SCOPE = "uni-1"
 CAMPAIGN = "campaign-paged"
@@ -194,7 +195,7 @@ def _validated(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 @pytest.mark.parametrize("make_store", STORES)
-def test_analyses_stored_before_are_read_whole_once_a_few_at_a_time_and_never_again(
+def test_analyses_stored_before_are_read_whole_once_one_at_a_time_and_never_again(
     make_store: Callable[[Path, str], DocumentStore], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     counted, newest_first = _stored(make_store(tmp_path, "listing"), body_bytes=1024)
@@ -207,7 +208,7 @@ def test_analyses_stored_before_are_read_whole_once_a_few_at_a_time_and_never_ag
     # Each is a memo, so each line leads with the memo writer's retired line, and no line adds why it did not read.
     assert {line.needs_regeneration for line in first.analyses} == {retired_generation("memo")}
     whole = [count for _, _, count in counted.evidence_reads()]
-    assert max(whole) == ANALYSES_PAGE and sum(whole) == COUNT, "each is read whole once, a few at a time"
+    assert max(whole) == 1 and sum(whole) == COUNT, "each is read whole once, alone"
 
     counted.clear()
     validated = _validated(monkeypatch)
@@ -253,6 +254,8 @@ async def test_a_generated_report_is_listed_from_the_first_reading_no_evidence_n
     (job,) = (await generate(fixture.host, fixture.campaign.id)).jobs
     status = await settled(fixture.host, job.job_id)
     assert (status.state, status.status) == ("completed", "stored"), status
+    assert status.analysis_id is not None
+    await words_kept(counted.inner, status.analysis_id)
     host = fixture.host.eval_host
 
     for listing in (
@@ -266,8 +269,28 @@ async def test_a_generated_report_is_listed_from_the_first_reading_no_evidence_n
         assert "eval_report_snapshot_part" not in {doc_type for _, doc_type, _ in counted.reads}
 
 
+async def test_a_generated_report_of_another_version_is_listed_without_reading_its_document_or_snapshot() -> None:
+    """After a version bump every stored analysis is one, and the snapshot is read whole for a headline's figure keys."""
+    counted = _ReadsCounted(InMemoryDocumentStore())
+    fixture = off_loop(ops_fixture, store=counted)
+    (job,) = (await generate(fixture.host, fixture.campaign.id)).jobs
+    status = await settled(fixture.host, job.job_id)
+    assert status.analysis_id is not None
+    row = await words_kept(counted.inner, status.analysis_id)
+    doc = counted.inner.get(row["report_doc_id"], TOYHOST_SCOPE)
+    assert doc is not None
+    counted.inner.upsert({**doc, "doc": {**doc["doc"], "headline": "The control costs {cost.nothing} less."}})
+    counted.inner.upsert({**row, "schema_version": 999})
+    counted.clear()
+
+    (line,) = off_loop(analyses_list, fixture.host.eval_host, fixture.campaign.id, TOYHOST_SCOPE).analyses
+
+    assert "schema_version is 999" in (line.needs_regeneration or "")
+    assert not {"eval_report_doc", "eval_report_snapshot"} & {doc_type for _, doc_type, _ in counted.reads}
+
+
 @pytest.mark.parametrize("make_store", STORES)
-def test_the_undescribable_listing_reads_stored_before_whole_once_a_few_at_a_time(
+def test_the_undescribable_listing_reads_stored_before_whole_once_one_at_a_time(
     make_store: Callable[[Path, str], DocumentStore], tmp_path: Path
 ) -> None:
     counted, _ = _stored(make_store(tmp_path, "undescribable"), body_bytes=1024)
@@ -278,9 +301,122 @@ def test_the_undescribable_listing_reads_stored_before_whole_once_a_few_at_a_tim
 
     assert (listing.analyses_read, listing.analyses) == (COUNT, [])
     whole = [count for _, _, count in counted.evidence_reads()]
-    assert max(whole) == ANALYSES_PAGE and sum(whole) == COUNT
+    assert max(whole) == 1 and sum(whole) == COUNT
     counted.clear()
     assert analyses_undescribable(host, SCOPE) == listing and counted.evidence_reads() == []
+
+
+def _with_an_unknown_field(store: DocumentStore, analysis_id: str) -> str:
+    """The analysis holds a field this build does not know, as one a newer build wrote does."""
+    row = store.get(analysis_id, SCOPE)
+    assert row is not None
+    store.upsert({**row, "of_a_newer_build": 1})
+    return "of_a_newer_build"
+
+
+def _of_another_version(store: DocumentStore, analysis_id: str) -> str:
+    row = store.get(analysis_id, SCOPE)
+    assert row is not None
+    store.upsert({**row, "schema_version": 999})
+    return "schema_version"
+
+
+def _with_a_part_missing(store: DocumentStore, analysis_id: str) -> str:
+    part_id = next(part for part in store.iter_by_doc_type("eval_analysis_part", SCOPE) if part.startswith(analysis_id))
+    assert store.delete(part_id, SCOPE)
+    return "do not join"
+
+
+@pytest.mark.parametrize("damage", [_with_an_unknown_field, _of_another_version, _with_a_part_missing])
+def test_one_analysis_that_does_not_read_says_why_and_stops_no_other(
+    damage: Callable[[DocumentStore, str], str],
+) -> None:
+    counted, ids = _stored(InMemoryDocumentStore(), body_bytes=2 * STORED_PART_BYTES, count=3)
+    host = toyhost_host(storage=EvalStorage(counted))
+    host.storage.save_campaign(make_campaign(id=CAMPAIGN, scope_id=SCOPE))
+    host.storage.save_campaign(make_campaign(id="another-campaign", scope_id=SCOPE))
+    newest, *readable = ids
+    said = damage(counted.inner, newest)
+
+    for _again in range(2):
+        listing = analyses_list(host, CAMPAIGN, SCOPE)
+        assert [line.id for line in listing.analyses] == ids
+        why, *others = [line.needs_regeneration or "" for line in listing.analyses]
+        assert newest in why and said in why and "analysis_generate" in why, why
+        assert others == [retired_generation("memo")] * 2
+
+        lines = {line.id: line for line in campaigns_list(host, SCOPE).campaigns}
+        assert lines.keys() == {CAMPAIGN, "another-campaign"}
+        report = lines[CAMPAIGN].report
+        assert lines[CAMPAIGN].report_state == "needs_regeneration" and report is not None
+        assert report.analysis_id == newest and said in (report.why_regenerate or "")
+
+        undescribable = analyses_undescribable(host, SCOPE)
+        assert (undescribable.analyses_read, undescribable.unreadable) == (len(readable), [newest])
+
+    # A version is on the row, so it is refused without the evidence; the other two are met only in reading it.
+    counted.clear()
+    analyses_list(host, CAMPAIGN, SCOPE)
+    assert (counted.evidence_reads() == []) == (damage is _of_another_version)
+
+    row = counted.inner.get(newest, SCOPE)
+    assert row is not None and LISTED_FIELD not in row, "another build may read it, so nothing is kept of it"
+
+
+@pytest.mark.parametrize("damage", [_with_an_unknown_field, _of_another_version])
+def test_words_kept_by_another_build_do_not_hide_that_its_row_does_not_read(
+    damage: Callable[[DocumentStore, str], str],
+) -> None:
+    """Every later build keeps a listing's words on the analyses it stores, so an unreadable one arrives with them."""
+    counted, ids = _stored(InMemoryDocumentStore(), body_bytes=64, count=2)
+    host = toyhost_host(storage=EvalStorage(counted))
+    analyses_list(host, CAMPAIGN, SCOPE)
+    said = damage(counted.inner, ids[0])
+
+    first, second = analyses_list(host, CAMPAIGN, SCOPE).analyses
+
+    assert said in (first.needs_regeneration or "") and second.needs_regeneration == retired_generation("memo")
+    assert analyses_undescribable(host, SCOPE).unreadable == [ids[0]]
+
+
+def test_kept_words_this_build_cannot_read_are_worked_out_again() -> None:
+    counted, ids = _stored(InMemoryDocumentStore(), body_bytes=64, count=1)
+    host = toyhost_host(storage=EvalStorage(counted))
+    before = analyses_list(host, CAMPAIGN, SCOPE)
+    row = counted.inner.get(ids[0], SCOPE)
+    assert row is not None
+    counted.inner.upsert({**row, LISTED_FIELD: {**row[LISTED_FIELD], "of_a_newer_build": 1}})
+
+    assert analyses_list(host, CAMPAIGN, SCOPE) == before
+
+
+class _StopsAnswering(_ReadsCounted):
+    """A store that answers ``whole`` reads of a whole analysis, then times out on every later one until reset."""
+
+    whole: int | None = None
+
+    def get(self, doc_id: str, scope_id: str) -> dict[str, Any] | None:
+        found = super().get(doc_id, scope_id)
+        if self.whole is not None and self.reads[-1][2]:
+            if self.whole == 0:
+                raise StorageError("canceling statement due to statement timeout")
+            self.whole -= 1
+        return found
+
+
+def test_a_listing_the_store_stops_part_way_leaves_the_next_one_less_to_read() -> None:
+    stored, ids = _stored(InMemoryDocumentStore(), body_bytes=64, count=5)
+    counted = _StopsAnswering(stored.inner)
+    host = toyhost_host(storage=EvalStorage(counted))
+    counted.whole = 3
+
+    with pytest.raises(StorageError, match="statement timeout"):
+        analyses_list(host, CAMPAIGN, SCOPE)
+
+    counted.whole = None
+    counted.clear()
+    assert [line.id for line in analyses_list(host, CAMPAIGN, SCOPE).analyses] == ids
+    assert len(counted.evidence_reads()) == 2
 
 
 def test_pages_read_every_analysis_once_newest_first() -> None:

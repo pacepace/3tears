@@ -41,6 +41,7 @@ from packages.evals.tests.ops_support import (
     generate,
     ops_fixture,
     settled,
+    words_kept,
 )
 from packages.evals.tests.report_support import stored_plan_analysis
 from packages.evals.tests.page_contract_support import parsed, what_runs
@@ -57,7 +58,15 @@ from threetears.evals.kernel import EvalStorage
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 from threetears.evals.kernel.report_doc import EvalReportSession
 from threetears.evals.kernel.report_snapshot import report_snapshot_id
-from threetears.evals.ops import JobStatus, ReportDocument, analyses_list, report_read
+from threetears.evals.kernel.stored_parts import LISTED_FIELD, MANIFEST_FIELD, SNAPSHOT_HEAD_FIELDS
+from threetears.evals.ops import (
+    JobStatus,
+    ReportDocument,
+    analyses_list,
+    analyses_undescribable,
+    campaigns_list,
+    report_read,
+)
 from threetears.evals.schema.versioning import REPORT_DOC_SCHEMA_VERSION
 from threetears.evals.storage import InMemoryDocumentStore
 from threetears.evals.testing import RecordedTurns
@@ -247,6 +256,7 @@ _UNREAD = [
     "generation_moved",
     "snapshot_gone",
     "snapshot_unreadable",
+    "snapshot_unjoined",
     "input_moved",
     "no_bundle",
     "bundle_moved",
@@ -260,6 +270,7 @@ _WHY = {
     "generation_moved": "carries a generation record this version does not read",
     "snapshot_gone": "which is gone",
     "snapshot_unreadable": "which does not read",
+    "snapshot_unjoined": "which does not read",
     "input_moved": "was written from a snapshot that no longer reads",
     "no_bundle": "holds no bundle",
     "bundle_moved": "report snapshot",
@@ -283,6 +294,10 @@ def _no_longer_reads(store: InMemoryDocumentStore, fixture: OpsFixture, report_d
             assert off_loop(storage.delete_report_snapshot, record["snapshot_id"], TOYHOST_SCOPE)
         case "snapshot_unreadable":
             store.upsert({**snapshot, "source": "no longer a source"})
+        case "snapshot_unjoined":
+            # A head naming parts that are not stored, as a copy that lost some leaves it.
+            head = {field: value for field, value in snapshot.items() if field in SNAPSHOT_HEAD_FIELDS}
+            store.upsert({**head, MANIFEST_FIELD: {"count": 2, "digest": "0" * 64}})
         case "input_moved":
             store.upsert({**snapshot, "report_input": {**snapshot["report_input"], "moved": True}})
         case "no_bundle":
@@ -320,6 +335,28 @@ async def test_a_document_that_no_longer_reads_gets_the_code_only_page_and_the_l
     (said, *_) = _code_only_with_the_line(fixture, analysis.id, "doc")
 
     assert said.needs_regeneration is not None and _WHY[unread] in said.needs_regeneration
+
+
+async def test_a_report_whose_snapshot_lost_a_part_stops_no_listing_and_says_why() -> None:
+    """The listing reads the snapshot to write out a headline's figure keys, where the analysis keeps no words yet."""
+    store = InMemoryDocumentStore()
+    fixture = off_loop(ops_fixture, store=store)
+    host = fixture.host.eval_host
+    analysis = await _generated(fixture)
+    assert analysis.report_doc_id is not None
+    record = _stored_record(store, analysis.report_doc_id)
+    store.upsert({**record, "doc": {**record["doc"], "headline": "The control costs {cost.nothing} less."}})
+    kept = await words_kept(store, analysis.id)
+    store.upsert({field: value for field, value in kept.items() if field != LISTED_FIELD})
+    _no_longer_reads(store, fixture, analysis.report_doc_id, "snapshot_unjoined")
+
+    assert [line.id for line in off_loop(analyses_list, host, fixture.campaign.id, TOYHOST_SCOPE).analyses] == [
+        analysis.id
+    ]
+    assert off_loop(analyses_undescribable, host, TOYHOST_SCOPE).analyses_read == 1
+    (campaign,) = off_loop(campaigns_list, host, TOYHOST_SCOPE).campaigns
+    assert campaign.report is not None and "which does not read" in (campaign.report.why_regenerate or "")
+    assert "{" not in (campaign.report.headline or "")
 
 
 class _EvidenceReadsCounted(_ReadsCounted):

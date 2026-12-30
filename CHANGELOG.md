@@ -6,6 +6,30 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: one stored analysis that does not read stops no listing
+
+**Fixed.** A stored analysis this build cannot read (a field or a version it does not know, or parts that do not join)
+failed `campaigns_list`, `analyses_list` and `analyses_undescribable` whole, though `campaigns_list` said it "fails nothing
+else". It is now listed as needing regeneration, with why, beside every other. Nothing is written to it, since another build
+may read it. `analyses_undescribable` names such analyses in a new field, `unreadable`, and no longer counts them in
+`analyses_read`. A listing does not look for such faults in evidence it has no need to read: an analysis whose words were
+kept when it was stored is listed by them, and a fault in what its row does not hold (in its parts, for a large one) is met
+by `report_read`.
+
+**Fixed.** A report whose frozen snapshot had lost a part failed `report_read`, and the same three listings where its
+headline holds a figure. `report_read` now gives the code-only page and says to regenerate, as for any report that no longer
+reads. A listing says so of its campaign only where it had to read the snapshot; one whose words were kept lists by them.
+
+**Fixed.** The first listing after the upgrade, which reads each older analysis whole, read four in one statement. Where that
+passed a host's statement limit it kept none of them, and every later listing began at the same four. Each is read alone and
+kept before the next, so a listing the store stops part-way is gone on with by the next.
+
+**Fixed.** The `aspects` of `campaign_create` and `campaign_update` say what `planned_looks` is.
+
+**Upgrading.** The migration notes said that rolling back does not mend a store this build has listed. Rolling back alone does
+not; removing the field `listed` from every `eval_analysis` row does, for each analysis the earlier build stored.
+`EvalStorage.iter_analyses`, never released, is removed: read by id with `load_analysis`.
+
 ### evals: a campaign page of several versions or aspects opens on a line for each version
 
 **Changed.** A campaign page that compares several versions, or one on several aspects, opened on one bold paragraph of
@@ -267,8 +291,8 @@ What a page counts, how wide its ranges are and what it leaves out were wrong in
 fixes each, and rebuilds a written report's first screen around the decision.
 
 **Upgrade every process that shares a store together.** Once this build has listed or edited a campaign or written a
-report, an earlier build can no longer list campaigns or read reports there, so a rollback needs the store as it was
-(`packages/evals/MIGRATIONS.toml`).
+report, an earlier build can no longer list campaigns or read reports there until the field `listed` is removed from every
+`eval_analysis` row, and what this build itself generated stays unreadable to it (`packages/evals/MIGRATIONS.toml`).
 
 **Added.**
 
