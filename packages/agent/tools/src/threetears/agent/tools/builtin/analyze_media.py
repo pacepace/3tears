@@ -885,8 +885,8 @@ class AnalyzeMediaTool(TearsTool):
             return _tool_error("document analysis", "Model returned empty response.")
         end = window.offset + len(window.text)
         what = "Described" if describe else "Answered from"
-        # Each says what became of the answer, which is always below: a model read "not kept" as "no
-        # answer" and told its person the reading came back empty (metallm production, 2026-12-30).
+        # Each says the answer is below as well as what became of it: a model read "not kept" alone as
+        # "no answer" and told its person the reading came back empty.
         keep = (
             "; saved as its description, which is below"
             if kept
@@ -1242,14 +1242,14 @@ class AnalyzeMediaTool(TearsTool):
 
         items = media_ids[0] if len(media_ids) == 1 else f"{len(media_ids)} images"
         # Each says the answer is below: a model read "the answer is not kept" as "no answer" and told its
-        # person the analyzer came back empty (metallm production, 2026-12-30).
+        # person the analyzer came back empty.
         if describe:
             keep = "; saved as its description" if kept else ""
             statement = f"Described {items} with {analyzer_name}, a new look{keep}. The description is below."
         else:
             statement = (
                 f"Answered this question about {items} with {analyzer_name}. The answer is below; "
-                "it is not saved as the item's description."
+                "it is not saved as a description."
             )
         result = f"{statement}\n\n{result_text}"
         if len(media_ids) == 1 and self._media_url_fn:

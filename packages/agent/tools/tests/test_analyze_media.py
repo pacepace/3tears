@@ -1326,9 +1326,9 @@ class EchoVisionProvider:
 class TestEveryAnswerSaysItIsBelow:
     """The statement line says where the answer is, and never says "not kept".
 
-    metallm production, 2026-12-30: a model read "the answer is not kept as a description" as no answer,
-    and the agent told its person the analyzer came back empty. Held over every string the tool's source
-    writes, so a new statement cannot bring the phrase back.
+    A model read "the answer is not kept as a description" as no answer, and the agent told its person
+    the analyzer came back empty. Each path's statement is held to its own words, and every string the
+    tool's source writes is held free of the phrase, so a new statement cannot bring it back.
     """
 
     def test_no_string_the_tool_writes_says_not_kept(self) -> None:
@@ -1347,21 +1347,70 @@ class TestEveryAnswerSaysItIsBelow:
         assert [s for s in said if "not kept" in s] == []
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("question", ["What colour is the car?", None], ids=["a-question", "the-describe-ask"])
-    async def test_an_image_answer_says_it_is_below(self, question: str | None) -> None:
+    @pytest.mark.parametrize(
+        ("asked", "said"),
+        [
+            ({"question": "Who?"}, "with TestVision. The answer is below; it is not saved as a description."),
+            ({}, "with TestVision, a new look; saved as its description. The description is below."),
+        ],
+        ids=["a-question", "the-describe-ask-kept"],
+    )
+    async def test_an_image_answer_says_it_is_below(self, asked: dict[str, Any], said: str) -> None:
         storage = FakeMediaStorage()
         mid = uuid4()
         storage.add_media(mid, MediaInfo(mid, "image", "image/jpeg"), _small_jpeg())
         tool = _make_tool(storage, vision=EchoVisionProvider(), user_id=uuid4())
 
-        asked: dict[str, Any] = {"media_ids": [str(mid)]}
-        if question is not None:
-            asked["question"] = question
-        result = await tool.ainvoke(asked)
+        result = await tool.ainvoke({"media_ids": [str(mid)], **asked})
 
-        statement = result.split("\n", 1)[0]
-        assert "is below" in statement and "not kept" not in statement, statement
+        assert result.split("\n", 1)[0].endswith(said), result
         assert _body(result).startswith("Answer to:"), "the answer is not where the statement says"
+
+    @pytest.mark.asyncio
+    async def test_a_description_nobody_keeps_says_it_is_below(self) -> None:
+        """No person to keep it for: described, not saved, and still said to be below."""
+        storage = FakeMediaStorage()
+        mid = uuid4()
+        storage.add_media(mid, MediaInfo(mid, "image", "image/jpeg"), _small_jpeg())
+        tool = _make_tool(storage, vision=EchoVisionProvider())
+
+        result = await tool.ainvoke({"media_ids": [str(mid)]})
+
+        assert result.split("\n", 1)[0].endswith("with TestVision, a new look. The description is below."), result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("asked", "said"),
+        [
+            ({"question": "How many?"}, "; the answer is below, not saved as its description."),
+            ({}, "; saved as its description, which is below."),
+            (
+                {"offset": 100},
+                "; the answer is below, not saved as its description, since it covers a later part.",
+            ),
+        ],
+        ids=["a-question", "the-describe-ask-kept", "a-later-part"],
+    )
+    async def test_a_document_answer_says_it_is_below(self, asked: dict[str, Any], said: str) -> None:
+        storage = FakeMediaStorage()
+        mid = uuid4()
+        storage.add_media(mid, MediaInfo(mid, "document", "application/pdf", extraction_status="complete"))
+        storage.add_content(mid, "extracted_text", "a" * 100 + "b" * 100)
+        text = FakeTextProvider("Forty-two.")
+        tool = create_analyze_media_tool(
+            {
+                "storage": storage,
+                "analyzers": {"TestVision": AnalyzerConfig(name="TestVision", text=text)},
+                "doc_max_chars": 100,
+                "user_id": uuid4(),
+            },
+            "Analyze",
+        )
+
+        result = await tool.ainvoke({"media_ids": [str(mid)], **asked})
+
+        assert result.split("\n", 1)[0].endswith(said), result
+        assert _body(result).endswith("Forty-two."), "the answer is not where the statement says"
 
 
 class TestAQuestionGetsANewLook:
@@ -1391,7 +1440,7 @@ class TestAQuestionGetsANewLook:
         assert storage.store_calls == []
         assert fired == []
         statement = first.split("\n", 1)[0]
-        assert "The answer is below" in statement and "not saved as the item's description" in statement
+        assert "The answer is below" in statement and "not saved as a description" in statement
 
     @pytest.mark.asyncio
     async def test_the_describe_ask_is_kept_once_and_then_served_without_a_new_look(self) -> None:
