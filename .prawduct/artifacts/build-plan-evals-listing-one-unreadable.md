@@ -30,14 +30,20 @@ host can declare its way past it today. It is filed as an issue.
 Decided here, each the builder's inference for the review to show the owner:
 
 - **An unreadable analysis's words are never kept in its row.** Another build may read it, and would then list it as
-  unreadable. The cost is that it is read whole by every listing that reaches it.
+  unreadable. The cost is that it is read whole by every listing that reaches it, unless its version alone says it does
+  not read, which its row states.
+- **A listing does not look for faults in evidence it has no need to read.** An analysis whose words were kept is listed
+  by them. Its row's version and field names are checked; a missing part, or a field inside the evidence, is met by
+  `report_read`. Checking them would read every analysis's evidence again, which #1385 ended.
 - **A store that fails to answer still fails the listing.** A line that said "generate it again" for an outage would be
   false. What was read before it is kept.
 - **`analyses_undescribable` names the analyses it could not read** and does not count them as read: it is the count a
   person checks after an identity version bump, when a silent gap would mislead.
 - **`EvalStorage.iter_analyses` is removed**, not repaired: it is unreleased, its one caller now reads by id, and a
   generator cannot go on past the analysis that raised.
-- **Archiving an analysis that does not read is still refused**, by its own read. The refusal reaches the caller.
+- **Archiving, deleting and reading the report of an analysis that does not read are still refused**, by its own read. The
+  refusal reaches the caller, but it cannot be removed, and the report read's is the model's raw error where the version
+  or a field is what is wrong. As it was before this branch; filed as an issue.
 
 ## Chunks
 

@@ -332,8 +332,40 @@ def test_one_analysis_that_does_not_read_says_why_and_stops_no_other(
         undescribable = analyses_undescribable(host, SCOPE)
         assert (undescribable.analyses_read, undescribable.unreadable) == (len(readable), [newest])
 
+    # A version is on the row, so it is refused without the evidence; the other two are met only in reading it.
+    counted.clear()
+    analyses_list(host, CAMPAIGN, SCOPE)
+    assert (counted.evidence_reads() == []) == (damage is _of_another_version)
+
     row = counted.inner.get(newest, SCOPE)
     assert row is not None and LISTED_FIELD not in row, "another build may read it, so nothing is kept of it"
+
+
+@pytest.mark.parametrize("damage", [_with_an_unknown_field, _of_another_version])
+def test_words_kept_by_another_build_do_not_hide_that_its_row_does_not_read(
+    damage: Callable[[DocumentStore, str], str],
+) -> None:
+    """Every later build keeps a listing's words on the analyses it stores, so an unreadable one arrives with them."""
+    counted, ids = _stored(InMemoryDocumentStore(), body_bytes=64, count=2)
+    host = toyhost_host(storage=EvalStorage(counted))
+    analyses_list(host, CAMPAIGN, SCOPE)
+    said = damage(counted.inner, ids[0])
+
+    first, second = analyses_list(host, CAMPAIGN, SCOPE).analyses
+
+    assert said in (first.needs_regeneration or "") and second.needs_regeneration == retired_generation("memo")
+    assert analyses_undescribable(host, SCOPE).unreadable == [ids[0]]
+
+
+def test_kept_words_this_build_cannot_read_are_worked_out_again() -> None:
+    counted, ids = _stored(InMemoryDocumentStore(), body_bytes=64, count=1)
+    host = toyhost_host(storage=EvalStorage(counted))
+    before = analyses_list(host, CAMPAIGN, SCOPE)
+    row = counted.inner.get(ids[0], SCOPE)
+    assert row is not None
+    counted.inner.upsert({**row, LISTED_FIELD: {**row[LISTED_FIELD], "of_a_newer_build": 1}})
+
+    assert analyses_list(host, CAMPAIGN, SCOPE) == before
 
 
 class _StopsAnswering(_ReadsCounted):

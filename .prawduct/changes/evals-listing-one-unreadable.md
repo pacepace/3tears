@@ -9,6 +9,9 @@ closes: []
 
 A stored analysis this build cannot read failed `campaigns_list`, `analyses_list` and `analyses_undescribable` whole. It is
 listed as needing regeneration, with why, beside every other. Nothing is kept in its row, since another build may read it.
+A report whose frozen snapshot lost a part did the same, and failed `report_read`; it reads as any report that no longer
+reads. An analysis whose words were kept when it was stored is still listed by them, its evidence unread, so a fault in its
+evidence alone is met by `report_read` and not by a listing.
 
 The first listing after an upgrade reads each older analysis whole. It read four in one statement, and a statement stopped
 by a host's time limit kept none of them, so every later listing began again at the same four. Each is read alone and kept

@@ -601,7 +601,9 @@ def _served(tool: MountedTool) -> list[str]:
 #: and the two patterns the schema states (bars_overridden's items, built_by). And campaign_create's example declares a
 #: floor and campaign_update's names the control, beside a description, the values a remedy step leaves to its taker.
 #: Diffed against the text served before: nothing else moved.
-_EVALS_BYTES = "ac53ce0b1a85af29a8a1baf05822de3aec881862a57350b8ffa0d8dd3d4d63c4"
+#: The evals tool moved again when the ``aspects`` of campaign_create and campaign_update came to say what ``planned_looks``
+#: is, and analyses_undescribable's result gained ``unreadable``. Diffed against the text served before: nothing else moved.
+_EVALS_BYTES = "d50f65fc53c575239481ef799381650d6573db922e16aee5d0ee307057d4fcb1"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

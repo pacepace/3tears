@@ -79,7 +79,7 @@ from threetears.evals.analysis.campaign_title import (
 from threetears.evals.analysis.style import UNDECIDED_TERM, arm_name
 from threetears.evals.analysis.report.campaign.answer_blocks import NO_LONGER_READS, retired_generation
 from threetears.evals.kernel.report_doc import EvalReportDoc, ReportDoc
-from threetears.evals.schema.versioning import REPORT_DOC_SCHEMA_VERSION
+from threetears.evals.schema.versioning import REGENERABLE_SCHEMA_VERSION, REPORT_DOC_SCHEMA_VERSION
 from threetears.evals.schema.base import EvalBaseModel, VerbatimText
 from threetears.evals.kernel.declaration import (
     ArmRole,
@@ -1641,13 +1641,14 @@ def _held_analyses(host: EvalHost, rows: Sequence[Mapping[str, Any]], scope_id: 
     not is read whole here, alone, and keeps it before the next is read, so a listing the store stops part-way leaves
     the next one less to read. One deleted since its head was read is left out.
 
-    One that does not read at all (a field or a version this build does not know, parts that do not join) says why in
-    its own line and stops no other from being listed. Nothing is kept of it: another build may read it.
+    One found not to read (a version this build refuses, which its head says; a field it does not know or parts that do
+    not join, met in reading it whole) says why in its own line and stops no other from being listed. Nothing is kept
+    of it: another build may read it.
     """
     heads = [AnalysisHead.of_row(row) for row in rows]
-    kept = {head.id: kept_listed(head) for head in heads}
+    refused = {head.id: _of_another_version(head) for head in heads if head.another_version}
+    kept = {head.id: NOTHING_LISTED if head.id in refused else kept_listed(head) for head in heads}
     unkept = [analysis_id for analysis_id, listed in kept.items() if listed is None]
-    refused: dict[str, str] = {}
     for analysis_id in unkept:
         try:
             analysis = host.storage.load_analysis(analysis_id, scope_id)
@@ -1685,17 +1686,30 @@ def _held_analyses(host: EvalHost, rows: Sequence[Mapping[str, Any]], scope_id: 
     return held
 
 
+#: What to do about a stored analysis this build does not read, as its line says it.
+_ANOTHER_BUILDS: Final = (
+    "read it on the build that stored it if that is a newer one, else generate the analysis again (analysis_generate)"
+)
+
+
+def _of_another_version(head: AnalysisHead) -> str:
+    """Why an analysis stating a version this build refuses does not read, and what to do, as its line says it."""
+    return (
+        f"analysis {head.id} does not read under this build (its schema_version is {head.schema_version}, where this "
+        f"build reads {REGENERABLE_SCHEMA_VERSION}); {_ANOTHER_BUILDS}"
+    )
+
+
 def _analysis_refused(analysis_id: str, unreadable: ValidationError | UnreadableRecordError) -> str:
-    """Why a stored analysis does not read under this build, and what to do, as its line says it: the first fault the
-    model found and how many there are, or that its parts do not join."""
+    """Why a stored analysis read whole does not read, and what to do, as its line says it: the first fault the model
+    found and how many there are, or that its parts do not join."""
     if isinstance(unreadable, UnreadableRecordError):
-        return str(unreadable)
+        return f"{unreadable.message}; generate the analysis again (analysis_generate)"
     first = unreadable.errors(include_url=False, include_input=False)[0]
     where = ".".join(str(part) for part in first["loc"]) or "the document"
     return (
         f"analysis {analysis_id} does not read under this build ({where}: {first['msg']}; "
-        f"{unreadable.error_count()} fault(s)); read it on the build that stored it if that is a newer one, else "
-        "generate the analysis again (analysis_generate)"
+        f"{unreadable.error_count()} fault(s)); {_ANOTHER_BUILDS}"
     )
 
 
@@ -1925,8 +1939,8 @@ def analyses_list(
     :return: The page. No analysis's evidence is read: each line is what was worked out from it once and kept with it
         (:mod:`~threetears.evals.ops.analysis_listed`), so a page costs the same however large its analyses are. An
         analysis stored before that was kept is read whole by the first listing that reaches it, one at a time, and
-        keeps it from then on. One that does not read is listed as needing regeneration, with why, and is read again by
-        every listing that reaches it.
+        keeps it from then on. One found not to read is listed as needing regeneration, with why, and unless its
+        version alone says so is read again by every listing that reaches it.
     :raises ValidationFailedError: ``cursor`` is not one ``analyses_list`` returned for this campaign, or ``limit`` is
         out of range.
     """
@@ -1961,8 +1975,9 @@ class UndescribableArmsListing(EvalBaseModel):
     scope_id: str
     analyses_read: int = Field(description="Every stored analysis in the scope that was read, archived included.")
     unreadable: list[str] = Field(
-        description="The stored analyses this build cannot read, by id, so nothing is known of their arms; "
-        "analyses_list says why of each."
+        description="The stored analyses found not to read under this build, by id, so nothing is known of their arms; "
+        "analyses_list says why of each. One whose arms were counted when it was stored is counted from that, without "
+        "reading it again."
     )
     analyses: list[UndescribableArmsLine] = Field(
         description="Those holding at least one undescribable arm, most such arms first."
