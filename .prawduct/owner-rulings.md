@@ -6,6 +6,13 @@
      earlier one is a new entry naming the one it replaces, by its date and subject, never by
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
+**2026-12-30 (the listing fix goes onto evals/main, for Discodon to pin).** Told that the fix for Discodon's findings on
+`439b68085` (`build-plan-evals-listing-one-unreadable.md`) passed its suites and its review, what it leaves out (#1717,
+#1718), and that the version check stays red until the next minor, and asked "May I push this fix to `evals/main`?", with
+yes recommended and the note that the push carries this day's other ruling, adds the commits to #1447, and is followed by
+sending Discodon the new commit to pin: "Yes please do". The question's wording is the session's. Not covered: a merge of
+#1447 or any other pull request, a push to `develop` or `main`, Discodon's production release, a version bump, or a tag.
+
 **2026-12-30 (Discodon is asked to pin evals/main's tip, and one paid report is written in dev).** Told that evals are ready
 for Discodon production by a pin and need no merge into develop, what Discodon has to change with the move, and that no live
 model has written a report with the report writer's nine changed instructions, and asked two questions, each with yes
