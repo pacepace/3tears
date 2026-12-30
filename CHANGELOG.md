@@ -27,7 +27,9 @@ kept before the next, so a listing the store stops part-way is gone on with by t
 **Fixed.** The `aspects` of `campaign_create` and `campaign_update` say what `planned_looks` is.
 
 **Upgrading.** The migration notes said that rolling back does not mend a store this build has listed. Rolling back alone does
-not; removing the field `listed` from every `eval_analysis` row does, for each analysis the earlier build stored.
+not. Archiving on this build every analysis it generated, and then removing the field `listed` from every `eval_analysis` row,
+does: one analysis of this build's that holds `planned_arms`, `pass_checks` or a guardrail's counts fails an earlier build's
+whole campaign listing until it is archived (`packages/evals/MIGRATIONS.toml`, the upgrade order).
 `EvalStorage.iter_analyses`, never released, is removed: read by id with `load_analysis`.
 
 ### evals: a campaign page of several versions or aspects opens on a line for each version
@@ -81,8 +83,8 @@ called, a breach of any guardrail comes first there too.
 version that came late, a score with no declared range) was said to have an interval that "reaches both sides" of its margin,
 where it did not. The page now gives the reason itself, and the campaign page no longer asks for more cases there.
 
-**Upgrading.** An earlier build refuses an analysis that holds a guardrail's `count`, so rolling back leaves those, and only
-those, unreadable.
+**Upgrading.** An earlier build refuses an analysis that holds a guardrail's `count`, and one such row fails its campaign
+listing until it is archived (`packages/evals/MIGRATIONS.toml`, the upgrade order).
 
 ### evals: better or worse means more than luck, over the whole campaign
 
@@ -291,8 +293,8 @@ What a page counts, how wide its ranges are and what it leaves out were wrong in
 fixes each, and rebuilds a written report's first screen around the decision.
 
 **Upgrade every process that shares a store together.** Once this build has listed or edited a campaign or written a
-report, an earlier build can no longer list campaigns or read reports there until the field `listed` is removed from every
-`eval_analysis` row, and what this build itself generated stays unreadable to it (`packages/evals/MIGRATIONS.toml`).
+report, an earlier build can no longer list campaigns or read reports there until what this build generated is archived and the
+field `listed` is removed from every `eval_analysis` row (`packages/evals/MIGRATIONS.toml`, the upgrade order).
 
 **Added.**
 

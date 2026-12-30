@@ -22,6 +22,6 @@ The `aspects` of `campaign_create` and `campaign_update` say what `planned_looks
 ## Consumer note
 
 `analyses_undescribable` answers with a new field, `unreadable`: the analyses it could not read, by id, which it no longer
-counts in `analyses_read`. A rollback from this line is mended, for each analysis the earlier build stored and this one only
-listed or archived, by removing the field `listed` from every `eval_analysis` row. `EvalStorage.iter_analyses`, never
-released, is removed: read by id with `load_analysis`.
+counts in `analyses_read`. A rollback from this line is mended by archiving, on this build, every analysis it generated, and
+then removing the field `listed` from every `eval_analysis` row. `EvalStorage.iter_analyses`, never released, is removed: read
+by id with `load_analysis`.
