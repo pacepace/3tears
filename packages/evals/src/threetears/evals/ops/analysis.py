@@ -121,12 +121,13 @@ from threetears.evals.kernel.job_leases import (
 from threetears.evals.kernel.inner_ceilings import writer_turns
 from threetears.evals.kernel.job_timeout import EvalJobTimeout, timed_out_detail
 from threetears.evals.kernel.offload import run_blocking
-from threetears.evals.kernel.storage import CampaignsPage
+from threetears.evals.kernel.storage import CampaignsPage, UnreadableRecordError
 from threetears.evals.kernel.provider import describe_failure, traceback_is_safe
 from threetears.evals.kernel.refusals import job_refusal
 from threetears.evals.kernel.host import EvalHost, HostProfile, PersonOperation
 from threetears.evals.ops.analyst import snapshot_input
 from threetears.evals.ops.analysis_listed import (
+    NOTHING_LISTED,
     AnalysisHead,
     ListedAnalysis,
     ListedArm,
@@ -400,7 +401,9 @@ ASPECTS_DESCRIPTION = (
     "pass rate, on an asked merit axis; the decision family is then those alone and every other reading is a lead, "
     "called nothing; declared after the first result, they are named as set late and every reading they could have been "
     "picked from decides; omitted, the pass rate decides, with cost, latency and reliability where merit_axes names "
-    "them), and "
+    "them), planned_looks (how many times you will read the results, declared before the first: each look planned may "
+    "spend an even share of the 5% chance of a false call, a read after more runs join is one more look, and a look past "
+    "the plan calls nothing; omitted, the first look may spend half, the second a sixth, the third a twelfth), and "
     "pass_checks ([check, ...]: what a pass is made of here, each a goal-state check's verbatim text, a judged "
     "dimension or a check measure's key; a trial passes when each of these it was graded on holds, every other check "
     "is reported on its own and fails no trial, and omitted, a pass holds every check). margin, in points of a 0-100 pass rate, is the drop below the control you accept "
@@ -1614,13 +1617,15 @@ def campaign_archive(host: EvalHost, campaign_id: str, scope_id: str, *, archive
 
 
 class _HeldAnalysis(NamedTuple):
-    """A stored analysis as a listing reads it: its head, what is kept of its evidence, and its report document's words
-    where the document reads, else why it does not (both None for a retired writer's, which links none)."""
+    """A stored analysis as a listing reads it: its head, what is kept of its evidence, its report document's words
+    where the document reads, else why it does not (both None for a retired writer's, which links none), and why the
+    analysis itself does not read, in which case nothing is said of its evidence; None where it reads."""
 
     head: AnalysisHead
     listed: ListedAnalysis
     doc: ListedReportDoc | None
     unread: str | None
+    refused: str | None
 
     @property
     def lead(self) -> ListedEvidence | None:
@@ -1633,13 +1638,26 @@ def _held_analyses(host: EvalHost, rows: Sequence[Mapping[str, Any]], scope_id: 
     """The analyses a listing names, in the order given, each with what is kept of its evidence.
 
     No evidence is read for one that keeps it (:func:`~threetears.evals.ops.analysis_listed.kept_listed`). One that does
-    not is read whole here, a few at a time, and keeps it from then on. One deleted since its head was read is left out.
+    not is read whole here, alone, and keeps it before the next is read, so a listing the store stops part-way leaves
+    the next one less to read. One deleted since its head was read is left out.
+
+    One that does not read at all (a field or a version this build does not know, parts that do not join) says why in
+    its own line and stops no other from being listed. Nothing is kept of it: another build may read it.
     """
     heads = [AnalysisHead.of_row(row) for row in rows]
     kept = {head.id: kept_listed(head) for head in heads}
     unkept = [analysis_id for analysis_id, listed in kept.items() if listed is None]
-    for analysis in host.storage.iter_analyses(unkept, scope_id):
-        kept[analysis.id] = _keep_listed(host, analysis)
+    refused: dict[str, str] = {}
+    for analysis_id in unkept:
+        try:
+            analysis = host.storage.load_analysis(analysis_id, scope_id)
+        except (ValidationError, UnreadableRecordError) as unreadable:
+            # NOSILENT: its line names it and why in needs_regeneration, where an operator reads it.
+            refused[analysis_id] = _analysis_refused(analysis_id, unreadable)
+            kept[analysis_id] = NOTHING_LISTED
+            continue
+        if analysis is not None:
+            kept[analysis_id] = _keep_listed(host, analysis)
     found = [(head, listed) for head in heads if (listed := kept[head.id]) is not None]
     docs, snapshots = host.storage.report_docs_standing(
         {
@@ -1663,8 +1681,22 @@ def _held_analyses(host: EvalHost, rows: Sequence[Mapping[str, Any]], scope_id: 
                 doc, unread = None, _deleted_apart(head.report_doc_id)
             elif kept_doc.snapshot_id not in snapshots:
                 doc, unread = None, _snapshot_gone(head.report_doc_id, kept_doc.snapshot_id)
-        held.append(_HeldAnalysis(head=head, listed=listed, doc=doc, unread=unread))
+        held.append(_HeldAnalysis(head=head, listed=listed, doc=doc, unread=unread, refused=refused.get(head.id)))
     return held
+
+
+def _analysis_refused(analysis_id: str, unreadable: ValidationError | UnreadableRecordError) -> str:
+    """Why a stored analysis does not read under this build, and what to do, as its line says it: the first fault the
+    model found and how many there are, or that its parts do not join."""
+    if isinstance(unreadable, UnreadableRecordError):
+        return str(unreadable)
+    first = unreadable.errors(include_url=False, include_input=False)[0]
+    where = ".".join(str(part) for part in first["loc"]) or "the document"
+    return (
+        f"analysis {analysis_id} does not read under this build ({where}: {first['msg']}; "
+        f"{unreadable.error_count()} fault(s)); read it on the build that stored it if that is a newer one, else "
+        "generate the analysis again (analysis_generate)"
+    )
 
 
 def _keep_listed(host: EvalHost, analysis: EvalAnalysis) -> ListedAnalysis:
@@ -1763,7 +1795,12 @@ def _analysis_line(host: EvalHost, held: _HeldAnalysis, campaign: EvalCampaign |
     wrote (every memo and every plan) leads with that writer's line and counts no findings."""
     head, listed, lead = held.head, held.listed, held.lead
     evidence = listed.evidence
-    unreadable = listed.another_shape(head.id) or listed.corrupt or (evidence.refused if evidence is not None else None)
+    unreadable = (
+        held.refused
+        or listed.another_shape(head.id)
+        or listed.corrupt
+        or (evidence.refused if evidence is not None else None)
+    )
     verdict = (
         AnalysisLead(caveats=lead.caveats, verdict=lead.verdict, stopped=lead.stopped).line()
         if lead is not None
@@ -1887,8 +1924,9 @@ def analyses_list(
     :param limit: The analyses a page reads, 1 to :data:`~threetears.evals.kernel.list_pages.LIST_PAGE_MAX`.
     :return: The page. No analysis's evidence is read: each line is what was worked out from it once and kept with it
         (:mod:`~threetears.evals.ops.analysis_listed`), so a page costs the same however large its analyses are. An
-        analysis stored before that was kept is read whole by the first listing that reaches it, a few at a time, and
-        keeps it from then on.
+        analysis stored before that was kept is read whole by the first listing that reaches it, one at a time, and
+        keeps it from then on. One that does not read is listed as needing regeneration, with why, and is read again by
+        every listing that reaches it.
     :raises ValidationFailedError: ``cursor`` is not one ``analyses_list`` returned for this campaign, or ``limit`` is
         out of range.
     """
@@ -1922,6 +1960,10 @@ class UndescribableArmsListing(EvalBaseModel):
 
     scope_id: str
     analyses_read: int = Field(description="Every stored analysis in the scope that was read, archived included.")
+    unreadable: list[str] = Field(
+        description="The stored analyses this build cannot read, by id, so nothing is known of their arms; "
+        "analyses_list says why of each."
+    )
     analyses: list[UndescribableArmsLine] = Field(
         description="Those holding at least one undescribable arm, most such arms first."
     )
@@ -1942,12 +1984,14 @@ def analyses_undescribable(host: EvalHost, scope_id: str) -> UndescribableArmsLi
         :func:`analyses_list` reads them.
     """
     lines: list[UndescribableArmsLine] = []
+    unreadable: list[str] = []
     read = 0
     after: tuple[Any, str] | None = None
     while True:
         heads, after = host.storage.list_analysis_heads_page(scope_id, limit=LIST_PAGE_SIZE, after=after)
         held = _held_analyses(host, heads, scope_id)
-        read += len(held)
+        unreadable += [one.head.id for one in held if one.refused is not None]
+        read += sum(one.refused is None for one in held)
         lines += [
             UndescribableArmsLine(
                 analysis_id=one.head.id,
@@ -1963,7 +2007,9 @@ def analyses_undescribable(host: EvalHost, scope_id: str) -> UndescribableArmsLi
         if after is None:
             break
     lines.sort(key=lambda line: (-line.undescribable_arms, line.campaign_id, line.analysis_id))
-    return UndescribableArmsListing(scope_id=scope_id, analyses_read=read, analyses=lines)
+    return UndescribableArmsListing(
+        scope_id=scope_id, analyses_read=read, unreadable=sorted(unreadable), analyses=lines
+    )
 
 
 def _generation_settings(host: OpsHost) -> AnalysisGeneration:

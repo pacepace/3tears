@@ -10,7 +10,8 @@ so a host's event loop stood still while a listing ran (#1385).
 So the words are worked out once, when an analysis is generated, and kept in the stored analysis's own row
 (:data:`~threetears.evals.kernel.stored_parts.LISTED_FIELD`), which a listing reads with the evidence left out. An
 analysis stored without them (by a build from before they were kept) is read whole by the first listing that reaches it,
-which keeps them: nobody runs a migration, and each such analysis is read whole once.
+which keeps them: nobody runs a migration, and each such analysis is read whole once. One that does not read has no
+words to keep, so every listing that reaches it reads it and says so.
 
 **What is kept cannot go stale.** The evidence is frozen and never written again, and so is the report document. What can
 change is worked out on every read instead: whether the analysis is archived, whether its document and snapshot are still
@@ -170,6 +171,20 @@ class ListedAnalysis(EvalBaseModel):
         return None
 
 
+#: What a listing says of the evidence of an analysis that does not read: nothing. Its line says why instead.
+NOTHING_LISTED: Final = ListedAnalysis(
+    bundle_shapes=[],
+    campaign_shape=None,
+    campaign_reads=False,
+    evidence=None,
+    corrupt=None,
+    arms=0,
+    undescribable_arms=0,
+    undescribable_reasons=[],
+    doc=None,
+)
+
+
 def regenerate_words(refused: RefusedInput) -> str:
     """A refusal of frozen evidence as a listing line says it: what is wrong, then what to do."""
     return f"{refused.fault}; {refused.remedy}" if refused.remedy else refused.fault
@@ -196,6 +211,7 @@ def kept_listed(head: AnalysisHead) -> ListedAnalysis | None:
 
 
 __all__ = [
+    "NOTHING_LISTED",
     "ListedAnalysis",
     "ListedArm",
     "ListedEvidence",
