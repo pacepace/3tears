@@ -829,3 +829,5 @@ packages/interfaces/src/threetears/interfaces/negotiation/loop.py:Negotiated  # 
 packages/interfaces/src/threetears/interfaces/negotiation/__init__.py:Negotiated  # re-exported with negotiate, whose return type it is
 packages/langgraph/src/threetears/langgraph/corrections.py:without_corrections  # pacepace/scriob: read_message_history leaves a corrective round out of the thread it renders to the person, so it can run WrittenToolCallMiddleware with its re-asks
 packages/langgraph/src/threetears/langgraph/__init__.py:without_corrections  # re-exported from threetears.langgraph with mark_correction, which scriob imports from there
+packages/registry/src/threetears/registry/rbac_stack.py:registry_l3_backend  # bluelabsio/14-eng-ai-bot: the hub's tools/registry_auth.py builds the spend guard's and the audit reader's L3 pools with it, beside the RBAC stack's own
+packages/registry/src/threetears/registry/rbac_stack.py:require_registry_identity  # bluelabsio/14-eng-ai-bot: the hub's tools/registry_auth.py usage_emitter_factory refuses to start without the registry's identity

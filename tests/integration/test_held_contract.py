@@ -67,11 +67,11 @@ class _Store:
 
 
 @pytest.fixture(params=["conn", "yugabyte_conn"])
-def engine_conn(request: pytest.FixtureRequest, db_container: str) -> Any:
+def engine_conn(request: pytest.FixtureRequest, applied_schema: Any) -> Any:
     """each engine's connection (``conftest.py``): the run's engine is proven, the other deselected."""
-    # ``db_container`` is named so the session database is in this fixture's closure: the engine fixture comes
-    # through ``getfixturevalue``, which pytest cannot see while collecting, and a run on YugabyteDB deselects a
-    # test whose closure does not reach the session database (``tests/require_services.py``)
+    # ``applied_schema`` is named so the shared schema is in this fixture's closure: the engine fixture comes through
+    # ``getfixturevalue``, which pytest cannot see while collecting, and a run on YugabyteDB leaves out a test that
+    # never reaches the database and batches together those that share a schema
     return request.getfixturevalue(request.param)
 
 

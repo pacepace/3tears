@@ -37,7 +37,6 @@ __all__ = [
     "EndpointUsageEmitter",
     "LimitDecision",
     "LimitGuard",
-    "ProvingRegistryIdentity",
     "RegistryIdentity",
     "ToolPodAuth",
     "ToolPodAuthenticator",
@@ -484,16 +483,18 @@ class EndpointUsageEmitter(Protocol):
 
 @runtime_checkable
 class RegistryIdentity(Protocol):
-    """the host-minted identity this registry process presents on its L3 reads, and its lifecycle.
+    """the host-minted identity this registry process presents to the host, and its lifecycle.
 
-    The L3 broker resolves a caller from a signed identity token and refuses a request carrying
-    none, and the token is minted by the HOST over a handshake 3tears does not define. So the host
-    supplies this object through ``THREETEARS_REGISTRY_IDENTITY_TOKEN_PROVIDER_FACTORY``, an async
-    factory taking the connected client. :class:`~threetears.registry.server.RegistryServer` calls
-    that factory ONCE, hands :meth:`token` -- the bound method, never its current value -- to every
-    factory that builds an L3 backend, and calls :meth:`close` on shutdown. That makes one
-    identity per process a property of the server rather than something the host has to keep in
-    module state, and gives the host's refresh loop an owner that stops it.
+    The L3 broker resolves a caller from a signed identity token, and serves it only with a proof that
+    the sender holds the key the token names (its ``cnf``, :mod:`threetears.core.security.door_request`):
+    a token alone may have been lifted. So an identity is both halves, :meth:`token` and :meth:`pop_key`.
+    The token is minted by the HOST over a handshake 3tears does not define, and the host supplies this
+    object through ``THREETEARS_REGISTRY_IDENTITY_TOKEN_PROVIDER_FACTORY``, an async factory taking the
+    connected client. :class:`~threetears.registry.server.RegistryServer` calls that factory ONCE, hands
+    the identity itself to every other factory -- never a token read from it, which expires within the
+    hour -- and calls :meth:`close` on shutdown. That makes one identity per process a property of the
+    server rather than something the host has to keep in module state, and gives the host's refresh loop
+    an owner that stops it.
     """
 
     def token(self) -> str | None:
@@ -501,6 +502,14 @@ class RegistryIdentity(Protocol):
 
         :return: the token, or ``None`` when the host holds none
         :rtype: str | None
+        """
+        ...
+
+    def pop_key(self) -> PopKey | None:
+        """the key the CURRENT token names, re-read on every call like the token.
+
+        :return: the key, or ``None`` when the host holds none
+        :rtype: PopKey | None
         """
         ...
 
@@ -512,25 +521,5 @@ class RegistryIdentity(Protocol):
 
         :return: nothing
         :rtype: None
-        """
-        ...
-
-
-@runtime_checkable
-class ProvingRegistryIdentity(RegistryIdentity, Protocol):
-    """a registry identity that also holds the key its token binds (its ``cnf``), so it can prove the token.
-
-    The hub's ``l3`` door takes a bearer token only until its window closes (2027-01-05); after that
-    every request must carry a proof of possession signed with the key the token names
-    (:mod:`threetears.core.security.door_request`). A host whose identity answers :meth:`pop_key`
-    gets that proof on every L3 request the registry sends; one that does not keeps sending the token
-    alone, which the door accepts while its window is open.
-    """
-
-    def pop_key(self) -> PopKey | None:
-        """the key the CURRENT token binds, re-read on every call like the token.
-
-        :return: the key, or ``None`` when the host holds none
-        :rtype: PopKey | None
         """
         ...

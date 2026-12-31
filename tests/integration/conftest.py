@@ -101,9 +101,10 @@ def _engine_of(item: pytest.Item) -> str | None:
     return engines.pop() if len(engines) == 1 else None
 
 
-#: the session database's fixture: a run on YugabyteDB keeps only the tests whose closure reaches it
+#: the shared migrated schema's fixture: a run on YugabyteDB keeps only the tests whose closure reaches the session
+#: database, which this one does, and puts those that share a schema into one batch by this name
 #: (``tests/require_services.py``)
-_DATABASE_FIXTURE = "db_container"
+_SCHEMA_FIXTURE = "applied_schema"
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -113,10 +114,10 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     suite, ``THREETEARS_REQUIRE_SERVICES=1``).
 
     First, before ``tests/require_services.py`` deselects anything, it refuses a test that proves an engine whose
-    closure does not reach ``db_container``: a fixture parametrized over the engine fixtures' names reaches them
+    closure does not reach ``applied_schema``: a fixture parametrized over the engine fixtures' names reaches them
     through ``getfixturevalue``, which collection cannot see, so the YugabyteDB run would leave its YugabyteDB half
-    out as a test that never touches the database (five modules here were never run on YugabyteDB that way). Such a
-    fixture names ``db_container`` in its signature."""
+    out as a test that never touches the database, or build the whole schema again for it in a batch of its own. Such
+    a fixture names ``applied_schema`` in its signature."""
     engine = os.environ.get(_ENGINE_ENV) or "postgres"
     # only this directory's tests: a package's own integration module run beside them may name its own ``conn``
     # fixture for whichever engine the run names (the wake and scheduled-jobs plan tests), and was deselected on
@@ -127,12 +128,12 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         for item in items
         if item.path.is_relative_to(here)
         and _engine_of(item) is not None
-        and _DATABASE_FIXTURE not in getattr(item, "fixturenames", ())
+        and _SCHEMA_FIXTURE not in getattr(item, "fixturenames", ())
     ]
     if unseen:
         raise pytest.UsageError(
-            f"{len(unseen)} test(s) prove an engine but their fixtures do not reach {_DATABASE_FIXTURE}, so a run on"
-            f" YugabyteDB would leave them out: name {_DATABASE_FIXTURE} in the signature of the fixture that"
+            f"{len(unseen)} test(s) prove an engine but their fixtures do not reach {_SCHEMA_FIXTURE}, so a run on"
+            f" YugabyteDB would leave them out or build the schema for each: name {_SCHEMA_FIXTURE} in the signature of the fixture that"
             f" requests the engine's connection ({', '.join(unseen[:3])})"
         )
     other = [item for item in items if item.path.is_relative_to(here) and _engine_of(item) not in (None, engine)]
@@ -209,7 +210,7 @@ async def _drop(url: str, schema: str) -> None:
 
 
 @pytest.fixture(scope="session")
-def _rewrites_schema(db_container: str) -> Iterator[tuple[str, str, bool]]:
+def applied_schema(db_container: str) -> Iterator[tuple[str, str, bool]]:
     """the session's migrated schema: (url, schema, whether the server is YugabyteDB); built and dropped in their own
     event loops, so every test's connection is its own."""
     schema = f"rewrites_{uuid.uuid4().hex[:12]}"
@@ -235,9 +236,9 @@ async def _connect(url: str, schema: str) -> asyncpg.Connection:
 
 
 @pytest.fixture
-async def conn(_rewrites_schema: tuple[str, str, bool]) -> AsyncIterator[asyncpg.Connection]:
+async def conn(applied_schema: tuple[str, str, bool]) -> AsyncIterator[asyncpg.Connection]:
     """a superuser connection to the migrated PostgreSQL schema; skipped when the session's server is YugabyteDB."""
-    url, schema, yugabyte = _rewrites_schema
+    url, schema, yugabyte = applied_schema
     if yugabyte:
         pytest.skip("the session's server is YugabyteDB: the PostgreSQL half runs on a PostgreSQL session")
     connection = await _connect(url, schema)
@@ -248,9 +249,9 @@ async def conn(_rewrites_schema: tuple[str, str, bool]) -> AsyncIterator[asyncpg
 
 
 @pytest.fixture
-async def yugabyte_conn(_rewrites_schema: tuple[str, str, bool]) -> AsyncIterator[asyncpg.Connection]:
+async def yugabyte_conn(applied_schema: tuple[str, str, bool]) -> AsyncIterator[asyncpg.Connection]:
     """a superuser connection to the migrated YugabyteDB schema; skipped when the session's server is PostgreSQL."""
-    url, schema, yugabyte = _rewrites_schema
+    url, schema, yugabyte = applied_schema
     if not yugabyte:
         pytest.skip("the session's server is PostgreSQL: the YugabyteDB half runs on a YugabyteDB session")
     connection = await _connect(url, schema)

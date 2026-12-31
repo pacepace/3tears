@@ -341,8 +341,8 @@ class AnalyzeMediaTool(TearsTool):
             "question": {
                 "type": "string",
                 "description": (
-                    "What to ask, e.g. 'what colour is the car?'. A question gets a new look and its answer is "
-                    "not kept. Leave out for the item's description."
+                    "What to ask, e.g. 'what colour is the car?'. A question gets a new look; its answer comes "
+                    "back and is not saved as the item's description. Leave out for the item's description."
                 ),
             },
             "analyzer": {
@@ -885,13 +885,15 @@ class AnalyzeMediaTool(TearsTool):
             return _tool_error("document analysis", "Model returned empty response.")
         end = window.offset + len(window.text)
         what = "Described" if describe else "Answered from"
+        # Each says the answer is below as well as what became of it: a model read "not kept" alone as
+        # "no answer" and told its person the reading came back empty.
         keep = (
-            "; kept as its description"
+            "; saved as its description, which is below"
             if kept
             else (
-                "; not kept as its description"
+                "; the answer is below, not saved as its description"
                 if not describe or self._user_id is None
-                else "; not kept, since it covers a later part"
+                else "; the answer is below, not saved as its description, since it covers a later part"
             )
         )
         statement = (
@@ -1239,12 +1241,15 @@ class AnalyzeMediaTool(TearsTool):
             await self._fire_callback(media_ids[0], "description", result_text)
 
         items = media_ids[0] if len(media_ids) == 1 else f"{len(media_ids)} images"
+        # Each says the answer is below: a model read "the answer is not kept" as "no answer" and told its
+        # person the analyzer came back empty.
         if describe:
-            keep = "; kept as its description" if kept else ""
-            statement = f"Described {items} with {analyzer_name}, a new look{keep}."
+            keep = "; saved as its description" if kept else ""
+            statement = f"Described {items} with {analyzer_name}, a new look{keep}. The description is below."
         else:
             statement = (
-                f"Looked at {items} with {analyzer_name} for this question; the answer is not kept as a description."
+                f"Answered this question about {items} with {analyzer_name}. The answer is below; "
+                "it is not saved as a description."
             )
         result = f"{statement}\n\n{result_text}"
         if len(media_ids) == 1 and self._media_url_fn:

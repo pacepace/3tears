@@ -45,7 +45,7 @@ import nats
 from nats.aio.client import Client as NatsPyClient
 import pytest
 
-from threetears.nats import NatsClient, Subjects, forward, serve_owner, set_default_namespace
+from threetears.nats import NatsClient, Subjects, forward, round_trip, serve_owner, set_default_namespace
 from threetears.nats.subject_permissions import Principal, PrincipalPermissions, build_permissions, kv_key_scope_for
 from threetears.scrape.operator_session import operator_session_lease
 from threetears.nats.user_jwt import generate_account_seed, mint_user_jwt
@@ -227,7 +227,7 @@ async def test_granted_family_round_trips_and_foreign_family_is_refused() -> Non
                 return None
 
             await raw.subscribe(foreign_subject.path, cb=_noop)
-            await raw.flush()
+            await round_trip(raw)
             await asyncio.sleep(0.3)  # let the async -ERR frame land in the error callback
 
             # the server REFUSED it, and named the foreign subject while doing so. asserting
@@ -242,7 +242,7 @@ async def test_granted_family_round_trips_and_foreign_family_is_refused() -> Non
             # same connection subscribes its own family with nothing new refused.
             before = len(violations)
             await raw.subscribe(granted_subject.path, cb=_noop)
-            await raw.flush()
+            await round_trip(raw)
             await asyncio.sleep(0.3)
             new = [e for e in violations[before:] if "permissions violation" in e.lower()]
             assert not new, new
@@ -308,7 +308,7 @@ async def _violations_from(
             await raw.subscribe(subject, cb=_noop)
         for subject in allowed_publishes:
             await raw.publish(subject, b"frame")
-        await raw.flush()
+        await round_trip(raw)
         await asyncio.sleep(0.3)  # let any async -ERR frame land in the error callback
         on_allowed = [e for e in seen if "permissions violation" in e.lower()]
 
@@ -317,7 +317,7 @@ async def _violations_from(
             await raw.subscribe(subject, cb=_noop)
         for subject in refused_publishes:
             await raw.publish(subject, b"frame")
-        await raw.flush()
+        await round_trip(raw)
         await asyncio.sleep(0.3)
         on_refused = [e for e in seen[mark:] if "permissions violation" in e.lower()]
     return on_allowed, on_refused

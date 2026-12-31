@@ -130,6 +130,7 @@ __all__ = [
     "TRANSPORT_NAME",
     "UNJOINED_FROM_BYTES",
     "CsprngNuid",
+    "HeaderCountingClient",
     "PrivateAttribute",
     "bound_socket_sends",
     "bound_transport",
@@ -517,13 +518,63 @@ def _check_subject(subject: str) -> None:
 def _header_block(headers: Mapping[str, str]) -> bytes:
     """the ``NATS/1.0`` header block an ``HPUB`` carries ahead of its payload, as nats-py's ``_send_publish`` writes it.
 
-    :param headers: the headers, names and values free of CR and LF
+    :param headers: the headers, names and values free of CR and LF; one with a blank name is left out, as there
     :ptype headers: Mapping[str, str]
     :return: the block, ending in the blank line
     :rtype: bytes
     """
-    lines = "".join(f"{name.strip()}: {value.strip()}\r\n" for name, value in headers.items())
+    lines = "".join(f"{name.strip()}: {value.strip()}\r\n" for name, value in headers.items() if name.strip())
     return f"NATS/1.0\r\n{lines}\r\n".encode()
+
+
+def _refuse_over_limit(connection: Client, block_size: int, payload_size: int) -> None:
+    """refuse a message the server would close the connection over: its header block and payload pass ``max_payload``.
+
+    The server measures the two together, and answers one over its limit with ``maximum payload violation`` and a
+    closed connection: every subscription and request in flight on it is lost, and the sender waits out its timeout.
+
+    :param connection: the nats-py client the message is for
+    :ptype connection: Client
+    :param block_size: the header block's bytes, ``0`` for a message without headers
+    :ptype block_size: int
+    :param payload_size: the payload's bytes
+    :ptype payload_size: int
+    :return: nothing
+    :rtype: None
+    :raises MaxPayloadError: when the two together are over the server's limit
+    """
+    if block_size + payload_size > connection.max_payload:
+        raise MaxPayloadError
+
+
+class HeaderCountingClient(Client):
+    """nats-py's client, counting a message's headers against the server's ``max_payload``.
+
+    nats-py measures the payload alone, so a message within a header block of the limit passes its check and costs the
+    connection (:func:`_refuse_over_limit`). Its ``request`` and everything its JetStream context and KV buckets send
+    go through ``publish``, so the one override covers them all.
+    """
+
+    async def publish(
+        self, subject: str, payload: bytes = b"", reply: str = "", headers: dict[str, str] | None = None
+    ) -> None:
+        """publish as nats-py does, once the headers and payload together fit the server's limit.
+
+        :param subject: the subject to publish on
+        :ptype subject: str
+        :param payload: the message data
+        :ptype payload: bytes
+        :param reply: the reply subject, empty for none
+        :ptype reply: str
+        :param headers: headers to send ahead of the payload, ``None`` for none
+        :ptype headers: dict[str, str] | None
+        :return: nothing
+        :rtype: None
+        :raises MaxPayloadError: when the headers and payload are over the server's limit; nothing was sent
+        """
+        if headers is not None:
+            _refuse_over_limit(self, len(_header_block(headers)), len(payload))
+        await super().publish(subject, payload, reply=reply, headers=headers)
 
 
 async def publish_unjoined(
@@ -531,7 +582,8 @@ async def publish_unjoined(
 ) -> None:
     """publish ``payload`` as nats-py's ``publish`` does, without copying it into one command.
 
-    nats-py's ``publish`` then ``_send_publish``, step for step (an ``HPUB`` when given headers): subject checks
+    nats-py's ``publish`` then ``_send_publish``, step for step (an ``HPUB`` when given headers, which count toward
+    the server's limit here as in :class:`HeaderCountingClient`): subject checks
     unless the connection skips them, closed / draining / reconnect-buffer / max-payload refusals,
     ``out_msgs`` / ``out_bytes`` stats, the pending-size flush past the limit and the flusher
     wake. The differences: the ``PUB`` line, the payload object and the CRLF go into the
@@ -556,7 +608,7 @@ async def publish_unjoined(
     :raises ConnectionClosedError: when the connection is closed
     :raises ConnectionDrainingError: when the connection is draining its publishes
     :raises OutboundBufferLimitError: while reconnecting with buffering off or the buffer full
-    :raises MaxPayloadError: when the payload is over the server's limit
+    :raises MaxPayloadError: when the headers and payload together are over the server's limit
     """
     if not connection._skip_subject_validation:
         _check_subject(subject)
@@ -571,11 +623,10 @@ async def publish_unjoined(
     max_pending = connection._max_pending_size
     if not connection.is_connected and (max_pending <= 0 or payload_size + connection._pending_data_size > max_pending):
         raise OutboundBufferLimitError
-    if payload_size > connection.max_payload:
-        raise MaxPayloadError
+    block = b"" if headers is None else _header_block(headers)
+    _refuse_over_limit(connection, len(block), payload_size)
     if subject == "":
         raise BadSubjectError
-    block = b"" if headers is None else _header_block(headers)
     if block:
         head = f"HPUB {subject} {reply} {len(block)} {len(block) + payload_size}\r\n".encode() + block
     else:

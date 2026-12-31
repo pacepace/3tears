@@ -47,7 +47,6 @@ from threetears.core.security.door_skeleton import (
     keys_naming,
     window_admits,
 )
-from threetears.core.security.door_proof import DoorWindow
 from threetears.core.security.identity_token import build_jwks, jwk_thumbprint
 from threetears.core.security.freshness import ISSUE_TIME_FUTURE_TOLERANCE
 from threetears.core.security.secret_refs import SecretResolutionError, resolve_secret
@@ -237,38 +236,30 @@ class ServiceEnvelopeSigner:
         return cls(signing_key=key, kid=jwk_thumbprint(key.public_key()), issuer=issuer)
 
     @classmethod
-    def from_secret_ref(cls, ref: str, *, issuer: str, what: str, window: DoorWindow) -> ServiceEnvelopeSigner | None:
-        """a sender's signer from its seed's secret reference, or ``None`` while it is not provisioned.
+    def from_secret_ref(cls, ref: str, *, issuer: str, what: str) -> ServiceEnvelopeSigner:
+        """a sender's signer from its seed's secret reference; a sender without the seed does not start.
 
-        Unprovisioned, the sender sends unsigned, which the receiving door accepts only until
-        ``window``'s date; the warning says so, naming the setting. A provisioned seed that is
-        malformed fails, like every other signing key.
+        The receiving door takes the sender's messages only under this signature, so a process that
+        started without it would serve and have each of them refused.
 
         :param ref: the secret reference (``scheme://locator``) to the base64 seed
         :ptype ref: str
         :param issuer: the sending service principal
         :ptype issuer: str
-        :param what: the setting that provisions the seed, for the warning and the error
+        :param what: the setting that provisions the seed, for the error
         :ptype what: str
-        :param window: the receiving door's window, whose date the warning names
-        :ptype window: DoorWindow
-        :return: the signer, or ``None``
-        :rtype: ServiceEnvelopeSigner | None
-        :raises ValueError: when the referenced secret is not a 32-byte seed
+        :return: the signer
+        :rtype: ServiceEnvelopeSigner
+        :raises ValueError: when the reference resolves to nothing, or not to a 32-byte seed
         """
-        signer: ServiceEnvelopeSigner | None = None
         try:
             secret = resolve_secret(ref)
-        except SecretResolutionError:
-            log.warning(
-                "%s is not provisioned: messages to the %s door go unsigned, and it refuses them from %s",
-                what,
-                window.door,
-                window.required_from.isoformat(),
-            )
-        else:
-            signer = cls.from_seed_text(secret.get_secret_value(), issuer=issuer, what=what)
-        return signer
+        except SecretResolutionError as exc:
+            raise ValueError(
+                f"{what} is not set, so {issuer} could sign nothing it sends and each message would be refused. "
+                "Set it to a base64 32-byte Ed25519 seed whose public half the receiver pins"
+            ) from exc
+        return cls.from_seed_text(secret.get_secret_value(), issuer=issuer, what=what)
 
     def sign(self, *, audience: str, op: str, body: Mapping[str, Any]) -> str:
         """an envelope over ``body`` for ``audience``'s ``op``.

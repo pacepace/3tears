@@ -38,21 +38,18 @@ provisioned Ed25519 key. ``agent_id`` is still passed for log
 correlation, but it decides nothing: the broker resolves the principal
 from the verified token, and a request carrying no token is refused.
 
-That token is short-lived and re-minted in place, so
-:func:`build_registry_rbac_stack` takes a zero-arg PROVIDER rather than
-a token string -- see its ``identity_token`` parameter, and
-:class:`RegistryIdentityUnavailableError` for what happens when the
-caller has none. Obtaining one is the HOST's job (3tears knows no
-handshake protocol); the standalone entrypoint resolves a host-supplied
-identity factory from
-``THREETEARS_REGISTRY_IDENTITY_TOKEN_PROVIDER_FACTORY``, the server builds
-the :class:`~threetears.registry.auth.RegistryIdentity` once, and the rbac
-factory receives its bound ``token`` as this stack's provider.
+The token is short-lived and re-minted in place, and a lifted token must be worth nothing, so
+:func:`build_registry_rbac_stack` takes the :class:`~threetears.registry.auth.RegistryIdentity`
+itself -- its current token and the key the token names, both read per request -- and
+:func:`registry_l3_backend` is the one place a registry process turns it into a backend. See
+:class:`RegistryIdentityUnavailableError` for what happens when a half is missing. Obtaining an
+identity is the HOST's job (3tears knows no handshake protocol); the standalone entrypoint resolves a
+host-supplied factory from ``THREETEARS_REGISTRY_IDENTITY_TOKEN_PROVIDER_FACTORY``, and the server
+builds the identity once and hands it to every factory.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from uuid import NAMESPACE_DNS, UUID, uuid5
@@ -79,7 +76,7 @@ from threetears.nats import NatsClient, Principal, kv_key_scope_for
 from threetears.observe import get_logger
 
 if TYPE_CHECKING:
-    from threetears.core.security.door_request import PopKey
+    from threetears.registry.auth import RegistryIdentity
 
 __all__ = [
     "REGISTRY_SERVICE_SENTINEL_AGENT_ID",
@@ -87,6 +84,8 @@ __all__ = [
     "RegistryIdentityUnavailableError",
     "RegistryRbacStack",
     "build_registry_rbac_stack",
+    "registry_l3_backend",
+    "require_registry_identity",
 ]
 
 
@@ -221,33 +220,72 @@ class RegistryRbacStack:
         log.info("registry rbac stack closed")
 
 
-def _require_identity_token(identity_token: Callable[[], str | None] | None) -> None:
-    """refuse at WIRING time when the registry has no identity to forward.
+def require_registry_identity(identity: RegistryIdentity | None) -> RegistryIdentity:
+    """the identity the registry server handed a factory, or a refusal naming what is missing.
 
-    Called before a single Collection is constructed, so a process that cannot prove
-    who it is never reaches the point of reporting itself ready. The provider is
-    invoked once here purely to establish that it HAS a token now; the backend keeps
-    calling it per request, so a later re-mint is picked up without rewiring.
+    Called at WIRING time, so a process that cannot prove who it is never reports itself ready. Both
+    halves are read once here, only to establish that they are there now; whoever holds the identity
+    keeps reading them per request, so a later re-mint is picked up without rewiring.
 
-    :param identity_token: the provider handed to :func:`build_registry_rbac_stack`
-    :ptype identity_token: Callable[[], str | None] | None
-    :return: nothing
-    :rtype: None
-    :raises RegistryIdentityUnavailableError: when the provider is missing or empty
+    :param identity: what the server handed the factory; ``None`` when no host identity is configured
+    :ptype identity: RegistryIdentity | None
+    :return: the identity, unchanged
+    :rtype: RegistryIdentity
+    :raises RegistryIdentityUnavailableError: when there is no identity, no token in it, or no key
     """
-    if identity_token is None:
+    if identity is None:
         raise RegistryIdentityUnavailableError(
-            "the registry rbac stack was built with no identity_token provider. The host "
-            "broker resolves the caller from a signed token and refuses a request carrying "
-            "none, so every system.platform.rbac read would fail. Supply a provider (the "
-            "standalone entrypoint resolves one from "
-            "THREETEARS_REGISTRY_IDENTITY_TOKEN_PROVIDER_FACTORY)."
+            "the registry has no identity. The host's broker serves a request only from a caller that "
+            "proves who it is, so every read this registry makes would be refused. Set "
+            "THREETEARS_REGISTRY_IDENTITY_TOKEN_PROVIDER_FACTORY to the host's identity factory "
+            "(module:callable)."
         )
-    if not identity_token():
+    if not identity.token():
         raise RegistryIdentityUnavailableError(
-            "the registry's identity_token provider returned no token. The identity "
-            "handshake has not completed, so there is nothing to forward on an L3 request."
+            "the registry's identity holds no token. The identity handshake has not completed, so there "
+            "is nothing to present on a request."
         )
+    if identity.pop_key() is None:
+        raise RegistryIdentityUnavailableError(
+            "the registry's identity holds a token and not the key the token names, so no request can "
+            "prove it and the host's broker would refuse every one. The host's identity factory "
+            "(THREETEARS_REGISTRY_IDENTITY_TOKEN_PROVIDER_FACTORY) must answer pop_key() with the key it "
+            "gave its handshake."
+        )
+    return identity
+
+
+def registry_l3_backend(
+    nats_client: NatsClient, *, subject_namespace: str, identity: RegistryIdentity | None
+) -> NatsProxyL3Backend:
+    """the L3 backend of a registry process: every read over the host's rbac read-only namespace, proven.
+
+    The one place a registry builds one. The rbac stack, a host's tool-pod authenticator and its spend
+    guard each read through a backend of their own, and a backend put together beside this one can leave
+    out what the broker asks for and still look wired until its first read.
+
+    :param nats_client: connected canonical NATS wrapper client
+    :ptype nats_client: NatsClient
+    :param subject_namespace: NATS subject namespace prefix
+    :ptype subject_namespace: str
+    :param identity: the identity the registry server built at start and hands every factory
+    :ptype identity: RegistryIdentity | None
+    :return: the backend, reading the identity's token and key per request
+    :rtype: NatsProxyL3Backend
+    :raises RegistryIdentityUnavailableError: when there is no identity, no token in it, or no key
+    """
+    held = require_registry_identity(identity)
+    return NatsProxyL3Backend(
+        # the WRAPPER, not `.raw`: the backend asks through `NatsClient.request_raw`
+        nats_client=nats_client,
+        namespace_prefix=subject_namespace,
+        agent_id=str(REGISTRY_SERVICE_SENTINEL_AGENT_ID),
+        default_namespace=PLATFORM_RBAC_READ_NAMESPACE,
+        # the bound methods, never what they answer now: the host re-mints the token in place, and a
+        # captured value is expired within the hour
+        identity_token=held.token,
+        pop_key=held.pop_key,
+    )
 
 
 def build_registry_rbac_stack(
@@ -255,8 +293,7 @@ def build_registry_rbac_stack(
     nats_client: NatsClient,
     subject_namespace: str,
     l1_backend: SQLiteBackend,
-    identity_token: Callable[[], str | None] | None = None,
-    pop_key: Callable[[], PopKey | None] | None = None,
+    identity: RegistryIdentity | None,
 ) -> RegistryRbacStack:
     """construct the registry-side rbac stack.
 
@@ -282,42 +319,17 @@ def build_registry_rbac_stack(
         for adding the rbac metadata tables to the backend's schema
         (see :data:`registry.l1_cache.REGISTRY_L1_METADATA`).
     :ptype l1_backend: SQLiteBackend
-    :param identity_token: zero-arg PROVIDER returning the registry's CURRENT
-        host-minted identity token. A PROVIDER and never a string: the token is
-        short-lived and re-minted in place, so a value captured here is expired
-        within the hour and every L3 read after that fails. Keyword-optional in
-        SHAPE only -- ``None``, or a provider with no token to give, raises
-        :class:`RegistryIdentityUnavailableError` rather than building a backend
-        that raises on its first query.
-    :ptype identity_token: Callable[[], str | None] | None
-    :param pop_key: zero-arg PROVIDER of the key the identity token binds (its ``cnf``), read per
-        request like the token, so every L3 request carries a proof of possession over its body: the
-        hub's ``l3`` door requires one from 2027-01-05. ``None``, or a provider answering ``None``,
-        sends the token alone, which the door accepts until then
-    :ptype pop_key: Callable[[], PopKey | None] | None
+    :param identity: the identity the registry server built at start; every read the stack makes
+        presents its current token and proves it with its key (:func:`registry_l3_backend`)
+    :ptype identity: RegistryIdentity | None
     :return: populated rbac stack ready for downstream consumers
     :rtype: RegistryRbacStack
-    :raises RegistryIdentityUnavailableError: when no identity-token provider was
-        supplied, or the one supplied has no token yet
+    :raises RegistryIdentityUnavailableError: when there is no identity, no token in it, or no key
     """
-    _require_identity_token(identity_token)
     core_config = DefaultCoreConfig()
     registry = CollectionRegistry()
 
-    rbac_pool = NatsProxyL3Backend(
-        # the WRAPPER, not `.raw`. The backend consumed the nats-py surface
-        # directly until it was migrated to `NatsClient.request_raw`, and every
-        # caller reached for the escape hatch to satisfy an `Any` parameter.
-        nats_client=nats_client,
-        namespace_prefix=subject_namespace,
-        agent_id=str(REGISTRY_SERVICE_SENTINEL_AGENT_ID),
-        default_namespace=PLATFORM_RBAC_READ_NAMESPACE,
-        # the PROVIDER itself, not the token it currently returns. the refresh loop
-        # replaces the held token in place, and the backend reads through this
-        # callable on every request, so the two never drift.
-        identity_token=identity_token,
-        pop_key=pop_key,
-    )
+    rbac_pool = registry_l3_backend(nats_client, subject_namespace=subject_namespace, identity=identity)
 
     # THE SECOND REGISTRY IN THE REGISTRY-SERVER PROCESS, and it is L2-live even though no
     # ``l2_client`` appears here: each of the five Collections below takes its own
