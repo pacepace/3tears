@@ -1616,7 +1616,8 @@ class SweepArmArguments(EvalBaseModel, CoreShapeModel):
     """What one arm of a sweep launches with beyond its model and what its siblings share: what an arm that never
     launched is launched with when its sweep is taken up again, exactly as the sweep would have launched it.
 
-    :ivar overlays: The knobs the arm turns, by field, as the sweep named them.
+    :ivar overlays: The knobs the arm turns, by field, as the sweep named them, with what it left open as its quote
+        settled it (a judge campaign's arm: the prompt of each criterion).
     :ivar apparatus_settings: The host-declared apparatus values its rig is set up with, as named.
     :ivar judge_model: The arm's own judge, when it named one.
     :ivar simulator_model: The arm's own simulated user's model, when it named one.

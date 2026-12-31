@@ -696,6 +696,7 @@ async def _judged_run_kept(
     cell_timeout_s: float | None = None,
     template: EvalTemplate | None = None,
     cells: list[CellSummary] | None = None,
+    stop_starting: asyncio.Event | None = None,
 ) -> tuple[EvalHost, EvalRun, list[EvalResult], BudgetStoppedError | None]:
     """``k`` judged toy cells of one case under ``cap_usd``, ``width`` at once: the host, the run, its stored results
     and the stop, if one. ``cells`` collects what the loop kept of each cell."""
@@ -708,6 +709,7 @@ async def _judged_run_kept(
         cell_timeout_s=cell_timeout_s,
         template=template,
         cells=cells,
+        stop_starting=stop_starting,
     )
     assert stopped is None or isinstance(stopped, BudgetStoppedError), stopped
     return host, run, results, stopped
@@ -724,6 +726,7 @@ async def _judged_run_ended(
     template: EvalTemplate | None = None,
     kind_type: type[ToyExtractorKind] = ToyExtractorKind,
     cells: list[CellSummary] | None = None,
+    stop_starting: asyncio.Event | None = None,
 ) -> tuple[EvalHost, EvalRun, list[EvalResult], BudgetStoppedError | AccountExhaustedError | ModelUnservedError | None]:
     """As :func:`_judged_run_kept`, its cells run by a kind of ``kind_type``, and ended by whichever stop ended it."""
     host = toyhost_host(clients=lambda _role, _model, *, temperature=None: judge)
@@ -763,6 +766,7 @@ async def _judged_run_ended(
                 candidate_kinds={TOY_EXTRACTOR_KIND: lambda _cell: kind},
                 max_concurrent_cells=width,
                 cell_timeout_s=DEFAULT_CELL_TIMEOUT_S if cell_timeout_s is None else cell_timeout_s,
+                stop_starting=stop_starting,
             ),
             budget_gate=cap.check,
             on_cost=cap.record,
@@ -981,9 +985,9 @@ async def test_a_cell_starts_only_while_the_cap_has_room_left_and_spend_exactly_
 
 async def test_two_cells_side_by_side_leave_the_third_unstarted_once_their_judging_fills_the_cap() -> None:
     """Two cells at once under a $1.50 cap, each $0.25 of candidate and $0.50 of judging at its ceiling. The second's
-    judging waits while the first's holds its room, and both fit to the cent. When a slot frees, what has landed is
-    under the cap, but with the running cell's spend and the judging it holds there is nothing left, so the third cell
-    never starts, and the run ends on its cap with every cell it ran judged."""
+    judging waits while the first's holds its room, and both fit to the cent. When a slot frees, the third cell waits,
+    since the judging the running cell holds is what fills the cap; once that judging is billed the money spent has
+    reached the cap, so the third never starts, and the run ends on its cap with every cell it ran judged."""
     judge = _PricedJudge(cost_usd=0.5, ceiling_usd=0.25)
 
     _host, _run, results, stopped = await _judged_run_kept(
@@ -1022,13 +1026,50 @@ async def test_a_cell_waits_while_only_held_judging_fills_the_cap_so_spend_and_o
     assert all(result.judge_error is None and result.rubric_scores for result in results)
     # What the loop kept of its cells says the largest hold, which the run records as it ends.
     off_loop(record_completeness, host.storage, run.id, run.scope_id, cells)
-    recorded = off_loop(host.storage.load_eval_run, run.id, run.scope_id)
-    assert recorded is not None and recorded.largest_judging_hold_usd == 0.5
-    # A run taken up again keeps the larger: what the next holding judges may be held at less.
+    # A run taken up again keeps the larger: what the next holding judges may be held at less. Its record is written
+    # before the run is read, since a read finds this run, which holds no lease, lost, and then nothing more is written.
     later = [replace(cell, largest_judging_hold_usd=0.0625) for cell in cells]
-    off_loop(record_completeness, host.storage, run.id, run.scope_id, later)
+    off_loop(record_completeness, host.storage, run.id, run.scope_id, later, results_priced=True)
     recorded = off_loop(host.storage.load_eval_run, run.id, run.scope_id)
-    assert recorded is not None and recorded.largest_judging_hold_usd == 0.5
+    assert recorded is not None and recorded.results_priced is True, "the second record was written"
+    assert recorded.largest_judging_hold_usd == 0.5
+
+
+@dataclass
+class _DrainedWhileACellWaits(_FirstAnswersAtOnce):
+    """As :class:`_FirstAnswersAtOnce`, and the run is asked to start no further cell as a held phase answers."""
+
+    drain: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def generate(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> Any:
+        held = bool(self.calls)
+        answered = await super().generate(system=system, user=user, response_format=response_format)
+        if held:
+            self.drain.set()
+        return answered
+
+
+async def test_a_run_drained_while_a_cell_waits_for_held_judging_does_not_start_it() -> None:
+    """The run above, drained while its fourth cell waits: there is room for the cell once a phase ends, and it is
+    still not started, since a host shutting down asked for no more."""
+    judge = _DrainedWhileACellWaits(
+        cost_usd=0.03125, ceiling_usd=None, ceilings_in_turn=(0.03125, 0.25, 0.171875, 0.03125)
+    )
+    cells: list[CellSummary] = []
+
+    # A drain ends the run as a cancel does, once the cells running have finished.
+    with pytest.raises(asyncio.CancelledError, match="stopped starting cells after 3/4 results"):
+        await _judged_run_kept(
+            judge,
+            cap_usd=1.625,
+            k=4,
+            width=3,
+            client=_QuarterDollarClient(),
+            cells=cells,
+            stop_starting=judge.drain,
+        )
+
+    assert len(cells) == len(judge.calls) == 3, "the waiting cell was not started, and the running ones were judged"
 
 
 #: The second dim of the two-dim template, which the phase's hanging call asks.

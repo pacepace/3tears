@@ -11,7 +11,7 @@ packages (bumped in lock-step).
 **Changed.** An arm of a judge campaign that names no judge config for a criterion asks it with your scope's active config, as
 every other judged run does. It was asked with the engine's built-in prompt, and nothing said so, so an agreement read as your
 prompt's was the engine's. The run records the config it was asked with, and the launch, `launch_estimate` and `run_get` name the
-prompt of each criterion. `"builtin"` in place of a config's id asks the engine's prompt. An active config that pins another model
+prompt of each criterion; a sweep's notices say which arm each is of. `"builtin"` in place of a config's id asks the engine's prompt. An active config that pins another model
 than the arm's refuses the launch before anything is spent. Runs already stored mean what they did, and one taken up again asks
 what it recorded.
 

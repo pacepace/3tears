@@ -18,6 +18,7 @@ import asyncio
 import dataclasses
 import json
 import re
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -32,7 +33,7 @@ from threetears.evals.kernel import (
     ValidationFailedError,
     judge_case_payload,
 )
-from threetears.evals.ops import LaunchArguments, OpsHost, launch_estimate
+from threetears.evals.ops import LaunchArguments, OpsHost, SweepArguments, SweepArm, launch_estimate, sweep_launch
 from threetears.evals.ops.lenses import estimate_text
 from threetears.evals.run import (
     ArmPrice,
@@ -63,6 +64,7 @@ from packages.evals.tests.fixtures.toyhost.judge import ToyJudgeCompletion
 from packages.evals.tests.fixtures.toyhost.launch import TOYHOST_LAUNCH_SETTINGS, toyhost_launch_host
 from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
 from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.ops_support import settled
 from packages.evals.tests.resume_support import resumed_run
 
 _MODEL = "judge-under-test"
@@ -77,6 +79,7 @@ class _RecordingJudge(BoundClientDouble):
 
     def __init__(self) -> None:
         self.asked: list[tuple[str, str]] = []
+        self.on_first_call: Callable[[], None] | None = None
 
     def price_ceiling(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> float | None:
         del system, user, response_format
@@ -87,6 +90,9 @@ class _RecordingJudge(BoundClientDouble):
         match = re.search(r'the single key "(.+?)"', system)
         assert match is not None
         self.asked.append((match.group(1), system))
+        if self.on_first_call is not None:
+            first, self.on_first_call = self.on_first_call, None
+            first()
         return ToyJudgeCompletion(
             content=json.dumps({"reasoning": "read it", "criteria_scores": {match.group(1): 3}}),
             input_tokens=100,
@@ -139,7 +145,7 @@ class _Campaign:
             profile=dataclasses.replace(
                 profile, kinds=(*profile.kinds, dataclasses.replace(JUDGE_KIND_CONTRACT, seats=None))
             ),
-            clients=lambda _role, _model, *, temperature=None: self.judge,  # type: ignore[arg-type]
+            clients=lambda _role, _model, *, temperature=None: self.judge,
             settings=lambda: settings,
         )
 
@@ -210,8 +216,8 @@ async def test_a_criterion_the_launch_leaves_out_is_asked_with_the_scopes_active
     summary = off_loop(summarize_run, campaign.host.eval_host, run.id, TOYHOST_SCOPE)
     assert summary.judge_config_ids == {TRANSCRIPT_DIM_ID: ours.id}
     assert (
-        f"asked {TRANSCRIPT_DIM_ID} with judge config '{ours.id}'; any other criterion with the engine's built-in prompt"
-        in summary.render()
+        f"judge configs: '{ours.id}' for {TRANSCRIPT_DIM_ID}; a criterion with none is asked with the engine's built-in "
+        "prompt" in summary.render()
     )
 
 
@@ -220,7 +226,7 @@ async def test_the_launch_and_its_estimate_name_the_prompt_every_criterion_is_as
     ours = off_loop(campaign.approve)
     said = (
         f"The judge is asked with this scope's active judge config for {TRANSCRIPT_DIM_ID} ('{ours.id}', 'our "
-        f"reviewers'); with the engine's built-in prompt for {_TONE}, which this scope has no judge config for"
+        f"reviewers'); with the engine's built-in prompt for {_TONE}, which this scope has no active judge config for"
     )
 
     estimate = await launch_estimate(
@@ -331,3 +337,82 @@ async def test_a_host_launching_an_arm_it_did_not_plan_has_its_prompts_settled_t
 
     assert (await campaign.ended(run.id)).overlays["config_ids"] == {TRANSCRIPT_DIM_ID: ours.id}
     assert campaign.judge.prompts(TRANSCRIPT_DIM_ID) == {True}
+
+
+def _sweep(*arms: SweepArm) -> SweepArguments:
+    return SweepArguments(
+        template_id=_TEMPLATE_ID,
+        subject_id="the judge",
+        campaign_name="our prompt",
+        campaign_behavior="judge agreement",
+        k_runs=1,
+        max_cost_usd=3.0,
+        arm_schedule="sequential",
+        arms=list(arms),
+    )
+
+
+async def _swept(campaign: _Campaign, job_id: str, campaign_id: str) -> list[EvalRun]:
+    assert (await settled(OpsHost(launch=campaign.host), job_id)).state == "completed"
+    stored = off_loop(campaign.storage.load_campaign, campaign_id, TOYHOST_SCOPE)
+    assert stored is not None
+    return off_loop(campaign.storage.load_eval_runs, stored.run_ids, TOYHOST_SCOPE)
+
+
+async def test_a_sweep_says_which_arm_asks_which_prompt() -> None:
+    """One arm on the scope's prompt beside one on the engine's: told with no arm named, the two contradict each other."""
+    campaign = off_loop(_Campaign)
+    ours = off_loop(campaign.approve)
+
+    started = await sweep_launch(
+        OpsHost(launch=campaign.host),
+        _sweep(
+            SweepArm(model=_MODEL, label="ours"),
+            SweepArm(model=_MODEL, label="theirs", overlays={"config_ids": {TRANSCRIPT_DIM_ID: "builtin"}}),
+        ),
+        TOYHOST_SCOPE,
+        created_by="agent:test",
+    )
+
+    untold = f"with the engine's built-in prompt for {_TONE}, which this scope has no active judge config for"
+    assert started.notices == [
+        f"arm 'ours': The judge is asked with this scope's active judge config for {TRANSCRIPT_DIM_ID} ('{ours.id}', "
+        f"'our reviewers'); {untold}",
+        f"arm 'theirs': The judge is asked with the engine's built-in prompt for {TRANSCRIPT_DIM_ID}, as the launch "
+        f"names; {untold}",
+    ]
+    (job,) = started.jobs
+    runs = await _swept(campaign, job.job_id, job.target_id)
+    assert [run.overlays["config_ids"] for run in runs] == [{TRANSCRIPT_DIM_ID: ours.id}, {}]
+
+
+async def test_a_sweeps_later_arm_asks_the_prompts_it_was_announced_with_whatever_is_approved_meanwhile() -> None:
+    """Two arms that differ in temperature alone, one after another. Configs approved while the first runs, one for a
+    criterion that had one and one for a criterion that had none, are not asked by the second: its reading would differ
+    by the prompt too."""
+    campaign = off_loop(_Campaign)
+    ours = off_loop(campaign.approve)
+
+    def approve_more() -> None:
+        campaign.approve()
+        campaign.approve(dim=_TONE)
+
+    campaign.judge.on_first_call = lambda: off_loop(approve_more)
+    started = await sweep_launch(
+        OpsHost(launch=campaign.host),
+        _sweep(
+            SweepArm(model=_MODEL, label="cool", overlays={"temperature": 0.0}),
+            SweepArm(model=_MODEL, label="warm", overlays={"temperature": 1.0}),
+        ),
+        TOYHOST_SCOPE,
+        created_by="agent:test",
+    )
+
+    assert len(started.notices) == 1 and started.notices[0].startswith("The judge is asked"), "one of both arms"
+    (job,) = started.jobs
+    runs = await _swept(campaign, job.job_id, job.target_id)
+    active = off_loop(campaign.storage.load_active_judge_config, TRANSCRIPT_DIM_ID, TOYHOST_SCOPE)
+    assert active is not None and active.id != ours.id, "another config was approved while the first arm ran"
+    assert [run.overlays for run in runs] == [
+        {"config_ids": {TRANSCRIPT_DIM_ID: ours.id}, "temperature": temperature} for temperature in (0.0, 1.0)
+    ]

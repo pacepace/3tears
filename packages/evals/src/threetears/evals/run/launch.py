@@ -446,6 +446,9 @@ class ArmPlan:
     :ivar overlays: The arm's overlays with what its launch left open settled, for a kind whose plan settles some of
         them; the arm is priced, launched and recorded with these in place of the launch's. ``None`` keeps the
         launch's own.
+    :ivar pinned_overlays: The same as a later launch names them, so that it settles nothing afresh and runs exactly
+        this arm: what a sweep records its arm launches with, since a sequential one's later arms launch hours after
+        they were announced. ``None`` where the launch's own overlays already say it.
     """
 
     case_count: int
@@ -456,6 +459,7 @@ class ArmPlan:
     call_unpriced: UnpricedCall | None = None
     served_checks: tuple[ServedCheck, ...] = ()
     overlays: BaseModel | None = None
+    pinned_overlays: BaseModel | None = None
 
     def __post_init__(self) -> None:
         """Refuse a plan of no cases, or one naming no model.
@@ -3220,6 +3224,33 @@ class ArmVerdict:
     outcome: ArmOutcome
     refusal: str | None
     remedy: str | None = None
+
+    @property
+    def judged(self) -> bool:
+        """Whether a judge scores the arm; true for a kind that plans nothing, which does not say."""
+        return self.plan is None or self.plan.judge is not None
+
+    @property
+    def finishing_cap_usd(self) -> float | None:
+        """The smallest cap a run that spends its cap figure is launched under and finishes under.
+
+        A judged arm's cap must hold, beside that spend, the most one trial's judging could be billed
+        (:attr:`ArmPrice.judging_hold_usd`), and no arm launches under a cap below its largest call's ceiling. ``None``
+        with no prediction, and where no cap would launch the arm: a call nothing can price, or a model its provider
+        does not serve.
+        """
+        plan, predicted = self.plan, self.price.predicted_usd
+        if predicted is None:
+            return None
+        if plan is not None and (
+            plan.call_unpriced is not None or any(check.listed is False for check in plan.served_checks)
+        ):
+            return None
+        held = self.price.judging_hold_usd if self.judged else None
+        needed = predicted if held is None else cents_up(predicted + held)
+        if plan is not None and plan.call_ceiling is not None and plan.call_ceiling.usd > needed:
+            return cents_up(plan.call_ceiling.usd)
+        return needed
 
 
 def _cap_of(request: LaunchRequest) -> tuple[float | None, Literal["chosen", "inherited"] | None]:

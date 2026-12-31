@@ -951,8 +951,9 @@ template, with the judge's model and its `config_ids` and `temperature` overlays
 | a config's id | that config |
 | `"builtin"` | the engine's built-in prompt |
 
-The launch and `launch_estimate` name the prompt of every criterion in their `notices`, and the run records the id of
-each config it was asked with (`run_get` prints them). A criterion the run's record leaves out was asked with the
+The launch and `launch_estimate` name the prompt of every criterion in their `notices` (a sweep's say which arm each is
+of), and the run records the id of each config it was asked with (`run_get` prints them). A sweep's later arms ask the
+prompts it was announced with, though another config is approved while its first arm runs. A criterion the run's record leaves out was asked with the
 built-in prompt, in this release and every one before it. So to compare your prompt with the engine's, launch one arm
 with no `config_ids` and one with `{"config_ids": {"<criterion>": "builtin"}}`. An active config that pins another
 model than the arm's refuses the launch: name another config, or `"builtin"`.

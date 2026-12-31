@@ -93,7 +93,7 @@ from threetears.evals.kernel.host import DEFAULT_PASS_THRESHOLD, EvalHost, HostP
 from threetears.evals.kernel.host.bars import pass_threshold_label
 
 from threetears.evals.kernel.metrics import describe_reported_measure, holds_host_measure, measure_title, reads_as_rate
-from threetears.evals.kernel.numbers import cents_up
+from threetears.evals.kernel.text_block import under
 
 from threetears.evals.schema.models import EvalRun, EvalTemplate, RubricScale, SpendMode, first_setup_settings
 from threetears.evals.schema.store_port import GroupMeasure
@@ -552,13 +552,14 @@ class ArmEstimate(EvalBaseModel):
         of the JSON while false.
     :ivar judging_hold_usd: The most one judge phase asked its run's cap to hold, over the runs the arm is priced from
         (:attr:`~threetears.evals.run.ArmPrice.judging_hold_usd`); ``None`` when none recorded it.
-    :ivar finishing_cap_usd: The smallest cap a run that spends its cap figure finishes under. A judged arm's cap must
-        hold, beside that spend, the most one trial's judging could be billed, so it is ``predicted_usd`` and
-        ``judging_hold_usd``, to the next cent; an arm with no judge needs its cap figure alone. ``None`` with no
-        prediction. The launch does not hold a cap to it: a smaller one is admitted, and its run may stop before its
-        last trials.
-    :ivar finishing_cap_lower_bound: Whether the arm needs more than ``finishing_cap_usd`` by an amount nothing says: it
-        is judged, and no run it is priced from recorded what its judging was held at.
+    :ivar finishing_cap_usd: The smallest cap a run that spends its cap figure finishes under
+        (:attr:`~threetears.evals.run.ArmVerdict.finishing_cap_usd`). A judged arm's cap must hold, beside that spend,
+        the most one trial's judging could be billed, so it is ``predicted_usd`` and ``judging_hold_usd``, to the next
+        cent; an arm with no judge needs its cap figure alone. It is never below ``call_ceiling_usd``, under which the
+        launch refuses the arm. ``None`` with no prediction, and where no cap would launch the arm. The launch does not
+        otherwise hold a cap to it: a smaller one is admitted, and its run may stop before its last trials.
+    :ivar finishing_cap_lower_bound: Whether the arm may need more than ``finishing_cap_usd``, by an amount nothing
+        says: it is judged, and no run it is priced from recorded what its judging was held at.
     :ivar served_check_skipped: Each served-model check of the arm's candidate, judge or simulator model that could
         not be made, and why (its provider's model list could not be read now): the launch would go ahead without
         knowing whether the provider still serves that model. A model the list does not name refuses the arm instead.
@@ -1274,9 +1275,7 @@ def _arm_estimate(arm: ArmVerdict, k_runs: int, n_variations: int) -> ArmEstimat
     """
     plan = arm.plan
     price = arm.price
-    # An arm whose kind plans nothing does not say whether it is judged, so it is read as one that is.
-    judged = plan is None or plan.judge is not None
-    held = price.judging_hold_usd if judged else None
+    held = price.judging_hold_usd if arm.judged else None
     return ArmEstimate(
         described=arm.described,
         candidate_model=arm.candidate_model,
@@ -1296,10 +1295,8 @@ def _arm_estimate(arm: ArmVerdict, k_runs: int, n_variations: int) -> ArmEstimat
         call_ceiling_lower_bound=plan is not None and plan.call_ceiling is not None and plan.call_ceiling.lower_bound,
         call_ceiling_estimate=plan is not None and plan.call_ceiling is not None and plan.call_ceiling.estimate,
         judging_hold_usd=held,
-        finishing_cap_usd=price.predicted_usd
-        if price.predicted_usd is None or held is None
-        else cents_up(price.predicted_usd + held),
-        finishing_cap_lower_bound=price.predicted_usd is not None and judged and held is None,
+        finishing_cap_usd=arm.finishing_cap_usd,
+        finishing_cap_lower_bound=arm.finishing_cap_usd is not None and arm.judged and held is None,
         served_check_skipped=[
             notice for check in (plan.served_checks if plan is not None else ()) if (notice := check.skipped_notice())
         ],
@@ -2124,8 +2121,8 @@ def estimate_text(estimate: LaunchEstimate) -> str:
 
 
 def _finishing_cap_lines(forms: PageForms, arm: ArmEstimate, cap_usd: float | None) -> list[str]:
-    """What cap a judged arm's run finishes under, and whether the launch's is below it; nothing for an arm with no judge,
-    whose cap figure says it, or with no prediction."""
+    """What cap a judged arm's run finishes under, what sets it, and whether the launch's is below it; nothing for an arm
+    with no judge, with no prediction, or that no cap would launch."""
     if arm.finishing_cap_usd is None or arm.predicted_usd is None:
         return []
     figure = forms.money_limit(arm.finishing_cap_usd).text
@@ -2136,13 +2133,16 @@ def _finishing_cap_lines(forms: PageForms, arm: ArmEstimate, cap_usd: float | No
         ]
     if arm.judging_hold_usd is None:
         return []
-    line = (
-        f"  a cap of {figure} lets it finish: the cap figure, and {forms.money_limit(arm.judging_hold_usd).text} for the "
-        "most one trial's judging was reserved at in the runs it is priced from"
+    needs = (
+        f"the cap figure, and {forms.money_limit(arm.judging_hold_usd).text} for the most one trial's judging was "
+        "reserved at in the runs it is priced from"
     )
-    if cap_usd is not None and cap_usd < arm.finishing_cap_usd:
+    if arm.call_ceiling_usd is not None and arm.call_ceiling_usd > arm.predicted_usd + arm.judging_hold_usd:
+        needs = f"the most one of its calls is reserved at, which is more than {needs}"
+    line = f"a cap of {figure} lets it finish: {needs}"
+    if cap_usd is not None and cap_usd < arm.finishing_cap_usd and arm.outcome != "refused":
         line += f"; under its {forms.money_limit(cap_usd).text} cap it may stop before its last trials"
-    return [line]
+    return under(line, "  ")
 
 
 def detectable_effect_lines(block: DetectableEffects) -> list[str]:

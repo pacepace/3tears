@@ -39,6 +39,7 @@ from threetears.evals.run import (
     ArmPlan,
     ArmPrice,
     ArmQuote,
+    CallCeiling,
     KindWiring,
     LaunchGroup,
     LaunchHost,
@@ -46,6 +47,7 @@ from threetears.evals.run import (
     LaunchRequest,
     LaunchSettings,
     PlannedJudge,
+    UnpricedCall,
     build_judge_service,
     launch_as_group,
     launch_run,
@@ -374,6 +376,7 @@ class _Judged:
         alternate: str | None = None,
         launcher_steps: bool = True,
         judge: JudgeDeclaration = "builtin",
+        largest_call: CallCeiling | UnpricedCall | None = None,
     ) -> None:
         self.storage = EvalStorage(InMemoryDocumentStore())
         self.template = _judged_template(judge)
@@ -404,6 +407,9 @@ class _Judged:
         def quoted(quote: ArmQuote) -> ArmPrice:
             self.quotes.append(quote)
             return price_toyhost_arm(quote)
+
+        async def price_largest_call(_request: LaunchRequest) -> CallCeiling | UnpricedCall | None:
+            return largest_call
 
         async def launch(request: LaunchRequest) -> EvalRun:
             self.launched.append(request)
@@ -451,6 +457,7 @@ class _Judged:
                         launchable,
                         launch=launch,
                         plan_arm=plan,
+                        price_largest_call=price_largest_call,
                         unhonoured_launch_arguments=frozenset({"cassette_mode", "n_variations", "simulator_model"}),
                     )
                 },
@@ -628,10 +635,11 @@ def test_an_arm_price_refuses_a_range_out_of_order(bad: dict[str, Any], said: st
 
 
 @pytest.mark.parametrize(
-    ("held", "cap_usd", "figures", "said"),
+    ("held", "call_usd", "cap_usd", "figures", "said"),
     [
         pytest.param(
             0.2254,
+            0.05,
             0.1,
             (0.31, False),
             "  a cap of $0.31 lets it finish: the cap figure, and $0.23 for the most one trial's judging was reserved at "
@@ -640,6 +648,7 @@ def test_an_arm_price_refuses_a_range_out_of_order(bad: dict[str, Any], said: st
         ),
         pytest.param(
             0.2254,
+            0.05,
             0.31,
             (0.31, False),
             "  a cap of $0.31 lets it finish: the cap figure, and $0.23 for the most one trial's judging was reserved at "
@@ -647,7 +656,17 @@ def test_an_arm_price_refuses_a_range_out_of_order(bad: dict[str, Any], said: st
             id="the launch's cap is enough",
         ),
         pytest.param(
+            0.2254,
+            0.996,
+            1.0,
+            (1.0, False),
+            "  a cap of $1.00 lets it finish: the most one of its calls is reserved at, which is more than the cap "
+            "figure, and $0.23 for the most one trial's judging was reserved at in the runs it is priced from",
+            id="its largest call needs more than both",
+        ),
+        pytest.param(
             None,
+            0.05,
             0.1,
             (0.08, True),
             "  to finish it needs a cap above its cap figure, by the most one trial's judging could be billed, which no "
@@ -657,11 +676,14 @@ def test_an_arm_price_refuses_a_range_out_of_order(bad: dict[str, Any], said: st
     ],
 )
 async def test_an_estimate_names_the_cap_a_judged_arm_finishes_under(
-    held: float | None, cap_usd: float, figures: tuple[float, bool], said: str
+    held: float | None, call_usd: float, cap_usd: float, figures: tuple[float, bool], said: str
 ) -> None:
     """A cap just above the estimate stopped a judged run after $0.03 of $0.08: beside its spend the cap must hold the
-    most one trial's judging could be billed, which the estimate did not say. It is said, and refuses nothing."""
-    judged = off_loop(_Judged)
+    most one trial's judging could be billed, which the estimate did not say. It is said, and refuses nothing. A cap
+    below the most one call is reserved at is refused, so the cap named is never below that either."""
+    judged = off_loop(
+        _Judged, largest_call=CallCeiling(usd=call_usd, call="the judge call", lowered_by="a cheaper judge")
+    )
 
     def priced(_quote: ArmQuote) -> ArmPrice:
         return ArmPrice(predicted_usd=0.08, basis="from 6 priced past results", judging_hold_usd=held)
@@ -680,6 +702,22 @@ async def test_an_estimate_names_the_cap_a_judged_arm_finishes_under(
     (arm,) = estimate.arms
     assert (arm.finishing_cap_usd, arm.finishing_cap_lower_bound) == figures and arm.outcome == "admitted"
     assert said in estimate_text(estimate).splitlines()
+
+
+async def test_an_estimate_names_no_cap_for_an_arm_no_cap_would_launch() -> None:
+    """A call nothing can price refuses the arm under every cap, so naming one that lets it finish would be false."""
+    judged = off_loop(_Judged, largest_call=UnpricedCall(call="the judge call", why="its price list could not be read"))
+    held = ArmPrice(predicted_usd=0.08, basis="from 6 priced past results", judging_hold_usd=0.2254)
+
+    estimate = await launch_estimate(
+        OpsHost(launch=replace(judged.host, launch_pricer=lambda _quote: held)),
+        LaunchArguments(template_id=judged.template.id, subject_id=TOYHOST_SUBJECT.subject_id, models=[RUN_MODELS[0]]),
+        TOYHOST_SCOPE,
+    )
+
+    (arm,) = estimate.arms
+    assert arm.outcome == "refused" and (arm.finishing_cap_usd, arm.finishing_cap_lower_bound) == (None, False)
+    assert "finish" not in estimate_text(estimate)
 
 
 async def test_an_estimate_names_no_cap_past_the_figure_for_an_arm_no_judge_scores() -> None:

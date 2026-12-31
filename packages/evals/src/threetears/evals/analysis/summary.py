@@ -1304,10 +1304,8 @@ class EvalSummary(BaseModel):
             return None
         if not self.judge_config_ids:
             return "asked with the engine's built-in prompt on every criterion"
-        configs = ", ".join(
-            f"{dim} with judge config {self.judge_config_ids[dim]!r}" for dim in sorted(self.judge_config_ids)
-        )
-        return f"asked {configs}; any other criterion with the engine's built-in prompt"
+        configs = ", ".join(f"{config_id!r} for {dim}" for dim, config_id in sorted(self.judge_config_ids.items()))
+        return f"judge configs: {configs}; a criterion with none is asked with the engine's built-in prompt"
 
     @computed_field(  # type: ignore[prop-decorator]  # pydantic's documented form; mypy cannot type a decorator above @property
         description="Each judged dimension: its scale, mean and range, and how often the judge could not tell; then "

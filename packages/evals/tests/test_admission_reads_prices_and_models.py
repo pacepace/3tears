@@ -93,8 +93,8 @@ _DIRECT_MODEL = "vendor/direct-model"
 
 #: What every launch of the judge kind says first: what asks each criterion its cases ask.
 _PROMPTS = (
-    f"The judge is asked with the engine's built-in prompt for {TRANSCRIPT_DIM_ID}, which this scope has no judge "
-    "config for"
+    f"The judge is asked with the engine's built-in prompt for {TRANSCRIPT_DIM_ID}, which this scope has no active "
+    "judge config for"
 )
 
 #: What OpenRouter reports each judge call cost: enough that one call passes the small cap a run is stopped by.

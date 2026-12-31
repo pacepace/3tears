@@ -438,10 +438,12 @@ observations came from other runs — the history the prediction was drawn from 
 most one trial's judging could be billed (above), so a cap set just over the estimate can stop a run with most of it
 unspent. Each run records the largest hold its judging asked for (`EvalRun.largest_judging_hold_usd`), and the
 estimate adds the largest of the runs it is priced from to the cap figure: `finishing_cap_usd`. It says so, and says
-when the launch's own cap is below it: `a cap of $0.31 lets it finish: ...`. Where no run it is priced from recorded
-a hold (runs stored before this was recorded, or run uncapped), the figure is the cap figure alone and
-`finishing_cap_lower_bound` is true: the arm needs more, by an amount nothing says yet. The launch refuses nothing on
-it: a smaller cap is admitted, and bounds the run as any cap does.
+when the launch's own cap is below it: `a cap of $0.31 lets it finish: ...`. The figure is never below the most one
+call is reserved at, since a launch refuses a smaller cap than that, and it is left out for an arm no cap would launch
+(a call nothing can price). Where no run it is priced from recorded a hold (runs stored before this was recorded, run
+uncapped or lost), the figure leaves judging out and `finishing_cap_lower_bound` is true: the arm may need more, by an
+amount nothing says yet. The launch refuses nothing on it: a smaller cap is admitted, and bounds the run as any cap
+does.
 
 **What the launch could detect.** Beside the price, the estimate's `detectable_effect` block says, per
 reading a comparison would test, "with N cases and k repeats this campaign can detect Δ ≥ x (from runs …)".

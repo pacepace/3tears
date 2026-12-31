@@ -670,7 +670,8 @@ async def run_launch(
     :param launch_id: The id the launch is recorded under, minted by a caller that records it before launching (a
         schedule's slot does, so a launch whose caller stopped before recording it is still found); None mints one.
     :return: The launch's one job (``launch:<launch id>``); its target is the template. Its ``notices`` say what
-        admission found and did not refuse it for: a served-model check that could not be made.
+        admission found and did not refuse it for: what the arms' kind disclosed (for a judge campaign, the prompt that
+        asks each criterion), and each served-model check that could not be made.
     :raises NotFoundError: The template is not in the scope.
     :raises AdmissionRefusedError: The runs would pass the host's admission ceiling.
     :raises ValidationFailedError: Any refusal :func:`~threetears.evals.run.admit_launch` makes. A refusal a kind's

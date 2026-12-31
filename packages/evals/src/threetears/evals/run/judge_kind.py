@@ -1369,7 +1369,7 @@ def _refuse_unaskable(template: EvalTemplate, cases: list[EvalTestCase]) -> None
 
 def _settled_overlays(
     storage: EvalStorage, request: LaunchRequest, cases: Sequence[EvalTestCase]
-) -> tuple[JudgeKindOverlays, list[str]]:
+) -> tuple[JudgeKindOverlays, JudgeKindOverlays, list[str]]:
     """The overlays a fresh launch's arm runs with, each criterion its cases ask given its prompt, and what to say of it.
 
     A criterion the launch leaves out is asked with the scope's active judge config, by id, as any judged run asks it.
@@ -1379,8 +1379,9 @@ def _settled_overlays(
     :param storage: The store the configs live in.
     :param request: The arm.
     :param cases: The cases it runs, each carrying a readable judge case.
-    :return: The settled overlays, and a sentence naming the prompt each criterion is asked with, then one naming any
-        config the launch gives a criterion no case asks.
+    :return: The settled overlays; the same as a later launch names them to ask the same prompts, whatever has become
+        active since (:data:`_BUILTIN` for each criterion the built-in prompt asks); and a sentence naming the prompt
+        each criterion is asked with, then one naming any config the launch gives a criterion no case asks.
     :raises ValidationFailedError: The active config of a criterion the launch leaves out pins another model than the
         arm's.
     """
@@ -1417,7 +1418,7 @@ def _settled_overlays(
             ("this scope's active judge config for", active, ""),
             ("the judge config the launch names for", named, ""),
             ("the engine's built-in prompt for", builtin, ", as the launch names"),
-            ("the engine's built-in prompt for", without, ", which this scope has no judge config for"),
+            ("the engine's built-in prompt for", without, ", which this scope has no active judge config for"),
         )
         if dims
     ]
@@ -1427,7 +1428,12 @@ def _settled_overlays(
             f"config_ids names {', '.join(map(repr, idle))}, which no case of this launch asks, so nothing is asked "
             f"with it; the cases ask {', '.join(map(repr, asked))}"
         )
-    return overlays.model_copy(update={"config_ids": config_ids}), notices
+    pinned = {**overlays.config_ids, **dict.fromkeys(without, _BUILTIN), **config_ids}
+    return (
+        overlays.model_copy(update={"config_ids": config_ids}),
+        overlays.model_copy(update={"config_ids": pinned}),
+        notices,
+    )
 
 
 def _judge_subject(subject_id: str, _scope_id: str) -> UnknownSubject | None:
@@ -1471,10 +1477,10 @@ def launchable_judge_kind(launch_host: Callable[[], LaunchHost]) -> LaunchableKi
                 remedy="freeze some with judge_cases_freeze",
             )
         _refuse_unaskable(request.template, cases)
-        overlays = None
+        overlays = pinned = None
         # A run taken up again asks what it recorded, whatever the scope's active configs are now.
         if request.resuming is None:
-            overlays, notices = _settled_overlays(host.storage, request, cases)
+            overlays, pinned, notices = _settled_overlays(host.storage, request, cases)
             for notice in notices:
                 request.launch_group.disclose(notice)
         return ArmPlan(
@@ -1483,6 +1489,7 @@ def launchable_judge_kind(launch_host: Callable[[], LaunchHost]) -> LaunchableKi
             judge=None,
             simulator_model=None,
             overlays=overlays,
+            pinned_overlays=pinned,
         )
 
     def built(request: LaunchRequest) -> tuple[JudgeKind, list[EvalTestCase]]:

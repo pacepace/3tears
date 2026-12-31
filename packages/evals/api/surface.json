@@ -4043,7 +4043,7 @@
     },
     "threetears.evals.run.ArmPlan": {
       "kind": "dataclass",
-      "signature": "ArmPlan(case_count: int, candidate_model: str, judge: PlannedJudge | None, simulator_model: str | None, call_ceiling: CallCeiling | None = None, call_unpriced: UnpricedCall | None = None, served_checks: tuple[ServedCheck, ...] = (), overlays: BaseModel | None = None)",
+      "signature": "ArmPlan(case_count: int, candidate_model: str, judge: PlannedJudge | None, simulator_model: str | None, call_ceiling: CallCeiling | None = None, call_unpriced: UnpricedCall | None = None, served_checks: tuple[ServedCheck, ...] = (), overlays: BaseModel | None = None, pinned_overlays: BaseModel | None = None)",
       "tier": "stable"
     },
     "threetears.evals.run.ArmPrice": {
