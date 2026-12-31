@@ -32,10 +32,15 @@ exact version too -- see the matching warning in `14-eng-ai-bot/CLAUDE.md`.
 An intra-family API addition ships in a MINOR bump
 (`tests/enforcement/test_api_growth_requires_a_minor_bump.py`).
 
+So does removing or moving a public name. A sibling already released on the same minor may
+import it, and its bound accepts the patch that dropped it, so pip can pair the two and the
+sibling fails on import. No test checks this: the API gate compares only the names added. The
+CHANGELOG entry that removes a name says the release is a minor.
+
 ## Cutting a release
 
-1. Bump the version: `./scripts/bump-version.sh minor` for any new public API, `patch` for
-   everything else. It moves every lockstep location listed in the root pyproject's
+1. Bump the version: `./scripts/bump-version.sh minor` for any public API added, removed or moved,
+   `patch` for everything else. It moves every lockstep location listed in the root pyproject's
    `[tool.threetears-release]`, moves `## Unreleased` in `CHANGELOG.md` under
    `## vX.Y.Z -- <today>`, and relocks. It refuses a bump from an untagged version, a version
    whose tag exists, and a release with no notes. The logic is `threetears-release`, in

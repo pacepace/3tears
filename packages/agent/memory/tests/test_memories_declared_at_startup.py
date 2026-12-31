@@ -3,8 +3,8 @@
 The hub imported no ``MemoriesCollection``, so ``tenancy_of_table("memories")`` answered undeclared and a user
 merge's record of it went out under ``_all``. This package lists its collection module under the
 ``threetears.collections`` entry points, and the startup loader
-(:func:`threetears.core.collections.load_declared_collections`) imports it. Run in a fresh interpreter: this test
-process may already hold the module from another test.
+(:func:`threetears.core.collections.manifest.load_declared_collections`) imports it. Run in a fresh interpreter: this
+test process may already hold the module from another test.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import pytest
 
 _SCRIPT = """
 import sys
-from threetears.core.collections import load_declared_collections
+from threetears.core.collections.manifest import load_declared_collections
 from threetears.core.collections.generation import tenancy_of_table
 assert "threetears.agent.memory.collections" not in sys.modules, "nothing here imports the memory collections"
 loaded = load_declared_collections()

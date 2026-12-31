@@ -126,7 +126,7 @@ Recorded decision (`.prawduct/project-state.yaml` `design_decisions.api_versioni
 
 - **Scheme.** One family version for every `3tears*` package, lockstep (`docs/releasing.md`). The npm packages carry the same version (`tests/enforcement/test_web_packages_follow_the_family_version.py`).
 - **Bounds.** Every intra-family dependency is `>=X.Y.0,<X.Y+1.0` (`tests/enforcement/test_intra_family_version_bounds.py`).
-- **Bump rule.** A public API addition ships in a minor; everything else in a patch; a major only on the owner's word (`tests/enforcement/test_api_growth_requires_a_minor_bump.py`; `packages/enforcement/src/threetears/enforcement/release/growth.py`).
+- **Bump rule.** A public API addition, removal or move ships in a minor; everything else in a patch; a major only on the owner's word (`tests/enforcement/test_api_growth_requires_a_minor_bump.py`; `packages/enforcement/src/threetears/enforcement/release/growth.py`).
 - **Granularity.** The whole family. Consumers pin every package to one exact version (`README.md` "Versioning").
 - **Runtime version.** Each `__version__` is read from installed metadata (`tests/enforcement/test_runtime_version_is_not_hardcoded.py`).
 
