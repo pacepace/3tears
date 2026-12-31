@@ -7,6 +7,16 @@
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
 
+**2026-12-31 (the YugabyteDB nightly: a tested commit is not run again, and brooks-nas is kept for `loop_timing`).**
+A pull request's `loop_timing` job took 72 minutes, 49 of them waiting for `brooks-nas`, the only runner that suite can
+use, while the nightly's two YugabyteDB speed runs held it. Shown that, and that the nightly repeats commits already
+tested but is what covers `develop` when a merge run is cancelled, and the only automatic YugabyteDB run `evals/main`
+has, and asked two questions: (1) keep `integration_yugabyte_timing` off `brooks-nas`; (2) open a pull request that makes
+the nightly skip commits already tested, for the owner or the maintainer to merge. The owner: "Yes to both". (1) is a
+setting of the pool, not of this repo (`testament op runners.keep_off`, shown by `testament status`): that suite then
+rests on `markpace-mbp`, and ends with no verdict when that machine is not quiet. (2) landed in `yugabyte-nightly.yml`
+and `yugabyte-on-merge.yml`. The questions' wording is the session's; only the quoted words are the owner's.
+
 **2026-12-28 (v0.102.0's two late pull requests, the red tests, and monad-1).** Shown that v0.102.0 was in develop
 without #1695 (security) and #1702, that develop was red, and that #1689, #1692 and #1447 conflicted with it, and asked
 three numbered questions. (1) Comment on #1695 and #1702 asking the maintainer to merge them before v0.102.0 goes to

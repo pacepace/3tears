@@ -6,7 +6,8 @@ places:
 
 - ``scripts/check-all.sh --boundary``, on the author's side, before a pull request into develop or main;
 - ``yugabyte-on-merge.yml``, on a merge into develop or main (a push to either);
-- ``yugabyte-nightly.yml``, over develop and evals/main every night.
+- ``yugabyte-nightly.yml``, over develop and evals/main every night, less a commit both suites already gave a verdict
+  (owner ruling 2026-12-31).
 
 Both workflows run ``scripts/ci-unit-pool.sh run integration_yugabyte`` and then ``run integration_yugabyte_timing``
 whatever the first ended. Neither is part of ``check``'s verdict: GitHub's runners have no YugabyteDB, so nothing
@@ -16,9 +17,11 @@ tests/test_ci_unit_pool_script.py pins the script's runs.
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 _WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
@@ -26,6 +29,9 @@ _RUNS = (
     "./scripts/ci-unit-pool.sh run integration_yugabyte",
     "./scripts/ci-unit-pool.sh run integration_yugabyte_timing",
 )
+_VERDICT_DIR = "${{ runner.temp }}/yugabyte-verdict"
+_THIS_RUN = "${{ github.run_id }}-${{ github.run_attempt }}"
+_UNTESTED = "steps.tested.outputs.cache-matched-key == ''"
 
 
 def _load(name: str) -> dict[Any, Any]:
@@ -61,6 +67,52 @@ def _suite_steps(job: dict[str, Any]) -> list[dict[str, Any]]:
         assert "TESTAMENT_CONSOLE" in env and "OUT" in env and "TESTAMENT_BRANCH" in env
     assert suite["env"] == timing["env"]
     return [suite, timing]
+
+
+def _note_step(job: dict[str, Any], commit: str) -> dict[str, Any]:
+    """The step that notes a commit's verdict, after checking when it runs and that its note is saved for the commit.
+
+    :param job: the job mapping
+    :ptype job: dict[str, Any]
+    :param commit: the expression naming the commit the job tested
+    :ptype commit: str
+    :return: the note step
+    :rtype: dict[str, Any]
+    """
+    steps = job["steps"]
+    (note,) = [step for step in steps if step.get("id") == "note"]
+    (save,) = [step for step in steps if str(step.get("uses", "")).startswith("actions/cache/save@")]
+    timing = _suite_steps(job)[1]
+    assert steps.index(timing) < steps.index(note) < steps.index(save)
+    # `unreachable`, and a step that ended before it wrote an outcome, are no verdict: the commit was not measured
+    assert " ".join(note["if"].split()) == (
+        "!cancelled() && contains(fromJSON('[\"passed\",\"failed\"]'), steps.yugabyte.outputs.outcome)"
+        " && contains(fromJSON('[\"passed\",\"failed\"]'), steps.yugabyte_timing.outputs.outcome)"
+    )
+    assert note["env"]["SUITE"] == "${{ steps.yugabyte.outputs.outcome }}"
+    assert note["env"]["TIMING"] == "${{ steps.yugabyte_timing.outputs.outcome }}"
+    assert save["if"] == "!cancelled() && steps.note.outcome == 'success'", "a red run's verdict is saved too"
+    assert save["with"] == {"path": _VERDICT_DIR, "key": f"yugabyte-verdict-{commit}-{_THIS_RUN}"}
+    return note
+
+
+def _run_step(step: dict[str, Any], env: dict[str, str], temp: Path) -> subprocess.CompletedProcess[str]:
+    """Run a step's own script as GitHub does (``bash -e``), its expressions replaced by ``env``.
+
+    :param step: the step mapping
+    :ptype step: dict[str, Any]
+    :param env: a value for each name in the step's ``env``
+    :ptype env: dict[str, str]
+    :param temp: the directory that stands for ``RUNNER_TEMP``
+    :ptype temp: Path
+    :return: the finished process
+    :rtype: subprocess.CompletedProcess[str]
+    """
+    assert set(env) == set(step["env"])
+    runner = {"PATH": "/usr/bin:/bin", "RUNNER_TEMP": str(temp), "GITHUB_STEP_SUMMARY": str(temp / "summary.md")}
+    return subprocess.run(
+        ["bash", "-e", "-c", step["run"]], env=runner | env, capture_output=True, text=True, check=False, timeout=30
+    )
 
 
 def test_no_ci_job_runs_a_yugabyte_suite() -> None:
@@ -130,6 +182,7 @@ def test_a_merge_into_develop_or_main_runs_both_suites_on_the_pool() -> None:
     assert suite["env"]["TESTAMENT_KEY"] == "${{ github.event_name == 'push' && secrets.TESTAMENT_KEY || '' }}"
     assert suite["env"]["TESTAMENT_BRANCH"] == "${{ github.ref_name }}"
     assert "if" not in suite and timing.get("if") == "!cancelled()"
+    _note_step(job, "${{ github.sha }}")
 
 
 def test_the_yugabyte_job_is_never_part_of_checks_verdict() -> None:
@@ -173,4 +226,67 @@ def test_the_nightly_runs_both_suites_over_develop_and_evals_main() -> None:
     suite, timing = _suite_steps(job)
     assert suite["env"]["TESTAMENT_KEY"] == "${{ github.event_name == 'schedule' && secrets.TESTAMENT_KEY || '' }}"
     assert suite["env"]["TESTAMENT_BRANCH"] == "${{ matrix.ref }}"
-    assert timing.get("if") == "!cancelled()"
+    # both suites run unless the commit already has a verdict, which is looked for before either
+    assert suite.get("if") == _UNTESTED
+    assert timing.get("if") == f"!cancelled() && {_UNTESTED}"
+
+
+def test_the_nightly_looks_for_a_verdict_on_the_commit_it_checked_out() -> None:
+    """The nightly reads the newest verdict noted for the ref's commit, by either workflow, before it runs a suite.
+
+    Fails if the lookup names anything but the checked-out commit (a schedule's ``github.sha`` is develop's), if the
+    two workflows note a verdict differently, or if a re-run by hand stops running the suites, which would leave a red
+    that was the pool's fault standing until the branch moved.
+
+    :return: nothing
+    :rtype: None
+    """
+    (job,) = _load("yugabyte-nightly.yml")["jobs"].values()
+    commit = "${{ steps.checkout.outputs.commit }}"
+    steps = job["steps"]
+    (checkout,) = [step for step in steps if str(step.get("uses", "")).startswith("actions/checkout@")]
+    assert checkout["id"] == "checkout"
+    (tested,) = [step for step in steps if step.get("id") == "tested"]
+    assert tested["uses"].startswith("actions/cache/restore@")
+    assert tested["if"] == "github.run_attempt == 1"
+    assert tested["with"] == {
+        "path": _VERDICT_DIR,
+        "key": f"yugabyte-verdict-{commit}-{_THIS_RUN}",
+        "restore-keys": f"yugabyte-verdict-{commit}-",
+    }
+    assert steps.index(checkout) < steps.index(tested) < steps.index(_suite_steps(job)[0])
+    merged = _note_step(_load("yugabyte-on-merge.yml")["jobs"]["yugabyte"], "${{ github.sha }}")
+    assert _note_step(job, commit) == merged
+
+
+@pytest.mark.parametrize(
+    ("suite", "timing", "green"),
+    [("passed", "passed", True), ("failed", "passed", False), ("passed", "failed", False)],
+)
+def test_a_night_not_run_again_reports_the_verdict_the_commit_has(
+    suite: str, timing: str, green: bool, tmp_path: Path
+) -> None:
+    """The nightly's report step reads what the merge run's note step wrote: red stays red, and the run is named.
+
+    :param suite: how the suite ended
+    :ptype suite: str
+    :param timing: how its speed tests ended
+    :ptype timing: str
+    :param green: whether the night is green
+    :ptype green: bool
+    :param tmp_path: stands for the runner's temporary directory
+    :ptype tmp_path: Path
+    :return: nothing
+    :rtype: None
+    """
+    url = "https://github.com/pacepace/3tears/actions/runs/1"
+    note = _note_step(_load("yugabyte-on-merge.yml")["jobs"]["yugabyte"], "${{ github.sha }}")
+    noted = _run_step(note, {"SUITE": suite, "TIMING": timing, "RUN_URL": url}, tmp_path)
+    assert noted.returncode == 0, noted.stderr
+    (job,) = _load("yugabyte-nightly.yml")["jobs"].values()
+    (report,) = [step for step in job["steps"] if step.get("if") == "steps.tested.outputs.cache-matched-key != ''"]
+    said = _run_step(report, {"COMMIT": "abc123"}, tmp_path)
+    assert (said.returncode == 0) is green, said.stderr
+    summary = (tmp_path / "summary.md").read_text()
+    assert f"abc123 already has a finished run (integration {suite}, speed tests {timing}): {url}" in summary
+    assert summary.strip() in said.stdout, "the run's page says it as an annotation too"
