@@ -109,7 +109,8 @@ def test_a_run_where_every_agent_fails_says_so_on_its_first_line_and_in_its_cens
 ) -> None:
     """The graders are checks (each returns ``bool``, annotated so), so a trial one fails is failed and the package's
     first line counts it; and the harness's own census states each check's tally and what so few runs cannot show."""
-    main(["--scripted", "stuck", "--host", "--k", "1", "--apps", "holds", "--workdir", str(tmp_path)])
+    code = main(["--scripted", "stuck", "--host", "--k", "1", "--apps", "holds", "--workdir", str(tmp_path)])
+    assert code == 0, "the run completed, and the checks an agent fails are what it measured"
     said = capsys.readouterr().out.splitlines()
     assert said[0] == "arm docs@here: this interpreter"
     assert said[1].startswith("onramp: docs@here passed 0 of 1 cases."), said[1]

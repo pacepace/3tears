@@ -19,11 +19,10 @@ from __future__ import annotations
 from pydantic import BaseModel, ConfigDict, Field
 
 from threetears.evals.analysis.errors import UnstatedFigure
-from threetears.evals.analysis.report.keys.figure import Figure, FigureKind, Scale, written_arm
-from threetears.evals.analysis.report.keys.names import page_arm_names
+from threetears.evals.analysis.report.keys.figure import Figure, FigureKind, Scale
+from threetears.evals.analysis.report.keys.names import prose_arm_names
 from threetears.evals.analysis.report.keys.resolve import format_figure, resolve
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.words import arm_tags
 from threetears.evals.analysis.report_input import Contrast, ReportInput
 
 
@@ -86,12 +85,8 @@ def _whole(figure: Figure) -> int | float | tuple[float, float] | str:
 
 
 def _arm_written(report_input: ReportInput, arm_id: str) -> str:
-    """An arm as the page writes ``{arm:<id>}`` with no computed short names: its name on the page
-    (:func:`~threetears.evals.analysis.report.figure_keys.page_arm_names`), then its letter tag, once."""
-    arms = report_input.arms
-    control = next((held.id for held in arms if held.role == "control"), None)
-    tag = arm_tags([held.id for held in arms], control)[arm_id]
-    return written_arm(page_arm_names(report_input)[arm_id], tag)
+    """An arm as the page's prose writes ``{arm:<id>}`` with no computed short names."""
+    return prose_arm_names(report_input)[arm_id]
 
 
 def _forms_of(report_input: ReportInput, forms: PageForms | None) -> PageForms:
@@ -185,15 +180,18 @@ def cite_written(
 
 def contrast_key(report_input: ReportInput, contrast: Contrast) -> str:
     """The key a contrast's figures are read under: unqualified, or by its aspect where the input holds its arm and
-    measure more than once. ``contrasts_list`` cites a contrast's figures under it, ``arms_compare`` its cases, and the
+    measure more than once, or where the contrast is an exploratory one. ``contrasts_list`` cites a contrast's figures under it, ``arms_compare`` its cases, and the
     editor's ``caveat_not_carried`` fact (``analysis/report/doc_page/facts.py``) names them alike.
 
     :param report_input: The snapshot's frozen report input.
     :param contrast: One of its contrasts.
     :return: The key's path, before its statistic (``contrast.<arm>.<measure>``).
     """
+    if report_input.base_arm is None and contrast.control is not None:
+        # No arm is the one the others are read against, so the key names both.
+        return f"aspects.{contrast.aspect}.contrast.{contrast.arm}.from.{contrast.control}.{contrast.measure}"
     held = [c for c in report_input.contrasts if (c.arm, c.measure) == (contrast.arm, contrast.measure)]
-    if len(held) > 1 and contrast.aspect is not None:
+    if (len(held) != 1 or contrast not in held) and contrast.aspect is not None:
         return f"aspects.{contrast.aspect}.contrast.{contrast.arm}.{contrast.measure}"
     return f"contrast.{contrast.arm}.{contrast.measure}"
 

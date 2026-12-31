@@ -72,9 +72,24 @@ class PageChart(EvalDocumentModel):
     notes: list[str] = Field(description="Code's captions: a comparison not in the evidence, what bold means.")
 
 
+class PageSettingText(EvalDocumentModel):
+    """One arm's long setting: what it changes in the text it is read against, then the text whole."""
+
+    arm: str = Field(description="The arm, by its name on the page.")
+    setting: str = Field(description="The setting, by its reader name.")
+    said: str = Field(description="What it is in a few words, as the arm's cell says it.")
+    base: str = Field(description="The arm whose text it is read against, by name; empty for a text read whole.")
+    adds: list[str] = Field(description="The sentences it adds to that text.")
+    leaves_out: list[str] = Field(description="The sentences it leaves out of it.")
+    text: str = Field(description="The text whole, an entry a line, the entries the arms differ in first.")
+
+
 class PageArmsKey(EvalDocumentModel):
     """The arms key (GENERATOR §2.8): each arm's full configuration once, under code's eyebrow and takeaway."""
 
     eyebrow: str = Field(description="Its eyebrow, in code's words.")
     takeaway: str = Field(description="Its one line, in code's words.")
     table: TableBlock = Field(description="A row per arm.")
+    texts: list[PageSettingText] = Field(
+        default_factory=list, description="Each setting too long for a cell, in the arms' order; a fold each."
+    )

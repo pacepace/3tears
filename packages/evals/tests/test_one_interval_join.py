@@ -37,6 +37,9 @@ _NOT_INTERVALS: dict[tuple[str, str], str] = {
     ("html_parts.py", "f'{_INTERVAL_END} to {_INTERVAL_END}(?: [a-z%]+)?'"): (
         "a regular expression that finds an interval already joined, written as one"
     ),
+    ("doc_page/words.py", "'Switch from {control} to {arms}.'"): (
+        "what to do, in words: the control's name, then the arms' to move to"
+    ),
 }
 
 

@@ -1,7 +1,7 @@
-"""A fast seeded case of each claim-read calibration claim the statistics certificate holds (``claim_read_nulls.py``).
+"""A fast seeded case of each claim-read calibration claim the statistics certification counts (``claim_read_nulls.py``).
 
-The certificate counts thousands of seeded campaigns; this reads a few dozen, on seeds the certificate does not read, so
-a change that breaks the interval or the lean test goes red in the unit suite and not only at re-certification. Each
+The certification counts thousands of seeded campaigns, when someone runs it; this reads a few dozen, on seeds it does not
+read, so a change that breaks the interval or the lean test goes red in the unit suite. Each
 bound below is stated with how often a correct build would trip it on other seeds.
 """
 
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from packages.evals.tests.claim_read_nulls import one
 
-#: Seeds past every index the certificate reads.
+#: Seeds past every index the certification reads.
 _OFFSET = 100_000
 
 

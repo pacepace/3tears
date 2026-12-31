@@ -138,7 +138,7 @@ def test_a_rater_who_stops_as_soon_as_the_read_separates_is_wrong_at_most_five_p
         answers: list[BlindAnswer] = []
         for item in read.items:
             answers.append(BlindAnswer(item=item.item, rater="rater", answered_at="t1", prefer=rng.choice(["A", "B"])))
-            report = close_blind_read(read.model_copy(update={"answers": answers}), results, []).read.report
+            report = close_blind_read(read.model_copy(update={"answers": answers}), results).read.report
             assert report is not None
             (preference,) = report.preferences
             if len(answers) < 30:
@@ -168,7 +168,7 @@ def test_a_rater_who_closes_the_read_early_when_it_looks_good_is_wrong_at_most_f
             if len(answers) < PREFERENCE_MIN_ITEMS:
                 continue
             closed = close_blind_read(
-                read.model_copy(update={"answers": answers}), results, [], closed_by="rater", closed_at="t2"
+                read.model_copy(update={"answers": answers}), results, closed_by="rater", closed_at="t2"
             ).read
             assert closed.closed_early and closed.report is not None
             (preference,) = closed.report.preferences

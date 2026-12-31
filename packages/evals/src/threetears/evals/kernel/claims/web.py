@@ -1,8 +1,10 @@
 """Checking a nominated claim on the web: the web check of claims grading, part of its truth step.
 
 The truth step decides a world claim against the case's evidence alone (:mod:`~threetears.evals.kernel.claims.verification`).
-A claim no case evidence bears on that the judge doubts is *nominated*, by the judge's suspicion and nothing else: the
-documents the candidate was given or fetched never nominate a claim and are never shown here. A criterion with a web
+A claim no case evidence bears on that the judge doubts is *nominated*, by the judge's suspicion: the documents the
+candidate was given or fetched never nominate a claim and are never shown here. A criterion whose budget nominates
+``uncited`` claims (``WebBudget.nominate``) nominates every other claim no case evidence bears on too, the judge's doubt
+or not (``nominated_by`` ``criterion``), and spends its budget on the judge's nominations first. A criterion with a web
 budget (:class:`~threetears.evals.schema.models.WebBudget`) checks its nominated claims on the web, and only those, so
 the web never overrules case evidence: a claim case evidence supports or contradicts is never searched.
 
@@ -40,11 +42,13 @@ by the caller's port.
 **Failures are the web step's own, never the criterion's**, as the ground step's are: how many claims the judge
 doubts differs by arm, so a failure here must never cost a cell the verdicts case evidence already decided. A reply
 cut short, unreadable after its attempts, or past its repairs, the port failing a search (``port_error``) and the
-provider failing a call (``provider_error``) stop the step: the claim it struck and every later one read ``lost`` and
-unverifiable, the checks already decided stand, and the loss is the grade's ``web_loss``. "Later" is the step's own
-order (:func:`web_order`); the grade keeps its records in claim order. A cost-cap refusal of a call
+provider failing a call (``provider_error``) stop the step: the claim it struck and every later one within the cell's
+budget read ``lost`` and unverifiable, the claims past the budget, which it would never have checked, read
+``skipped_cap`` as they do in a step that does not fail, the checks already decided stand, and the loss is the grade's
+``web_loss``. "Later" is the step's own order (:func:`web_order`); the grade keeps its records in claim order. A cost-cap refusal of a call
 or a search stops it too, as no loss, and so does the criterion's own hold refusing one (``hold_exceeded``): those
-claims read ``skipped_cap``. A replay's miss and a completion breaking
+claims read ``skipped_cap``, and, within the cell's budget, are stored as cut (``GradedClaim.web_cut``), since a step
+that is not cut reaches them where it never reaches one past the budget. A replay's miss and a completion breaking
 the protocol fail the run.
 
 Engine-internal: the claims grading of the judge phase builds and calls it, and nothing here is exported.
@@ -61,16 +65,18 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Final, Literal
 
-from pydantic import Field, ValidationError
+from pydantic import Field
 
 from threetears.evals.kernel.authored import strict_response_format
 from threetears.evals.kernel.capped_completion import call_ceiling
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
-from threetears.evals.kernel.claims.extraction import ExtractedClaim, claim_call, echo_chars, filler
+from threetears.evals.kernel.claims.calls import SHAPE_FAULT, guided, recorded_reply, unreadable_reason
+from threetears.evals.kernel.claims.extraction import ExtractedClaim, echo_chars, filler
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.host.apparatus import ApparatusError
 from threetears.evals.kernel.claims.verification import (
     CheckedIds,
+    Nominator,
     WebGraded,
     anchors_of,
     check_ids,
@@ -80,7 +86,7 @@ from threetears.evals.kernel.claims.verification import (
     numbered_text,
     select_spans,
 )
-from threetears.evals.kernel.provider import describe_incomplete_completion, extract_json
+from threetears.evals.kernel.provider import extract_json
 from threetears.evals.kernel.spend import reported_price_source
 from threetears.evals.kernel.usage_capture import ExternalRateTable, RoleUsageLedger
 from threetears.evals.schema.base import EvalBaseModel, VerbatimText
@@ -100,7 +106,7 @@ from threetears.evals.schema.models import (
     WebCheckRecord,
     WebWindow,
 )
-from threetears.evals.schema.web_search import WebPage, WebSearch, WebSearchResult
+from threetears.evals.schema.web_search import QUERY_UNIT as QUERY_UNIT, WebPage, WebSearch, WebSearchResult
 
 log = get_logger(__name__)
 
@@ -186,7 +192,7 @@ _REPAIR_TEMPLATE: Final = (
 #: identity. A citation's own failures are :func:`~threetears.evals.kernel.claims.verification.check_ids`'s.
 _FAULTS: Final[Mapping[str, str]] = MappingProxyType(
     {
-        "shape": "it is not the shape the response format states ({problems})",
+        "shape": SHAPE_FAULT,
         "no_queries": "it writes no search; write at least one",
         "too_many": "it writes {count} searches; write at most {most}",
         "blank": "search {place} is blank; each search names what it looks for",
@@ -223,9 +229,23 @@ _ORDER_RULE: Final = (
     "as listed; claims already checked count as their unit's turns"
 )
 
+#: The second tier of a budget that nominates ``uncited`` claims (``WebBudget.nominate``), as the web step's definition
+#: states it beside :data:`_ORDER_RULE`: in a definition only where a criterion opts in, so every other criterion's
+#: definition, and fingerprint, stays as it was.
+_UNCITED_ORDER_RULE: Final = (
+    "the claims the judge doubts take the budget first, in that order; then the claims no case evidence cites that "
+    "the judge does not doubt, in that order, every claim the judge doubts counting as its unit's turn"
+)
 
-def web_order(claims: Sequence[ExtractedClaim], candidates: Sequence[int], *, checked: Sequence[int] = ()) -> list[int]:
-    """The order a cell's web budget is spent in: ``candidates`` spread across the cell's units.
+
+def web_order(
+    claims: Sequence[ExtractedClaim],
+    candidates: Sequence[int],
+    *,
+    checked: Sequence[int] = (),
+    later: Sequence[int] = (),
+) -> list[int]:
+    """The order a cell's web budget is spent in: ``candidates`` spread across the cell's units, then ``later``.
 
     Spending the budget in claim order under-checks a long cell's later units, whose doubted claims then read
     ``skipped_cap``, and so unverifiable, by their place in the output: a per-unit reading would read a floor set by
@@ -236,31 +256,38 @@ def web_order(claims: Sequence[ExtractedClaim], candidates: Sequence[int], *, ch
     every unit, which ones miss is not their place in the output, and the grade alone reproduces the order, with no
     seed to keep. A cell whose candidates are all in one group (no units, or one) is checked in claim order.
 
+    A budget nominating ``uncited`` claims spends in two tiers: the claims the judge doubts (``candidates``) first,
+    then the claims the criterion nominated (``later``), spread the same way, each candidate counting as a turn its
+    unit has taken, so the second tier goes first to the units the first reached least.
+
     :param claims: The cell's claims, as listed.
     :param candidates: The positions of the claims to order, each a claim of ``claims``.
     :param checked: Positions of the cell's claims already checked (a lost step being finished): each counts as a
         turn its unit has taken, so the step goes on spreading where it stopped.
-    :return: ``candidates``, each once, in the order the budget reaches them.
+    :param later: Positions of claims to order after every candidate, spread with ``checked`` and ``candidates``
+        counted as their units' turns; one that is also a candidate is ordered once, as a candidate.
+    :return: ``candidates``, then ``later``, each once, in the order the budget reaches them.
     """
     listed = canonical_digest([[claim.segment, claim.start, claim.end, claim.claim] for claim in claims])
 
     def turn(unit: int | None) -> str:
         return hashlib.sha256(f"{listed}|{unit}".encode()).hexdigest()
 
+    def spread(positions: Sequence[int], taken: Counter[int | None]) -> list[int]:
+        ranked: list[tuple[int, str, int]] = []
+        for position in sorted(dict.fromkeys(positions)):
+            unit = claims[position].unit
+            ranked.append((taken[unit], turn(unit), position))
+            taken[unit] += 1
+        return [position for _, _, position in sorted(ranked)]
+
+    first = set(candidates)
     taken = Counter(claims[position].unit for position in checked)
-    ranked: list[tuple[int, str, int]] = []
-    for position in sorted(dict.fromkeys(candidates)):
-        unit = claims[position].unit
-        ranked.append((taken[unit], turn(unit), position))
-        taken[unit] += 1
-    return [position for _, _, position in sorted(ranked)]
+    return [*spread(candidates, taken), *spread([position for position in later if position not in first], taken)]
 
 
 #: A host's search, as the web step calls it: one query in, its results out, billed and bounded by the caller.
 type Search = Callable[[str], Awaitable[WebSearchResult]]
-
-#: The unit a search is billed in, as a ``judge`` row of a cell's spend names it (``provider_unit``).
-QUERY_UNIT: Final = "query"
 
 #: The price source an answer a port served without a search, reporting no cost, is billed under: nothing, because
 #: a query is priced per search sent (``<identity>:not_searched``).
@@ -468,7 +495,8 @@ class WebCheck:
     :ivar records: One record per claim it checked, in claim order.
     :ivar outcomes: What each nominated claim's check left, by its position, with each deciding call's place in the
         grade's calls: what :func:`~threetears.evals.kernel.claims.verification.graded_claims` reads.
-    :ivar loss: Why the step failed, when it did: the claims it had not decided read ``lost``. None when it did not.
+    :ivar loss: Why the step failed, when it did: the claims within the cell's budget it had not decided read
+        ``lost``. None when it did not.
     :ivar failure: What failed, named, beside :attr:`loss`; None with it.
     :ivar replayed: Whether a search it read answered from a recording.
     :ivar made: The claims it set out to check, in the order it checked them (:func:`web_order`'s spread): what a
@@ -488,7 +516,9 @@ class WebCheck:
 def web_definition(budget: WebBudget, repairs: RepairBudget, guidance: str) -> str:
     """A digest of everything that shapes a web check's verdict: the prompts with the host's guidance, the reply
     schemas, the templates, the failures it names, the citation rule, the quote cap, the budget, the repair budget, the
-    attempts, the title cap, and the order the budget is spent in (:func:`web_order`). No client is read, so a criterion's fingerprint states it from the criterion alone.
+    attempts, the title cap, and the order the budget is spent in (:func:`web_order`), with its second tier only where
+    the budget nominates ``uncited`` claims. No client is read, so a criterion's fingerprint states it from the
+    criterion alone.
 
     :param budget: The criterion's web budget.
     :param repairs: Its repair budget, which the web step holds on its own.
@@ -518,7 +548,7 @@ def web_definition(budget: WebBudget, repairs: RepairBudget, guidance: str) -> s
             "repairs": repairs.model_dump(mode="json"),
             "attempts": _ATTEMPTS,
             "title_chars": _TITLE_CHARS,
-            "order": _ORDER_RULE,
+            "order": _ORDER_RULE if budget.nominate == "doubted" else f"{_ORDER_RULE}; {_UNCITED_ORDER_RULE}",
         }
     )
 
@@ -531,7 +561,7 @@ class _Prompts:
     guidance: str
 
     def _with_guidance(self, prompt: str) -> str:
-        return prompt + _GUIDANCE_HEADING + self.guidance.strip() if self.guidance.strip() else prompt
+        return guided(prompt, heading=_GUIDANCE_HEADING, guidance=self.guidance)
 
     @property
     def query_system(self) -> str:
@@ -611,6 +641,12 @@ class WebChecker:
         the most windows the budget lets it read with their headings and each sentence's id. Then the most answers the repair budget lets
         the step ask again, each over the same windows. A claim's text is bounded by the echo allowance of the
         longest segment (:func:`~threetears.evals.kernel.claims.extraction.echo_chars`).
+
+        The pages are not fetched yet, so their text is priced at four bytes a character, the most UTF-8 takes. Text a
+        normalising tokenizer reads wider than that (U+FDFA is 33 bytes once normalised) can come to more than this
+        ceiling. It is never spent past: the call that would pass the hold set at it is refused (``hold_exceeded``),
+        which stops the step as a budget does, leaving the claim it struck and every later one ``skipped_cap``. Pricing
+        every page at the widest character there is would refuse ordinary pages' cells for room they never use.
 
         :param segments: The cell's segments.
         :param query_usd: What one search costs, at most; None when it cannot be said.
@@ -710,10 +746,36 @@ class WebChecker:
         dearest = sorted(verdicts, reverse=True)[: self.budget.max_checked_per_cell]
         return math.fsum(dearest) + self.repairs.max_items_per_cell * max(repairs)
 
+    def _tiers(self, nominated: Mapping[int, Nominator]) -> tuple[list[int], list[int]]:
+        """The judge's nominations and the criterion's, each in claim order.
+
+        :raises ValueError: The criterion nominates a claim, and the budget nominates only doubted claims.
+        """
+        criterion = sorted(position for position, by in nominated.items() if by == "criterion")
+        if criterion and self.budget.nominate != "uncited":
+            raise ValueError(
+                f"claims {criterion} are named as the criterion's nominations, and its web budget nominates "
+                "only claims the judge doubts"
+            )
+        return sorted(position for position, by in nominated.items() if by == "judge"), criterion
+
+    def unreached(self, claims: Sequence[ExtractedClaim], nominated: Mapping[int, Nominator]) -> dict[int, WebGraded]:
+        """What a web step that never ran leaves each nominated claim, for a cell whose deadline strikes before or
+        during it: every one ``skipped_cap``, those :meth:`check` would have reached within the cell's budget cut
+        (:attr:`WebGraded.cut`) and the rest past it.
+
+        :param claims: The cell's claims, as listed.
+        :param nominated: The claims nominated, by position, with who nominated each, as :meth:`check` reads them.
+        :return: Each nominated claim's outcome.
+        """
+        doubted, uncited = self._tiers(nominated)
+        budgeted = set(web_order(tuple(claims), doubted, later=uncited)[: self.budget.max_checked_per_cell])
+        return {position: WebGraded("skipped_cap", cut=position in budgeted) for position in nominated}
+
     async def check(
         self,
         claims: Sequence[ExtractedClaim],
-        nominated: Sequence[int],
+        nominated: Mapping[int, Nominator],
         *,
         search: Search,
         ledger: RoleUsageLedger,
@@ -721,7 +783,8 @@ class WebChecker:
         checked: Sequence[int] = (),
         repairs_spent: int = 0,
     ) -> WebCheck:
-        """Check the nominated claims on the web within the cell's budget, spread across its units (:func:`web_order`).
+        """Check the nominated claims on the web within the cell's budget, spread across its units (:func:`web_order`):
+        the judge's nominations first, then the criterion's.
 
         Up to ``max_checked_per_cell`` are checked, in the spread order; the rest read ``skipped_cap``. The checks are
         made in that order, so a budget refusing one mid-way still leaves those made spread; the records are returned
@@ -730,8 +793,10 @@ class WebChecker:
         again, the cell's bounds hold across both, and the spread goes on where it stopped.
 
         :param claims: The cell's claims, as listed.
-        :param nominated: The positions of the claims the judge nominated, each a world claim that restates nothing,
-            in claim order.
+        :param nominated: The claims nominated, each a world claim that restates nothing, by position, with who
+            nominated it (:func:`~threetears.evals.kernel.claims.verification.nominations`): ``judge``, checked first,
+            or ``criterion`` (a budget nominating ``uncited`` claims), checked after every claim the judge nominated,
+            which count as their units' turns.
         :param search: The host's search, billed and bounded by the caller.
         :param ledger: The cell's ``judge`` ledger.
         :param calls_before: How many of the grade's calls precede this step's, so each deciding call is a place in
@@ -744,12 +809,14 @@ class WebChecker:
             short (``cut_short``), unreadable after its attempts (``unreadable``), an answer still failing within the
             repair budget (``repair_budget_spent``), the port failing a search (``port_error``, raised by ``search``)
             and the provider failing a call (``provider_error``). The claim it struck and every one after it in the
-            step's order read ``lost``; the checks already decided stand, and so does every verdict case evidence decided, since how
+            step's order within the cell's budget read ``lost``, and the claims past the budget ``skipped_cap``, as
+            they would had it not failed; the checks already decided stand, and so does every verdict case evidence decided, since how
             many claims the judge doubts differs by arm and must not decide whether a cell keeps its truth reading. A
             budget's refusal, the run's cost cap (``cost_cap``) or the criterion's own hold (``hold_exceeded``), is no
-            loss: the claim it struck and every one after it read ``skipped_cap``, counted under ``web_skipped``.
-        :raises ValueError: ``ledger`` is not the ``judge`` role's, or a nominated position is no world claim that
-            restates nothing.
+            loss: the claim it struck and every one after it within the cell's budget read ``skipped_cap`` and cut
+            (:attr:`WebGraded.cut`), counted under ``web_skipped``.
+        :raises ValueError: ``ledger`` is not the ``judge`` role's, a nominated position is no world claim that
+            restates nothing, or the criterion nominates a claim under a budget that nominates only doubted claims.
         :raises ApparatusError: The rig could not serve a call or a search (a replay's miss), which fails the run.
         :raises CompletionProtocolDefect: A web call's completion breaks the protocol, which fails the run.
         """
@@ -770,8 +837,10 @@ class WebChecker:
         if stray := sorted(p for p in checked if p >= len(cell)):
             raise ValueError(f"claims {stray} are named as already checked, and the cell lists {len(cell)} claims")
         repairs = _Budget(left=max(self.repairs.max_items_per_cell - repairs_spent, 0))
-        order = list(nominated)
-        budgeted = web_order(cell, order, checked=checked)[: max(self.budget.max_checked_per_cell - len(checked), 0)]
+        doubted, uncited = self._tiers(nominated)
+        budgeted = web_order(cell, doubted, checked=checked, later=uncited)[
+            : max(self.budget.max_checked_per_cell - len(checked), 0)
+        ]
 
         async def one(position: int) -> tuple[WebCheckRecord, int | None]:
             return await self._check_one(position, cell[position], search, calls, ledger, repairs)
@@ -781,9 +850,10 @@ class WebChecker:
             position: WebGraded(record.outcome, None if call is None else calls_before + call)
             for position, (record, call) in decided.items()
         }
-        # Past the cell's budget a claim is unchecked; once the step is lost, every claim it had not decided is lost.
-        left = WebGraded("lost") if lost.failed is not None else WebGraded("skipped_cap")
-        outcomes.update({position: left for position in order if position not in decided})
+        # What stopped the step leaves the budgeted claims it had not decided (lost, or skipped by a budget's refusal);
+        # a claim past the cell's budget is unchecked whether or not the step failed, as recheck reads it.
+        outcomes.update(lost.outcomes)
+        outcomes.update({position: WebGraded("skipped_cap") for position in nominated if position not in outcomes})
         return WebCheck(
             calls=tuple(calls),
             records=tuple(sorted(records, key=lambda record: record.claim)),
@@ -797,7 +867,7 @@ class WebChecker:
     async def recheck(
         self,
         claims: Sequence[ExtractedClaim],
-        nominated: Sequence[int],
+        nominated: Mapping[int, Nominator],
         stored: Sequence[StoredCheck],
         *,
         ledger: RoleUsageLedger,
@@ -812,22 +882,21 @@ class WebChecker:
         the stored check was made of another proposition, names it (``searched_for``). Every verdict so rests on the
         original run's searches and windows, cut for the wording then: nothing is searched for today's. A stored
         check that read no window stands, inconclusive, with no call. Claims are read in the order the budget is spent in
-        live (:func:`web_order`) up to ``max_checked_per_cell``; a paired claim past it reads ``skipped_cap``, as one
-        past the budget does live. A
+        live (:func:`web_order`, the judge's nominations before the criterion's) up to ``max_checked_per_cell``; a
+        paired claim past it reads ``skipped_cap``, as one past the budget does live. A
         nominated claim with no stored check at its place is never searched: it reads ``skipped_unstored`` (stored as
         ``skipped_cap`` with ``web_unstored``) and unverifiable, and costs no budget. Every failure is the step's own,
         as :meth:`check` reads it.
 
         :param claims: The cell's claims, as listed now.
-        :param nominated: The positions of the claims the judge nominated, each a world claim that restates nothing,
-            in claim order.
+        :param nominated: The claims nominated, by position, with who nominated each, as :meth:`check` reads them.
         :param stored: The web checks the cell's trace stores (:func:`stored_checks`).
         :param ledger: The cell's ``judge`` ledger.
         :param calls_before: How many of the grade's calls precede this step's.
         :return: The calls, the records and each nominated claim's outcome, with the step's loss if it failed;
             ``replayed`` where a check it read was served by a recording.
-        :raises ValueError: ``ledger`` is not the ``judge`` role's, or a nominated position is no world claim that
-            restates nothing.
+        :raises ValueError: ``ledger`` is not the ``judge`` role's, a nominated position is no world claim that
+            restates nothing, or the criterion nominates a claim under a budget that nominates only doubted claims.
         :raises ApparatusError: The rig could not serve a call (a replay's miss).
         :raises CompletionProtocolDefect: A web call's completion breaks the protocol.
         """
@@ -842,8 +911,13 @@ class WebChecker:
             raise ValueError(
                 f"claims {stray} are nominated for the web check, and are no world claims that restate nothing"
             )
-        paired = _paired(cell, nominated, stored)
-        order = web_order(cell, [position for position in nominated if position in paired])
+        paired = _paired(cell, sorted(nominated), stored)
+        doubted, uncited = self._tiers(nominated)
+        order = web_order(
+            cell,
+            [position for position in doubted if position in paired],
+            later=[position for position in uncited if position in paired],
+        )
         budgeted = order[: self.budget.max_checked_per_cell]
         calls: list[ClaimCall] = []
         repairs = _Budget(left=self.repairs.max_items_per_cell)
@@ -955,7 +1029,7 @@ class WebChecker:
         """Check each claim of ``order`` in turn, stopping at the first failure or budget refusal.
 
         :return: The records made, each decided claim's record and deciding call (its place among the step's calls),
-            and what stopped the step: the claims it left, each ``skipped_cap`` (a budget's refusal) or ``lost``,
+            and what stopped the step: the claims it left, each ``skipped_cap`` and cut (a budget's refusal) or ``lost``,
             with the failure where one was lost.
         """
         records: list[WebCheckRecord] = []
@@ -966,7 +1040,7 @@ class WebChecker:
             except ClaimGradingFailed as failed:
                 # Recorded, never swallowed: the claim it struck and every later one read what stopped the step.
                 if failed.loss in _BUDGET_STOPS:
-                    return records, decided, _Stopped({later: WebGraded("skipped_cap") for later in order[at:]})
+                    return records, decided, _Stopped(dict.fromkeys(order[at:], WebGraded("skipped_cap", cut=True)))
                 lost = failed
             except ApparatusError:
                 # A replay's miss is no grading outcome: it fails the run, naming the call or search.
@@ -1057,7 +1131,7 @@ class WebChecker:
             try:
                 again = _Verdict.model_validate(extract_json(content))
             except ValueError as refused:
-                fault = _FAULTS["correction"].format(failure=fault, why=_unreadable(refused))
+                fault = _FAULTS["correction"].format(failure=fault, why=unreadable_reason(refused))
                 continue
             answer, call = again, repaired
             decided, fault = _checked(answer, shown)
@@ -1126,16 +1200,21 @@ class WebChecker:
         :param reason: The failure the call names to the model, for a call that asks again; None for a first ask.
         :raises ClaimGradingFailed: The reply was cut short.
         """
-        completion = await self.client.generate(system=system, user=user, response_format=response_format)
-        ledger.add_llm_result(completion)
-        recorded = claim_call(role, completion)
-        calls.append(recorded)
-        if self.sink is not None:
-            self.sink.write(recorded, step="web", reason=reason)
-        cut_short = describe_incomplete_completion(completion)
-        if cut_short is not None:
-            raise ClaimGradingFailed(f"a web check's {role} reply was cut short: {cut_short}", loss="cut_short")
-        return completion.content, len(calls) - 1
+        return await recorded_reply(
+            self.client,
+            role=role,
+            step="web",
+            system=system,
+            user=user,
+            response_format=response_format,
+            ledger=ledger,
+            calls=calls,
+            sink=self.sink,
+            reason=reason,
+            named=f"a web check's {role} reply",
+            # A web step's failure is its own, never the criterion's.
+            failure_step=None,
+        )
 
     async def _queries(self, stated: str, calls: list[ClaimCall], ledger: RoleUsageLedger) -> tuple[str, ...]:
         """The searches written for one claim, asked again in full, naming why, while a reply is not usable.
@@ -1153,13 +1232,13 @@ class WebChecker:
                 response_format=_query_format(),
                 calls=calls,
                 ledger=ledger,
-                reason=None if refused is None else _unreadable(refused),
+                reason=None if refused is None else unreadable_reason(refused),
             )
             try:
                 return self._read_queries(content)
             except ValueError as unusable:
                 refused = unusable
-                user = _AGAIN_TEMPLATE.format(user=first, failure=_unreadable(unusable))
+                user = _AGAIN_TEMPLATE.format(user=first, failure=unreadable_reason(unusable))
         raise ClaimGradingFailed(
             f"a web check's searches could not be read in {_ATTEMPTS} attempts", loss="unreadable"
         ) from refused
@@ -1196,13 +1275,13 @@ class WebChecker:
                 response_format=_verdict_format(),
                 calls=calls,
                 ledger=ledger,
-                reason=None if refused is None else _unreadable(refused),
+                reason=None if refused is None else unreadable_reason(refused),
             )
             try:
                 return _Verdict.model_validate(extract_json(content)), call
             except ValueError as unusable:
                 refused = unusable
-                user = _AGAIN_TEMPLATE.format(user=first, failure=_unreadable(unusable))
+                user = _AGAIN_TEMPLATE.format(user=first, failure=unreadable_reason(unusable))
         raise ClaimGradingFailed(
             f"a web check's reading could not be read in {_ATTEMPTS} attempts", loss="unreadable"
         ) from refused
@@ -1254,17 +1333,6 @@ def _checked(answer: _Verdict, shown: Mapping[str, WebWindow]) -> tuple[_Decided
         # A check's record keeps the one window that decided it.
         return None, _FAULTS["windows"].format(refs=", ".join(piece.ref for piece in cited))
     return _Decided(cited=cited[0]), None
-
-
-def _unreadable(refused: ValueError) -> str:
-    """Why a reply could not be read, in a line a model can act on."""
-    if isinstance(refused, ValidationError):
-        problems = "; ".join(
-            f"{'/'.join(str(part) for part in error['loc']) or 'the reply'}: {error['msg']}"
-            for error in refused.errors()[:5]
-        )
-        return _FAULTS["shape"].format(problems=problems)
-    return str(refused)
 
 
 __all__: list[str] = []

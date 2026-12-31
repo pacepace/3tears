@@ -45,7 +45,7 @@ from __future__ import annotations
 import math
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, get_args
 
 from threetears.evals.schema.external_spend import ExternalSpend
 from threetears.evals.schema.models import (
@@ -1034,11 +1034,64 @@ def production_replicating_cost(
     :return: The observed production-role dollars, or ``None`` when the figure is unknown
         rather than free.
     """
-    if substituted_deliveries:
-        return None
-    if any(row.role not in USAGE_ROLES for row in usage):
+    if not _production_cost_known(usage, substituted_deliveries):
         return None
     return _sum_costs(production_rows(usage, candidate_kind=candidate_kind))
+
+
+def _production_cost_known(usage: Sequence[UsageView], substituted_deliveries: int) -> bool:
+    """Whether a result's rows can say what a production deployment would have spent: no delivery was substituted, and
+    every role is one this build knows (:func:`production_replicating_cost` says why each withholds it)."""
+    return not substituted_deliveries and all(row.role in USAGE_ROLES for row in usage)
+
+
+#: What a production cost is made of: the subject's own model calls, the calls of the models its tools ran, and the
+#: metered tools it called (a web search).
+ProductionCostSource = Literal["candidate", "inner_agent", "external"]
+PRODUCTION_COST_SOURCES: Final[tuple[ProductionCostSource, ...]] = get_args(ProductionCostSource)
+
+
+class SourceCost(NamedTuple):
+    """One source's part of a result's production cost."""
+
+    #: The dollars its rows observed; 0 where it made no call.
+    usd: float
+    #: Whether it made a call no price was observed for, which ``usd`` leaves out.
+    unpriced: bool
+
+
+def production_cost_by_source(
+    usage: Sequence[UsageView], *, substituted_deliveries: int, candidate_kind: str | None
+) -> dict[ProductionCostSource, SourceCost] | None:
+    """What :func:`production_replicating_cost` is made of: the same rows, each under the source that spent it, so the
+    parts sum to that figure.
+
+    A judge-kind result's one production role is the judge under test, which is its subject: its spend is the
+    ``candidate`` source, the subject's own calls.
+
+    :param usage: The per-role rows to split.
+    :param substituted_deliveries: As :func:`production_replicating_cost` takes it.
+    :param candidate_kind: As :func:`production_replicating_cost` takes it.
+    :return: Every source's part, or None exactly where the total is None.
+    """
+    rows = production_rows(usage, candidate_kind=candidate_kind)
+    if not _production_cost_known(usage, substituted_deliveries) or _sum_costs(rows) is None:
+        return None
+    held: dict[ProductionCostSource, list[UsageView]] = {source: [] for source in PRODUCTION_COST_SOURCES}
+    for row in rows:
+        held[_source_of(row.role)].append(row)
+    return {
+        source: SourceCost(
+            usd=_sum_costs(spent) or 0.0,
+            unpriced=any(row.cost_usd is None and not row.answers_nothing for row in spent),
+        )
+        for source, spent in held.items()
+    }
+
+
+def _source_of(role: str) -> ProductionCostSource:
+    """The source a production row's role spends as: a role that is no source of its own is the judge under test's."""
+    return next((source for source in PRODUCTION_COST_SOURCES if source == role), "candidate")
 
 
 def production_rows[U: UsageView](usage: Sequence[U], *, candidate_kind: str | None) -> list[U]:
@@ -1127,7 +1180,10 @@ def count_substituted(deliveries: Sequence[AsyncDelivery] | None) -> int:
 __all__ = [
     "BLENDED_COST_ROLES",
     "CALL_USAGE_ONLY_ATTRIBUTES",
+    "PRODUCTION_COST_SOURCES",
     "PRODUCTION_REPLICATING_ROLES",
+    "ProductionCostSource",
+    "SourceCost",
     "CallUsage",
     "ExternalRateTable",
     "ExternalSpend",
@@ -1139,6 +1195,7 @@ __all__ = [
     "cell_cost",
     "count_substituted",
     "count_substituted_deliveries",
+    "production_cost_by_source",
     "production_replicating_cost",
     "production_rows",
     "program_cost",

@@ -7,7 +7,7 @@ measures is given, so what the engine's corrected verdicts say, and the read's d
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -46,29 +46,59 @@ HELD_OUT = CaseSetRef(name="writer-held-out", version=1)
 #: The scoring judge every run names unless a test says otherwise.
 SCORING_JUDGE = "google/gemini-flash"
 
-#: A candidate's own accuracy offset on each document, so it improves some documents more than others: a move of one
-#: amount on every document is never read by a t-test, which is what reads these candidates' rise.
+#: A candidate's own accuracy offset on each document: it takes back the toy corpus's own offset (0.06 below to 0.06
+#: above, by how hard the document is) and leaves a small difference of its own, so the candidate reads alike on every
+#: document and moves each one by a different amount.
 SPREAD_IMPROVEMENT: dict[str, float] = {
-    document: 0.005 * (index % 3) for index, document in enumerate(TOYHOST_DOCUMENTS)
+    document: offset + 0.005 * (index % 3)
+    for index, (document, offset) in enumerate(
+        zip(
+            TOYHOST_DOCUMENTS,
+            (0.06, 0.05, 0.04, 0.02, 0.01, 0.01, -0.01, -0.01, -0.02, -0.04, -0.05, -0.06),
+            strict=True,
+        )
+    )
 }
 
 #: What the control measures on each document.
-CONTROL: dict[str, Any] = {"cost_usd": 0.02, "total_ms": 900.0, "field_accuracy": 0.78, "layout_fidelity": None}
+CONTROL: dict[str, Any] = {"cost_usd": 0.02, "total_ms": 900.0, "field_accuracy": 0.30, "layout_fidelity": None}
 
-#: A candidate shown better than the control on every reading: cheaper, faster, more accurate. Some of its accuracy
-#: observations lie above field accuracy's declared 0 to 1 (the setting, a document's offset of up to 0.06 and a
-#: repeat's of 0.01), so no bounded reading takes it and the t-test does: held within the range at a setting of 0.92,
-#: the bounded reading called its 0.14 rise over twelve documents not separated (#1390).
+#: A candidate shown better than the control on every reading: cheaper, faster, more accurate. Field accuracy is
+#: declared on 0 to 1, so every observation stays inside it (0.95 to 0.98, the candidate's own offsets cancelling the
+#: corpus's), above the accuracy check's bar on every document, and far enough above the control for the bounded
+#: reading to separate both it and the check on twelve documents.
 BETTER: dict[str, Any] = {
     "cost_usd": 0.01,
     "total_ms": 600.0,
-    "field_accuracy": 0.99,
+    "field_accuracy": 0.96,
     "layout_fidelity": None,
     "accuracy_by_document": SPREAD_IMPROVEMENT,
 }
 
 #: The candidate the read is asked about: the arm addressed from the wide batch, by its label.
 CANDIDATE = "1024tok"
+
+
+def _gated(landed: Collection[str], *, judged: bool) -> list[str]:
+    """What the campaign is decided on, declared as a writer eval declares its own (``gated_readings``): the pass rate and
+    each reading its arms land that has a better end and a merit axis. A reading declared and never measured would count
+    in the family all the same, so none is.
+
+    :param landed: Each measure an arm lands on some document.
+    :param judged: Whether a judge scores the arms' layout.
+    """
+    return [
+        "passed",
+        *(
+            measure.name
+            for measure in (*TOYHOST_MEASURES, *WRITER_KIND_MEASURES)
+            if measure.merit_axis is not None and measure.higher_is_better is not None and not measure.guardrail
+            if measure.name in landed
+        ),
+        "production_replicating_cost",
+        *(["extraction.layout_fidelity"] if judged else []),
+    ]
+
 
 #: What a writer run lands on ``host_measures`` for each document, by the writer's measure names: the arm's own.
 WriterMeasures = Mapping[str, Mapping[str, float | bool]]
@@ -84,7 +114,8 @@ def promotion_campaign(
     writer: tuple[WriterMeasures, WriterMeasures] | None = None,
     measures: Sequence[MetricDescriptor] = (),
 ) -> tuple[EvalHost, str]:
-    """The toy host holding a campaign of a control and a candidate, its writer cases on ``side``; and its id.
+    """The toy host holding a campaign of a control and a candidate, its writer cases on ``side``; and its id. Its design
+    plans one look, as ``WriterEval`` files a campaign whose arms launch every case at once.
 
     :param candidate: What the candidate arm measures on each document.
     :ptype candidate: dict[str, Any]
@@ -114,6 +145,7 @@ def promotion_campaign(
     )
     host = toyhost_host(profile=profile)
     run_ids = []
+    measured: set[str] = set()
     for level, values, case_set, judge, landed in zip(
         (TOYHOST_NARROW, TOYHOST_WIDE), (control, candidate), case_sets, judges, writer or ({}, {}), strict=True
     ):
@@ -132,6 +164,7 @@ def promotion_campaign(
             if result.test_case_id in landed:
                 host_measures = {**result.host_measures, **landed[result.test_case_id]}
                 result = result.model_copy(update={"host_measures": host_measures})
+            measured.update(name for name, value in result.host_measures.items() if value is not None)
             host.storage.save_eval_result(result)
         run_ids.append(batch.id)
     for document in TOYHOST_DOCUMENTS:
@@ -160,6 +193,8 @@ def promotion_campaign(
                 ),
             )
         )
+    judged = None not in (control["layout_fidelity"], candidate["layout_fidelity"])
+    gated = _gated(measured, judged=judged)
     campaign = toyhost_campaign_of_one_aspect(
         id="5f1c2e3d-4b5a-4c6d-8e7f-90a1b2c3d4e5",
         scope_id=TOYHOST_SCOPE,
@@ -169,7 +204,7 @@ def promotion_campaign(
         behavior="extract_invoice_fields",
         template_id="",
         run_ids=run_ids,
-        design=toyhost_aspect_design(bars=[]),
+        design=toyhost_aspect_design(bars=[], primary_readings=gated, planned_looks=1),
         created_by="test:fixture",
     )
     host.storage.save_campaign(campaign)

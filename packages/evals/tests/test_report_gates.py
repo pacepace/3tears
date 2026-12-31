@@ -243,7 +243,7 @@ class TestTheCheck:
         assert (check.status, check.borders) == (
             "borderline",
             # Money on the criterion's ruler, its count named once in its name (#993), never a per-1,000 mark.
-            ("Cost per 1,000 replies $5.41, interval $5.21–$5.59",),
+            ("Cost per 1,000 replies $5.41, interval $5.22–$5.59",),
         )
 
     def test_a_cell_check_reads_the_cell_floor_in_that_cell(self) -> None:

@@ -9,7 +9,8 @@ under its identity, which the replay answers under too, so a replayed run's spen
 judge writes the same way again is answered with what it was answered first: a recording keeps one answer per query,
 the first it saw, so replays are the same whatever order a run's cells search in. Recording, a query the file already
 holds is answered from it too, so the recording run grades on what its replay serves; a query it searched live itself
-and is asked again is answered with that first answer, at no cost, and is no replay.
+and is asked again is answered with that first answer, at no cost, and is no replay. Two cells that search one query at
+once both search live, and both are answered the pages recorded first, each at what its own search cost.
 
 **A miss is refused, never searched live.** A query the recording does not hold, a missing or unreadable file, a line
 from a newer format, or a second identity recorded onto one file, raises
@@ -31,10 +32,12 @@ from __future__ import annotations
 
 import json
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final, Self
 
 from threetears.evals.schema.web_search import WebPage, WebSearch, WebSearchResult
+from threetears.evals.kernel.runner_spend import noting_misses
 from threetears.evals.testing.recorded_completions import RecordingRefused
 
 __all__ = ["RecordedWebSearch"]
@@ -149,7 +152,8 @@ class RecordedWebSearch:
         An answer the recording serves, replaying or recording, costs nothing, so a recording run grades a repeated
         query on the answer its replay will serve. It says it was replayed when the recording held it before this port
         was built, and not when this port searched it live itself. A live answer is the inner port's, as it returned
-        it.
+        it, but for its pages where another search of ``query`` was recorded while this one ran: those are the pages
+        the recording holds, which every replay serves.
 
         :param query: The search.
         :return: Its result.
@@ -160,15 +164,18 @@ class RecordedWebSearch:
         if held is not None:
             return WebSearchResult(pages=held, usd=0.0, replayed=query in self._earlier, searched=False)
         if self._inner is None:
-            raise RecordingRefused(
-                self._path, f"it holds no search {query!r} for the web search {self.identity!r}", self._remedy
-            )
+            with noting_misses():  # a runner may catch a miss and answer anyway: its cell still fails
+                raise RecordingRefused(
+                    self._path, f"it holds no search {query!r} for the web search {self.identity!r}", self._remedy
+                )
         result = await self._inner.search(query)
         with self._lock:
-            if query not in self._recorded:
+            held = self._recorded.get(query)
+            if held is None:
                 self._recorded[query] = result.pages
                 _append(self._path, self.identity, query, result.pages)
-        return result
+                return result
+        return replace(result, pages=held)
 
 
 def _append(path: Path, identity: str, query: str, pages: tuple[WebPage, ...]) -> None:
@@ -196,7 +203,9 @@ def _read(path: Path, remedy: str) -> tuple[str | None, dict[str, tuple[WebPage,
         text = path.read_text(encoding="utf-8")
     except OSError as unreadable:
         raise RecordingRefused(path, f"it cannot be read ({unreadable})", remedy) from unreadable
-    for number, raw in enumerate(text.splitlines(), start=1):
+    # A line ends at a newline and nowhere else: a page's text is written raw, and may hold the other characters
+    # ``str.splitlines`` splits at (U+2028, U+2029, U+0085).
+    for number, raw in enumerate(text.split("\n"), start=1):
         if not raw.strip():
             continue
         try:

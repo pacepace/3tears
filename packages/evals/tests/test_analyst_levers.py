@@ -18,6 +18,8 @@ Contracts held here (``threetears.evals.analysis.report.figure_keys``'s lever fa
   the two verdicts agree (the first setting's by id), both where they differ, however the arms are ordered (a move
   listed the other way round is read in the first's direction); a planted reversal one reading shows and the other
   does not is listed beside it in either order;
+- **an unstated setting**: a setting only a candidate states is listed by the value it states, and an arm it is unstated
+  on (the control included) reads no value, never a key the input does not hold;
 - **the order**: effects, then interactions; within each, the rows with an interval first;
 - **the refusals**: arms varying no setting, arms none of which differ in one setting alone (naming what a pair also
   differs in), a setting, place or measure the snapshot does not hold, and a measure no lever pair holds overall, each
@@ -46,6 +48,7 @@ from threetears.evals.actions.analyst_analyses import ANALYSES_WORKFLOW
 from threetears.evals.analysis.analyst.levers import LeverEffects, lever_effects
 from threetears.evals.analysis.errors import UnstatedFigure
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.keys.luck import printed_change
 from threetears.evals.analysis.report.figure_keys import figure_key_grammar, resolve
 from threetears.evals.analysis.report_input import Measure, ReportInput, Stat
 from threetears.evals.kernel.errors import RefusedInput
@@ -292,8 +295,9 @@ def _lead_contrast(held: ReportInput, arm: str, key: str) -> tuple[float, tuple[
     if len(found) != 1:
         return None
     (contrast,) = found
-    assert contrast.delta is not None and contrast.interval is not None
-    return float(contrast.delta), (float(contrast.interval[0]), float(contrast.interval[1]))
+    change = printed_change(held, contrast)
+    assert change is not None and contrast.interval is not None
+    return change, (float(contrast.interval[0]), float(contrast.interval[1]))
 
 
 def test_an_effect_between_the_control_and_an_arm_it_contrasts_is_that_contrasts_paired_difference() -> None:
@@ -514,6 +518,34 @@ def test_every_setting_the_arms_vary_is_listed_with_its_values_on_every_page() -
                     for values in settings.values()
                 )
             )
+
+
+def test_a_setting_only_a_candidate_states_is_listed_by_its_value_and_read_as_unstated_on_the_control() -> None:
+    source = INPUTS["r4"]
+    candidate = next(arm for arm in source.arms if arm.role != "control")
+    held = source.model_copy(
+        update={
+            "arms": [
+                arm.model_copy(update={"settings": {"routing": "pinned"}}) if arm.id == candidate.id else arm
+                for arm in source.arms
+            ]
+        }
+    )
+    control = next(arm for arm in held.arms if arm.role == "control")
+    assert "routing" not in control.settings
+
+    read = lever_effects(held, "cost_per_1k", limit=10_000)
+
+    (row,) = [row for row in read.settings if row.setting == "routing"]
+    assert [figure.key for figure in row.values] == [f"settings.{candidate.id}.routing"]
+    moves = [effect for effect in read.effects if effect.setting == "routing"]
+    assert moves, "the candidate differs from the control in this setting alone"
+    for move in moves:
+        assert {move.from_arm.value, move.to_arm.value} == {control.id, candidate.id}
+        ends = {move.from_arm.value: move.from_value, move.to_arm.value: move.to_value}
+        stated = ends[candidate.id]
+        assert stated is not None and stated.value == "pinned"
+        assert ends[control.id] is None
 
 
 def test_pages_read_every_effect_then_every_interaction_once() -> None:

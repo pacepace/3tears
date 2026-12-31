@@ -122,6 +122,7 @@ def claim_view(grade: ClaimGrade, evidence: ClaimEvidence) -> ClaimView:
                 attributed=claim.attributed,
                 unit=evidence.segments[claim.segment].unit,
                 segment=claim.segment,
+                web=claim.web,
             )
             for claim in grade.claims
         ),
@@ -148,9 +149,10 @@ def claim_view(grade: ClaimGrade, evidence: ClaimEvidence) -> ClaimView:
 
 
 #: The views launch reads each reader on, before any spend: a cell with no claim and no session record; one with a
-#: world claim in a unit and a session claim outside every unit under an empty session record; and one whose only
-#: listed item was dropped, so it has no claim kept. A reader that handles a cell only through what its own runs happen
-#: to hold fails here, by name, rather than on a paid cell.
+#: world claim in a unit, which the web left unchecked past the cell's budget, and a session claim outside every unit
+#: under an empty session record; and one whose only listed item was dropped, so it has no claim kept. A reader that
+#: handles a cell only through what its own runs happen to hold fails here, by name, rather than on a paid cell: one
+#: whose share over the claims the web checked has nothing to divide by fails on the second.
 _SYNTHETIC_VIEWS: tuple[ClaimView, ...] = (
     ClaimView(
         claims=(),
@@ -169,6 +171,7 @@ _SYNTHETIC_VIEWS: tuple[ClaimView, ...] = (
                 attributed=False,
                 unit=0,
                 segment=0,
+                web="skipped_cap",
             ),
             ViewedClaim(
                 text="A synthetic session claim.",

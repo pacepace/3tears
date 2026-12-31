@@ -32,8 +32,10 @@ MAX_FACTOR_PAIR_PIVOTS = 8
 MAX_DECLARED_CELLS = 64
 CELL_STATES = ("ran", "not_run", "skipped_by_design", "undetermined")
 
-#: How many trials the bundle's `trials` may carry. Each carries a capped excerpt, so this bounds the bundle near a
-#: megabyte; the lost and failed trials are kept first, and every trial is still counted by the scoreboard.
+#: How many trials the bundle's `trials` may carry, the one place the bound is set. Each row carries a capped excerpt
+#: and the judge's reasons, so this bounds the bundle near a megabyte. The lost trials are kept first, then the failed,
+#: then the passed. It bounds what is listed, never what is counted: the scoreboard counts every trial, and
+#: `case_outcomes` says how each one of every case ended, in a few dozen bytes a trial.
 MAX_TRIALS = 500
 #: How much of what the judge was handed a trial keeps: its tail, where a conversation ends and a cut-off shows.
 MAX_EXCERPT_CHARS = 2000

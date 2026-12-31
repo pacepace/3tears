@@ -81,6 +81,7 @@ __all__ = [
     "page_article",
     "page_pointer",
     "page_written",
+    "this_process",
 ]
 
 #: The schemes a frame or a pointer can be read at; any other is not an article's address.
@@ -149,7 +150,9 @@ def page_written(body: bytes, content_type: str, as_json: bool) -> tuple[str, st
 
 def page_article(
     body: bytes, content_type: str, url: str
-) -> tuple[str, str, CharsetSource, str | None, str | None, str | None, tuple[_Absorbed, ...], tuple[str, int], str]:
+) -> tuple[
+    str, str, CharsetSource, str | None, str | None, str | None, tuple[_Absorbed, ...], tuple[str, int] | None, str
+]:
     """A page's article, title and publication day, from one parse of its markup, and the body's digest.
 
     The title and day are read only when there is text, since a page with none is not read at all. A failure reading
@@ -166,9 +169,10 @@ def page_article(
         where that charset came from (a ``CharsetSource``); the title and the day (``YYYY-MM-DD``, midnight UTC,
         ISO), each None when the page does not say; the type name of the failure that kept the title and day from
         being read, or None; every failure absorbed reading them (each a failure's record, its type's module and
-        qualified name, its message and its traceback); the host name and process id this ran in; and the body's
-        SHA-256 in hex, made here from the bytes this job was handed so it is never made on the caller's loop
-    :rtype: tuple[str, str, CharsetSource, str | None, str | None, str | None, tuple[_Absorbed, ...], tuple[str, int], str]
+        qualified name, its message and its traceback); the host name and process id this ran in where it absorbed
+        any, else None; and the body's SHA-256 in hex, made here from the bytes this job was handed so it is never
+        made on the caller's loop
+    :rtype: tuple[str, str, CharsetSource, str | None, str | None, str | None, tuple[_Absorbed, ...], tuple[str, int] | None, str]
     """
     digest = body_sha256(body)
     markup, charset, source = _decode(body, content_type)
@@ -176,14 +180,14 @@ def page_article(
     # trafilatura extracts from a copy of a tree it is handed, so the tree is still whole for the title and day
     text = (trafilatura.extract(tree, **ARTICLE_OPTIONS) or "") if tree is not None else ""
     if not text or tree is None:
-        return text, charset, source, None, None, None, (), _this_process(), digest
+        return text, charset, source, None, None, None, (), None, digest
     absorbed: list[_Absorbed] = []
     try:
         title, day = _page_facts(tree, url, absorbed)
     except Exception as exc:  # noqa: BLE001 -- metadata is extra: the page is still read, and says it was read without it
         contain(exc, log=_logger, what=_METADATA_UNREAD)
         absorbed.append(_carried(exc, _METADATA_UNREAD))
-        return text, charset, source, None, None, type(exc).__name__, tuple(absorbed), _this_process(), digest
+        return text, charset, source, None, None, type(exc).__name__, tuple(absorbed), this_process(), digest
     return (
         text,
         charset,
@@ -192,7 +196,7 @@ def page_article(
         None if day is None else day.isoformat(),
         None,
         tuple(absorbed),
-        _this_process(),
+        this_process() if absorbed else None,
         digest,
     )
 
@@ -250,8 +254,12 @@ def _carried(exc: Exception, what: str) -> _Absorbed:
     return what, kind.__module__, kind.__qualname__, str(exc), "".join(traceback.format_exception(exc))
 
 
-def _this_process() -> tuple[str, int]:
-    """The host and process a job runs in: a process id alone repeats across containers.
+def this_process() -> tuple[str, int]:
+    """The host and process this runs in: a process id alone repeats across containers.
+
+    Asked only of a read that absorbed a failure, to tell whether it was recorded here or in a worker. A test runner
+    that keeps results keeps none that asked the host its name, and one asked as a module loads counts against every
+    test of the process, so it is asked neither for a page that reads clean nor at import.
 
     :return: the host name and the process id
     :rtype: tuple[str, int]

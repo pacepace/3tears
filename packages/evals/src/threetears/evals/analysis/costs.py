@@ -40,10 +40,11 @@ REPLIES = "replies"
 #: Each money unit's count, the one a figure in it is stated per.
 _UNIT_COUNTS: Final[Mapping[str, int]] = {"usd_per_1k": 1_000, "usd_per_1m": 1_000_000}
 
-#: How a label may write each count: as digits (with any thousands separator, or a ``k``/``m`` suffix) or as a word.
+#: How a label may write each count: as digits (with any thousands separator, a space of any width
+#: among them, or a ``k``/``m`` suffix) or as a word.
 COUNT_SPELLINGS: Final[Mapping[int, str]] = {
-    1_000: r"1\s?k|1[,.   ]?000|thousand",
-    1_000_000: r"1\s?m|1(?:[,.   ]?000){2}|million",
+    1_000: r"1\s?k|1[,.\s]?000|(?:1\s)?thousand",
+    1_000_000: r"1\s?m|1(?:[,.\s]?000){2}|(?:1\s)?million",
 }
 
 #: The longest noun a label's count is read with, in words: a count's noun is a word or a short phrase.

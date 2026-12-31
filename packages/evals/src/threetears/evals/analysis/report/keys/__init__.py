@@ -7,6 +7,7 @@ parts, in the order each reads the ones before it:
 - :mod:`~threetears.evals.analysis.report.keys.vocabulary`: the slots a path is matched against, a family's shape,
   and the readers every family shares.
 - :mod:`~threetears.evals.analysis.report.keys.names`: the one name a reader is shown for each id.
+- :mod:`~threetears.evals.analysis.report.keys.luck`: how likely luck is for one change, and what it comes to.
 - :mod:`~threetears.evals.analysis.report.keys.reads`: what each family reads, and the values derived here.
 - :mod:`~threetears.evals.analysis.report.keys.weakest`: the weakest margin.
 - :mod:`~threetears.evals.analysis.report.keys.counts`: what a sentence counts or compares.

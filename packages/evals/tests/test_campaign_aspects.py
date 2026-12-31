@@ -152,7 +152,7 @@ def test_a_run_joins_the_aspect_gathered_on_its_template() -> None:
     storage, _ = _store()
     campaign = _two_aspects(storage)
 
-    joined = add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tools-b", "tpl-tone-b"])
+    joined = add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tools-b", "tpl-tone-b"], profile=_HOST)
 
     assert [aspect.run_ids for aspect in joined.aspects] == [
         ["tpl-tone-a", "tpl-tone-b"],
@@ -168,7 +168,7 @@ def test_a_run_no_aspect_is_gathered_on_is_refused_naming_it_and_its_template() 
     campaign = _two_aspects(storage)
 
     with pytest.raises(ValidationFailedError) as refused:
-        add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tone-b", "other-run"])
+        add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tone-b", "other-run"], profile=_HOST)
 
     said = str(refused.value)
     assert "'other-run' ran template 'tpl-other'" in said and "no aspect is gathered on it" in said
@@ -185,8 +185,8 @@ def test_a_run_two_aspects_are_gathered_on_is_refused_as_ambiguous_and_joins_the
     )
 
     with pytest.raises(ValidationFailedError, match="aspects 'tone', 'tone again' all are"):
-        add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tone-b"])
-    joined = add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tone-b"], aspect="tone again")
+        add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tone-b"], profile=_HOST)
+    joined = add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tone-b"], aspect="tone again", profile=_HOST)
 
     assert joined.aspect("tone again") is not None and joined.aspect("tone again").run_ids == ["tpl-tone-b"]  # type: ignore[union-attr]
 
@@ -198,8 +198,8 @@ def test_a_run_held_by_another_aspect_is_refused_and_one_held_by_its_own_is_igno
     with pytest.raises(
         ValidationFailedError, match=r"'tpl-tone-a' \(held by aspect 'tone'\) cannot join aspect 'tools'"
     ):
-        add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tone-a"], aspect="tools")
-    again = add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tone-a"])
+        add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tone-a"], aspect="tools", profile=_HOST)
+    again = add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tone-a"], profile=_HOST)
 
     assert again.run_ids == campaign.run_ids
 
@@ -221,7 +221,7 @@ def test_one_aspect_naming_no_template_takes_every_run_whatever_it_ran() -> None
     storage, _ = _store()
     campaign = _create(storage, aspects=[{"label": "everything"}], exploratory=True)
 
-    joined = add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tone-a", "tpl-tools-b"])
+    joined = add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tone-a", "tpl-tools-b"], profile=_HOST)
 
     assert joined.aspects[0].run_ids == ["tpl-tone-a", "tpl-tools-b"]
 
@@ -234,7 +234,7 @@ def test_an_aspect_naming_a_template_refuses_a_run_of_another(named: bool) -> No
 
     with pytest.raises(ValidationFailedError, match="'tpl-tools-b' ran template 'tpl-tools', and aspect 'tone'"):
         add_runs_to_campaign(
-            storage, campaign.id, _SCOPE, ["tpl-tone-b", "tpl-tools-b"], aspect="tone" if named else None
+            storage, campaign.id, _SCOPE, ["tpl-tone-b", "tpl-tools-b"], aspect="tone" if named else None, profile=_HOST
         )
 
     assert storage.load_campaign(campaign.id, _SCOPE) == campaign, "nothing was attached"
@@ -467,7 +467,7 @@ def _toy_campaign_launched_into(*, control_before_results: bool) -> tuple[EvalCa
     for run_id, run in corpus.items():
         assert run is not None
         host.storage.save_eval_run(run.model_copy(update={"id": fresh[run_id], "created_at": utc_now_iso()}))
-    add_runs_to_campaign(host.storage, declared.id, declared.scope_id, list(fresh.values()))
+    add_runs_to_campaign(host.storage, declared.id, declared.scope_id, list(fresh.values()), profile=_HOST)
 
     def results_land() -> None:
         for run_id in corpus:
@@ -652,7 +652,7 @@ def test_a_stored_v15_campaign_reads_as_one_aspect_through_the_store_and_writes_
     assert view.declared.control.variant_key == document["declared_design"]["control"]
     assert store.get(document["id"], document["scope_id"]) == document, "a read writes nothing back"
 
-    add_runs_to_campaign(storage, read.id, read.scope_id, ["tpl-tone-b"])
+    add_runs_to_campaign(storage, read.id, read.scope_id, ["tpl-tone-b"], profile=_HOST)
 
     written = store.get(document["id"], document["scope_id"])
     assert written is not None and written["schema_version"] == DURABLE_SCHEMA_VERSION
@@ -776,7 +776,7 @@ def test_a_campaign_of_two_aspects_is_two_views_and_none_is_implied() -> None:
 def test_every_unnamed_variant_among_the_runs_is_read_as_a_candidate_and_never_stored() -> None:
     storage, _ = _store()
     campaign = _two_aspects(storage, arms=[{"label": "a", "role": "control", "from_run_ids": ["tpl-tone-a"]}])
-    campaign = add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tone-b", "tpl-tools-b"])
+    campaign = add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tone-b", "tpl-tools-b"], profile=_HOST)
 
     control, candidate = campaign_arms(storage, campaign, profile=_HOST)
 
@@ -789,7 +789,7 @@ def test_every_unnamed_variant_among_the_runs_is_read_as_a_candidate_and_never_s
 def test_a_derived_label_a_named_arm_already_has_is_told_apart() -> None:
     storage, _ = _store()
     campaign = _two_aspects(storage, arms=[{"label": "B", "role": "control", "from_run_ids": ["tpl-tone-a"]}])
-    campaign = add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tone-b"])
+    campaign = add_runs_to_campaign(storage, campaign.id, _SCOPE, ["tpl-tone-b"], profile=_HOST)
 
     _control, candidate = campaign_arms(storage, campaign, profile=_HOST)
 

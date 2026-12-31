@@ -133,7 +133,7 @@ def test_every_variant_keeps_the_editor_changes_only_its_files_and_differs_from_
 def test_the_minimal_variant_keeps_the_role_file_and_the_editor_and_a_bare_row_per_note() -> None:
     shipped, minimal = load_skill(), minimal_variant()
     notes = sorted(name for name in shipped.files if name.startswith("exemplars/") and name != INDEX)
-    assert len(notes) == 5
+    assert len(notes) == 6
     for name in shipped.files:
         if name in MINIMAL_KEPT:
             assert minimal.files[name] == shipped.files[name], name
@@ -147,7 +147,8 @@ def test_the_minimal_variant_keeps_the_role_file_and_the_editor_and_a_bare_row_p
     # A case still withholds a note by name, and the analyst's text is the role file and stubs.
     text = minimal.analyst(withhold=["kairo-round2.md"])
     assert "kairo-round2.md" not in text.text
-    assert len(text.text) < len(shipped.files["SKILL.md"]) + 1000
+    # Each other file it is given is a stub in its wrapper, under a hundred characters, whatever the number of notes.
+    assert len(text.text) < len(shipped.files["SKILL.md"]) + 100 * len(text.files)
 
 
 @pytest.mark.parametrize("variant", [MINIMAL, NO_EDITOR, ONE_PARAGRAPH])
@@ -731,7 +732,7 @@ def test_a_batched_dry_run_launches_its_batches_and_its_readout_says_where_it_st
     # line counts the cases read, and no line restates either.
     launch = (
         "The arms ran every held-out case, 3 at a time in the bet's order, so the gated readings and guardrails were "
-        "read once, on every case."
+        "read on every case. The campaign planned 3 looks, one a batch, so each look may spend 1/3 of the 5%."
     )
     assert printed.count(launch) == 1
     assert printed.count("3 at a time") == 1

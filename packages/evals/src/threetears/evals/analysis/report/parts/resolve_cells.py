@@ -36,6 +36,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from threetears.evals.analysis.quantities import MONEY
 from threetears.evals.analysis.report.charts import (
     ChartColumn,
     ChartReference,
@@ -377,7 +378,6 @@ def _heatmap(context: ChartContext) -> Drawn:
                 HeatmapPanel(
                     title=matrix.title,
                     subtitle=matrix.subtitle,
-                    tag=context.look.arm(matrix.arm).tag if matrix.arm in context.look.arms else None,
                     color=context.look.arm(matrix.arm).token if matrix.arm in context.look.arms else None,
                     columns=[ChartColumn(label=label) for label in matrix.columns],
                     rows=_heat_rows(matrix),
@@ -409,9 +409,9 @@ def _compared(context: ChartContext) -> tuple[str, str]:
     named = list(context.query.arms)
     if len(named) >= 2:
         return named[0], named[1]
-    control = context.look.control
+    control = context.base
     if control is None:
-        raise context.refuse("it names fewer than two arms, and the input names no control to draw an arm less")
+        raise context.refuse("it names fewer than two arms, and the input names no control or reference arm to draw an arm less")
     if named:
         return control.id, named[0]
     candidates = [arm for arm in context.look.order if arm != control.id]
@@ -471,7 +471,7 @@ def _diff_heatmap(context: ChartContext) -> Drawn:
     if not keys or not places:
         raise context.refuse("it selects no figure to draw")
     # Each measure at its own scale, the measures drawn alike sharing one format (the one-unit rule has refused any
-    # other), which follows their magnitude, as every other chart's does (dollars past ten drop their cents).
+    # other), which follows their magnitude, as every other chart's does (dollars from a hundred drop their cents).
     figures: dict[str, list[float]] = {key: [] for key in keys}
     for _, line in places:
         for key, theirs, ours, _ in line:
@@ -493,13 +493,14 @@ def _diff_heatmap(context: ChartContext) -> Drawn:
                 raise context.refuse(f"{base_name} or {compared_name} holds no figure at {row_name} · {column}")
             factor = levels[key].factor
             pairs[row_name, column] = (pair[0] * factor, pair[1] * factor)
-    # The differences on the amounts' own ruler, in the changes' form (#993): never the amounts' decimals alone, which
-    # would read a $0.004 difference between $0.30 and $0.304 as $0.00.
+    # The differences on the amounts' own ruler (#993).
     forms = context.forms
     lead, lead_kind = keys[0], figure_kind(context, keys[0])
-    change = forms.chart_changes(level, [mine - other for mine, other in pairs.values()], measure=lead, kind=lead_kind)
-    if level.money is None:
-        change = forms.chart_quantity(figure_unit(report_input, lead), change=True, measure=lead, kind=lead_kind)
+    change = (
+        forms.chart_changes(level)
+        if level.unit == MONEY
+        else forms.chart_quantity(figure_unit(report_input, lead), change=True, measure=lead, kind=lead_kind)
+    )
     rows: list[DiffHeatmapRow] = []
     for row_name, line in places:
         drawn_cells = []
@@ -590,7 +591,6 @@ def _confusion(context: ChartContext) -> Drawn:
             ConfusionPanel(
                 title=look.name if look is not None else _axis_name(context, axis),
                 subtitle=_axis_name(context, axis) if look is not None else None,
-                tag=look.tag if look is not None else None,
                 color=look.token if look is not None else None,
                 labels=_label_names(context, axis, table.labels),
                 matrix=matrix,

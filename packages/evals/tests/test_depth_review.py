@@ -156,14 +156,14 @@ def test_a_frozen_campaign_bundle_or_frame_of_the_old_shape_is_refused_naming_wh
     # An earlier shape was frozen before names left the readings, and the refusal names its shape and this build's.
     with pytest.raises(RefusedInput, match="frozen before names left the readings") as refused:
         CampaignBundle.from_dict(frozen)
-    assert "evidence of shape 1" in str(refused.value) and "this build's shape (4)" in str(refused.value)
+    assert "evidence of shape 1" in str(refused.value) and "this build's shape (5)" in str(refused.value)
     with pytest.raises(RefusedInput, match="frozen before names left the readings") as refused:
         CampaignBundle.from_frame(frame, bundle.aspects)
-    assert "evidence of shape 1" in str(refused.value) and "this build's shape (4)" in str(refused.value)
+    assert "evidence of shape 1" in str(refused.value) and "this build's shape (5)" in str(refused.value)
     # A shape this build does not know of was frozen by a build whose readings carried another shape.
     with pytest.raises(RefusedInput, match="frozen by a build whose readings carried another shape") as refused:
-        CampaignBundle.from_dict({**frozen, "schema_version": 5})
-    assert "evidence of shape 5" in str(refused.value) and "this build's shape (4)" in str(refused.value)
+        CampaignBundle.from_dict({**frozen, "schema_version": 6})
+    assert "evidence of shape 6" in str(refused.value) and "this build's shape (5)" in str(refused.value)
 
 
 # =============================================================================

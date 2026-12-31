@@ -62,7 +62,10 @@ from threetears.evals.analysis.report.charts import (
     RangeBarsChart,
     ScatterChart,
 )
+from threetears.evals.analysis.report.cost_unit import money_ruler
 from threetears.evals.analysis.report.figure_keys import figure_unit, held_kind, resolve
+from threetears.evals.analysis.report.keys.luck import printed_change
+from threetears.evals.analysis.report.keys.reads import money_set
 from threetears.evals.analysis.report.parts.charting import contrast_unit
 from threetears.evals.analysis.report.parts.look import PageLook, Quantity, quantity
 from threetears.evals.analysis.report.forms import PageForms
@@ -348,10 +351,17 @@ _FORMATTED_AS_ITS_MEASURE = frozenset({"bars", "dot_interval", "heatmap", "diff_
 _STATISTICS = ("mean", "p50", "p95")
 
 
-def _scale_factor(scale: str) -> float:
-    """What a figure on a figure key's scale is multiplied by to be drawn: a share as a percent, money per reply per
-    1,000 replies."""
-    return {"share": 100.0, "usd": 1000.0}.get(scale, 1.0)
+#: How many of what it counts a money figure on each scale is per.
+_COUNTS = {"usd": 1, "usd_per_1k": 1_000, "usd_per_1m": 1_000_000}
+
+
+def _scale_factor(report_input: ReportInput, key: str, scale: str) -> float:
+    """What a figure of ``key`` on a figure key's scale is multiplied by to be drawn: a share as a percent, money to the
+    count the page states the measure per."""
+    if scale not in _COUNTS:
+        return 100.0 if scale == "share" else 1.0
+    printed = money_set(report_input, key)
+    return money_ruler(printed.amounts, per=_COUNTS[scale], start=1_000, beside=printed.beside).scale
 
 
 def _figure_keys(report_input: ReportInput, key: str) -> Iterator[tuple[str, Stat]]:
@@ -393,12 +403,16 @@ def _figures(input_key: str, key: str) -> frozenset[float]:
         figure = resolve(path, report_input)
         assert isinstance(figure.value, float), path
         scales.add(figure.scale)
-        drawn.add(figure.value * _scale_factor(figure.scale))
+        drawn.add(figure.value * _scale_factor(report_input, key, figure.scale))
     slices: list[Stratum | Cell] = [*report_input.strata, *report_input.cells.values()]
     held = [stat for item in slices for figures in item.per_arm.values() if (stat := figures.get(key)) is not None]
     if held:
         assert len(scales) <= 1, f"{key!r} is held in slices, and the figure keys read it on {sorted(scales)}"
-        factor = _scale_factor(scales.pop()) if scales else quantity(figure_unit(report_input, key)).factor
+        factor = (
+            _scale_factor(report_input, key, scales.pop())
+            if scales
+            else quantity(figure_unit(report_input, key)).factor
+        )
         drawn |= {
             float(value) * factor for stat in held for name in _STATISTICS if (value := getattr(stat, name)) is not None
         }
@@ -778,7 +792,7 @@ def test_a_forest_of_rates_contrasts_is_one_unit_stored_and_drawn_in_points() ->
     drawn = [row.value for row in block.data.rows]
     report_input = _input("r5")
     expected = sorted(
-        round(float(contrast.delta) * 100, _PLACES)
+        round((printed_change(report_input, contrast) or 0.0) * 100, _PLACES)
         for contrast in report_input.contrasts
         if contrast.measure in keys and contrast.delta is not None
     )

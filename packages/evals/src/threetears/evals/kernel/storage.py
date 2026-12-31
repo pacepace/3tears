@@ -61,6 +61,7 @@ from threetears.evals.kernel.report_doc import EvalReportDoc, EvalReportSession,
 from threetears.evals.kernel.report_snapshot import EvalReportSnapshot
 from threetears.evals.kernel.stored_parts import (
     ANALYSIS_HEAD_FIELDS,
+    LISTED_FIELD,
     MANIFEST_FIELD,
     SNAPSHOT_HEAD_FIELDS,
     EvalAnalysisPart,
@@ -208,11 +209,6 @@ _RESULT_KEY_EXCLUDED: Final = (
 #: whole at once.
 READINGS_PAGE: Final[int] = 1000
 
-#: The most whole analyses a paged walk of a campaign's analyses asks the store for in one read
-#: (:meth:`EvalStorage.iter_analyses_by_campaign`). Each carries every aspect's frozen bundle, so a page is what a
-#: listing holds whole at once, however many analyses the campaign has archived.
-ANALYSES_PAGE: Final[int] = 4
-
 #: The judge's prose a result carries outside any list, which no reading carries
 #: (:class:`~threetears.evals.kernel.result_reading.ResultReading`): its narration and the reserved axes' reasoning.
 _READING_PROSE: Final = ("judge_reasoning", "transcript_score.reasoning", "outcome_score.reasoning")
@@ -341,13 +337,15 @@ def _archived_predicate(archived: bool | None) -> dict[str, list[Any]] | None:
     return {"archived": [True]} if archived else {"archived": [False, None]}
 
 
-def _cut_page(rows: list[dict[str, Any]], limit: int) -> tuple[list[dict[str, Any]], tuple[Any, str] | None]:
+def _cut_page(
+    rows: list[dict[str, Any]], limit: int, *, order_by: str = "created_at"
+) -> tuple[list[dict[str, Any]], tuple[Any, str] | None]:
     """A page of ``limit`` rows cut from a read of ``limit + 1``, and the next page's ``after``: the page's last row's
-    ``(created_at, id)`` when the read found a row past it, else ``None``."""
+    ``(order_by, id)`` when the read found a row past it, else ``None``."""
     if len(rows) <= limit:
         return rows, None
     page = rows[:limit]
-    return page, (page[-1].get("created_at"), str(page[-1].get("id")))
+    return page, (page[-1].get(order_by), str(page[-1].get("id")))
 
 
 class CaseRecordings(NamedTuple):
@@ -744,6 +742,10 @@ class RunStore(JobStore, Protocol):
         """See :meth:`EvalStorage.set_eval_run_archived`."""
         ...
 
+    def clear_eval_run_results_priced(self, run_id: str, scope_id: str, /) -> bool:
+        """See :meth:`EvalStorage.clear_eval_run_results_priced`."""
+        ...
+
     def query_non_terminal_eval_runs(self, scope_id: str, /) -> NonTerminalRunScan:
         """See :meth:`EvalStorage.query_non_terminal_eval_runs`."""
         ...
@@ -1034,6 +1036,9 @@ def _require_field_in(store: DocumentStore) -> None:
 #: only orders analyses, so choosing one never ships the rest. An analysis stored in parts holds none of them in its
 #: head; one stored whole holds them all.
 _ANALYSIS_HEAVY_FIELDS: tuple[str, ...] = ("aspects", "campaign_bundle", "document", "resolutions", "design_snapshot")
+
+#: How many times a document stored whole is read to be split before one written again each time is left as it is.
+_SPLIT_ATTEMPTS: Final = 3
 
 #: Each type a document too large for one row is stored in parts of (``kernel/stored_parts.py``): its part model and
 #: the fields its head keeps.
@@ -1590,7 +1595,7 @@ class EvalStorage:
     # EvalCampaign — the analysis hub
     # =========================================================================
 
-    def save_campaign(self, campaign: EvalCampaign) -> None:
+    def save_campaign(self, campaign: EvalCampaign, *, if_match: str | None = None) -> None:
         """Persist a campaign in the scope it names, once the document it writes is shown to read back.
 
         Every scope's campaign listing reads every campaign, so one campaign that could not be read back would
@@ -1598,8 +1603,11 @@ class EvalStorage:
         instance can hold what its stored read refuses; the write is held to the stored read before it is made.
 
         :param campaign: The campaign.
+        :param if_match: The etag the campaign was loaded with (:meth:`load_campaign_with_etag`): the write lands only
+            if nothing wrote since. None writes whatever is stored, which only a create may ask for.
         :raises ValidationFailedError: The document would not read back; nothing was written.
-        :raises StorageError: The write failed.
+        :raises ConflictError: ``if_match`` was given and the stored campaign has moved on, or is gone.
+        :raises StorageError: Any other write failure.
         """
         document = campaign.to_dict()
         try:
@@ -1610,11 +1618,24 @@ class EvalStorage:
                 f"written: {unreadable}",
                 remedy=SCHEMA_REMEDY,
             ) from unreadable
-        self._save(document)
+        self._save(document, if_match=if_match)
 
     def load_campaign(self, campaign_id: str, scope_id: str) -> EvalCampaign | None:
         """Load a campaign by id within a scope."""
         return self._load(EvalCampaign, campaign_id, scope_id)
+
+    def load_campaign_with_etag(self, campaign_id: str, scope_id: str) -> tuple[EvalCampaign | None, str | None]:
+        """Load a campaign plus the token a conditional write of it must present (:meth:`save_campaign`).
+
+        :param campaign_id: The campaign's id.
+        :param scope_id: The scope it lives in.
+        :return: ``(campaign, etag)``, or ``(None, None)`` when no campaign resolves there.
+        """
+        data, etag = self._store.get_with_etag(campaign_id, scope_id)
+        data = self._of_type(EvalCampaign, data)
+        if data is None:
+            return None, None
+        return self._hydrate(EvalCampaign, data), etag
 
     def list_campaigns(
         self,
@@ -1707,6 +1728,7 @@ class EvalStorage:
     def load_analysis(self, analysis_id: str, scope_id: str) -> EvalAnalysis | None:
         """Load an analysis by id within a scope, joined from its parts when it is stored in parts.
 
+        :raises ValidationError: It does not read under this build's model.
         :raises UnreadableRecordError: Its parts do not join (one is missing or altered).
         """
         data = self._of_type(EvalAnalysis, self._store.get(analysis_id, scope_id))
@@ -1727,10 +1749,7 @@ class EvalStorage:
         :param scope_id: The scope it lives in.
         :return: ``True`` or ``False`` for a stored analysis, ``None`` when none resolves.
         """
-        data = self._of_type(EvalAnalysis, self._store.get(analysis_id, scope_id))
-        if data is None:
-            return None
-        return data.get("archived") is True
+        return self.analyses_archived([analysis_id], scope_id).get(analysis_id)
 
     def analyses_archived(self, analysis_ids: Sequence[str], scope_id: str, /) -> dict[str, bool]:
         """Whether each named analysis is archived, read off the documents in one batch read, hydrating none.
@@ -1792,35 +1811,105 @@ class EvalStorage:
         joined = [self._joined(item, scope_id) for item in sorted(items, key=_analysis_order, reverse=True)]
         return self._hydrate_all(EvalAnalysis, joined)
 
-    def iter_analyses_by_campaign(self, campaign_id: str, scope_id: str, /) -> Iterator[EvalAnalysis]:
-        """Every analysis of a campaign, newest first as :meth:`list_analyses_by_campaign` orders them, read
-        :data:`ANALYSES_PAGE` at a time.
+    def list_analysis_heads_page(
+        self,
+        scope_id: str,
+        *,
+        limit: int,
+        after: tuple[Any, str] | None = None,
+        campaign_id: str | None = None,
+    ) -> tuple[list[dict[str, Any]], tuple[Any, str] | None]:
+        """One page of the scope's stored analyses, newest first by ``(created_at, id)``, without their evidence.
 
-        For a listing that reads each analysis whole and keeps only a line of it. One key read orders the campaign's
-        analyses with their bundles, memo and resolutions left out (as :meth:`load_reported_analysis` reads them), then
-        the analyses are read by id a page at a time, each page when the walk reaches it. A walk holds one page of whole
-        analyses, never the campaign's every one. An analysis deleted between the key read and its page's read is not
-        yielded.
+        The store leaves every frozen bundle out before it ships a row, and no analysis is read through its model, so a
+        page costs the same however large its analyses are. Read through
+        :func:`~threetears.evals.schema.store_port.page_by_doc_type`, so a store that declares ``after`` pages in its
+        backend. One row past the page is asked for, so the next page's ``after`` is None exactly when none remains.
 
-        :param campaign_id: The campaign.
-        :param scope_id: The scope it lives in.
-        :return: The analyses, newest first.
-        :raises ValidationError: A stored analysis does not read under this build's model, when its page is read.
+        :param scope_id: The scope.
+        :param limit: The page's size, at least 1.
+        :param after: Where the page starts: the ``after`` of the page before, or None for the first.
+        :param campaign_id: Only this campaign's analyses; None for every campaign's.
+        :return: The page's stored rows without their evidence, and the next page's ``after``.
         """
-        keys = self._store.by_doc_type(
-            "eval_analysis", scope_id, campaign_id=campaign_id, exclude=_ANALYSIS_HEAVY_FIELDS
+        field_eq: dict[str, Any] = {} if campaign_id is None else {"campaign_id": campaign_id}
+        rows = page_by_doc_type(
+            self._store,
+            "eval_analysis",
+            scope_id,
+            order_by="created_at",
+            limit=limit + 1,
+            after=after,
+            exclude=_ANALYSIS_HEAVY_FIELDS,
+            **field_eq,
         )
-        ids = [str(key["id"]) for key in sorted(keys, key=_analysis_order, reverse=True)]
-        del keys
-        for start in range(0, len(ids), ANALYSES_PAGE):
-            page = ids[start : start + ANALYSES_PAGE]
-            place = {analysis_id: index for index, analysis_id in enumerate(page)}
-            rows = self._store.get_many("eval_analysis", page, scope_id)
-            rows.sort(key=lambda row: place.get(str(row.get("id")), len(place)))
-            analyses = self._hydrate_all(EvalAnalysis, [self._joined(row, scope_id) for row in rows])
-            # Dropped before the page is handed out, so the walk holds one page's analyses and no copy of their rows.
-            del rows
-            yield from analyses
+        return _cut_page(rows, limit)
+
+    def load_analysis_heads(self, analysis_ids: Sequence[str], scope_id: str, /) -> list[dict[str, Any]]:
+        """The named analyses without their evidence, in one read, in no order; one that is not stored is absent.
+
+        :param analysis_ids: The analyses.
+        :param scope_id: The scope they live in.
+        :return: Their stored rows without their evidence.
+        """
+        return self._store.get_many("eval_analysis", list(analysis_ids), scope_id, keep=sorted(ANALYSIS_HEAD_FIELDS))
+
+    def reported_analysis_heads(self, campaign_ids: Sequence[str], scope_id: str, /) -> dict[str, dict[str, Any]]:
+        """Each named campaign's reported analysis (:meth:`load_reported_analysis`) without its evidence, in one read.
+
+        :param campaign_ids: The campaigns. Empty asks the store nothing.
+        :param scope_id: The scope they live in.
+        :return: Campaign id -> the stored row, without its evidence, of its newest analysis that is not archived; a
+            campaign with none is absent.
+        """
+        rows = self._store.by_doc_type(
+            "eval_analysis",
+            scope_id,
+            field_in={"campaign_id": list(campaign_ids), "archived": [False, None]},
+            exclude=_ANALYSIS_HEAVY_FIELDS,
+        )
+        # Oldest first, so the newest of each campaign is the one left.
+        return {str(row["campaign_id"]): row for row in sorted(rows, key=_analysis_order)}
+
+    def keep_analysis_listed(self, analysis_id: str, scope_id: str, listed: dict[str, Any], /) -> bool:
+        """Keep what a listing says of an analysis with it, so the next listing reads it off the analysis's head.
+
+        The one field is set in place (:data:`~threetears.evals.kernel.stored_parts.LISTED_FIELD`), so an analysis
+        deleted meanwhile stays deleted and an archive landing beside it is kept.
+
+        :param analysis_id: The analysis.
+        :param scope_id: The scope it lives in.
+        :param listed: What a listing says of it, as JSON.
+        :return: Whether it was kept; False when no such analysis is stored.
+        :raises StorageError: The write failed.
+        """
+        return self._set_analysis_fields(analysis_id, scope_id, {LISTED_FIELD: listed})
+
+    def set_analysis_archived(
+        self, analysis_id: str, scope_id: str, /, *, archived: bool, reason: str | None = None
+    ) -> bool:
+        """Set an analysis's ``archived`` flag and its reason in place, writing nothing else of it.
+
+        The store sets the two fields on the document it holds, or writes nothing when it holds none, so an archive
+        racing a delete never brings the analysis back.
+
+        :param analysis_id: The analysis.
+        :param scope_id: The scope it lives in.
+        :param archived: The flag's new value.
+        :param reason: Why it is archived; None for none.
+        :return: Whether it was written; False when no such analysis is stored.
+        :raises StorageError: The write failed.
+        """
+        return self._set_analysis_fields(analysis_id, scope_id, {"archived": archived, "archived_reason": reason})
+
+    def _set_analysis_fields(self, analysis_id: str, scope_id: str, fields: dict[str, Any]) -> bool:
+        """Set top-level fields of one stored analysis in place; False when none is stored under the id."""
+        try:
+            return self._store.merge_fields(analysis_id, scope_id, fields)
+        # prawduct:ok-broad-except — DB write boundary; re-raised as a typed eval error
+        except Exception as e:
+            log.error("Failed to set %s on analysis %s (scope %s) — %s", sorted(fields), analysis_id, scope_id, e)
+            raise StorageError(f"failed to write eval_analysis '{analysis_id}': {e}") from e
 
     def delete_analysis(self, analysis_id: str, scope_id: str) -> bool:
         """Delete an analysis by id within a scope, and its parts, raw, reporting whether the analysis was there.
@@ -1879,6 +1968,27 @@ class EvalStorage:
         with _read_outage(f"report snapshot {snapshot_id!r}"):
             return bool(self._store.get_many(doc_type, [snapshot_id], scope_id, keep=("id",)))
 
+    def report_docs_standing(
+        self, snapshots: Mapping[str, str], scope_id: str, /
+    ) -> tuple[dict[str, Any], frozenset[str]]:
+        """Which of the named report documents, and of the snapshots they were written from, are still stored.
+
+        Two reads that keep a field or two, whatever the number of documents, for a listing that already holds what
+        each document says.
+
+        :param snapshots: Report document id -> the id of the snapshot it was written from. Empty asks nothing.
+        :param scope_id: The scope they live in.
+        :return: Each stored document's id -> the version it was written under, and the snapshots stored.
+        :raises StorageError: The store failed to answer.
+        """
+        if not snapshots:
+            return {}, frozenset()
+        doc_type = EvalReportSnapshot.model_fields["doc_type"].default
+        with _read_outage("report documents and their snapshots"):
+            docs = self._store.get_many("eval_report_doc", list(snapshots), scope_id, keep=("id", "schema_version"))
+            held = self._store.get_many(doc_type, sorted(set(snapshots.values())), scope_id, keep=("id",))
+        return {str(doc["id"]): doc.get("schema_version") for doc in docs}, frozenset(str(row["id"]) for row in held)
+
     def delete_report_snapshot(self, snapshot_id: str, scope_id: str) -> bool:
         """Delete a report snapshot by id within a scope, raw, reporting whether there was one.
 
@@ -1900,7 +2010,8 @@ class EvalStorage:
         The parts go first, each only where it is not already stored (a part's id names its content, so a stored one
         holds the same text), and the head last, so a stored head never names a part that was not written. Then every
         part of the head that the stored head does not name is deleted: the parts of the content it held before, or,
-        when the head was not written because one is already stored (``create_only``), the parts this write added. A
+        when the head was not written because one is already stored (``create_only``), the parts this write added. The
+        parts the stored head names are looked for once more, and any that is gone is written again. A
         write that fails part way leaves parts no head names, which the next write of the same content reuses and
         :meth:`drop_derived` sweeps.
 
@@ -1921,32 +2032,37 @@ class EvalStorage:
             self._drop_unnamed_parts(doc_type, head_id, scope_id)
             raise
         self._drop_unnamed_parts(doc_type, head_id, scope_id)
+        # A split of the same content that lost its race may have taken these parts back before this head landed.
+        self._put_back_parts(doc_type, head_id, scope_id, parts)
 
-    def _write_parts(self, doc_type: str, parts: list[dict[str, Any]], scope_id: str) -> None:
+    def _write_parts(self, doc_type: str, parts: list[dict[str, Any]], scope_id: str) -> list[dict[str, Any]]:
         """Write each of a document's parts that is not already stored, each read through its part model first.
 
         A part's id names its head, its content's digest and its place, so a part stored under the id holds the same
         text: rewriting an unchanged document writes no part, and a write retried after a failure part way writes only
-        the parts it did not reach.
+        the parts it did not reach. Returns the parts it wrote.
         """
         if not parts:
-            return
+            return []
         part_type = _part_type(doc_type)
         wanted = [str(part["id"]) for part in parts]
         held = {str(row["id"]) for row in self._store.get_many(part_type, wanted, scope_id, keep=("id",))}
         part_model = _STORED_IN_PARTS[doc_type][0]
-        for part in parts:
-            if part["id"] not in held:
-                self._save(part_model.model_validate(part).to_dict())
+        unheld = [part for part in parts if part["id"] not in held]
+        for part in unheld:
+            self._save(part_model.model_validate(part).to_dict())
+        return unheld
 
     def _joined(self, row: dict[str, Any], scope_id: str) -> dict[str, Any]:
-        """A stored row of a type stored in parts, as the whole document: itself when stored whole, else its head
-        joined to its parts, read :data:`_PARTS_PAGE` at a time.
+        """A stored row of a type stored in parts, as the whole document its model reads: itself when stored whole, else
+        its head joined to its parts, read :data:`_PARTS_PAGE` at a time; without what a listing keeps beside it
+        (:data:`~threetears.evals.kernel.stored_parts.LISTED_FIELD`), which is no part of it.
 
         :raises UnreadableRecordError: The head's parts do not join: one is missing, or their text is not what the
             head digested.
         """
         doc_type = str(row.get("doc_type"))
+        row = {field: value for field, value in row.items() if field != LISTED_FIELD}
         try:
             part_ids = manifest_part_ids(row)
             if part_ids is None:
@@ -1965,9 +2081,32 @@ class EvalStorage:
     def _drop_unnamed_parts(self, doc_type: str, head_id: str, scope_id: str) -> int:
         """Delete every part stored for ``head_id`` that the head stored under it does not name; every one when no
         head is stored. Returns how many were deleted."""
+        named = self._named_parts(doc_type, head_id, scope_id)
+        rows = self._store.by_doc_type(_part_type(doc_type), scope_id, exclude=("text",), head_id=head_id)
+        return sum(1 for row in rows if str(row["id"]) not in named and self._store.delete(str(row["id"]), scope_id))
+
+    def _take_back_parts(self, doc_type: str, head_id: str, scope_id: str, written: list[dict[str, Any]]) -> None:
+        """Delete the parts a refused write of ``head_id`` added, but for any its stored head names: another write of
+        the same content names the same parts. A head stored while they are deleted may name them, so it is read once
+        more, and what it names is written again."""
+        named = self._named_parts(doc_type, head_id, scope_id)
+        gone = [part for part in written if part["id"] not in named]
+        for part in gone:
+            self._store.delete(str(part["id"]), scope_id)
+        self._put_back_parts(doc_type, head_id, scope_id, gone)
+
+    def _put_back_parts(self, doc_type: str, head_id: str, scope_id: str, parts: list[dict[str, Any]]) -> None:
+        """Write again each of ``parts`` that the head stored under ``head_id`` names and the store no longer holds; none
+        where the document was deleted or replaced meanwhile, whose parts no head would name."""
+        if parts:
+            named = self._named_parts(doc_type, head_id, scope_id)
+            self._write_parts(doc_type, [part for part in parts if part["id"] in named], scope_id)
+
+    def _named_parts(self, doc_type: str, head_id: str, scope_id: str) -> set[str]:
+        """The ids of the parts the head stored under ``head_id`` names; none when no head is stored, or it is whole."""
         stored = self._store.get_many(doc_type, [head_id], scope_id, keep=("id", MANIFEST_FIELD))
         try:
-            named = set(manifest_part_ids(stored[0]) or ()) if stored else set()
+            return set(manifest_part_ids(stored[0]) or ()) if stored else set()
         except PartsUnjoined as unjoined:
             # A head whose manifest names nothing readable names no part: every part stored for it is unreachable.
             log.warning(
@@ -1977,9 +2116,7 @@ class EvalStorage:
                 scope_id,
                 unjoined,
             )
-            named = set()
-        rows = self._store.by_doc_type(_part_type(doc_type), scope_id, exclude=("text",), head_id=head_id)
-        return sum(1 for row in rows if str(row["id"]) not in named and self._store.delete(str(row["id"]), scope_id))
+            return set()
 
     def save_report_doc(self, report: EvalReportDoc, *, sessions: Sequence[EvalReportSession] = ()) -> None:
         """Persist a report document and the sessions that wrote it, in the scope it names, where none is stored yet.
@@ -2177,6 +2314,20 @@ class EvalStorage:
         )
         return self._hydrate_all(EvalAnalysisAttempt, items)
 
+    def load_attempts_storing(self, analysis_ids: Sequence[str], scope_id: str, /) -> dict[str, EvalAnalysisAttempt]:
+        """The generation attempt that stored each named analysis, in one read.
+
+        :param analysis_ids: The analyses. Empty asks the store nothing.
+        :param scope_id: The scope they live in.
+        :return: Analysis id -> the attempt that stored it; an analysis no attempt records is absent.
+        """
+        items = self._store.by_doc_type(
+            "eval_analysis_attempt", scope_id, field_in={"analysis_id": list(analysis_ids)}, order_by="created_at"
+        )
+        # Newest first, as a campaign's attempts list, so the newest naming an analysis is the one kept.
+        attempts = self._hydrate_all(EvalAnalysisAttempt, items)
+        return {str(attempt.analysis_id): attempt for attempt in reversed(attempts)}
+
     def save_insight(self, insight: EvalInsight) -> None:
         """Persist an insight in the scope it names."""
         self._save(insight.to_dict())
@@ -2219,6 +2370,32 @@ class EvalStorage:
             field_eq["source_campaign_id"] = source_campaign_id
         items = self._store.by_doc_type("eval_insight", scope_id, order_by="observed_at", descending=True, **field_eq)
         return self._hydrate_all(EvalInsight, items)
+
+    def query_insights_page(
+        self,
+        scope_id: str,
+        *,
+        limit: int,
+        after: tuple[Any, str] | None = None,
+        subject_id: str | None = None,
+        source_campaign_id: str | None = None,
+    ) -> tuple[list[EvalInsight], tuple[Any, str] | None]:
+        """One page of :meth:`query_insights`, newest observation first by ``(observed_at, id)``.
+
+        :param scope_id: The scope.
+        :param limit: The page's size, at least 1.
+        :param after: Where the page starts: the ``after`` of the page before, or None for the first.
+        :param subject_id: As :meth:`query_insights` takes it.
+        :param source_campaign_id: As :meth:`query_insights` takes it.
+        :return: The page's insights, and the next page's ``after``: None when no insight remains.
+        """
+        asked = {"subject_id": subject_id, "source_campaign_id": source_campaign_id}
+        field_eq: dict[str, Any] = {field: value for field, value in asked.items() if value is not None}
+        rows = page_by_doc_type(
+            self._store, "eval_insight", scope_id, order_by="observed_at", limit=limit + 1, after=after, **field_eq
+        )
+        page, after_page = _cut_page(rows, limit, order_by="observed_at")
+        return self._hydrate_all(EvalInsight, page), after_page
 
     def load_insight(self, insight_id: str, scope_id: str) -> EvalInsight | None:
         """Load an insight by id within a scope."""
@@ -2267,6 +2444,44 @@ class EvalStorage:
         items = self._store.by_doc_type("blind_read", scope_id, order_by="created_at", descending=False, **field_eq)
         return self._hydrate_all(BlindRead, items)
 
+    def query_blind_reads_page(
+        self,
+        scope_id: str,
+        *,
+        limit: int,
+        after: tuple[Any, str] | None = None,
+        campaign_id: str | None = None,
+    ) -> tuple[list[BlindRead], tuple[Any, str] | None]:
+        """One page of the scope's blind reads, oldest first by ``(created_at, id)``, the campaign filter in the read.
+
+        A read carries the evidence of every output it shows, so a listing reads the page it serves and no more;
+        :meth:`query_blind_reads` reads them all. Read through
+        :func:`~threetears.evals.schema.store_port.page_by_doc_type`, so a store that declares ``after`` pages in its
+        backend. One row past the page is asked for, so the next page's ``after`` is ``None`` exactly when no read
+        remains.
+
+        :param scope_id: The scope.
+        :param limit: The page's size, at least 1.
+        :param after: Where the page starts: the ``after`` of the page before, or ``None`` for the first.
+        :param campaign_id: Only the reads drawn over this campaign; ``None`` for every read.
+        :return: The page's reads, and the last one's ``(created_at, id)``: the next page's ``after``, or ``None`` when
+            no read remains past it.
+        :raises UnreadableRecordError: A read on the page does not validate under this build's model.
+        """
+        field_eq: dict[str, Any] = {} if campaign_id is None else {"campaign_id": campaign_id}
+        rows = page_by_doc_type(
+            self._store,
+            "blind_read",
+            scope_id,
+            order_by="created_at",
+            descending=False,
+            limit=limit + 1,
+            after=after,
+            **field_eq,
+        )
+        page, after_page = _cut_page(rows, limit)
+        return self._hydrate_all(BlindRead, page), after_page
+
     # =========================================================================
     # ClaimRead — a stratified draw of one claim criterion's graded claims and the answers given to it (durable v17.10)
     # =========================================================================
@@ -2305,6 +2520,46 @@ class EvalStorage:
         field_eq: dict[str, Any] = {} if campaign_id is None else {"campaign_id": campaign_id}
         items = self._store.by_doc_type("claim_read", scope_id, order_by="created_at", descending=False, **field_eq)
         return self._hydrate_all(ClaimRead, items)
+
+    def query_claim_reads_page(
+        self,
+        scope_id: str,
+        *,
+        limit: int,
+        after: tuple[Any, str] | None = None,
+        campaign_id: str | None = None,
+    ) -> tuple[list[ClaimRead], tuple[Any, str] | None]:
+        """One page of :meth:`query_claim_reads`, oldest first by ``(created_at, id)``: a read carries the evidence of
+        every claim it shows, so a listing reads the page it serves and no more.
+
+        :param scope_id: The scope.
+        :param limit: The page's size, at least 1.
+        :param after: Where the page starts: the ``after`` of the page before, or None for the first.
+        :param campaign_id: Only the reads drawn over this campaign; None for every read.
+        :return: The page's reads, and the next page's ``after``: None when no read remains.
+        """
+        field_eq: dict[str, Any] = {} if campaign_id is None else {"campaign_id": campaign_id}
+        rows = page_by_doc_type(
+            self._store,
+            "claim_read",
+            scope_id,
+            order_by="created_at",
+            descending=False,
+            limit=limit + 1,
+            after=after,
+            **field_eq,
+        )
+        page, after_page = _cut_page(rows, limit)
+        return self._hydrate_all(ClaimRead, page), after_page
+
+    def claim_read_draws(self, scope_id: str) -> list[tuple[str, str, str]]:
+        """When each claim read in the scope was drawn and over what: ``(id, created_at, population digest)``, read
+        without the claims, the answers or the repeats it holds."""
+        rows = self._store.by_doc_type("claim_read", scope_id, exclude=("items", "answers", "repeats", "report"))
+        return [
+            (str(row["id"]), str(row.get("created_at")), str((row.get("draw") or {}).get("population_digest")))
+            for row in rows
+        ]
 
     # =========================================================================
     # EvalSchedule — a stored, versioned launch a host's trigger re-runs — and its slots' records
@@ -2744,6 +2999,7 @@ class EvalStorage:
         limit: int,
         after: tuple[Any, str] | None = None,
         include_archived: bool = False,
+        template_id: str | None = None,
         elide_payload: frozenset[str] = frozenset(),
     ) -> RunsPage:
         """One page of :meth:`query_eval_runs_isolating`: newest first by ``(created_at, id)``, the status in the read.
@@ -2764,12 +3020,15 @@ class EvalStorage:
         :param after: Where the page starts: the ``after`` of the page before, or ``None`` for the first.
         :param include_archived: Read archived runs too. By default the read leaves them out, unreadable rows
             included, since the stored flag is matched by the store, not read by the model.
+        :param template_id: Only the runs launched from this template, a predicate of the read. ``None`` for every run.
         :param elide_payload: As :meth:`query_eval_runs` takes it.
         :return: The page.
         :raises UnreadableRunError: A run read, but writing it lost was refused by a model.
         """
         field_eq: dict[str, Any] = {}
         field_in: dict[str, list[Any]] = dict(_archived_predicate(None if include_archived else False) or {})
+        if template_id is not None:
+            field_eq["template_id"] = template_id
         if status:
             asked = sorted({status} | (NON_TERMINAL_RUN_STATUSES if status == RUN_LOST_STATUS else set()))
             if len(asked) == 1:
@@ -2913,6 +3172,24 @@ class EvalStorage:
         # prawduct:ok-broad-except — DB write boundary; re-raised as a typed eval error
         except Exception as e:
             log.error("Failed to set archived on eval run %s (scope %s) — %s", run_id, scope_id, e)
+            raise StorageError(f"failed to write eval_run '{run_id}': {e}") from e
+
+    def clear_eval_run_results_priced(self, run_id: str, scope_id: str, /) -> bool:
+        """Leave unrecorded, in place, whether a run's results are priced (``EvalRun.results_priced``).
+
+        For a caller about to change which results the run holds: unrecorded, a launch pricer counts them instead of
+        trusting what the run said of others. The one field is written, as :meth:`set_eval_run_archived` writes its own.
+
+        :param run_id: The run whose results are about to change.
+        :param scope_id: The scope it lives in.
+        :return: ``True`` when the run was written; ``False`` when there is no such run.
+        :raises StorageError: The write failed.
+        """
+        try:
+            return self._store.merge_fields(run_id, scope_id, {"results_priced": None})
+        # prawduct:ok-broad-except — DB write boundary; re-raised as a typed eval error
+        except Exception as e:
+            log.error("Failed to clear results_priced on eval run %s (scope %s) — %s", run_id, scope_id, e)
             raise StorageError(f"failed to write eval_run '{run_id}': {e}") from e
 
     def _hydrate_runs(self, items: list[dict[str, Any]], elide_payload: frozenset[str], scope_id: str) -> list[EvalRun]:
@@ -4106,7 +4383,9 @@ class EvalStorage:
         exclude: Sequence[str] = (),
         **field_eq: Any,
     ) -> list[dict[str, Any]]:
-        """The engine's documents of one type in a scope, verbatim as the store returns them, never hydrated.
+        """The engine's documents of one type in a scope, as the store returns them, never hydrated: verbatim but for
+        what a listing keeps beside an analysis (:data:`~threetears.evals.kernel.stored_parts.LISTED_FIELD`), which is
+        no part of it and is worked out again wherever it is listed.
 
         For an export, which hands a document on as stored (under its id, with every field it holds) rather than as
         this build's model reads it: nothing is validated, settled or projected, so a document this build would
@@ -4127,6 +4406,8 @@ class EvalStorage:
         """
         if doc_type not in DOC_TYPE_FACTS:
             raise ValueError(f"{doc_type!r} is not one of the engine's document types; a host's own are its to read")
+        if doc_type == "eval_analysis":
+            exclude = (*exclude, LISTED_FIELD)
         if ids is not None:
             if field_eq:
                 raise ValueError("stored_documents reads by ids or by fields, not both")
@@ -4231,7 +4512,7 @@ class EvalStorage:
                 )
         return deleted
 
-    def split_stored_documents(self, scopes: Iterable[str]) -> dict[str, int]:
+    def split_stored_documents(self, scopes: Iterable[str]) -> DocumentsSplit:
         """Store in parts every analysis and report snapshot in the scopes named that was stored whole and exceeds one
         stored row's bound, leaving every other document as it is.
 
@@ -4239,47 +4520,70 @@ class EvalStorage:
         (``kernel/stored_parts.py``), and one stored whole, by this build or an earlier one, still reads whole. This is
         the one-time step that shrinks the rows written whole before parts existed: each such document is read raw,
         one at a time, its parts are written, and its head replaces the whole row only if nothing wrote it since the
-        read (``if_match``), so it is safe while the engine runs. A document already in parts, one that fits a row, and
-        one written under another regenerable version (refused on read; :meth:`drop_derived` clears it) are left as
-        they are. Running it again splits nothing it split before.
+        read (``if_match``), so it is safe while the engine runs. One written meanwhile is read and split again; one
+        written again every time is left whole, handed back and named in a warning, for the next run. One already in parts,
+        one that fits a row, and one written under another regenerable version (refused on read; :meth:`drop_derived`
+        clears it) are left as they are. Running it again splits nothing it split before, and two may run at
+        once.
 
         :param scopes: The scopes whose documents to split.
-        :return: How many documents of each type were split, summed over the scopes.
+        :return: How many documents of each type were split, summed over the scopes, and each document left whole
+            because another writer changed it every time it was read.
         :raises StorageError: A write failed; the documents split before it stay split, and running it again resumes.
         """
         counts: dict[str, int] = dict.fromkeys(_STORED_IN_PARTS, 0)
+        left_whole: list[DocumentLeftWhole] = []
         for scope_id in scopes:
             for doc_type in _STORED_IN_PARTS:
-                split = sum(
-                    1
-                    for doc_id in list(self._store.iter_by_doc_type(doc_type, scope_id))
-                    if self._split_whole(doc_type, doc_id, scope_id)
-                )
+                split = 0
+                for doc_id in list(self._store.iter_by_doc_type(doc_type, scope_id)):
+                    outcome = self._split_whole(doc_type, doc_id, scope_id)
+                    if outcome == "split":
+                        split += 1
+                    elif outcome == "left_whole":
+                        left_whole.append(DocumentLeftWhole(scope_id=scope_id, doc_type=doc_type, doc_id=doc_id))
                 counts[doc_type] += split
                 if split:
                     log.warning(
                         "split_stored_documents: stored %d %s docs in parts in scope=%s", split, doc_type, scope_id
                     )
-        return counts
+        return DocumentsSplit(counts=counts, left_whole=left_whole)
 
-    def _split_whole(self, doc_type: str, doc_id: str, scope_id: str) -> bool:
-        """Store one document written whole in parts when it exceeds a row's bound; whether it was."""
-        row, etag = self._store.get_with_etag(doc_id, scope_id)
-        if row is None or row.get("doc_type") != doc_type or MANIFEST_FIELD in row:
-            return False
-        if row.get("schema_version") != REGENERABLE_SCHEMA_VERSION:
-            return False
-        head, parts = split_document(row, part_doc_type=_part_type(doc_type), head_fields=_STORED_IN_PARTS[doc_type][1])
-        if not parts:
-            return False
-        self._write_parts(doc_type, parts, scope_id)
-        try:
-            self._save(head, if_match=etag)
-        except ConflictError:
-            # Written since the read: the document stored now names its own parts, and the ones written here go.
-            self._drop_unnamed_parts(doc_type, doc_id, scope_id)
-            return False
-        return True
+    def _split_whole(self, doc_type: str, doc_id: str, scope_id: str) -> Literal["split", "nothing", "left_whole"]:
+        """Store one document written whole in parts when it exceeds a row's bound: whether it was, had nothing to split,
+        or was left whole because another writer changed it every time it was read."""
+        for _ in range(_SPLIT_ATTEMPTS):
+            row, etag = self._store.get_with_etag(doc_id, scope_id)
+            if row is None or row.get("doc_type") != doc_type or MANIFEST_FIELD in row:
+                return "nothing"
+            if row.get("schema_version") != REGENERABLE_SCHEMA_VERSION:
+                return "nothing"
+            head, parts = split_document(
+                row, part_doc_type=_part_type(doc_type), head_fields=_STORED_IN_PARTS[doc_type][1]
+            )
+            if not parts:
+                return "nothing"
+            written = self._write_parts(doc_type, parts, scope_id)
+            try:
+                self._save(head, if_match=etag)
+            except ConflictError:
+                # Written since the read, so the parts written here go, and only those: another writer may have stored
+                # its own and not yet the head that names them. The document may still be whole (archiving one rewrites
+                # a field), so it is read again.
+                self._take_back_parts(doc_type, doc_id, scope_id, written)
+                continue
+            # Another split of the same content may have taken these parts back before the head that names them landed.
+            self._put_back_parts(doc_type, doc_id, scope_id, parts)
+            return "split"
+        log.warning(
+            "split_stored_documents: %s %s in scope=%s was written each of the %d times it was read, so it is still "
+            "stored whole; run the split again",
+            doc_type,
+            doc_id,
+            scope_id,
+            _SPLIT_ATTEMPTS,
+        )
+        return "left_whole"
 
     def drop_derived(self, scopes: Iterable[str]) -> DerivedDropped:
         """Delete every derived document in the scopes named — analyses, insights, report plans, snapshots, the parts
@@ -4295,7 +4599,10 @@ class EvalStorage:
         profile is the one that does not come back by itself: it is recorded only when an operator runs
         ``judge_profiles_record`` over its judge campaign's runs, and until then every campaign that took its judges'
         tier from it falls back to its own evidence's tier. So each dropped profile's runs are returned
-        (:attr:`DerivedDropped.judge_profiles`), read raw before the delete, to record it again from. Cassettes, which are regenerable records rather than derived ones, are left
+        (:attr:`DerivedDropped.judge_profiles`), read raw before the delete, to record it again from. A drop that fails
+        part-way returns nothing, so the profiles go last, after every scope's other documents, and each one's runs are
+        logged before it is deleted: running the drop again returns the profiles still there, and the log holds the
+        rest. Cassettes, which are regenerable records rather than derived ones, are left
         in place: a corpus is re-captured only when the cassette's own format moves. It iterates ids and deletes raw,
         like :meth:`drop_all_analyses`, because the documents it exists to remove are the ones no current model can
         read.
@@ -4309,11 +4616,24 @@ class EvalStorage:
         derived = sorted(doc_type for doc_type, facts in DOC_TYPE_FACTS.items() if facts.origin == "derived")
         counts: dict[str, int] = dict.fromkeys(derived, 0)
         profiles: list[DroppedJudgeProfile] = []
-        for scope_id in scopes:
-            for doc_type in derived:
+        named = list(scopes)
+        # Everything that regenerates by itself first, then the one kind that does not.
+        for doc_type in sorted(derived, key=lambda held: held == "eval_judge_profile"):
+            for scope_id in named:
                 if doc_type == "eval_judge_profile":
-                    profiles += self._judge_profile_runs(scope_id)
-                dropped = self._delete_every(doc_type, scope_id)
+                    held = self._judge_profile_runs(scope_id)
+                    for profile in held:
+                        log.warning(
+                            "drop_derived: dropping judge profile %s from scope=%s, recorded from runs %s",
+                            profile.profile_id,
+                            scope_id,
+                            profile.run_ids,
+                        )
+                    profiles += held
+                    # Those read here and no other: one recorded since is of this build, and nobody was told its runs.
+                    dropped = sum(1 for profile in held if self._store.delete(profile.profile_id, scope_id))
+                else:
+                    dropped = self._delete_every(doc_type, scope_id)
                 counts[doc_type] += dropped
                 if dropped:
                     log.warning("drop_derived: dropped %d %s docs from scope=%s", dropped, doc_type, scope_id)
@@ -4347,6 +4667,25 @@ class EvalStorage:
             for doc_id in list(self._store.iter_by_doc_type(doc_type, scope_id))
             if self._store.delete(doc_id, scope_id)
         )
+
+
+@dataclass(frozen=True)
+class DocumentLeftWhole:
+    """A document :meth:`EvalStorage.split_stored_documents` left whole: another writer changed it each time it was read,
+    so the split is to be run again."""
+
+    scope_id: str
+    doc_type: str
+    doc_id: str
+
+
+@dataclass(frozen=True)
+class DocumentsSplit:
+    """What :meth:`EvalStorage.split_stored_documents` did: a count of the documents split per type, a type with none at 0,
+    and each document it left whole."""
+
+    counts: dict[str, int]
+    left_whole: list[DocumentLeftWhole]
 
 
 @dataclass(frozen=True)
@@ -4407,6 +4746,8 @@ __all__ = [
     "CassetteStore",
     "DefinitionStore",
     "DerivedDropped",
+    "DocumentLeftWhole",
+    "DocumentsSplit",
     "DroppedJudgeProfile",
     "EvalRunScan",
     "EvalStorage",

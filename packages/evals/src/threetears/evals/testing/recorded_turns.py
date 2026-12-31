@@ -54,6 +54,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar, Self
 
+from threetears.evals.kernel.runner_spend import noting_misses
 from threetears.evals.schema.turns import (
     ToolResultClearing,
     ThinkingBinding,
@@ -323,6 +324,8 @@ class _PaidReplyRefused(RecordingRefused, TurnReplyRefused):
         TurnReplyRefused.__init__(self, str(refused), reply=reply)
         self.path = refused.path
         self.remedy = refused.remedy
+        # A completion's slot: this refusal's paid reply is a turn's, carried as `reply`.
+        self.paid = None
 
 
 class _Session:
@@ -343,21 +346,23 @@ class _Session:
         clearing: ToolResultClearing | None = None,
         binding: ThinkingBinding | None = None,
     ) -> TurnReply:
-        return await self._book.turn(
-            self._name,
-            self._snapshot,
-            system=system,
-            messages=messages,
-            tools=tools,
-            max_tokens=max_tokens,
-            clearing=clearing,
-            binding=binding,
-        )
+        with noting_misses():  # a runner may catch a miss and answer anyway: its cell still fails
+            return await self._book.turn(
+                self._name,
+                self._snapshot,
+                system=system,
+                messages=messages,
+                tools=tools,
+                max_tokens=max_tokens,
+                clearing=clearing,
+                binding=binding,
+            )
 
     def turn_price_ceiling(
         self, *, system: str, messages: Sequence[TurnMessage], tools: Sequence[TurnToolSpec], max_tokens: int
     ) -> TurnCeiling | None:
-        return self._book.ceiling(self._name, system=system, messages=messages, tools=tools, max_tokens=max_tokens)
+        with noting_misses():
+            return self._book.ceiling(self._name, system=system, messages=messages, tools=tools, max_tokens=max_tokens)
 
     async def refresh_prices(self) -> object:
         return await self._book.refresh_prices()

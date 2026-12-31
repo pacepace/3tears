@@ -10,7 +10,7 @@ shipped text does where the arm's own editor names it otherwise; the criterion a
 with two editors, bounces left uncompared, an editor's own reading (must-fix findings open, report finished) deciding,
 the read's keep standing in for the readings it folds in, or the preference over the pairs both finished deciding the
 gate, or printed without its pair count (a disclosure since the owner's ruling of 2026-11-09); a live run's refusal
-coming after its directory is made; the shipped skill as its own candidate reading anything but cannot tell apart.
+coming after its directory is made; the shipped skill as its own candidate reading anything but undecided.
 """
 
 from __future__ import annotations
@@ -160,7 +160,7 @@ def test_the_shipped_skill_as_its_own_candidate_reads_not_separated(
     assert "Does the gate read the shipped-again skill as writing better reports than the shipped skill?" in text
     assert "| the read answers promote | " in text
     # One editor, so bounces are compared, and no sentence says the editors differ.
-    assert "| bounces do not separate | cannot tell apart | yes |" in text
+    assert "| bounces do not separate | undecided | yes |" in text
     assert "editor.md differs" not in text
     assert "PASS means the fixed judge prefers" not in text and "| Analyst rounds |" not in text
 
@@ -188,9 +188,9 @@ def test_a_candidate_runs_dry_and_the_record_names_it_by_its_digest(
     )
     # Two editors: bounces, counted before any editor sees a page, are compared; each editor's own readings are not,
     # and the read's decision, which folds them in, gives way to the readings it would otherwise decide on.
-    assert "| bounces do not separate | cannot tell apart | yes |" in printed
-    assert f"| Must-fix findings open | cannot tell apart | {NOT_COMPARED} |" in printed
-    assert f"| Report finished | cannot tell apart | {NOT_COMPARED} |" in printed
+    assert "| bounces do not separate | undecided | yes |" in printed
+    assert f"| Must-fix findings open | undecided | {NOT_COMPARED} |" in printed
+    assert f"| Report finished | undecided | {NOT_COMPARED} |" in printed
     assert "| the read answers promote |" not in printed
     assert "| no other gated reading regressed, and every guardrail held | none regressed | yes |" in printed
     assert re.search(
@@ -211,7 +211,7 @@ def test_a_candidate_runs_dry_and_the_record_names_it_by_its_digest(
     assert "7 of 7 pairs had both pages stored finished." in after
     assert "| Arm | Bounces | Analyst rounds | Reports |" in after
     assert f"| {SHIPPED} | 0 | 7 | 7 |" in after and f"| {RENAMED} | 0 | 7 | 7 |" in after
-    assert f"Bounces for {RENAMED}: cannot tell apart, read beside each arm's analyst rounds" in after
+    assert f"Bounces for {RENAMED}: undecided, read beside each arm's analyst rounds" in after
     # Each arm's recordings are keyed by its own skill digest.
     assert f"recordings/{RENAMED}-{digest[:12]}-" in printed
     assert f"recordings/{SHIPPED}-{load_skill().digest[:12]}-" in printed

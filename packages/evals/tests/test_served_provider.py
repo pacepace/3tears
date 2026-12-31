@@ -27,11 +27,7 @@ from threetears.evals.analysis.analyst.facts import campaign_overview
 from threetears.evals.analysis.bundle.schema import ArmPricing
 from threetears.evals.analysis.report.block_spec import block_look
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.parts.tables import arms_table
-from threetears.evals.analysis.report.parts.words import (
-    SERVED_BY_IN_PART_TEMPLATE,
-    SERVED_BY_TEMPLATE,
-)
+from threetears.evals.analysis.report.parts.tables import arms_key
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report_input import Pricing, ReportInput
 from threetears.evals.analysis.report_input_build import report_input
@@ -140,9 +136,9 @@ def _trials(usage: Sequence[Sequence[RoleUsage]]) -> list[tuple[EvalRun, list[Ev
 
 
 def _fast(built: ReportInput) -> tuple[Pricing | None, dict[str, Any]]:
-    """The candidate arm's pricing in the report input, and its options table row."""
-    table = arms_table(built, block_look(built, fact_arms(built)), (), forms=PageForms.of(built))
-    (row,) = [row for row in table.rows if row["option"].value is not None and FAST in str(row["option"].value)]
+    """The candidate arm's pricing in the report input, and its row of the arms key."""
+    table = arms_key(built, block_look(built, fact_arms(built)), forms=PageForms.of(built)).table
+    (row,) = [row for row in table.rows if FAST in str(row["arm"].value)]
     pricings: list[Pricing | None] = [
         board.pricing for arm, board in built.scoreboard.items() if FAST in arm and board.pricing is not None
     ]
@@ -150,7 +146,7 @@ def _fast(built: ReportInput) -> tuple[Pricing | None, dict[str, Any]]:
     return pricing, row
 
 
-def test_the_census_names_the_recorded_upstream_and_the_options_table_says_served_by_it() -> None:
+def test_the_census_names_the_recorded_upstream_and_the_arms_key_says_served_by_it() -> None:
     trials = _trials([[_candidate(upstream=UPSTREAM)] for _ in range(CASES)])
     _, bundle, _ = aspect_bundle(trials)
     (board,) = [row for row in bundle.scoreboard if row.pricing is not None and row.pricing.providers]
@@ -161,17 +157,16 @@ def test_the_census_names_the_recorded_upstream_and_the_options_table_says_serve
     built = report_input(campaign_over(trials))
     _, row = _fast(built)
     assert row["priced_by"].value == "openrouter:reported"
-    assert row["priced_by"].flag == SERVED_BY_TEMPLATE.format(providers=UPSTREAM)
+    assert row["served_by"].value == UPSTREAM
     assert [arm.served_by for arm in campaign_overview(built, "snap").arms if arm.served_by] == [[UPSTREAM]]
 
 
-def test_an_arm_whose_rows_recorded_no_upstream_names_none_and_its_page_reads_as_before() -> None:
-    """No provider is guessed, and the cell says nothing it did not say before any was recorded, so a page built over
-    calls recorded then is unchanged (and a judge comparing such pages is asked what its recordings were keyed on)."""
+def test_an_arm_whose_rows_recorded_no_upstream_names_none() -> None:
+    """No provider is guessed: the key has no column for who served a call no arm's rows say it of."""
     built = report_input(campaign_over(_trials([[_candidate(upstream=None)] for _ in range(CASES)])))
     pricing, row = _fast(built)
     assert pricing is not None and pricing.providers == [] and not pricing.providers_in_part
-    assert (row["priced_by"].value, row["priced_by"].flag) == ("openrouter:reported", None)
+    assert row["priced_by"].value == "openrouter:reported" and "served_by" not in row
     assert '"providers_in_part"' not in built.model_dump_json(), "left out while False"
     assert not [arm for arm in campaign_overview(built, "snap").arms if arm.served_by]
 
@@ -187,7 +182,7 @@ def test_an_arm_whose_rows_recorded_an_upstream_for_some_calls_says_the_rest_wer
     built = report_input(campaign_over(trials))
     pricing, row = _fast(built)
     assert pricing is not None and pricing.providers_in_part
-    assert row["priced_by"].flag == SERVED_BY_IN_PART_TEMPLATE.format(providers=UPSTREAM)
+    assert row["served_by"].value == f"{UPSTREAM}, the rest not recorded"
     (arm,) = [arm for arm in campaign_overview(built, "snap").arms if arm.served_by]
     assert (arm.served_by, arm.served_by_in_part) == ([UPSTREAM], True)
 

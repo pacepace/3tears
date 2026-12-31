@@ -73,7 +73,7 @@ def _keys_resolve(node: Any, held: ReportInput) -> None:
 def test_by_default_the_bars_warn_and_the_survivors_are_the_decisions(name: str) -> None:
     held = _held(name)
     result = dominance(held, limit=200)
-    assert result.bars_as == "warnings" and not result.notes
+    assert result.bars_as == "warnings" and not any("bars_as" in note for note in result.notes)
     assert [row.arm.removeprefix("arm:") for row in result.survivors] == surviving_options(held)
 
 

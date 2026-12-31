@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Annotated, Any, assert_never
@@ -301,7 +302,8 @@ async def _refuse_what_any_arm_would_refuse(
     :param arms: Its arms, as the sweep records them.
     :param scope_id: The scope it runs in.
     :return: What quoting the arms told the caller beside refusing nothing: what each arm's kind disclosed and each
-        served-model check that could not be made, once, in arm order.
+        served-model check that could not be made, in arm order (:func:`_told`). Each arm is left recording the
+        overlays its quote settled.
     :raises ValidationFailedError: An arm's launch would be refused, named with its arm; the schedule is one latency
         cannot be read under; or it runs more arms at once than the host admits, or than one launch may start.
     :raises NotFoundError: The template, or the case set, is not in the scope.
@@ -323,9 +325,9 @@ async def _refuse_what_any_arm_would_refuse(
             f"({settings.name_of('max_launch_arms')}={settings.max_launch_arms})",
             remedy=f"pass arm_schedule='sequential', or sweep at most {settings.max_launch_arms} arms",
         )
-    notices: list[str] = []
+    told: dict[str, Sequence[str]] = {}
     for arm in arms:
-        notices += await _refuse_what_an_arm_would_refuse(
+        told[arm.label] = await _refuse_what_an_arm_would_refuse(
             host,
             template_id=arguments.template_id,
             subject_id=arguments.subject_id,
@@ -333,7 +335,25 @@ async def _refuse_what_any_arm_would_refuse(
             arm=arm,
             scope_id=scope_id,
         )
-    return list(dict.fromkeys(notices))
+    return _told(told, arms=len(arms))
+
+
+def _told(told: Mapping[str, Sequence[str]], *, arms: int) -> list[str]:
+    """What quoting a sweep's arms told, each notice once, in the order told: as it was told where every arm of the
+    sweep was told it, else opening with the arms it is of, since two arms may be told opposite things.
+
+    :param told: Each quoted arm's notices, by the arm's label.
+    :param arms: How many arms the sweep has.
+    :return: The notices.
+    """
+    labels: dict[str, list[str]] = {}
+    for label, notices in told.items():
+        for notice in notices:
+            labels.setdefault(notice, []).append(repr(label))
+    return [
+        notice if len(of) == arms else f"{'arm' if len(of) == 1 else 'arms'} {', '.join(of)}: {notice}"
+        for notice, of in labels.items()
+    ]
 
 
 async def _refuse_what_an_arm_would_refuse(
@@ -347,6 +367,9 @@ async def _refuse_what_an_arm_would_refuse(
 ) -> list[str]:
     """Quote one arm by the launch's own rule, from what the sweep records it launches with, and refuse it on any
     refusal, naming the arm.
+
+    The arm is left recording the overlays its quote settled (:attr:`~threetears.evals.run.ArmPlan.pinned_overlays`), so
+    it launches as it was announced, whatever its scope changes before its turn.
 
     :return: What quoting the arm told its caller beside its price (:attr:`~threetears.evals.run.LaunchQuote.notices`):
         what its kind disclosed, then each served-model check that could not be made.
@@ -380,6 +403,9 @@ async def _refuse_what_an_arm_would_refuse(
             f"arm {arm.label!r} would be refused: " + "; ".join(str(verdict.refusal) for verdict in refused_arms),
             remedy="; ".join(dict.fromkeys(str(verdict.remedy) for verdict in refused_arms)),
         )
+    (quoted,) = quote.arms
+    if quoted.plan is not None and (pinned := quoted.plan.pinned_overlays) is not None:
+        arm.arguments = own.model_copy(update={"overlays": pinned.model_dump(mode="json", exclude_unset=True)})
     return list(quote.notices)
 
 
@@ -599,11 +625,11 @@ async def sweep_resume(
             unfinished.append((arm.label, run.id))
     take_up, refused = await take_up_arms(launch, unfinished, scope_id, max_cost_usd=max_cost_usd)
     refusals += refused
-    notices = list(take_up.notices)
+    told: dict[str, Sequence[str]] = {}
     for arm in never_launched:
         assert shared is not None  # an arm the sweep holds no arguments for was refused above
         try:
-            notices += await _refuse_what_an_arm_would_refuse(
+            told[arm.label] = await _refuse_what_an_arm_would_refuse(
                 host,
                 template_id=sweep.template_id,
                 subject_id=sweep.subject_id,
@@ -615,6 +641,7 @@ async def sweep_resume(
             refusals.append(refusal)
     if refusals:
         raise refused_as_one(f"sweep '{sweep.id}'", refusals)
+    notices = [*take_up.notices, *_told(told, arms=len(sweep.arms))]
     if not take_up.arms and not never_launched:
         raise ValidationFailedError(
             f"every arm of sweep '{sweep.id}' has ended completed or failed, so there is nothing to take up",
@@ -935,6 +962,7 @@ class _SweepRun:
             self.sweep.campaign_id,
             self.sweep.scope_id,
             [run.id for run in runs],
+            profile=eval_host.profile,
         )
 
     def _recorded(self, arm: SweepArmRecord) -> tuple[SweepLaunchArguments, SweepArmArguments]:

@@ -48,7 +48,7 @@ FACTORY = "packages.evals.tests.fixtures.courierhost:courier_profile"
 NAME, GROUP, STRATUM = "courierhost", "courier-planner", "host"
 
 #: An insight whose statement a shipped note holds, word for word: it leads to that note.
-RETOLD = {"doc_type": "eval_insight", "id": "insight-1", "name": "Neither candidate is   better on anything."}
+RETOLD = {"doc_type": "eval_insight", "id": "insight-1", "name": "No measure leans   their way with a luck of 10%"}
 
 #: An analysis no note names.
 UNTOLD = {"doc_type": "eval_analysis", "id": "analysis-1", "name": "analysis 2026-10-30T14:09:11+00:00 planner-pro"}

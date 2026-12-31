@@ -71,8 +71,9 @@ _DRAWN_BY_FORMAT = {
 }
 
 #: The kit's formats whose digits are their own (kit.js ``K_FMTS``, which reads no digits for them): a count whole, an
-#: amount in thousands of dollars, a duration in its own unit. Every other format a chart names says its digits.
-_FIXED_DIGITS = frozenset({"int", "usdk", "dur"})
+#: amount in dollars by money's one rule or in thousands of them, a duration in its own unit. Every other format a chart
+#: names says its digits.
+_FIXED_DIGITS = frozenset({"int", "usd", "usdk", "dur"})
 
 #: A kit format naming its digits: ``pct:1``, ``+num:0``.
 _NAMED_DIGITS = re.compile(r"\+?[a-z]+:\d")
@@ -203,8 +204,8 @@ def test_a_gate_matrix_and_a_lattice_draw_each_cost_as_the_page_s_money_writes_i
     matrix, lattice = charts["r1/r1-anchor/gate_matrix"], charts["r3/r3-anchor/lattice"]
 
     assert _costs(matrix)[:4] == [
-        (24.0, "$24 per 1,000 conversations"),
-        (58.0, "$58 per 1,000 conversations"),
+        (24.0, "$24.00 per 1,000 conversations"),
+        (58.0, "$58.00 per 1,000 conversations"),
         (4.6, "$4.60 per 1,000 conversations"),
         (8.9, "$8.90 per 1,000 conversations"),
     ]
@@ -212,7 +213,7 @@ def test_a_gate_matrix_and_a_lattice_draw_each_cost_as_the_page_s_money_writes_i
         (180.0, "$180 per 1,000,000 turns"),
         (260.0, "$260 per 1,000,000 turns"),
         (610.0, "$610 per 1,000,000 turns"),
-        (28.0, "$28 per 1,000,000 turns"),
+        (28.0, "$28.00 per 1,000,000 turns"),
     ]
     _, body = matrix.data.table([])  # type: ignore[union-attr]
     assert body[0][3] == "Passes, $4.60 per 1,000 conversations"

@@ -81,28 +81,23 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any, Final, Literal, Protocol
 
-from pydantic import ConfigDict, Field, ValidationError
+from pydantic import ConfigDict, Field
 
 from threetears.evals.kernel.authored import strict_response_format
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
+from threetears.evals.kernel.claims.calls import guided, recorded_reply, unreadable_reason
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.claims.verbatim import EXCERPT_RULE, VERBATIM_FOLD, excerpt_span
-from threetears.evals.kernel.provider import describe_incomplete_completion, extract_json
+from threetears.evals.kernel.provider import extract_json
 from threetears.evals.kernel.usage_capture import RoleUsageLedger
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.kernel.capped_completion import call_ceiling
 from threetears.evals.schema.claims import Segment
-from threetears.evals.schema.completion import (
-    CompletionClient,
-    CompletionProtocolDefect,
-    CompletionResult,
-    sent_settings_of,
-)
+from threetears.evals.schema.completion import CompletionClient
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.models import (
     CLAIM_DROPPED_FLOOR,
     CLAIM_DROPPED_SHARE,
-    MODEL_DEFAULT_TEMPERATURE,
     ClaimCall,
     DroppedClaim,
     RepairBudget,
@@ -250,29 +245,6 @@ def filler(chars: int) -> str:
     :return: The filler.
     """
     return _FILLER * chars
-
-
-def claim_call(role: Literal["extract", "truth", "ground", "repair", "web"], completion: CompletionResult) -> ClaimCall:
-    """One completion as a claim grade records its call: the role, and the judge's identity as the reply reported it.
-
-    :param role: What the call was asked.
-    :param completion: The completion.
-    :return: The call.
-    :raises CompletionProtocolDefect: The completion carries no ``temperature``, or a ``sent_settings`` of the wrong
-        type.
-    """
-    try:
-        sent = completion.temperature
-    except AttributeError as missing:
-        raise CompletionProtocolDefect(
-            completion, "temperature", "a claim's grade records the temperature each call was sent at"
-        ) from missing
-    return ClaimCall(
-        role=role,
-        served_model=getattr(completion, "served_model", None) or None,
-        judge_temperature=MODEL_DEFAULT_TEMPERATURE if sent is None else float(sent),
-        judge_sent_settings=sent_settings_of(completion),
-    )
 
 
 _CLAIM_PROPERTIES: Final[dict[str, Any]] = {
@@ -563,7 +535,7 @@ class ClaimExtractor:
         return self._with_guidance(_REPAIR_SYSTEM_PROMPT)
 
     def _with_guidance(self, prompt: str) -> str:
-        return prompt + _GUIDANCE_HEADING + self.guidance.strip() if self.guidance.strip() else prompt
+        return guided(prompt, heading=_GUIDANCE_HEADING, guidance=self.guidance)
 
     async def extract(
         self, segments: Sequence[Segment], *, ledger: RoleUsageLedger, calls: list[ClaimCall] | None = None
@@ -667,18 +639,21 @@ class ClaimExtractor:
         :param reason: The failure the call names to the model, for a call that asks again; None for a first ask.
         :raises ClaimGradingFailed: The reply was cut short.
         """
-        completion = await self.client.generate(system=system, user=user, response_format=response_format)
-        ledger.add_llm_result(completion)
-        call = claim_call(role, completion)
-        calls.append(call)
-        if self.sink is not None:
-            self.sink.write(call, step="extract", reason=reason)
-        cut_short = describe_incomplete_completion(completion)
-        if cut_short is not None:
-            raise ClaimGradingFailed(
-                f"the claim extractor's reply was cut short: {cut_short}", loss="cut_short", step="extract"
-            )
-        return completion.content
+        content, _ = await recorded_reply(
+            self.client,
+            role=role,
+            step="extract",
+            system=system,
+            user=user,
+            response_format=response_format,
+            ledger=ledger,
+            calls=calls,
+            sink=self.sink,
+            reason=reason,
+            named="the claim extractor's reply",
+            failure_step="extract",
+        )
+        return content
 
     async def _list(
         self, cell: tuple[Segment, ...], ledger: RoleUsageLedger, calls: list[ClaimCall]
@@ -701,13 +676,13 @@ class ClaimExtractor:
                 response_format=self.response_format,
                 ledger=ledger,
                 calls=calls,
-                reason=None if unreadable is None else _unreadable(unreadable),
+                reason=None if unreadable is None else unreadable_reason(unreadable),
             )
             try:
                 return _read_listing(content, len(cell))
             except ValueError as refused:
                 unreadable = refused
-                user = _AGAIN_TEMPLATE.format(user=first, failure=_unreadable(refused))
+                user = _AGAIN_TEMPLATE.format(user=first, failure=unreadable_reason(refused))
         raise ClaimGradingFailed(
             f"the claim extractor's reply did not parse in {_ATTEMPTS} attempts", loss="unreadable", step="extract"
         ) from unreadable
@@ -753,21 +728,10 @@ class ClaimExtractor:
         try:
             repaired = _Repaired.model_validate(extract_json(content))
         except ValueError as refused:
-            return item, f"{failure}; and the last correction could not be used: {_unreadable(refused)}"
+            return item, f"{failure}; and the last correction could not be used: {unreadable_reason(refused)}"
         fixed = _ListedClaim(segment=item.segment, **repaired.model_dump())
         listed_after = [*listed[:position], fixed, *listed[position + 1 :]]
         return fixed, _faults(listed_after, cell).get(position)
-
-
-def _unreadable(refused: ValueError) -> str:
-    """Why a reply could not be read, in a line a model can act on."""
-    if isinstance(refused, ValidationError):
-        problems = "; ".join(
-            f"{'/'.join(str(part) for part in error['loc']) or 'the reply'}: {error['msg']}"
-            for error in refused.errors()[:5]
-        )
-        return f"it is not the shape the response format states ({problems})"
-    return str(refused)
 
 
 def _read_listing(content: str, segments: int) -> list[_ListedClaim]:

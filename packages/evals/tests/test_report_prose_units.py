@@ -157,6 +157,16 @@ def test_money_per_reply_under_a_cent_is_refused_where_costs_read_per_thousand()
     assert "under one cent" in why and "{scoreboard.September.reply_cost_usd|usd_per_1k}" in why
 
 
+def test_a_reply_s_cost_keyed_bare_is_named_the_count_its_page_states_costs_per() -> None:
+    """At a fortieth of r5's costs the page counts per 1,000,000: the fault says that count, never per 1,000 beside a
+    figure per 1,000,000."""
+    data = _data()
+    for stat in data["measures"]["production_replicating_cost"]["per_arm"].values():
+        stat["mean"] /= 40
+    why = _why("It costs {measure.production_replicating_cost.September.mean} a reply.", data=data)
+    assert "states its costs per 1,000,000 replies: key it per 1,000,000 replies" in why, why
+
+
 def test_money_per_reply_under_a_cent_keyed_per_thousand_passes() -> None:
     text = _replaced(
         *_RECOMMENDATION, "{cost_per_1k.September|usd_per_1k}", "{scoreboard.September.reply_cost_usd|usd_per_1k}"

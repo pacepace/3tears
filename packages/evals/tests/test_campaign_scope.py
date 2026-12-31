@@ -96,7 +96,7 @@ class TestAttachment:
             storage, _definition(), scope_id=_HOME, created_by="op", profile=_HOST, exploratory=True
         )
 
-        updated = campaigns.add_runs_to_campaign(storage, campaign.id, _HOME, ["run-here"])
+        updated = campaigns.add_runs_to_campaign(storage, campaign.id, _HOME, ["run-here"], profile=_HOST)
 
         assert updated.run_ids == ["run-here"]
         stored = storage.load_campaign(campaign.id, _HOME)
@@ -109,7 +109,7 @@ class TestAttachment:
         )
 
         with pytest.raises(ValidationFailedError, match="'run-there'.*scope 'scope-a'"):
-            campaigns.add_runs_to_campaign(storage, campaign.id, _HOME, ["run-there"])
+            campaigns.add_runs_to_campaign(storage, campaign.id, _HOME, ["run-there"], profile=_HOST)
 
         stored = storage.load_campaign(campaign.id, _HOME)
         assert stored is not None and stored.run_ids == ["run-here"]
@@ -122,7 +122,9 @@ class TestAttachment:
         )
         store.delete("run-here", _HOME)
 
-        assert campaigns.add_runs_to_campaign(storage, campaign.id, _HOME, ["run-here"]).run_ids == ["run-here"]
+        assert campaigns.add_runs_to_campaign(storage, campaign.id, _HOME, ["run-here"], profile=_HOST).run_ids == [
+            "run-here"
+        ]
 
 
 def test_the_evidence_reads_members_in_the_campaign_s_scope() -> None:

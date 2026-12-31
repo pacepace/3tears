@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import importlib.util
 import logging
 import os
+import socket
 import threading
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -22,6 +24,7 @@ import pytest
 
 from threetears.core.process_workers import ProcessWorkers, require_plain
 from threetears.interfaces.media import EXTRACTION_STATUS_COMPLETE, EXTRACTION_STATUS_FAILED
+from threetears.search import page_read
 from threetears.search.contracts import TransportFailed
 from threetears.search.contracts.candidate import Candidate, Locator
 from threetears.search.extract import (
@@ -384,6 +387,16 @@ def break_the_json_ld_and_then_the_date_read() -> None:
     htmldate.find_date = broken_date
 
 
+def break_the_json_ld_read() -> None:
+    """A worker initializer: the JSON-LD read alone raises, in the worker only, and the page reads without it."""
+    import trafilatura.metadata
+
+    def broken(tree: object, metadata: object) -> NoReturn:
+        raise RuntimeError("the JSON-LD reader broke")
+
+    trafilatura.metadata.extract_meta_json = broken
+
+
 def contained_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     """The records ``contain()`` wrote, in this process, from Extract's modules."""
     return [
@@ -517,3 +530,42 @@ async def test_a_page_whose_json_ld_cannot_be_read_keeps_its_text_title_and_date
     assert EXTRACTION_NOTES_FACET not in result.facets
     [record] = contained_records(caplog)
     assert record.getMessage() == "a page's JSON-LD could not be read; its title is read from its other markup"
+
+
+async def test_json_ld_a_worker_could_not_read_is_recorded_in_the_caller_s_though_the_page_reads_whole(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The page keeps its title and date and carries no note, so the host's own record is all that says it."""
+    page = f"{SITE}/article/42"
+    transport = RecordedFetchTransport({ROBOTS: ALLOW, page: RecordedPage(body=ARTICLE)})
+    pooled = InitializedPoolWorkers(break_the_json_ld_read)
+    try:
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            result = await extract(candidate(page), transport=transport, workers=pooled)
+    finally:
+        pooled.pool.shutdown(wait=True)
+
+    assert result.title == "Capybara habitats" and EXTRACTION_NOTES_FACET not in result.facets
+    [record] = contained_records(caplog)
+    assert record.getMessage() == "a page's JSON-LD could not be read; its title is read from its other markup"
+    assert record.extra_data["stage_pid"] != os.getpid()  # type: ignore[attr-defined]
+
+
+async def test_reading_a_page_asks_the_host_for_no_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A test runner that keeps a result only while what it read holds could keep none that read a page, since each read
+    asked the host who it is. Asked as the module loads instead, it counted against every test of the process, so the
+    module loads without asking too."""
+
+    def asked() -> str:
+        raise AssertionError("a page read asked the host for its name")
+
+    monkeypatch.setattr(socket, "gethostname", asked)
+    spec = importlib.util.spec_from_file_location("page_read_loaded_again", page_read.__file__)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(importlib.util.module_from_spec(spec))
+    page = f"{SITE}/article/42"
+    transport = RecordedFetchTransport({ROBOTS: ALLOW, page: RecordedPage(body=ARTICLE)})
+
+    result = await extract(candidate(page), transport=transport)
+
+    assert result.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_COMPLETE

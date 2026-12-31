@@ -248,7 +248,6 @@ async def _follow(
     step: RemedyStep,
     supplied: Mapping[str, Any],
     *,
-    control_model: str | None = None,
     before_results: Callable[[], None] = lambda: None,
 ) -> _Taken:
     """Take ``step`` as written: each call in order, every argument the step leaves to its taker from ``supplied``
@@ -265,15 +264,8 @@ async def _follow(
             for name, source in part.after.items():
                 if source == "launched_runs":
                     after[name] = list(taken.runs)
-                elif source == "created_campaign":
-                    after[name] = taken.campaign
                 else:
-                    ran = [
-                        run
-                        for run in taken.runs
-                        if (await _call(tool, host, "run_get", run_id=run))["candidate_model"] == control_model
-                    ]
-                    (after[name],) = ran
+                    after[name] = taken.campaign
             result = await _call(tool, host, str(part.action), **{**call, **given, **after})
             if part.action == "run_launch":
                 taken.runs += await _started_runs(tool, host, result)
@@ -531,7 +523,7 @@ async def test_a_confirmation_followed_in_order_reads_nothing_late_in_its_campai
         plan=Plan(4),
         setup=setup,
     )
-    assert step.limits == ["this_report_stays_flagged", "control_may_read_late", "axis_may_not_generate"]
+    assert step.limits == ["this_report_stays_flagged", "axis_may_not_generate"]
     held.clear()
 
     taken = await _follow(
@@ -542,7 +534,11 @@ async def test_a_confirmation_followed_in_order_reads_nothing_late_in_its_campai
             "name": "the confirmation",
             "behavior": "extraction",
             "question": "is the candidate extractor better than the control?",
-            "aspects": [{"label": "extract", "design": _design()}],
+            "campaign_arms": [
+                {"label": "today", "role": "control", "coordinates": {"model": CONTROL_MODEL}},
+                {"label": "candidate", "coordinates": {"model": CANDIDATE_MODEL}},
+            ],
+            "aspects": [{"label": "extract", "margin": 5, "design": _design()}],
             "floors": [],
             "variation_model": WRITER,
             "judge_model": None,
@@ -553,15 +549,15 @@ async def test_a_confirmation_followed_in_order_reads_nothing_late_in_its_campai
             "measure_latency": None,
             "arm_schedule": None,
         },
-        control_model=CONTROL_MODEL,
         before_results=held.set,
     )
 
     assert taken.campaign is not None
     _bundle_new, confirmed = _read(host, taken.campaign)
     assert not [entry.id for entry in confirmed.caveat_list or [] if entry.kind == "late"], (
-        "declared before its results, its control named from its runs before any was scored"
+        "its control, candidate and margin were declared before any of its runs existed"
     )
+    assert {arm.id for arm in confirmed.arms} == {"today", "candidate"}
     assert not _cases(host, taken.runs) & _cases(host, [run for runs in before.values() for run in runs])
     _bundle_again, again = _read(host, campaign_id)
     assert sorted(entry.id for entry in again.caveat_list or [] if entry.kind == "late") == flagged, (

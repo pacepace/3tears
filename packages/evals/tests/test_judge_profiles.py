@@ -34,6 +34,7 @@ from threetears.evals.analysis import summarize_run
 from threetears.evals.run import rate_result, update_template
 from threetears.evals.run.rejudge import judged_template
 from threetears.evals.schema import DEFAULT_JUDGE_TEMPERATURE, EvalResult, EvalTemplate, RubricDim, RubricScore
+from threetears.evals.schema.models import utc_now_iso
 from threetears.evals.storage import InMemoryDocumentStore
 from threetears.evals.kernel.storage import EvalStorage
 from packages.evals.tests.factories import make_eval_result, make_eval_run, make_template
@@ -430,7 +431,9 @@ def test_archiving_a_template_leaves_its_judged_runs_rejudgeable_with_their_inte
     unarchived = update_template(host, template.id, TOYHOST_SCOPE, {"archived": False})
     assert unarchived.updated_at == template.updated_at
 
-    edited = update_template(host, template.id, TOYHOST_SCOPE, {"intent": "Something else."})
+    # Straight to the store, as a build that edited a run template in place left one: `update_template` refuses it.
+    edited = unarchived.model_copy(update={"intent": "Something else.", "updated_at": utc_now_iso()})
+    store.save_template(edited)
     assert edited.updated_at > template.updated_at
     with pytest.raises(ValidationFailedError, match="was edited at"):
         judged_template(store, runs[0], TOYHOST_SCOPE)

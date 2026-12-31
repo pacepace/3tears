@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -970,6 +971,110 @@ async def test_a_cancel_mid_cell_records_the_cells_spend_before_ending_the_run()
     assert [row.cost_usd for row in result.usage] == [_SPENT_BEFORE_THE_FAULT]
     assert result.infra_error is not None and "cancelled with its run" in result.infra_error
     assert classify_result(result) is ResultOutcome.INFRA_EXCLUDE
+
+
+class _UnreadableProgressKind(ToyExtractorKind):
+    """A toy extractor whose reading of what it had done so far raises, so a cell cut short in it cannot be recorded."""
+
+    def __init__(self, *args: Any, cut: Callable[[], None], **kwargs: Any) -> None:
+        """Call ``cut`` once the cell is running: raise the interrupt there, or tell the test to cancel."""
+        super().__init__(*args, **kwargs)
+        self._cut = cut
+
+    async def invoke(self, instance: ToyExtractorInstance, test_case: EvalTestCase, sink: CellSink) -> CandidateOutput:
+        def unreadable() -> CandidateOutput:
+            raise RuntimeError("the kind could not say what it had done")
+
+        sink.report_progress(unreadable)
+        self._cut()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable: the cell is cut during this wait")
+
+
+def _unreadable(cut: Callable[[], None]) -> KindFor:
+    return lambda world: _UnreadableProgressKind(
+        client=ScriptedExtractionClient(), world=world, goal_checks=_TOY_CHECKS, cut=cut
+    )
+
+
+def _contained_errors(caplog: pytest.LogCaptureFixture, what: str) -> list[BaseException]:
+    """The failures recorded at error level under a line saying ``what``."""
+    return [
+        record.exc_info[1]
+        for record in caplog.records
+        if record.levelno == logging.ERROR
+        and what in record.getMessage()
+        and record.exc_info is not None
+        and record.exc_info[1] is not None
+    ]
+
+
+async def test_a_cancelled_cell_that_cannot_be_recorded_still_leaves_as_the_cancel(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The run was asked to stop: a kind that cannot say what its cut cell had done must not turn that into a failure."""
+    working = asyncio.Event()
+    drive, go = off_loop(_drive, _unreadable(working.set))
+    running = asyncio.ensure_future(go())
+    await working.wait()
+    running.cancel("the operator stopped it")
+
+    with pytest.raises(asyncio.CancelledError) as left:
+        await running
+
+    assert left.value.args == ("the operator stopped it",), "the cancel itself, not one made in its place"
+    (failed,) = _contained_errors(caplog, "a cancelled cell of run")
+    assert left.value.__cause__ is failed and str(failed) == "the kind could not say what it had done"
+    assert drive.results == []
+
+
+def test_an_interrupted_cell_that_cannot_be_recorded_still_leaves_as_the_interrupt(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """On a loop of its own, as a host's is: a Ctrl+C leaves the loop it lands on."""
+    pressed = KeyboardInterrupt()
+
+    def press() -> None:
+        raise pressed
+
+    drive, go = _drive(_unreadable(press))
+
+    with pytest.raises(KeyboardInterrupt) as left:
+        asyncio.run(go())
+
+    assert left.value is pressed
+    (failed,) = _contained_errors(caplog, "an interrupted cell of run")
+    assert pressed.__cause__ is failed and str(failed) == "the kind could not say what it had done"
+    assert drive.results == []
+
+
+async def test_a_cancelled_cell_whose_spend_cannot_be_counted_still_leaves_as_a_cancel(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The cut cell is saved, then counting its spend fails: the run still ends cancelled, the failure its cause."""
+
+    class _UncountableCap(EvalRunCostCap):
+        def record(self, cost_usd: float | None) -> None:
+            raise RuntimeError("the spend could not be counted")
+
+    kinds: list[_StillWorkingKind] = []
+
+    def kind_for(world: WorldRegistry) -> ToyExtractorKind:
+        kinds.append(_StillWorkingKind(client=ScriptedExtractionClient(), world=world, goal_checks=_TOY_CHECKS))
+        return kinds[-1]
+
+    drive, go = off_loop(_drive, kind_for, cap=_UncountableCap("run", 1.0, enabled=True))
+    running = asyncio.ensure_future(go())
+    await kinds[0].working.wait()
+    running.cancel()
+
+    with pytest.raises(asyncio.CancelledError) as left:
+        await running
+
+    (failed,) = _contained_errors(caplog, "a cut cell of run")
+    assert left.value.__cause__ is failed and str(failed) == "the spend could not be counted"
+    (result,) = drive.results
+    assert result.termination == "cancelled"
 
 
 # =============================================================================

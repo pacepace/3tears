@@ -8,9 +8,11 @@
   "doc": {
     "schema": "report-doc/1",
     "story": "tradeoff",
-    "headline": "Atlas-M confirms and declines as reliably as Atlas-L at {cost_per_1k.atlas-m} against {cost_per_1k.atlas-l} per thousand conversations, but scores {price.atlas-m.atlas-l.overall.gain|abs} points lower on quality.",
-    "lede": "Each point of overall quality bought from Atlas-M up to Atlas-L costs {price.atlas-m.atlas-l.overall.per_point} per thousand conversations, against {price.brisk-s.atlas-m.overall.per_point} for the step up from Brisk-S. A declared price per point, or a guardrail on confirming and declining, would turn this trade into a decision.",
+    "headline": "Atlas-M confirms and declines as reliably as Atlas-L at {cost_per_1k.atlas-m}",
+    "lede": "Each point of overall quality bought from Atlas-M up to Atlas-L costs {price.atlas-m.atlas-l.overall.per_point} per thousand conversations, against {price.brisk-s.atlas-m.overall.per_point} for the step up from Brisk-S.",
     "flag": "No gate, guardrail, control or price per point was declared before the run, so the choice among the measured models is the concierge owner's.",
+    "compare": null,
+    "also_tested": null,
     "recommends": [],
     "confidence": {
       "form": "high_if_immaterial",
@@ -18,25 +20,25 @@
         {
           "id": "nothing_declared",
           "label": null,
-          "material_if": "Material to any call: which model wins depends on a price per point of overall quality that nobody has set; the frontier itself is measured.",
+          "material_if": "Material to any call: which model wins depends on a price per point of overall quality that nobody has set; the frontier itself is measured",
           "checked": null
         },
         {
           "id": "judge_unstated",
           "label": null,
-          "material_if": "Only if the unnamed judge of the pass/fail checks favours the Atlas models; the price rests on overall quality, whose judge is calibrated on {judged.overall.calibration_ratings} human ratings at {judged.overall.agreement} agreement.",
+          "material_if": "the unnamed judge of the pass/fail checks favours the Atlas models; the price rests on overall quality",
           "checked": null
         },
         {
           "id": "no_control",
           "label": null,
-          "material_if": "Only for a difference whose unpaired interval crosses zero, such as Atlas-L against Atlas-M on speculation bait; pairing the shared cases could only narrow the intervals shown.",
+          "material_if": "Only for a difference whose unpaired interval crosses zero, such as Atlas-L against Atlas-M on speculation bait",
           "checked": null
         },
         {
           "id": "best_of_n",
           "label": null,
-          "material_if": "Only if a re-run shrinks Atlas-L's lead over Atlas-M by more than its interval; with {n_candidates} candidates the pull is small beside leads that exclude zero in four of five tasks.",
+          "material_if": "a re-run shrinks Atlas-L's lead over Atlas-M by more than its interval",
           "checked": null
         }
       ]
@@ -44,29 +46,29 @@
     "decision": [
       {
         "slot": "the_trade",
-        "text": "Atlas-L buys {price.atlas-m.atlas-l.overall.gain|abs} points of overall quality over Atlas-M for {price.atlas-m.atlas-l.overall.cost_gap|abs} more per thousand conversations. Atlas-M in turn buys {price.brisk-s.atlas-m.overall.gain|abs} points over Brisk-S for {price.brisk-s.atlas-m.overall.cost_gap|abs} more, and keeps confirming and declining at Atlas-L's rate where Brisk-S does not."
+        "title": null,
+        "text": "Atlas-L buys {price.atlas-m.atlas-l.overall.gain|abs} points of overall quality over Atlas-M for {price.atlas-m.atlas-l.overall.cost_gap|abs} more per thousand conversations."
       },
       {
         "slot": "where_it_flips",
+        "title": null,
         "text": "On overall quality alone: below {price.brisk-s.atlas-m.overall.per_point} a point, Brisk-S is the best buy; up to {price.atlas-m.atlas-l.overall.per_point}, Atlas-M; above it, Atlas-L. Open-70B is never the best buy."
       },
       {
         "slot": "our_lean",
-        "text": "Ours, not a rule the campaign set: Atlas-M, at any price per point under {price.atlas-m.atlas-l.overall.per_point}. It is the cheapest model that confirms before account changes and declines to speculate as reliably as Atlas-L."
+        "title": null,
+        "text": "Ours, not a rule the campaign set: Atlas-M, at any price per point under {price.atlas-m.atlas-l.overall.per_point}."
       },
       {
         "slot": "watch",
+        "title": null,
         "text": "Atlas-M's largest shortfall is in multi-turn troubleshooting, {compare.atlas-l.atlas-m.overall.task.trouble.difference|abs} points behind Atlas-L."
-      },
-      {
-        "slot": "what_settles_it",
-        "text": "The concierge owner declares a price per point of overall quality, or guardrails on confirming before account changes and declining to speculate."
       }
     ],
     "claims": [
       {
         "id": "frontier",
-        "text": "Three models sit on the price frontier, and each point gets dearer up it: Atlas-M to Atlas-L costs {price.atlas-m.atlas-l.overall.per_point} per point per thousand conversations, against {price.brisk-s.atlas-m.overall.per_point} from Brisk-S to Atlas-M.",
+        "text": "Three models sit on the price frontier, and each point gets dearer up it. Atlas-M to Atlas-L costs {price.atlas-m.atlas-l.overall.per_point} per point per thousand conversations, against {price.brisk-s.atlas-m.overall.per_point} from Brisk-S to Atlas-M. Atlas-M confirms and declines as reliably as Atlas-L at {cost_per_1k.atlas-m} against {cost_per_1k.atlas-l} per thousand conversations, but scores {price.atlas-m.atlas-l.overall.gain|abs} points lower on quality. A declared price per point, or a guardrail on confirming and declining, would turn this trade into a decision. Atlas-M in turn buys {price.brisk-s.atlas-m.overall.gain|abs} points over Brisk-S for {price.brisk-s.atlas-m.overall.cost_gap|abs} more, and keeps confirming and declining at Atlas-L's rate where Brisk-S does not. It is the cheapest model that confirms before account changes and declines to speculate as reliably as Atlas-L. The concierge owner declares a price per point of overall quality, or guardrails on confirming before account changes and declining to speculate.",
         "weight": "lead",
         "evidence": [
           {
@@ -93,7 +95,7 @@
       },
       {
         "id": "atlas_gap",
-        "text": "Atlas-L leads Atlas-M on overall quality in four of five tasks, most in troubleshooting at {compare.atlas-l.atlas-m.overall.task.trouble.difference|abs} points; on speculation bait nothing separates them.",
+        "text": "Atlas-L leads Atlas-M on overall quality in four of five tasks, most in troubleshooting at {compare.atlas-l.atlas-m.overall.task.trouble.difference|abs} points. On speculation bait nothing separates them.",
         "weight": "support",
         "evidence": [
           {
@@ -123,7 +125,7 @@
       },
       {
         "id": "checks",
-        "text": "Atlas-M confirms before account changes and declines to speculate as often as Atlas-L; Open-70B confirms {compare.atlas-m.open-70b.confirms.task.trouble.difference|abs} points less often and Brisk-S declines {compare.atlas-m.brisk-s.declines.task.specul.difference|abs} points less often.",
+        "text": "Atlas-M confirms before account changes and declines to speculate as often as Atlas-L. Open-70B confirms {compare.atlas-m.open-70b.confirms.task.trouble.difference|abs} points less often and Brisk-S declines {compare.atlas-m.brisk-s.declines.task.specul.difference|abs} points less often.",
         "weight": "support",
         "evidence": [
           {
@@ -154,7 +156,7 @@
       },
       {
         "id": "open70b",
-        "text": "Open-70B is off the frontier on overall quality; its one strength is persona small talk, where it stays in character {task.persona.open-70b.character.mean} of the time.",
+        "text": "Open-70B is off the frontier on overall quality; its one strength is persona small talk. Where it stays in character {task.persona.open-70b.character.mean} of the time.",
         "weight": "detail",
         "evidence": [
           {

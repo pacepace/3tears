@@ -37,7 +37,7 @@ from threetears.evals.run import (
     seed_eval_definitions,
 )
 from threetears.evals.run.definition_digests import template_case_content_digest, template_case_digest
-from threetears.evals.schema import EvalTemplate, EvalTestCase, ReferenceKey
+from threetears.evals.schema import EvalTemplate, EvalTestCase, ReferenceEntity, ReferenceFact, ReferenceKey
 from packages.evals.tests.clock_support import frozen_clock
 from packages.evals.tests.factories import memory_storage
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE
@@ -355,6 +355,28 @@ def test_a_key_written_with_a_repeated_alias_a_repeated_fact_or_a_self_alias_is_
         case = _case(reference=written).test_case(template)
         assert (case.content_hash, case.id) == (clean.content_hash, clean.id), written
         assert case.to_dict()["reference"] == clean.to_dict()["reference"], written
+
+
+def test_facts_are_kept_in_claim_then_source_order_and_once_each() -> None:
+    """The order every stored key and its digests were written in: by claim, then by source, a repeat once."""
+    said = [("B", "u2"), ("A b", "u1"), ("A", "u2"), ("A", "u1"), ('A"', "u1"), ("Ä", "u1"), ("A", "u1")]
+    entity = ReferenceEntity(name="X", facts=tuple(ReferenceFact(claim=c, source_url=u) for c, u in said))
+
+    kept = [(fact.claim, fact.source_url) for fact in entity.facts]
+
+    assert kept == [("A", "u1"), ("A", "u2"), ("A b", "u1"), ('A"', "u1"), ("B", "u2"), ("Ä", "u1")]
+
+
+def test_two_facts_differing_in_any_field_are_two_facts() -> None:
+    """The whole fact is compared, so a field a fact gains later keeps two facts apart without a change here."""
+
+    class _DatedFact(ReferenceFact):
+        as_of: str
+
+    dated = [_DatedFact(claim="A", source_url="u", as_of=year) for year in ("2024", "2023", "2024")]
+    entity = ReferenceEntity(name="X", facts=tuple(dated))
+
+    assert [fact.model_dump()["as_of"] for fact in entity.facts] == ["2023", "2024"]
 
 
 def test_a_stored_case_digests_its_key_as_the_corpus_case_it_was_seeded_from_does() -> None:

@@ -298,6 +298,9 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     # each lives in the kernel, and a host noun here would reach both sides at once.
     "kernel/authoring_fields.py",
     "kernel/campaign_writes.py",
+    # What of a template a run measures, and whether it was edited in it since: read by the run package's re-judge and
+    # take-up and by the analysis summary and judge profiles, which may not import each other.
+    "kernel/template_content.py",
     # The run-status filter's vocabulary, its two defaults and its refusal: read by the run listing
     # in run and by the comparison lenses in analysis, which may not import each other.
     "kernel/status_filter.py",

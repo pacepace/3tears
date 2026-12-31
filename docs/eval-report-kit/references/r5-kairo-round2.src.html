@@ -70,6 +70,9 @@
 <script>/*KIT_JS*/
 const D=/*DATA*/;
 const ctl=D.arms.find(a=>a.role==="control");
+// a change is the difference of the two figures the page prints for its arms, so a reader who subtracts one from the
+// other gets it: this input states no level of its own beside a comparison
+D.contrasts.forEach(c=>{const m=(D.measures[c.measure]||D.judged[c.measure]||{}).per_arm;if(m&&m[c.arm]&&m[ctl.id])c.delta=m[c.arm].mean-m[ctl.id].mean;});
 // names: campaign aliases win; full configuration shown once in the key
 D.arms.forEach(a=>{a.alias=a.name;a.spec=a.settings;});armLabels(D.arms,[{k:"model"}],ctl.name);
 const A=Object.fromEntries(D.arms.map(a=>[a.id,a]));const cands=D.arms.filter(a=>a.role!=="control");

@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 
 from threetears.evals.analysis.quantities import delta_unit
-from threetears.evals.analysis.report.aspect.common import _at, _interval_on_delta, _level_text, _note
+from threetears.evals.analysis.report.aspect.common import _at, _interval_on_delta, _note
 from threetears.evals.analysis.report.campaign.scorecard import bar_threshold
 from threetears.evals.analysis.report.figures import MeasureRuler, Rulers, report_rulers
 from threetears.evals.analysis.report.forms import PageForms
@@ -20,40 +20,55 @@ from threetears.evals.analysis.report.model import (
     Verdict,
     VerdictReason,
 )
-from threetears.evals.analysis.report.words import BAR_DECISION_WORDS, guardrail_words, reading_heading, reason_words
+from threetears.evals.analysis.report.words import (
+    BAR_DECISION_WORDS,
+    BAR_UNCALLED_WORDS,
+    guardrail_count_words,
+    guardrail_words,
+    reading_heading,
+    reason_words,
+)
 from threetears.evals.analysis.stats import INTERVAL_LEVEL
-from threetears.evals.analysis.style import declared_check_name, humanize
+from threetears.evals.analysis.style import declared_check_name, humanize, unread_trials_said
 from threetears.evals.kernel.campaign import ReadingKind
 from threetears.evals.kernel.surface import DecisionSurface, GuardrailCheck, GuardrailReadings
 
 #: How a guardrail is decided, said once in the methods' disclosures.
 _GUARDRAILS_DISCLOSURE = (
-    "A guardrail is what an arm must not get worse on. Each is decided on its own 95% interval on the difference "
-    "from the control: held when the whole interval lies on the good side of the margin, breached when it lies "
+    "A guardrail is what an arm must not get worse on. One with an allowance is decided on its own 95% interval on the "
+    "difference from the control: held when the whole interval lies on the good side of the margin, breached when it lies "
     "wholly beyond it, undecided otherwise. On a declared range the interval is the bounded test's, which holds "
-    "its error rate at any number of cases; a reading with no declared range is never held, since no test holds "
+    "its error rate at any number of cases; with no declared range it is never held, since no test holds "
     "its rate there, and can only be shown breached. A measure's margin is its declared materiality threshold, a "
-    "judged dimension's the one its campaign declares; with none, a guardrail is held at zero change. Guardrails "
+    "judged dimension's the one its campaign declares; with none declared, a guardrail is held at zero change. Guardrails "
     "join no comparison and no composite, so no gain elsewhere offsets one; a breached guardrail warns, the writer may "
     "not recommend its arm, and an undecided guardrail is not known to be safe."
 )
 
-
-def _interval_header(levels: set[float], forms: PageForms) -> str:
-    """The interval column's header, carrying the one level every row holds at; bare where the rows differ."""
-    return f"Interval ({_level_text(next(iter(levels)), forms)})" if len(levels) == 1 else "Interval"
+#: How a guardrail declared at 0 is decided, said after it where the page holds one.
+_NEVER_DISCLOSURE = (
+    "A guardrail declared at 0 must never get worse, which is a count and no test. One case the arm did worse on breaches "
+    "it, with no allowance for luck, unless a trial with no reading could undo that. It is held where every trial was read "
+    "on both arms and no case was worse, and undecided where something was not read. Beside a hold is the most cases like "
+    "these that could still be worse, at 95% confidence."
+)
 
 
 def _straddled(check: GuardrailCheck, ruler: MeasureRuler, forms: PageForms) -> str:
     """Why a guardrail whose interval straddles its line is undecided, on the page's ruler for its reading: the line
     in points for a rate, beside the interval and margin columns that state it so. The interval itself is its own
-    column's, with the level in that column's header, so the reason does not say it twice."""
-    line = -check.margin if check.higher_is_better else check.margin
+    column's, at the level the methods state, so the reason does not say it twice."""
     declared = forms.in_unit(
-        line * ruler.factor, delta_unit(ruler.unit), role="declared", measure=check.name, kind=check.reading
+        check.line * ruler.factor, delta_unit(ruler.unit), role="declared", measure=check.name, kind=check.reading
     )
     said = f"{declared.text}, the declared margin" if check.margin_declared else "zero, as no margin is declared"
-    return f"the interval reaches both sides of {said}, so the arm is shown neither within it nor beyond it"
+    unread = unread_trials_said(check.control.n_unread + check.contrast.n_unread)
+    return "; ".join(
+        filter(
+            None,
+            (f"the interval reaches both sides of {said}, so the arm is shown neither within it nor beyond it", unread),
+        )
+    )
 
 
 def guardrail_verdicts(
@@ -63,12 +78,15 @@ def guardrail_verdicts(
     rulers: Rulers | None = None,
     *,
     check_names: Mapping[str, str] | None = None,
+    case_name: Callable[[str], str],
     forms: PageForms,
 ) -> list[Verdict]:
-    """Each guardrail check as a typed verdict, in the guardrails table's row order; the table prints their words.
+    """Each guardrail check as a typed verdict, in the guardrails table's row order; the table prints their words. One
+    decided on a count of cases says how many, and names one by ``case_name``.
 
-    An undecided check whose interval straddles its line says why on ``rulers`` (the surface's own where None), the
-    ruler the guardrails table states that reading on, its line in the page's ``forms``. ``check_names``
+    An undecided check whose interval straddles its line says so on ``rulers`` (the surface's own where None), the
+    ruler the guardrails table states that reading on, its line in the page's ``forms``; any other says the reason it
+    carries. ``check_names``
     (``AnalysisContextBundle.named_checks``) heads a goal check by its declared display name.
     """
     if guardrails is None or guardrails.withheld is not None:
@@ -81,9 +99,31 @@ def guardrail_verdicts(
             if check.decision == "held"
             else "beyond_margin"
             if check.decision == "breached"
+            else "failed_left_out"
+            if check.control.n_failed_left_out
             else "no_interval"
             if check.interval is None
             else "interval_straddles"
+            if check.straddles
+            else "interval_clears"
+        )
+        # Where failed trials are why a breach is not called, the check's own reason says how many were left out, as it
+        # does of a guardrail decided on a count.
+        left_out = (
+            ""
+            if reason == "failed_left_out" or check.count is not None
+            else unread_trials_said(0, check.control.n_unread_left_out + check.contrast.n_unread_left_out)
+        )
+        counted = (
+            None
+            if check.count is None
+            else guardrail_count_words(
+                check,
+                arm=arm(check.contrast.variant_key, check.contrast.apparatus_class_id),
+                control=arm(check.control.variant_key, check.control.apparatus_class_id),
+                case_name=case_name,
+                forms=forms,
+            )
         )
         verdicts.append(
             Verdict(
@@ -108,7 +148,9 @@ def guardrail_verdicts(
                     None if not check.margin_declared else "campaign" if check.reading == "judged" else "measure"
                 ),
                 guardrail=True,
-                words=guardrail_words(
+                words=f"{check.decision}: {counted}"
+                if counted is not None
+                else guardrail_words(
                     check.decision,
                     arm(check.contrast.variant_key, check.contrast.apparatus_class_id),
                     arm(check.control.variant_key, check.control.apparatus_class_id),
@@ -119,7 +161,8 @@ def guardrail_verdicts(
                     else f" ({reason_words(check.undecided_reason)})"
                     if check.undecided_reason
                     else ""
-                ),
+                )
+                + (f" ({left_out})" if left_out else ""),
             )
         )
     return verdicts
@@ -144,11 +187,13 @@ def bar_verdicts(
         reading: ReadingKind = "judged" if bar.measure_id in surface.dimensions else "measure"
         for read in bar.verdicts:
             interval = (read.ci_low, read.ci_high) if read.ci_low is not None and read.ci_high is not None else None
+            uncalled = read.decision == "undecided" and read.n_failed_left_out > 0
+            unread = unread_trials_said(read.n_unread, read.n_unread_left_out, read.n_failed_left_out)
             verdicts.append(
                 Verdict(
                     kind="bar",
                     outcome=read.decision,
-                    reason=reasons[read.decision],
+                    reason="failed_left_out" if uncalled else reasons[read.decision],
                     reading=reading,
                     name=bar.measure_id,
                     heading=reading_heading(
@@ -165,7 +210,8 @@ def bar_verdicts(
                     threshold=bar.threshold,
                     margin=read.margin,
                     margin_source="measure" if read.margin is not None else None,
-                    words=BAR_DECISION_WORDS[read.decision],
+                    words=(BAR_UNCALLED_WORDS if uncalled else BAR_DECISION_WORDS[read.decision])
+                    + (f" ({unread})" if unread else ""),
                 )
             )
     return verdicts
@@ -188,8 +234,7 @@ def _guardrail_blocks(
     rows: list[dict[str, TableCell]] = []
     for check, verdict in zip(guardrails.checks, verdicts, strict=True):
         ruler = rulers.of(check.name, check.reading)
-        form = forms.change_money(check.name, check.reading)
-        interval = _interval_on_delta(check.interval, ruler, forms, form=form, measure=check.name, kind=check.reading)
+        interval = _interval_on_delta(check.interval, ruler, forms, measure=check.name, kind=check.reading)
         rows.append(
             {
                 "guardrail": TableCell(value=ruler.scaled(verdict.heading)),
@@ -217,7 +262,7 @@ def _guardrail_blocks(
                         else f"{check.contrast.n_cases} vs {check.control.n_cases}"
                     )
                 ),
-                "delta": forms.ruled_change_cell(ruler, check.delta, form=form, measure=check.name, kind=check.reading),
+                "delta": forms.ruled_change_cell(ruler, check.delta, measure=check.name, kind=check.reading),
                 "interval": TableCell(
                     value=None
                     if interval is None
@@ -231,6 +276,8 @@ def _guardrail_blocks(
                         measure=check.name,
                         kind=check.reading,
                     ).text
+                    if check.margin_declared and check.count is None
+                    else "0 (never worse)"
                     if check.margin_declared
                     else "0 (none declared)"
                 ),
@@ -249,7 +296,7 @@ def _guardrail_blocks(
                 TableColumn(key="arm_mean", header="Arm mean", term="arm mean"),
                 TableColumn(key="cases", header="Cases", term="cases"),
                 TableColumn(key="delta", header="Change", term="change"),
-                TableColumn(key="interval", header=_interval_header({INTERVAL_LEVEL}, forms), term="interval"),
+                TableColumn(key="interval", header="Interval", term="interval"),
                 TableColumn(key="margin", header="Margin", term="margin"),
                 TableColumn(key="decision", header="Decision", term="decision"),
             ],
@@ -257,7 +304,12 @@ def _guardrail_blocks(
             order="by guardrail, then arm",
             total_rows=len(rows),
         ),
-        _note(_GUARDRAILS_DISCLOSURE, "guardrails"),
+        _note(
+            f"{_GUARDRAILS_DISCLOSURE} {_NEVER_DISCLOSURE}"
+            if any(check.count is not None for check in guardrails.checks)
+            else _GUARDRAILS_DISCLOSURE,
+            "guardrails",
+        ),
     ]
 
 

@@ -51,6 +51,17 @@ so :meth:`ToolSession.defect` reads it as the client's. Anything else a round ra
 parameters, the submission check, the review's reading) is the package's own defect (:class:`PackageDefect`), which
 names where it was raised and the session's last tool call, by name alone (:attr:`ToolSession.last_call`).
 
+**One broken tool does not end a paid report; the same one breaking twice does** (owner ruling 2026-12-22, #1635).
+When a call the model made raises, that call is answered as an error saying the tool broke and to go on without it,
+the defect is logged at error level with its traceback, and the report's tally keeps it
+(:meth:`~threetears.evals.ops.report_writer.tally.Tally.record_tool_failure`), from which the write notes a gap and
+the stored report names the tool. The tally counts an action's failures over the whole report, whichever session made
+the call, and the second is raised on and ends the run, so a tool that always breaks can never be called for as long
+as the budget lasts. That count is fair only to a model that was told, so the message a session is next sent names
+every action that broke in another session, and a reply that calls one action several times has the calls after the
+first failure answered as not run. What raises outside the model's tool calls (the brief's overview, the submission
+check, the review's reading) still ends the run the first time: there is nothing to answer, and nothing to go on with.
+
 A reply cut at its output cap (``max_tokens``) is tallied and not kept (its thinking may stop short of its
 signature); it was never sent back, so leaving it out edits nothing, and the session's caller says what it needs as a
 new user message. A model refusal or a reply cut for another cause stops the session ``failed``.
@@ -70,6 +81,7 @@ from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.kernel.capped_completion import turn_prompt_token_bound
 from threetears.evals.ops.report_writer.tally import ReportBudget, Tally, TurnCost, WriterRole
 from threetears.evals.schema.hashing import canonical_digest
+from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.schema.turns import (
     ThinkingBinding,
     ToolResultClearing,
@@ -89,6 +101,8 @@ from threetears.evals.schema.turns import (
 #: The names the analyst's and the editor's sessions call, and ``ToolOutcome``, what the mount the report writer's
 #: entry point builds answers.
 __all__ = ["PackageDefect", "SessionLimits", "SessionStop", "ToolMount", "ToolOutcome", "ToolSession"]
+
+log = get_logger(__name__)
 
 #: The check every turn asks the provider to run on the thinking blocks it replays, wherever the turn thinks (see
 #: :class:`ThinkingBinding`): the history is append-only, so a thinking block's conversation never changes under it,
@@ -344,6 +358,8 @@ class ToolSession:
         self._client_failure: Exception | None = None
         #: The last tool call made, spelled with its arguments' names only (:meth:`last_call`).
         self._last_call: str | None = None
+        #: The broken actions this session's model has been told of, by a failed call of its own or by a note.
+        self._told: frozenset[str] = frozenset()
 
     @property
     def mount(self) -> ToolMount:
@@ -390,8 +406,10 @@ class ToolSession:
             refused after it was paid for, a reply from another model): the caller describes it as the client's.
             Otherwise the defect, naming where it was raised and the session's last tool call.
         """
-        if error is self._client_failure:
-            return None
+        return None if error is self._client_failure else self._defect_of(error)
+
+    def _defect_of(self, error: Exception) -> PackageDefect:
+        """``error`` as the package's defect: where it was raised, and the call the session last made."""
         frames = _frames(error.__traceback__)
         raised_in = frames[-1] if frames else "<unknown>"
         package = [frame for frame in frames if frame.startswith(_PACKAGE)]
@@ -419,13 +437,19 @@ class ToolSession:
         counted, never named (a key is the model's text as much as a value is)."""
         (spec,) = self.tools
         properties = spec.input_schema.get("properties", {})
-        declared = properties.get("action", {}).get("enum", ())
-        action = arguments.get("action")
-        named = f" action {action}" if isinstance(action, str) and action in declared else ""
+        action = self._action(arguments)
+        named = f" action {action}" if action is not None else ""
         names = [name for name in arguments if isinstance(name, str) and name in properties]
         undeclared = len(arguments) - len(names)
         listed = [*names, *([f"{undeclared} undeclared"] if undeclared else [])]
         return f"{tool}{named}, with arguments {', '.join(listed) or 'none'}"
+
+    def _action(self, arguments: Mapping[str, Any]) -> str | None:  # Any: the call's JSON arguments
+        """The action a call names, where the tool's schema declares it; ``None`` for any other text."""
+        (spec,) = self.tools
+        action = arguments.get("action")
+        declared = spec.input_schema.get("properties", {}).get("action", {}).get("enum", ())
+        return action if isinstance(action, str) and action in declared else None
 
     def tools_digest(self) -> str:
         """The sha256 of the tool definitions every turn sends.
@@ -580,9 +604,13 @@ class ToolSession:
         self._budget.charge(reply, ceiling=ceiling, tokens=tokens)
 
     async def _answer(self, uses: Sequence[TurnToolUse]) -> None:
-        """Run the reply's tool calls within the round's budget and answer each, with the round's notes after."""
+        """Run the reply's tool calls within the round's budget and answer each, with the round's notes after.
+
+        A call the package's own code breaks on is answered as an error, the defect recorded; one of an action that
+        broke before in this report raises what it raised (the module docstring)."""
         results: list[TurnBlock] = []
         ran = 0
+        broken: set[str] = set()
         for use in uses:
             if self._used >= self._calls:
                 results.append(TurnToolResult(use.id, self._not_run(), is_error=True))
@@ -593,8 +621,36 @@ class ToolSession:
                 refusal = f"refused: there is no tool {use.name!r}; the one tool is {self._mount.name!r}"
                 results.append(TurnToolResult(use.id, refusal, is_error=True))
                 continue
+            action = self._action(use.input) or use.name
+            if action in broken:
+                results.append(TurnToolResult(use.id, _not_run_broken(action), is_error=True))
+                continue
             self._last_call = self._spelled(use.name, use.input)
-            outcome = await self._mount.call(use.input)
+            try:
+                outcome = await self._mount.call(use.input)
+            except Exception as broke:
+                defect = self._defect_of(broke)
+                times = self._tally.record_tool_failure(
+                    self.role,
+                    self._round,
+                    session=self.name,
+                    call=use.id,
+                    action=action,
+                    error=type(broke).__name__,
+                    raised_in=defect.raised_in,
+                )
+                if times > 1:
+                    raise
+                contain(
+                    broke,
+                    log=log,
+                    what=f"a tool call broke and the report goes on without it: {defect.line()}",
+                    level="error",
+                )
+                broken.add(action)
+                self._told |= {action}
+                results.append(TurnToolResult(use.id, _broke(action), is_error=True))
+                continue
             text = self.capped(outcome.text)
             self._answered = MappingProxyType({**self._answered, use.id: canonical_digest(text)})
             results.append(TurnToolResult(use.id, text, is_error=outcome.is_error))
@@ -633,6 +689,9 @@ class ToolSession:
             open_calls = [block.id for block in self._messages[-1].content if isinstance(block, TurnToolUse)]
             answer = self._not_run() if self._closing else self._not_run_before()
             blocks = [*(TurnToolResult(call, answer, is_error=True) for call in open_calls), *blocks]
+        if untold := [action for action in self._tally.broken_actions if action not in self._told]:
+            self._told |= set(untold)
+            blocks = [*blocks, TurnText(_broke_elsewhere(untold))]
         self._messages.append(TurnMessage("user", blocks))
 
     def _not_run_before(self) -> str:
@@ -785,6 +844,26 @@ class ToolSession:
             session._closing,
         ) = counters
         return session
+
+
+def _broke(action: str) -> str:
+    """What the model reads of a call the package's own code broke on: nothing it could mend, so what to do instead."""
+    return (
+        f"failed: {action} broke on this call. The fault is the tool's, not your call's. Go on without it: read what "
+        f"you need another way, or leave it out. If {action} breaks again, the report ends with nothing stored."
+    )
+
+
+def _not_run_broken(action: str) -> str:
+    return f"not run: {action} broke on another call of this message; go on without it"
+
+
+def _broke_elsewhere(actions: Sequence[str]) -> str:
+    """The note that names what broke in another session of the report, before this session calls it too."""
+    return (
+        f"[{', '.join(actions)} broke while this report was being written. The fault is the tool's. Go on without "
+        "it: if it breaks again, the report ends with nothing stored.]"
+    )
 
 
 def _message_text(message: Mapping[str, Any]) -> str:  # Any: a JSON object

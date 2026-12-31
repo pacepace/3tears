@@ -60,6 +60,7 @@ from threetears.evals.kernel.result_condition import (
 )
 from threetears.evals.kernel.result_reading import ResultReading, ScoreView, SharedValues
 from threetears.evals.kernel.scoring import (
+    PassStandard,
     capability_scores,
     composite_basis,
     compute_async_delivery_summary,
@@ -69,10 +70,10 @@ from threetears.evals.kernel.scoring import (
     compute_latency_summary,
     compute_pass_hat_k,
     compute_per_case_composites,
-    has_pass_criterion,
     pool_pass_hat_k,
     reconstruct_completeness,
     result_composite,
+    trial_verdict,
 )
 from threetears.evals.kernel.storage import READINGS_PAGE, EvalStorage
 from threetears.evals.kernel.usage_capture import (
@@ -96,13 +97,16 @@ from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import make_eval_result, memory_storage
 from packages.evals.tests.read_path_support import CountingStore, EngineOnlyStore
 from packages.evals.tests.test_result_reading_fields import (
+    AGGREGATE_PIECES,
+    BUNDLE_PARTS,
     CAMPAIGNS,
     PINNED,
     REPORT_NOW,
+    WATCH_PIECE,
     Campaign,
     campaign,
     read_aggregates,
-    read_whole_bundle,
+    read_bundle,
     read_planning,
     regressed_steps,
 )
@@ -215,22 +219,31 @@ class TestEveryFamilyReadsReadingsAsResults:
             return family(read), len(handed)
 
     # The bundle reads readings as it is, so the read it is compared with is the one whose readers read results.
-    @pytest.mark.parametrize("name", CAMPAIGNS)
-    def test_the_bundle(self, name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A part of the bundle at a time (BUNDLE_PARTS, the whole read in their order), so the pool spreads them; each part
+    # assembles the bundle it reads, so each reads readings.
+    @pytest.mark.parametrize(("name", "part"), [(name, part) for name in CAMPAIGNS for part in BUNDLE_PARTS])
+    def test_the_bundle(self, name: str, part: str, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(analysis_service, "utc_now_iso", lambda: REPORT_NOW)
         read = campaign(name)
+        family = functools.partial(read_bundle, part=part)
 
-        outputs, handed = self._as_results(read_whole_bundle, read)
+        outputs, handed = self._as_results(family, read)
 
         assert handed > 0, "the bundle read no reading, so it read no result in a reading's place"
-        assert read_whole_bundle(read) == outputs
+        assert family(read) == outputs
 
-    @pytest.mark.parametrize("name", (*CAMPAIGNS, "regressed"))
-    def test_the_aggregates(self, name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A piece of the family at a time (AGGREGATE_PIECES, the whole read in their order), so the pool spreads them: the
+    # family read without its lenses (the regressed campaign's) is WATCH_PIECE alone, and the regression watch,
+    # which alone reads the regressed steps, reads in that piece.
+    @pytest.mark.parametrize(
+        ("name", "piece"),
+        [*((name, piece) for name in CAMPAIGNS for piece in AGGREGATE_PIECES), ("regressed", WATCH_PIECE)],
+    )
+    def test_the_aggregates(self, name: str, piece: str, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(analysis_service, "utc_now_iso", lambda: REPORT_NOW)
         read = campaign(name)
-        steps = regressed_steps(read)
-        family = functools.partial(read_aggregates, lenses=name != "regressed")
+        steps = regressed_steps(read) if piece == WATCH_PIECE else []
+        family = functools.partial(read_aggregates, lenses=name != "regressed", piece=piece)
 
         outputs, handed = self._as_readings(family, read, steps)
 
@@ -273,7 +286,7 @@ class TestEachRuleReadsReadingsAsResults:
         "judge_score": lambda r: [score_json(r.judge_score(score.dim)) for score in r.judge_scores()],
         "result_composite": result_composite,
         "composite_basis": composite_basis,
-        "has_pass_criterion": lambda r: has_pass_criterion(r, catalog={}),
+        "trial_verdict": lambda r: trial_verdict(r, PassStandard(threshold=3, catalog={})),
         "spend_observed": lambda r: spend_observed(r.usage, r.cost_roles),
         "production_replicating_cost": lambda r: production_replicating_cost(
             r.usage, substituted_deliveries=count_substituted_deliveries(r), candidate_kind=r.candidate_kind

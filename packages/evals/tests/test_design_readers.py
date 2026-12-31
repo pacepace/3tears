@@ -234,7 +234,7 @@ class TestSetCampaignArchived:
     def test_setting_the_state_it_already_has_writes_nothing(self) -> None:
         campaign = make_campaign()
         storage = MagicMock()
-        storage.load_campaign.return_value = campaign
+        storage.load_campaign_with_etag.return_value = (campaign, "etag-1")
 
         assert set_campaign_archived(storage, campaign.id, campaign.scope_id, archived=False) is campaign
         storage.save_campaign.assert_not_called()

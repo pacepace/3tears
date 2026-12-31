@@ -375,12 +375,12 @@ class Caps:
     """What bounds one run: turns, wall time, and dollars (``None``: a brain that spends nothing).
 
     ``wall_s`` is a deadline, held on every model call and command in flight, not only checked between turns: with
-    the regrade's own budget (:data:`~.checks.REGRADE_BUDGET_S`) it fits inside the engine's cell budget.
+    the regrade's own budget (:data:`~.checks.REGRADE_BUDGET_S`) it fits inside the cell budget.
     """
 
     turns: int = 40
-    #: As long as the engine's cell budget leaves after the regrade and the copies' stop (600 - 90 - 2 x 20, less a
-    #: margin): ``Eval`` takes no longer cell, so the design's 15 minutes cannot be had here.
+    #: As long as the cell budget (``CELL_BUDGET_S`` in ``campaign.py``) leaves after the regrade and the copies' stop
+    #: (600 - 90 - 2 x 20, less a margin). Every stored run was held to it, so a longer one would be another comparison.
     wall_s: float = 450.0
     cost_usd: float | None = None
 

@@ -41,6 +41,7 @@ from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
 from threetears.evals.analysis.campaign_readings import AggregateFigure, CampaignReadings, campaign_readings
 from threetears.evals.analysis.report.block_spec import block_look, complete_chart
+from threetears.evals.analysis.report.keys.luck import printed_change
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock, TableCell, TableColumn, bare_columns
 from threetears.evals.analysis.report.charts import BarRow, BarsChart, ChartReference
 from threetears.evals.analysis.analyst.cited import cite
@@ -59,10 +60,11 @@ from threetears.evals.analysis.report.figure_keys import (
 )
 from threetears.evals.analysis.report.keys.reads import cost_measure, pass_rate_measure
 from threetears.evals.analysis.report.forms import ColumnMoney, MeasureForm, PageForms, Printed
-from threetears.evals.analysis.report.model import CampaignReport, Report, ReportBlock
+from threetears.evals.analysis.report.model import CampaignReport, DisclosureBlock, Report, ReportBlock
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.report.parts.full_results import every_table
-from threetears.evals.analysis.report.parts.tables import arms_key, arms_table, pass_rate_cell
+from threetears.evals.analysis.report.parts.look import PageLook
+from threetears.evals.analysis.report.parts.tables import arms_key, pass_rate_cell
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE, TRIAL_PASS_NAME
@@ -76,7 +78,6 @@ from threetears.evals.kernel.chart_query import PlannedChart
 from threetears.evals.harness.writer_cases import read_writer_cases
 from threetears.evals.kernel.numbers import (
     ABSENT,
-    MoneyForm,
     format_number,
     format_signed,
     spell_count,
@@ -167,7 +168,8 @@ def test_every_measure_the_input_holds_has_one_form(name: str) -> None:
 @pytest.mark.parametrize("name", _WRITTEN)
 def test_every_comparison_reads_as_the_full_results_print_it(name: str) -> None:
     """A change and its interval: a rate's in points at one decimal, a score's at two, any other at its set's
-    decimals, money in its changes' form, each end kept within how far the measure moves."""
+    decimals, money in its changes' form, each end kept within how far the measure moves. The change is the difference
+    of the two levels the page prints, so a reader who subtracts one from the other gets it."""
     held = _written_inputs()[name]
     table = _tables(held).get("contrasts")
     if table is None:
@@ -175,7 +177,8 @@ def test_every_comparison_reads_as_the_full_results_print_it(name: str) -> None:
     forms = PageForms.of(held)
     for contrast, row in zip(held.contrasts, table.rows, strict=True):
         if contrast.delta is not None:
-            assert forms.change(contrast.measure, contrast.delta, kind=contrast.kind).text == row["change"].text
+            moved = printed_change(held, contrast)
+            assert forms.change(contrast.measure, moved, kind=contrast.kind).text == row["change"].text
         if contrast.interval is not None:
             low, high = contrast.interval
             printed = forms.interval(contrast.measure, low, high, kind=contrast.kind, change=True)
@@ -287,7 +290,7 @@ def _named(blocks: list[ReportBlock], name: str) -> TableBlock:
 def test_the_scaled_campaign_s_pass_rate_reads_as_its_scorecard_prints_it() -> None:
     """Each candidate's change in points and the level it lands at in percent, at the one precision the pass rate's
     narrowest interval sets across the campaign (whole points here), and its interval in the one form, bare under its
-    ``(pts)`` head: ``23% · +2 pts`` and ``-3 to +8``."""
+    ``(pts)`` head: ``23% · +2 pts`` and ``-3 to +8``, the likely range it draws and is called on, in one column."""
     scaled = _scaled()
     forms = PageForms.of_campaign(scaled.readings, scaled.reports)
     matrix = _named(scaled.page.blocks, "scorecard")
@@ -304,8 +307,11 @@ def test_the_scaled_campaign_s_pass_rate_reads_as_its_scorecard_prints_it() -> N
         assert (change.digits, change.unit) == (change.text.removesuffix(" pts"), "pts")
         assert interval.digits == f"{interval.low_digits} to {interval.high_digits}"
         assert interval.text == f"{interval.digits} pts"
-        assert (line["change"].text, line["interval"].text) == (change.text, interval.digits)
-    assert (changes[0].figure, aspects.rows[0]["interval"].text) == ("23% · +2 pts", "-3 to +8")
+        assert (line["change"].text, line["interval"].text) == (change.text, interval.text)
+        assert "range" not in line
+    drawn = (changes[0].figure, aspects.rows[0]["interval"].text)
+    # Its narrowest interval, the campaign's own call's (owner ruling, 2026-12-24), is under ten points wide.
+    assert drawn == ("23.0% · +2.5 pts", "-2.9 to +7.9 pts")
 
 
 def test_a_measurement_s_scorecard_reads_as_its_forms() -> None:
@@ -344,27 +350,43 @@ def _scaled_markdown() -> str:
 def test_the_p95_time_reads_at_the_places_its_interval_sets_with_each_interval_in_one_form() -> None:
     """A 2.4 s p95 with a ±0.07 s interval reads to the hundredth, its level, its change and both intervals alike, each
     interval ``low to high``, the unit on the figure it follows (``2.42 s (2.35 to 2.49)``): never
-    ``2.4 [2.4, 2.5] s`` beside ``+0.028 s [-0.131, 0.187] s``."""
+    ``2.4 [2.4, 2.5] s`` beside ``+0.028 s [-0.131, 0.187] s``. The campaign declares nothing to decide it, so its time
+    is a lead (owner ruling, 2026-12-24)."""
+    said = _scaled_markdown()
     assert (
-        "| 95th-percentile extraction time | candidate-a | 2.39 s | 2.42 s (2.35 to 2.49) | +0.03 s | -0.13 to +0.19 s |"
-        in _scaled_markdown()
-    )
+        "| 95th-percentile extraction time | candidate-a | 2.39 s | 2.42 s (2.35 to 2.49) | +0.03 s | 56% of the time | "
+        "a lead | -0.07 to +0.12 s |"
+    ) in said
+    assert "| 95th-percentile extraction time | candidate-a | 2.39 s | 2.42 s | No call: a lead," in said
 
 
 def test_fields_stripped_reads_at_the_places_its_interval_sets() -> None:
     """A count per trial reads at the hundredth its interval sets, never ``1.5 [1.5, 1.6]`` beside ``+0.095``. The
     change is +0.0947 (0.095 as printed before was itself rounded), so at the hundredth it reads ``+0.09``, not section
     2.5's ``+0.10``."""
+    said = _scaled_markdown()
     assert (
-        "| Fields stripped | candidate-b | 1.43 | 1.53 (1.45 to 1.61) | +0.09 | -0.09 to +0.28 |" in _scaled_markdown()
-    )
+        "| Fields stripped | candidate-b | 1.43 | 1.53 (1.45 to 1.61) | +0.09 | 11% of the time | a lead | "
+        "-0.02 to +0.21 |"
+    ) in said
+    assert "| Fields stripped | candidate-b | 1.43 | 1.53 | No call: a lead," in said
 
 
 def test_a_pass_rate_change_reads_whole_with_an_end_off_zero_taking_the_digits_that_keep_it_off() -> None:
     """The pass rate's intervals set whole points across the campaign, so a change reads ``-7 pts``; the interval's high
     end, -0.03, would read as zero, so it alone takes the digits that keep it off (owner ruling, 2026-11-09), and the
     unit is written once: never ``-7.4 pts [-15.09, -0.03] pts``."""
-    assert "| Pass rate | candidate-b | 21% | 13% | -7 pts | -15 to -0.03 pts |" in _scaled_markdown()
+    corpus = hot_path_corpus(scale=1)
+    (aspect,) = service.assemble_campaign_bundle(corpus.host, corpus.campaign.id, HOT_PATH_SCOPE).aspects
+    drawn = _drawn_to(aspect, lambda delta: (delta - 0.077, -0.0003 if delta < 0 else delta + 0.07))
+    page = build_code_only_report(drawn, assembled_at=ASSEMBLED_AT)
+    rows = {
+        block.name: next(row for row in block.rows if row["contrast"].text == "candidate-b")
+        for block in page.blocks
+        if isinstance(block, TableBlock) and block.name in ("comparisons", "comparison_statistics")
+    }
+    assert rows["comparisons"]["change"].text == "-7 pts"
+    assert rows["comparison_statistics"]["interval"].text == "-15 to -0.03 pts"
 
 
 def test_the_statistics_print_each_effect_and_p_in_its_fixed_form() -> None:
@@ -383,14 +405,13 @@ def test_the_statistics_print_each_effect_and_p_in_its_fixed_form() -> None:
             assert cell.figure == form(value).text
 
 
-def _narrowed(aspect: AnalysisContextBundle) -> AnalysisContextBundle:
-    """``aspect`` with each pass rate contrast's interval cut to ±0.4 points about its change: the campaign's narrowest
-    pass rate interval, which sets a tenth of a point where every other aspect's sets whole points."""
+def _drawn_to(aspect: AnalysisContextBundle, ends: Callable[[float], tuple[float, float]]) -> AnalysisContextBundle:
+    """``aspect`` with each pass rate contrast's interval drawn to ``ends`` of its change."""
     families = [
         family.model_copy(
             update={
                 "comparisons": [
-                    comparison.model_copy(update={"interval": (comparison.delta - 0.004, comparison.delta + 0.004)})
+                    comparison.model_copy(update={"interval": ends(comparison.delta)})
                     if comparison.reading == "trial" and comparison.delta is not None
                     else comparison
                     for comparison in family.comparisons
@@ -402,6 +423,12 @@ def _narrowed(aspect: AnalysisContextBundle) -> AnalysisContextBundle:
     return aspect.model_copy(
         update={"multiple_comparisons": aspect.multiple_comparisons.model_copy(update={"families": families})}
     )
+
+
+def _narrowed(aspect: AnalysisContextBundle) -> AnalysisContextBundle:
+    """``aspect`` with each pass rate contrast's interval cut to ±0.4 points about its change: the campaign's narrowest
+    pass rate interval, which sets a tenth of a point where every other aspect's sets whole points."""
+    return _drawn_to(aspect, lambda delta: (delta - 0.004, delta + 0.004))
 
 
 def _pass_rate_changes(*, together: bool) -> tuple[list[str], list[str]]:
@@ -494,12 +521,12 @@ def test_no_rate_prints_at_two_precisions_on_one_page(source: str) -> None:
 
 def _narrowed_readings(readings: CampaignReadings) -> CampaignReadings:
     """``readings`` with each row's pass rate intervals cut to ±0.4 points about its change: the code page's own
-    intervals become the campaign's narrowest, which sets a tenth of a point where every aspect's sets whole points."""
+    intervals become the campaign's narrowest, which sets a tenth of a point whatever every aspect's own sets."""
     rows = [
         row.model_copy(
             update={
                 name: (row.change - 0.4, row.change + 0.4)
-                for name in ("gain_interval", "drop_interval", "within_interval")
+                for name in ("interval", "within_interval")
                 if getattr(row, name) is not None
             }
         )
@@ -513,8 +540,7 @@ def test_the_code_page_s_readings_set_the_precision_of_every_aspect_page_the_eng
 ) -> None:
     """The engine's own route (``campaign_report``): where the code page's readings hold the campaign's narrowest pass
     rate interval, each aspect's page, built by the service in the campaign's forms, prints the pass rate at the
-    tenth that interval sets, as the code page does. An aspect page built over its own bundle alone, or in forms that
-    leave the readings out, would read its own whole points."""
+    tenth that interval sets, as the code page does, whatever its own bundle alone would set."""
     real = campaign_readings
     monkeypatch.setattr(service, "campaign_readings", lambda *args, **kwargs: _narrowed_readings(real(*args, **kwargs)))
     page = _scaled_page(two_aspects=True)
@@ -619,7 +645,7 @@ def _widened_campaign(factor: float) -> tuple[list[AnalysisContextBundle], Campa
     rows = []
     for row in bundle.readings.readings:
         update: dict[str, object] = {
-            name: _widened(getattr(row, name), factor) for name in ("within_interval", "gain_interval", "drop_interval")
+            name: _widened(getattr(row, name), factor) for name in ("within_interval", "interval")
         }
         if row.precision is not None:
             update["precision"] = row.precision.model_copy(update={"half_width": row.precision.half_width * factor})
@@ -737,19 +763,19 @@ def _code_forms() -> PageForms:
 
 
 def test_a_change_its_half_width_and_its_sized_ends_read_at_the_pass_rate_s_places() -> None:
-    """On the scaled campaign the pass rate's narrowest interval sets whole points: a change, how far an interval
-    reaches and an interval's ends sized in a sentence all read whole, half to even, but for an end a whole point
-    would print as zero, which takes just the digits that keep it off zero."""
+    """On the scaled campaign the pass rate's narrowest interval sets a tenth of a point: a change, how far an interval
+    reaches and an interval's ends sized in a sentence all read at it, half to even, but for an end a tenth would print
+    as zero, which takes just the digits that keep it off zero."""
     forms = _code_forms()
     change = forms.change("passed", 2.46, kind="trial")
-    assert (change.held, change.text) == (2.0, "+2 pts")
+    assert (change.held, change.text) == (2.5, "+2.5 pts")
     width = forms.half_width("passed", 3.04, kind="trial")
-    assert (width.held, width.text, width.unit) == (3.0, "3 pts", "pts")
+    assert (width.held, width.text, width.unit) == (3.0, "3.0 pts", "pts")
     assert [entry.role for entry in forms.ledger] == ["change", "half_width"]
     sized = forms.sizes("passed", -3.46, 7.9, kind="trial")
-    assert (sized.low_text, sized.high_text) == ("3", "8")
+    assert (sized.low_text, sized.high_text) == ("3.5", "7.9")
     finer = forms.sizes("passed", -0.03, 4.2, kind="trial")
-    assert (finer.low_text, finer.high_text) == ("0.03", "4")
+    assert (finer.low_text, finer.high_text) == ("0.03", "4.2")
 
 
 def test_a_level_drawn_in_percent_reads_half_to_even_in_a_cell_and_in_words_alike() -> None:
@@ -809,8 +835,8 @@ def test_a_pass_k_and_a_share_are_held_as_a_table_s_cell_holds_them() -> None:
     assert (share.held, share.text) == (37, "37%") and isinstance(share.held, int)
 
 
-def test_a_money_level_bracketed_by_its_interval_reads_both_in_one_form() -> None:
-    """Money drawn with its interval beside it takes the decimals its level and both ends need, as one cell."""
+def test_a_money_level_bracketed_by_its_interval_reads_by_the_one_rule() -> None:
+    """Money drawn with its interval beside it: the level and both ends on the measure's one ruler, each by its size."""
     shape = s3_measurement()
     forms = PageForms.of_campaign(shape.readings, shape.reports)
     reading = next(reading for reading in shape.readings.measures if forms.measure(reading.measure).reads_as == "money")
@@ -818,12 +844,9 @@ def test_a_money_level_bracketed_by_its_interval_reads_both_in_one_form() -> Non
     level, interval = forms.bracketed(reading.measure, reading.value, *reading.interval)
     form = forms.measure(reading.measure)
     assert form.ruler is not None
-    # One form for all three: the level's decimals write both ends.
-    found = re.search(r"\.(\d+)$", level.text)
-    money = MoneyForm(decimals=len(found.group(1)) if found is not None else 0)
-    assert level.text == money.spell(level.held) and level.held == form.ruler.drawn(reading.value)
+    assert level.text == spell_dollars(level.held) and level.held == form.ruler.drawn(reading.value)
     low, high = (form.ruler.drawn(end) for end in reading.interval)
-    assert interval.text == f"{money.spell(low)} to {money.spell(high)}"
+    assert interval.text == f"{spell_dollars(low)} to {spell_dollars(high)}"
     assert "$" not in interval.digits
 
 
@@ -953,7 +976,7 @@ def test_a_decision_that_prints_nothing_issues_nothing() -> None:
     forms.count(3)
     before = forms.ledger
     assert forms.told_apart(0.99688) == 0.9969
-    assert forms.drawn_held("passed", 86.65, kind="trial") == 87.0
+    assert forms.drawn_held("passed", 86.65, kind="trial") == 86.7
     assert forms.ledger == before
 
 
@@ -961,10 +984,12 @@ def test_a_decision_that_prints_nothing_issues_nothing() -> None:
 def test_the_control_cell_issues_only_the_level_it_prints(two_aspects: bool) -> None:
     """On a change's matrix each pass rate level issued is one a cell prints: the control's (its pooled rate and its
     candidates' baselines compared, not issued), each candidate's level beside its change, and each baseline a cell
-    names in words; on the row across the aspects, the control's level across them in place of its own figure; and
-    each arm's pass rate the cost and pass rate chart states."""
-    forms, _ = _ledger_and_page(lambda: _scaled_page(two_aspects=two_aspects))
-    rows = _named(_scaled_page(two_aspects=two_aspects).blocks, "scorecard").rows
+    names in words; on the row across the aspects, the control's level across them in place of its own figure; each
+    arm's pass rate the cost and pass rate chart states; and the two rates a line of the lead says with each change it
+    tells, never one it leaves to the table."""
+    # The page and the one forms it was built with, built once: every check below reads that page.
+    page, forms = _page_and_forms(lambda: _scaled_page(two_aspects=two_aspects))
+    rows = _named(page.blocks, "scorecard").rows
     assert len(rows) == (3 if two_aspects else 1), "two aspects and the row across them, or one aspect"
     printed = [
         cell
@@ -975,12 +1000,13 @@ def test_the_control_cell_issues_only_the_level_it_prints(two_aspects: bool) -> 
     named = sum((cell.flag or "").count("'s ") for cell in printed if cell.level is not None)
     # The cost and pass rate chart states each arm's pass rate across the aspects too, in its values table.
     charted = sum(
-        len(block.points)
-        for block in _scaled_page(two_aspects=two_aspects).blocks
-        if isinstance(block, ChartBlock) and block.chart == "cost_quality"
+        len(block.points) for block in page.blocks if isinstance(block, ChartBlock) and block.chart == "cost_quality"
     )
+    lead = next(one.text for one in page.blocks if isinstance(one, DisclosureBlock) and one.source == "verdict")
+    said = 2 * len(re.findall(r"\d[\d.]*% → \d[\d.]*%", lead))
+    assert said == (0 if two_aspects else 2), lead
     levels = forms.issued("passed", kind="trial", role="level")
-    assert len(levels) == len(printed) + named + charted
+    assert len(levels) == len(printed) + named + charted + said
     controls = [cell for cell in printed if cell.level is None]
     assert len(controls) == len(rows) and {cell.figure for cell in controls} <= {entry.text for entry in levels}
 
@@ -1017,6 +1043,12 @@ _RowMeasures = Mapping[tuple[str, int] | tuple[str, int, str], tuple[str, str]]
 
 #: Each row's measure as a check builds them: a row by its table and place, or a cell by its column too.
 _RowMeasureMap = dict[tuple[str, int] | tuple[str, int, str], tuple[str, str]]
+
+
+#: The columns whose percent is no measure's figure: how often luck alone would give a comparison's gap, which
+#: ``luck_words`` alone spells; what the gap comes to, whose percent is how much more one arm costs than the other; and the
+#: share of an arm's output spent reasoning, a fact of the arm.
+_NO_MEASURE_COLUMNS = frozenset({"luck", "verdict", "reasoning"})
 
 
 def _unheld(
@@ -1062,7 +1094,7 @@ def _unheld(
         for at, row in enumerate(table.rows):
             for key, cell in row.items():
                 printing = _printing(cell, key in bare)
-                if printing is None:
+                if printing is None or key in _NO_MEASURE_COLUMNS:
                     continue
                 own = (measures or {}).get((table.name, at, key)) or (measures or {}).get((table.name, at))
                 checked += 1
@@ -1182,13 +1214,21 @@ def test_every_rate_and_money_cell_a_code_page_prints_is_held_under_its_measure(
     assert not unmeasured, unmeasured
 
 
+def _priced_arms(held: ReportInput, look: PageLook, forms: PageForms) -> TableBlock:
+    """The arms key less the share of an arm's output spent reasoning, which is the arm's own figure and no measure's."""
+    table = arms_key(held, look, forms=forms).table
+    columns = [column for column in table.columns if column.key != "reasoning"]
+    rows = [{column.key: row[column.key] for column in columns} for row in table.rows]
+    return table.model_copy(update={"columns": columns, "rows": rows})
+
+
 @pytest.mark.parametrize("name", _WRITTEN)
 def test_every_rate_and_money_cell_a_written_page_s_tables_print_is_in_its_ledger(name: str) -> None:
-    """The Full results and the options table print each rate and money figure as the page's forms recorded it."""
+    """The Full results and the arms key print each rate and money figure as the page's forms recorded it."""
     held = _written_inputs()[name]
     forms = PageForms.of(held)
     look = block_look(held, fact_arms(held))
-    tables = [*every_table(held, look, forms=forms), arms_table(held, look, (), forms=forms)]
+    tables = [*every_table(held, look, forms=forms), _priced_arms(held, look, forms)]
     checked, missing = _unheld(tables, forms)
     assert checked, f"{name} prints a pass rate or a cost, so this must check some"
     assert not missing, missing
@@ -1201,7 +1241,7 @@ _UNMEASURED_WRITTEN_TABLES = frozenset({"gate_matrix_full"})
 
 @pytest.mark.parametrize("name", _WRITTEN)
 def test_every_rate_and_money_cell_a_written_page_s_tables_print_is_held_under_its_measure(name: str) -> None:
-    """The Full results and the options table hold each rate and money cell under the measure it states a figure of
+    """The Full results and the arms key hold each rate and money cell under the measure it states a figure of
     (a level, a change and its interval, a cost, a pass rate), read off the input for each row or column
     (:func:`_written_cell_measures`), so a page-level test of one measure to one precision sees the written page's rate
     and money columns too, and a cell recorded under another's measure fails; an interval's level is no measure's."""
@@ -1210,7 +1250,7 @@ def test_every_rate_and_money_cell_a_written_page_s_tables_print_is_held_under_i
     look = block_look(held, fact_arms(held))
     tables = [
         table
-        for table in (*every_table(held, look, forms=forms), arms_table(held, look, (), forms=forms))
+        for table in (*every_table(held, look, forms=forms), _priced_arms(held, look, forms))
         if table.name not in _UNMEASURED_WRITTEN_TABLES
     ]
     _, unmeasured = _unheld(tables, forms, by_measure=True, measures=_written_cell_measures(held, tables))
@@ -1219,16 +1259,17 @@ def test_every_rate_and_money_cell_a_written_page_s_tables_print_is_held_under_i
 
 def test_a_cell_recorded_under_another_measure_fails_the_written_and_code_pages_checks() -> None:
     """The written and code pages' checks read each cell's own measure, never only whether some measure holds it: on
-    Kairo's written page a comparison's row, the options table's pass rate and the arms table's cost each read as
+    Kairo's written page a comparison's row, the results table's pass rate and the arms' cost each read as
     unheld once said to state another measure's figures, and so does the measurement code page's first scorecard row."""
     held = _written_inputs()[KAIRO]
     forms = PageForms.of(held)
     look = block_look(held, fact_arms(held))
-    tables = [*every_table(held, look, forms=forms), arms_table(held, look, (), forms=forms)]
+    tables = [*every_table(held, look, forms=forms), _priced_arms(held, look, forms)]
     measures = _written_cell_measures(held, tables)
     for cell, printed in (
-        (("contrasts", 0), "contrasts.change"),
-        (("options", 0, "pass_rate"), "options.pass_rate"),
+        (("contrasts", 0), "contrasts."),
+        (("arms_by_measure", 0, "pass_rate"), "arms_by_measure.pass_rate"),
+        (("arms_key", 0, "cost_per_1k"), "arms_key.cost_per_1k"),
         (("arms_by_measure", 0, "measure:cost_usd"), "arms_by_measure.measure:cost_usd"),
     ):
         moved: _RowMeasureMap = {**measures, cell: ("another_measure", "measure")}
@@ -1267,7 +1308,7 @@ def _written_cell_measures(
     }
     expected: dict[tuple[str, int] | tuple[str, int, str], tuple[str, str]] = {}
     for table in tables:
-        if table.name in ("arms_by_measure", "options"):
+        if table.name in ("arms_by_measure", "arms_key"):
             for at, row in enumerate(table.rows):
                 for column in row:
                     prefix, _, key = column.partition(":")
@@ -1404,14 +1445,14 @@ def test_a_cell_recorded_under_another_measure_fails_the_aspect_page_s_check() -
 
 def test_a_column_rule_records_a_cell_under_the_measure_its_builder_named_and_the_cell_carries_the_text() -> None:
     """A cell its builder named a figure of a measure is recorded by the money columns under that measure, with what
-    the rule prints (``$0.0080`` of ``0.008``), and carries that text as its decided text; a cell named of none is
+    the rule prints (``$0.01`` of ``0.008``), and carries that text as its decided text; a cell named of none is
     recorded under none, as before, and carries its text too."""
     forms = PageForms.off_page()
     named = ColumnMoney(value=0.008, measure="cost_usd", kind="measure")
     laid = forms.money_columns([{"cost": named}, {"cost": ColumnMoney(value=0.11)}])
-    assert [row["cost"].value_text for row in laid] == ["$0.0080", "$0.11"]
+    assert [row["cost"].value_text for row in laid] == ["$0.01", "$0.11"]
     assert [(entry.measure, entry.kind, entry.role, entry.text) for entry in forms.ledger] == [
-        ("cost_usd", "measure", "column", "$0.0080"),
+        ("cost_usd", "measure", "column", "$0.01"),
         ("", "", "column", "$0.11"),
     ]
 
@@ -1442,7 +1483,7 @@ def test_a_chart_of_one_measure_records_each_value_it_draws_under_that_measure()
 
 
 def test_the_money_columns_record_each_amount_as_its_column_s_form_prints_it() -> None:
-    """A column holding $0.008 and $0.11 reads ``$0.0080`` and ``$0.11``; the ledger holds exactly those, each by its
+    """A column holding $0.008 and $0.11 reads ``$0.01`` and ``$0.11``; the ledger holds exactly those, each by its
     amount, and nothing for the cell of words beside them."""
     forms = PageForms.off_page()
     laid = forms.money_columns(
@@ -1451,9 +1492,9 @@ def test_the_money_columns_record_each_amount_as_its_column_s_form_prints_it() -
             {"arm": TableCell(value="B"), "cost": ColumnMoney(value=0.11)},
         ]
     )
-    assert [row["cost"].figure for row in laid] == ["$0.0080", "$0.11"]
+    assert [row["cost"].figure for row in laid] == ["$0.01", "$0.11"]
     assert [(entry.measure, entry.kind, entry.role, entry.value, entry.text) for entry in forms.ledger] == [
-        ("", "", "column", 0.008, "$0.0080"),
+        ("", "", "column", 0.008, "$0.01"),
         ("", "", "column", 0.11, "$0.11"),
     ]
 
@@ -1649,12 +1690,17 @@ def test_the_key_walk_reaches_every_family() -> None:
             if not unreached:
                 break
             try:
+                # A key of a family already reached reaches nothing more, so its figure is not read: which family a key
+                # is of is read off its path alone (every key of every fixture is resolved by the test below).
+                form = key_form(key, held).form
+                if form not in unreached:
+                    continue
                 resolve(key, held)
             except UnresolvableReference:
                 # NOSILENT: a key the input states no figure for reaches no family; the walk reads every combination of
                 # the input's ids, and skips these.
                 continue
-            unreached.discard(key_form(key, held).form)
+            unreached.discard(form)
     assert len(forms) > 100, "the grammar lists every family, so this must read them"
     assert not unreached, sorted(unreached)
 
@@ -1665,7 +1711,6 @@ def _tabled(held: ReportInput) -> dict[str, set[tuple[str, str | None, str]]]:
     forms = PageForms.of(held)
     look = block_look(held, fact_arms(held))
     every_table(held, look, forms=forms)
-    arms_table(held, look, (), forms=forms)
     arms_key(held, look, forms=forms)
     held_figures: dict[str, set[tuple[str, str | None, str]]] = {}
     for entry in forms.ledger:
@@ -1695,6 +1740,8 @@ def _held_as(
     value = figure.value
     if not isinstance(value, float) or value == 0 or figure.scale == "count":
         return ()
+    if ".cost_source." in figure.path:
+        return ()  # a part of the cost, which is no cell's figure even on an arm whose calls are the whole of it
     if value.is_integer() and figure.ledger_as is None and figure.statistic not in _WHOLE_LEVELS:
         return ()
     named = figure.measure or (figure.set_of[0] if figure.set_of is not None else "")
@@ -1948,6 +1995,7 @@ def test_a_printed_figure_lays_out_its_digits_and_unit_apart() -> None:
         (lambda forms: forms.multiple(21.05), spell_multiple(21.05)),
         (lambda forms: forms.money_total(1208.0), spell_dollars(1208.0)),
         (lambda forms: forms.money_total(-1.2), spell_dollars(-1.2)),
+        (lambda forms: forms.money_limit(0.0123), "$0.012"),
         (lambda forms: forms.confidence("99.69%"), "99.69%"),
     ],
 )
@@ -1967,7 +2015,6 @@ def test_a_figure_that_is_no_measurement_takes_its_fixed_form(
     [
         (lambda forms: forms.lone(2.737), format_number(2.737)),
         (lambda forms: forms.lone(-0.3, signed=True), format_signed(-0.3)),
-        (lambda forms: forms.lone(0.0016, money=True), format_number(0.0016, prefix="$")),
         (lambda forms: forms.reading(0.7349), "0.73"),
         (lambda forms: forms.echoed(1e-07), "1e-07"),
         (lambda forms: forms.hits(0.8333, 90), "75"),
@@ -1988,11 +2035,6 @@ def test_an_off_page_figure_of_a_measure_is_held_under_that_measure_and_kind() -
     assert [entry.role for entry in forms.issued("clarity", kind="judged")] == ["lone"]
     # A measure named with no kind is a measure's own, as every page's form reads it.
     assert [entry.text for entry in forms.issued("exact_match")] == ["5"]
-
-
-def test_the_lone_figure_rule_spells_no_signed_money() -> None:
-    with pytest.raises(ValueError, match="no signed money"):
-        PageForms.off_page().lone(-1.2, signed=True, money=True)
 
 
 def test_a_written_page_s_forms_carry_the_input_they_were_built_from() -> None:
@@ -2044,7 +2086,6 @@ def test_a_view_that_is_no_view_of_the_page_s_input_is_refused() -> None:
 
 #: Each table or chart a written page builds from an input and its forms, given forms built from another input.
 _HANDED_APART: dict[str, Callable[[ReportInput, PageForms], object]] = {
-    "arms_table": lambda held, forms: arms_table(held, block_look(held, fact_arms(held)), (), forms=forms),
     "pass_rate_cell": lambda held, forms: pass_rate_cell(held, held.arms[0].id, forms=forms),
     "arms_key": lambda held, forms: arms_key(held, block_look(held, fact_arms(held)), forms=forms),
     "every_table": lambda held, forms: every_table(held, block_look(held, fact_arms(held)), forms=forms),

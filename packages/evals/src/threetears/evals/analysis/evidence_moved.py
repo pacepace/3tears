@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from collections.abc import Collection
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from threetears.evals.analysis.completeness import bundle_stopped_short
 
@@ -31,9 +31,10 @@ if TYPE_CHECKING:
     from threetears.evals.kernel.campaign import EvalCampaign
     from threetears.evals.kernel.storage import EvalStorage
 
-#: What the module exports: the check its two callers (the campaign listing, the served page) make. What it returns,
-#: :class:`EvidenceMoved`, is reached through it alone.
-__all__ = ["evidence_moved"]
+#: What the module exports: the check the served page makes over the bundle it holds (:func:`evidence_moved`), and its two
+#: halves, which the campaign listing makes apart: what a report read (:func:`runs_read`), kept with its analysis, and
+#: what moved since (:func:`moved_since`). What they return, :class:`EvidenceMoved`, is reached through them alone.
+__all__ = ["evidence_moved", "moved_since", "runs_read"]
 
 #: What the page's line asks of its reader once it has said what moved.
 _REGENERATE = "regenerate the report to read the campaign as it stands."
@@ -94,6 +95,37 @@ class EvidenceMoved:
         return f"Written before {moved}; {_REGENERATE}"
 
 
+class ReportRuns(NamedTuple):
+    """The runs a report was written over, as :func:`moved_since` compares them with what its campaign holds now.
+
+    :ivar held: Every run the campaign held then: those the report read, and those that did not resolve or were
+        archived.
+    :ivar unfinished: Of those, the ones that had not finished.
+    :ivar stopped: Whether a run that did not finish left the report without a verdict
+        (:func:`~threetears.evals.analysis.completeness.bundle_stopped_short`).
+    """
+
+    held: Collection[str]
+    unfinished: Collection[str]
+    stopped: bool
+
+
+def runs_read(observation_refs: Collection[str], frozen: CampaignBundle) -> ReportRuns:
+    """The runs a report was written over, read off what was frozen with it.
+
+    :param observation_refs: The runs the report read (``EvalAnalysis.observation_refs``).
+    :param frozen: The campaign bundle the report was written over.
+    :return: The runs.
+    """
+    unfinished = {run_id for aspect in frozen.aspects for run_id in aspect.incomplete_runs}
+    # A run the report read unfinished was one the campaign held then, whether or not the report's refs name it.
+    held = set(observation_refs) | unfinished
+    for aspect in frozen.aspects:
+        held |= {*aspect.unresolved_run_ids, *aspect.archived_run_ids}
+    stopped = any(bundle_stopped_short(aspect) is not None for aspect in frozen.aspects)
+    return ReportRuns(held=held, unfinished=unfinished, stopped=stopped)
+
+
 def evidence_moved(
     storage: EvalStorage, observation_refs: Collection[str], campaign: EvalCampaign, frozen: CampaignBundle
 ) -> EvidenceMoved:
@@ -106,17 +138,24 @@ def evidence_moved(
     :param frozen: The campaign bundle the report was written over.
     :return: What moved; :attr:`EvidenceMoved.moved` is False where nothing did.
     """
-    unfinished = {run_id for aspect in frozen.aspects for run_id in aspect.incomplete_runs}
-    # A run the report read unfinished was one the campaign held then, whether or not the report's refs name it.
-    held_then = set(observation_refs) | unfinished
-    for aspect in frozen.aspects:
-        held_then |= {*aspect.unresolved_run_ids, *aspect.archived_run_ids}
+    return moved_since(storage, campaign, runs_read(observation_refs, frozen))
+
+
+def moved_since(storage: EvalStorage, campaign: EvalCampaign, read: ReportRuns) -> EvidenceMoved:
+    """:func:`evidence_moved` over the runs a report read, for a caller that holds them and not the bundle. Blocking
+    where one of them stopped the report.
+
+    :param storage: Where the campaign's runs are read.
+    :param campaign: The campaign as it stands now.
+    :param read: The runs the report was written over (:func:`runs_read`).
+    :return: What moved.
+    """
+    held_then = set(read.held)
     held_now = set(campaign.run_ids)
-    stopped = any(bundle_stopped_short(aspect) is not None for aspect in frozen.aspects)
     finished = archived = 0
     finished_since = False
-    if stopped:
-        still_held = sorted(unfinished & held_now)
+    if read.stopped:
+        still_held = sorted(set(read.unfinished) & held_now)
         runs = storage.load_eval_runs(still_held, campaign.scope_id) if still_held else []
         # The batch read skips an id the store no longer holds; such a run is not read as finished, since nothing
         # says it did, so the line claims nothing of it.

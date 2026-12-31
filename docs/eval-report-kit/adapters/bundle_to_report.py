@@ -140,7 +140,9 @@ def main(src, out, n_examples=12):
                             "reading",
                             "change",
                             "within_interval",
-                            "gain_confidence",
+                            "interval",
+                            "confidence",
+                            "p_holm",
                             "margin",
                             "control_passed",
                             "arm_passed",
@@ -226,7 +228,7 @@ def main(src, out, n_examples=12):
         if f.get("alpha") and f.get("family_size"):
             f["level"] = f"{100 - 100 * f['alpha'] / f['family_size']:.2f}%"
     report = dict(
-        schema="report-input/1",
+        schema="report-input/2",
         meta=dict(
             campaign=s["campaign"]["name"],
             question=s["campaign"]["question"],

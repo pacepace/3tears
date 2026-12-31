@@ -21,21 +21,28 @@ from __future__ import annotations
 
 import random
 from collections.abc import Mapping
-from dataclasses import replace
 from typing import Any
 
 import pytest
 
-from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
+from threetears.evals.analysis import (
+    AnalysisContextBundle,
+    assemble_context_bundle,
+    inspect_analysis_bundle,
+    inspect_campaign_bundle,
+)
 from threetears.evals.analysis.bundle.assemble import assemble_aspects
+from threetears.evals.analysis.service import assemble_campaign_bundle
 from threetears.evals.analysis.caveats import REMEDY_OF_REASON
 from threetears.evals.analysis.answer import shown_better
 from threetears.evals.analysis.checks import Check
+from threetears.evals.analysis.errors import UnstatedFigure
+from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report_input import Contrast, ReportInput
 from threetears.evals.analysis.report_input_build import report_input
-from threetears.evals.kernel import CampaignArm
+from threetears.evals.analysis.luck import luck_p
+from threetears.evals.kernel import CampaignArm, RefusedInput
 from threetears.evals.kernel.campaign import EvalCampaign
-from threetears.evals.kernel.host import HostProfile, MeasureRegistry
 from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.schema import REPLICATE, EvalResult, EvalRun
 from packages.evals.tests.factories import (
@@ -46,29 +53,18 @@ from packages.evals.tests.factories import (
     minimal_aspect_design,
 )
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
+from packages.evals.tests.campaign_moment_support import CHECK, Launch, Moment, campaign_at, profile_accepting, raised
 from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
-from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
-from packages.evals.tests.simulation_support import family_verdicts
+from packages.evals.tests.fixtures.toyhost.host import toyhost_host
+from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
+from packages.evals.tests.simulation_support import campaign_verdicts
+from packages.evals.tests.writer_host_support import doc_analysis_over
 
 CONTROL, CANDIDATE = "control-model", "candidate-model"
 
 #: The readings the seeded campaigns carry, each with its better direction: a rate on 0 to 1, and a count.
 READINGS = {"field_accuracy": True, "fields_stripped": False}
 RANGES: dict[str, tuple[float, float]] = {"field_accuracy": (0.0, 1.0)}
-
-
-def _profile(margin: float | None = None) -> HostProfile:
-    """The toy host, field_accuracy declaring ``margin`` as its materiality threshold where one is given."""
-    profile = toyhost_profile()
-    if margin is None:
-        return profile
-    measures = tuple(
-        descriptor.model_copy(update={"materiality_threshold": margin})
-        if descriptor.name == "field_accuracy"
-        else descriptor
-        for descriptor in TOYHOST_MEASURES
-    )
-    return replace(profile, measures=MeasureRegistry(measures, families=profile.measures.families))
 
 
 def seeded_aa_campaign(
@@ -99,7 +95,7 @@ def seeded_aa_campaign(
         candidate_drift=candidate_drift,
         again_model=again_model,
     )
-    bundle = assemble_context_bundle(campaign, storage=ToyhostStorage(runs, results), profile=_profile(margin))
+    bundle = assemble_context_bundle(campaign, storage=ToyhostStorage(runs, results), profile=profile_accepting(margin))
     return bundle, written
 
 
@@ -220,13 +216,15 @@ class TestTheControlRunTwiceIsAnAACheckBesideTheQuestion:
         for check in bundle.checks:
             assert check.covers_arms == [fixture_variant_key(CANDIDATE)], "the control's covers its launch group"
 
-    def test_the_checks_are_the_family_rule_over_the_two_set_ups_held_at_alpha(self) -> None:
+    def test_the_checks_are_the_rule_that_calls_arms_over_the_two_set_ups(self) -> None:
+        """Owner ruling, 2026-12-24: a gap between two set-ups of one arm is called as a gap between two arms is."""
         bundle, written = seeded_aa_campaign(drift=0.25, seed="rule")
         checks = sorted(bundle.checks, key=lambda check: check.reading or "")
         names = sorted(READINGS)
-        expected = family_verdicts(
+        expected = campaign_verdicts(
             [(written[("first", name)], written[("again", name)], READINGS[name]) for name in names],
             value_ranges=[RANGES.get(name) for name in names],
+            share=0.5,
         )
         for check, name, rule in zip(checks, names, expected, strict=True):
             assert check.reading == f"measure:{name}"
@@ -236,6 +234,16 @@ class TestTheControlRunTwiceIsAnAACheckBesideTheQuestion:
             if check.interval is not None and rule.interval is not None:
                 assert check.interval == pytest.approx(rule.interval, rel=1e-9, abs=1e-12), name
         assert _on(bundle, "field_accuracy")[0].result == "not_met", "the seeded drift reaches its branch"
+
+    def test_each_check_says_how_often_luck_alone_would_set_its_two_copies_that_far_apart(self) -> None:
+        bundle, written = seeded_aa_campaign(cases=12, seed="luck")
+        for name in READINGS:
+            first, again = written[("first", name)], written[("again", name)]
+            cases = sorted(first)
+            expected = luck_p([first[case] for case in cases], [again[case] for case in cases], paired=True)
+            (check,) = _on(bundle, name)
+            assert check.luck == pytest.approx(expected), name
+            assert check.luck is not None and 0.0 < check.luck <= 1.0
 
 
 class TestEachResult:
@@ -301,6 +309,80 @@ class TestEachResult:
         assert {cell.n_observations for cell in bundle.cells} == {60, 120}, "two runs of one set-up pool as before"
 
 
+class TestACheckSeparatesWhereACallWouldBeMade:
+    """What a check stays quiet on, it vouches for. So a gap that is called between two arms separates two set-ups of one
+    (owner ruling, 2026-12-24), and one that is not called does not."""
+
+    def _of_the_same_gap(self, up: int, **stands: Any) -> Moment:
+        """The control, the control set up again and v2, both of which pass ``up`` more cases than the first."""
+        again = {name: stands.pop(name) for name in ("status", "landed") if name in stands}
+        return campaign_at(
+            [
+                Launch("production", raised(0), group="g"),
+                Launch("production", raised(up), replicate=2, group="g", **again),
+                Launch("v2", raised(up), group="g"),
+            ],
+            **stands,
+        )
+
+    def _separated(self, moment: Moment) -> bool:
+        return any(check.reason == "identical_arms_separated" for check in moment.bundles["billing"].checks)
+
+    @pytest.mark.parametrize("asked", [{}, {"asks": ["cost"]}, {"two_checks": True}, {"planned": 1}], ids=str)
+    def test_the_same_gap_is_called_on_an_arm_and_on_the_set_up_alike(self, asked: dict[str, Any]) -> None:
+        read = [self._of_the_same_gap(up, **asked) for up in range(4, 11)]
+
+        called = [moment.row().reading == "better" for moment in read]
+        assert [self._separated(moment) for moment in read] == called
+        assert {True, False} == set(called), "the gaps reach both sides of the call"
+
+    def test_a_reading_that_decides_nothing_states_its_figures_and_never_separates(self) -> None:
+        checks = self._of_the_same_gap(12, two_checks=True).bundles["billing"].checks
+
+        lead, decides = (
+            next(check for check in checks if check.reading == name)
+            for name in (f"measure:goal_state:{CHECK}", "trial:passed")
+        )
+        assert (decides.result, decides.reason) == ("not_met", "identical_arms_separated")
+        assert (lead.result, lead.reason, lead.p_adjusted) == ("undecided", None, None)
+        assert (lead.delta, lead.luck) == (decides.delta, decides.luck), "the same trials, read as a lead"
+
+    def test_nothing_separates_past_the_looks_the_design_plans(self) -> None:
+        def read(planned: int) -> Moment:
+            return campaign_at(
+                [
+                    Launch("production", raised(0), group="g"),
+                    Launch("production", raised(12), replicate=2, group="g"),
+                    Launch("v2", raised(12), group="g"),
+                    Launch("v2", raised(12), at=60.0),
+                ],
+                planned=planned,
+            )
+
+        assert self._separated(read(2))
+        assert not self._separated(read(1)), "the plan of one look is spent"
+
+    @pytest.mark.parametrize("launched", [(), (60.0,), (60.0, 120.0)], ids=len)
+    def test_a_late_version_s_looks_take_nothing_from_the_check(self, launched: tuple[float, ...]) -> None:
+        """The calls leave a late version's looks out, so the check that speaks for them does too."""
+        moment = campaign_at(
+            [
+                Launch("production", raised(0), group="g"),
+                Launch("production", raised(9), replicate=2, group="g"),
+                Launch("v2", raised(9), group="g"),
+                *(Launch("v9", raised(9), at=at) for at in launched),
+            ],
+            planned=1,
+        )
+
+        assert moment.row().reading == "better"
+        assert self._separated(moment), "a call this gap makes is one the check warns about"
+
+    def test_nothing_separates_while_a_set_up_has_trials_to_come(self) -> None:
+        assert self._separated(self._of_the_same_gap(12))
+        assert not self._separated(self._of_the_same_gap(12, status="running", landed=16))
+
+
 class TestASecondSetUpWithNothingToReadAgainst:
     """A pair with no first set-up under its context is read against nothing, in one ``insufficient`` check whose
     reason says which absence it is (owner ruling 2026-12-15)."""
@@ -321,8 +403,8 @@ class TestASecondSetUpWithNothingToReadAgainst:
 
 
 class TestOneFamilyOverEveryAspect:
-    """The control run twice on two aspects is one pair: its readings on both are corrected together, once, and the
-    aspects' contrasts keep their own families."""
+    """The control run twice on two aspects is one pair: its readings on both are corrected together, once, apart from the
+    comparisons the campaign is decided on, which are one family of their own (owner ruling, 2026-12-24)."""
 
     def _two_aspects(self, drifts: tuple[float, float]) -> tuple[EvalCampaign, ToyhostStorage, list[Any]]:
         parts = [
@@ -346,16 +428,17 @@ class TestOneFamilyOverEveryAspect:
         storage = ToyhostStorage([*runs_a, *runs_b], {**results_a, **results_b})
         return campaign, storage, [written_a, written_b]
 
-    def test_each_aspect_s_checks_are_one_holm_family_over_both(self) -> None:
+    def test_each_aspect_s_checks_are_called_together_over_both(self) -> None:
         campaign, storage, written = self._two_aspects((0.0, 0.25))
 
-        bundles = assemble_aspects(campaign, storage=storage, profile=_profile())
+        bundles = assemble_aspects(campaign, storage=storage, profile=toyhost_profile())
 
         names = sorted(READINGS)
         expected = iter(
-            family_verdicts(
+            campaign_verdicts(
                 [(held[("first", name)], held[("again", name)], READINGS[name]) for held in written for name in names],
                 value_ranges=[RANGES.get(name) for _ in written for name in names],
+                share=0.5,
             )
         )
         for bundle in bundles:
@@ -365,18 +448,51 @@ class TestOneFamilyOverEveryAspect:
                 assert check.p_adjusted == pytest.approx(rule.p_adjusted, rel=1e-9, abs=1e-12), (bundle.aspect, name)
         assert _on(bundles[1], "field_accuracy")[0].result == "not_met", "the drifted aspect separates"
 
-    def test_the_aspects_contrasts_keep_their_own_families_and_one_assembled_alone_holds_no_check(self) -> None:
+    def test_the_aspects_contrasts_are_one_family_and_one_assembled_alone_calls_nothing_and_holds_no_check(
+        self,
+    ) -> None:
         campaign, storage, _ = self._two_aspects((0.0, 0.25))
 
-        together = assemble_aspects(campaign, storage=storage, profile=_profile())
+        together = assemble_aspects(campaign, storage=storage, profile=toyhost_profile())
         alone = [
-            assemble_context_bundle(campaign, aspect=label, storage=storage, profile=_profile()) for label in ("a", "b")
+            assemble_context_bundle(campaign, aspect=label, storage=storage, profile=toyhost_profile())
+            for label in ("a", "b")
         ]
 
         for joined, single in zip(together, alone, strict=True):
-            assert joined.multiple_comparisons == single.multiple_comparisons
+            (family,), (own,) = joined.multiple_comparisons.families, single.multiple_comparisons.families
+            assert family.family_size == 2 * len(family.comparisons), "both aspects' readings, and no check"
+            assert {one.p_adjusted for one in own.comparisons} == {None}
+            assert {one.interval for one in own.comparisons} == {None}
+            assert {one.verdict for one in own.comparisons} == {"not_separated"}
+            assert own.disclosure == (
+                "This aspect was read on its own, and its campaign calls every aspect's rows together, so nothing is "
+                "called here."
+            )
             assert single.checks == [], "the family is the campaign's: an aspect read alone cannot hold it"
             assert joined.checks
+
+    def test_inspecting_one_aspect_shows_its_checks_as_the_campaign_bundle_has_them(self) -> None:
+        """An operator inspecting an aspect whose improvement the report set aside sees the check that set it aside
+        (#1524), for the campaign as it stands and for a stored analysis' input alike."""
+        campaign, corpus, _ = self._two_aspects((0.0, 0.25))
+        host = toyhost_host(profile=toyhost_profile())
+        for run in corpus.load_eval_runs(campaign.run_ids, campaign.scope_id):
+            host.storage.save_eval_run(run)
+            for result in corpus.query_eval_results_by_run(run.id, campaign.scope_id):
+                host.storage.save_eval_result(result)
+        host.storage.save_campaign(campaign)
+        analysis, _insights = doc_analysis_over(assemble_campaign_bundle(host, campaign.id, campaign.scope_id))
+        host.storage.save_analysis(analysis)
+
+        for joined in assemble_campaign_bundle(host, campaign.id, campaign.scope_id).aspects:
+            now = inspect_campaign_bundle(host, campaign.id, campaign.scope_id, aspect=joined.aspect)
+            stored = inspect_analysis_bundle(host, analysis.id, campaign.scope_id, aspect=joined.aspect)
+            assert joined.checks
+            assert now.bundle.checks == stored.bundle.checks == joined.checks
+            assert stored.reproduces_generation is True, "the checks move no fingerprint"
+        with pytest.raises(RefusedInput, match="has 2 aspects"):
+            inspect_campaign_bundle(host, campaign.id, campaign.scope_id)
 
 
 class TestASeparatedCheckSetsTheCoveredImprovementsAside:
@@ -416,6 +532,18 @@ class TestASeparatedCheckSetsTheCoveredImprovementsAside:
         assert contrast.state is None
         assert not [caveat for caveat in read.caveat_list or () if caveat.reason == "identical_arms_separated"]
         assert shown_better(read, contrast.arm)
+
+    def test_a_contrast_s_keys_read_the_check_beside_it_and_none_where_no_arm_ran_twice(self) -> None:
+        read = self._read(cases=40, seed="quiet")
+        contrast = self._accuracy(read)
+        assert contrast.aa is not None and contrast.aa.luck is not None
+        stem = f"contrast.{contrast.arm}.field_accuracy"
+        assert resolve(f"{stem}.aa_delta", read).value == contrast.aa.delta
+        assert resolve(f"{stem}.aa_luck", read).value == contrast.aa.luck
+
+        once = self._read(control_again=False)
+        with pytest.raises(UnstatedFigure, match="set up twice"):
+            resolve(f"contrast.{self._accuracy(once).arm}.field_accuracy.aa_delta", once)
 
     def test_a_contrast_the_check_does_not_cover_is_never_set_aside_by_it(self) -> None:
         read = self._read(drift=0.25, groups=("launch-1", "launch-1", "launch-2"))

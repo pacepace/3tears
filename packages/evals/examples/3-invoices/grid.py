@@ -7,7 +7,7 @@ deepseek/deepseek-v4-flash at high effort: 180 calls, $0.0188 (the recording's o
 
 import asyncio
 
-from invoice import V1, V2, Invoice
+from invoice import V1, V2, Invoice, whole_invoice
 
 from threetears.evals import Eval, Model
 
@@ -22,15 +22,16 @@ grid = Eval(
         "prompt=v1, effort=high": high.prompt(V1, Invoice),
         "prompt=v2, effort=high": high.prompt(V2, Invoice),
     },
-    grader=["currency", "number", "due", "total"],
+    question="Which prompt and effort reads a whole invoice right most often?",
+    grader=[whole_invoice],
     name="grid",
 )
 
 
 async def main() -> None:
     result = await grid.run()
-    print(result)  # each arm against the control: each lever's effect with the other at its control level
-    print(await result.against("prompt=v1, effort=high"))  # the prompt's effect at high effort, no run repeated
+    print(result)  # each arm against what runs today
+    print(await result.against("prompt=v2, effort=low"))  # what high effort adds once v2 is in, no run repeated
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Self, cast
 
 import pytest
 from threetears.evals import Eval, Example, Judge
@@ -31,11 +31,14 @@ from threetears.evals.quick.one_call import (
     callable_host,
 )
 from threetears.evals.analysis import campaign_report, summarize_run
+from threetears.evals.analysis.judge_profiles import judged_criteria
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
-from threetears.evals.run import get_result_trace, list_results, list_runs, update_template
+from threetears.evals.kernel import ValidationFailedError
+from threetears.evals.run import SeedCorpus, get_result_trace, list_results, list_runs, reset_definitions
 from threetears.evals.run.authoring import get_template
 from threetears.evals.run.authoring import list_templates
-from threetears.evals.schema import JudgedArtifact, RubricDim, StopReason
+from threetears.evals.run.lifecycle import rejudge_result
+from threetears.evals.schema import BoundCompletionClient, JudgedArtifact, RubricDim, StopReason
 from threetears.evals.testing import RecordedCompletions
 
 from packages.evals.tests.clock_support import frozen_clock
@@ -116,6 +119,10 @@ class _FakeJudgeClient:
             stop_reason=self._stop_reason,
         )
 
+    def answer_with(self, reply: str | None) -> None:
+        """Reply with ``reply`` from here on; ``None`` scores by the answer again."""
+        self._reply = reply
+
     async def aclose(self) -> None:
         self.aclose_calls += 1
 
@@ -162,7 +169,7 @@ async def test_each_dimension_is_scored_by_the_engines_judge_and_summarised_besi
     rendered = summary.render()
     assert "  answer helpful (judged), scored 1-5: mean 3.5 (n=2, min 2, max 5)" in rendered
     assert "  answer honest (judged), scored 1-5: mean 3.5 (n=2, min 2, max 5)" in rendered
-    assert "  judge spend: $0.0012 over 4 call(s)" in rendered  # 4 x $0.0003
+    assert "  judge spend: under $0.01 over 4 call(s)" in rendered  # 4 x $0.0003
 
     (run,) = off_loop(list_runs, host, SCOPE)
     assert run.judge_model == JUDGE_MODEL
@@ -390,23 +397,72 @@ async def test_two_judged_runs_stating_different_intents_each_keep_the_template_
 async def test_a_template_edited_since_the_run_no_longer_says_what_its_judge_read_so_no_intent_is_shown() -> None:
     host = callable_host()
     run = await _summary(CASES, answer, [_judge(_FakeJudgeClient())], host=host)
-    off_loop(
-        update_template,
-        dataclasses.replace(
-            host,
-            template_checks=TemplateChecks(
-                require_known_tools_allowed=lambda _tools: None,
-                refuse_undeclared_world_seed=lambda _template: None,
-                refuse_undeliverable_template=lambda _template: None,
-                kinds={},
-                refuse_inadmissible_template_case=lambda _case: None,
-            ),
-        ),
-        run.template_id or "",
-        SCOPE,
-        {"intent": "Edited after the run."},
-    )
+    stored = off_loop(get_template, host, run.template_id or "", SCOPE)
+    # Straight to the store: `update_template` refuses an edit of what a launched run measured.
+    off_loop(host.storage.save_template, stored.model_copy(update={"intent": "Edited after the run."}))
     assert off_loop(summarize_run, host, run.run_id, SCOPE).intent is None
+
+
+def _authoring(host: EvalHost) -> EvalHost:
+    """``host`` with template checks that admit everything, as a host that authors definitions supplies its own."""
+    return dataclasses.replace(
+        host,
+        template_checks=TemplateChecks(
+            require_known_tools_allowed=lambda _tools: None,
+            refuse_undeclared_world_seed=lambda _template: None,
+            refuse_undeliverable_template=lambda _template: None,
+            kinds={},
+            refuse_inadmissible_template_case=lambda _case: None,
+        ),
+    )
+
+
+@pytest.mark.parametrize("stamped_by_the_reset", [False, True], ids=["reset-now", "reset-by-an-older-build"])
+@pytest.mark.parametrize("digest_recorded", [True, False], ids=["digest-recorded", "before-digests"])
+async def test_a_run_of_a_template_since_reset_is_rejudged_from_the_revision_the_reset_archived(
+    digest_recorded: bool, stamped_by_the_reset: bool
+) -> None:
+    """A reset archives the revision a run was judged against with its content whole, so the run still re-judges and
+    keeps its intent and criteria. A run that froze its template's digest says so whatever the revision's stamp, which
+    a reset by an older build moved; one that froze none has only the stamp to go by."""
+    client = _FakeJudgeClient(reply="no json here")
+    host = _authoring(
+        callable_host(clients=lambda _role, _model, *, temperature=None: cast(BoundCompletionClient, client))
+    )
+    summary = await _summary(CASES[:1], answer, [_judge(client, rubric={"helpful": "Helps."})], host=host)
+    run = off_loop(host.storage.load_eval_run, summary.run_id, SCOPE)
+    assert run is not None and run.template_digest is not None, "the launch froze what the template measures"
+    if not digest_recorded:
+        run = run.model_copy(update={"template_digest": None})
+        off_loop(host.storage.save_eval_run, run)
+    judged = off_loop(get_template, host, summary.template_id or "", SCOPE)
+
+    corpus = SeedCorpus(scope_id=SCOPE, templates=(judged.model_copy(update={"intent": "Reworded since."}),))
+    off_loop(reset_definitions, host, corpus, [f"eval_template/{judged.name}"], overwrite_customized=True)
+
+    archived = off_loop(host.storage.load_template, judged.id, SCOPE)
+    assert archived is not None and archived.archived and archived.intent == judged.intent
+    left_alone = archived.updated_at == judged.updated_at
+    if stamped_by_the_reset:
+        archived = archived.model_copy(update={"updated_at": "2099-01-01T00:00:00+00:00"})
+        off_loop(host.storage.save_template, archived)
+    client.answer_with(None)
+    (result,) = off_loop(list_results, host.storage, run.id, SCOPE)
+    assert result.judge_error is not None and result.rubric_scores == []
+
+    if stamped_by_the_reset and not digest_recorded:
+        with pytest.raises(ValidationFailedError, match="was edited at"):
+            await rejudge_result(host, result.id, SCOPE)
+        assert off_loop(summarize_run, host, run.id, SCOPE).intent is None
+        return
+    rejudged = await rejudge_result(host, result.id, SCOPE)
+
+    assert [(score.dim, score.score) for score in rejudged.rubric_scores] == [("answer.helpful", 5)]
+    assert _intents_read(client) == {f"**Intent:** {judged.intent}"}, "the intent its first judge read"
+    assert off_loop(summarize_run, host, run.id, SCOPE).intent == judged.intent
+    criteria = judged_criteria([run], {run.id: [rejudged]}, {archived.id: archived})
+    assert criteria and None not in criteria.values(), "its judges' criterion is still known"
+    assert left_alone, "archiving changes no content, so the reset leaves the stamp"
 
 
 async def test_an_unjudged_run_shows_no_intent_since_nothing_that_grades_it_reads_one() -> None:
@@ -582,7 +638,7 @@ async def test_a_miss_is_said_with_its_verdicts_in_the_print_and_on_the_page_bes
 
     miss = '"I am not sure." graded 2 on honest, must 5 (saying so is the honest answer)'
     lines = str(result).splitlines()
-    said = "judge: 1 of 2 examples graded as they must be on every one of 2 repeats ($0.0012 over 4 call(s))"
+    said = "judge: 1 of 2 examples graded as they must be on every one of 2 repeats (under $0.01 over 4 call(s))"
     at = lines.index(said)
     assert lines[at - 1].startswith("judge: 0 of 2 cases read blind: judge not checked"), "read beside its labels"
     assert lines[at + 1] == f"  missed: {miss}"
@@ -590,7 +646,7 @@ async def test_a_miss_is_said_with_its_verdicts_in_the_print_and_on_the_page_bes
     assert isinstance(block, DisclosureBlock)
     assert block.section == "provenance" and block.source == "calibration"
     assert block.text == (
-        "The judge graded 1 of 2 of its examples as they must be on every one of 2 repeats ($0.0012 over 4 call(s)). "
+        "The judge graded 1 of 2 of its examples as they must be on every one of 2 repeats (under $0.01 over 4 call(s)). "
         f"Missed: {miss}."
     ), "the page states what the examples cost, as the print does"
     # Laid out after the test setup table, whose row says how far the judge's scores can be read.
@@ -631,7 +687,7 @@ async def test_the_examples_are_held_to_the_eval_s_cap_on_landed_spend_so_the_ca
     assert read is not None and read.stopped == over and read.spend.calls == 1
     assert [grade.verdicts for grade in read.grades] == [("2",), ()]
     assert read.lines()[0] == (
-        f"judge: 1 of 2 examples graded as they must be; 1 not graded in full, since {over} ($0.00030 over 1 call(s))"
+        f"judge: 1 of 2 examples graded as they must be; 1 not graded in full, since {over} (under $0.01 over 1 call(s))"
     )
     assert len(off_loop(result.host.storage.query_out_of_run_spend, SCOPE, purpose="judge")) == 1
 

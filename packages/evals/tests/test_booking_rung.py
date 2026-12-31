@@ -197,6 +197,8 @@ async def _scripted_report(result: Any) -> None:
     doc["claims"][0]["evidence"][0]["query"]["aspect"] = aspect.name
     doc["headline"] = doc["claims"][0]["text"] = _HEADLINE
     doc["lede"] = "One arm ran, so nothing is compared."
+    doc["tests"] = [{"aspect": aspect.id, "text": "A caller asks for a booking. Does the agent make the right one?"}]
+    doc["compare"] = None
     doc["decision"] = [{"slot": "recommendation", "text": "No call: one arm ran."}]
     doc["method"] = [{"term": "Arms", "text": "One agent.", "caveats": []}]
     sessions = {"analyst": [reply(submitted(doc))], "editor-1": [reply(review())]}

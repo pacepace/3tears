@@ -132,6 +132,61 @@ def test_check_s_fonts_route_serves_the_fonts_and_blocks_and_names_any_other_req
     assert blocked == ["error: blocked: https://example.invalid/pixel.png (--fonts serves Google Fonts only)"] * 8, (
         checked.stdout
     )
+    # a failing render leaves its picture, and its line says where
+    pictures = sorted((tmp_path / "screenshots").glob("*.png"))
+    assert len(pictures) == 8, checked.stdout
+    assert sorted(line.partition("screenshot=")[2] for line in runs) == [str(p) for p in pictures], checked.stdout
+
+
+@pytest.mark.browser
+def test_check_s_out_asks_for_every_render_s_picture(tmp_path: Path) -> None:
+    """``check.py --out DIR`` writes a picture of each render, a passing one's too."""
+    reason = chromium_unavailable()
+    if reason is not None:
+        pytest.skip(f"headless Chromium cannot launch: {reason}")
+    page = tmp_path / "plain.html"
+    page.write_text("<!doctype html><html><body><p>Text.</p></body></html>", encoding="utf-8")
+    checked = run_script("check.py", page, Path("--out"), tmp_path / "asked")
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    assert len(list((tmp_path / "asked").glob("plain-*.png"))) == 8, checked.stdout
+
+
+@pytest.mark.browser
+def test_a_picture_that_cannot_be_written_fails_its_render_and_keeps_its_findings(tmp_path: Path) -> None:
+    reason = chromium_unavailable()
+    if reason is not None:
+        pytest.skip(f"headless Chromium cannot launch: {reason}")
+    page = tmp_path / "wide.html"
+    page.write_text('<!doctype html><html><body><div style="width:4000px">w</div></body></html>', encoding="utf-8")
+    taken = tmp_path / "a-file"
+    taken.write_text("", encoding="utf-8")
+    checked, runs = render_checked(page, taken)
+    assert checked.returncode == 1 and len(runs) == 8, checked.stdout + checked.stderr
+    assert all(line.startswith("FAIL") and line.endswith("screenshot=none") for line in runs), checked.stdout
+    said = [line.strip() for line in checked.stdout.splitlines()]
+    assert len([line for line in said if line.startswith("past: ")]) == 8, checked.stdout
+    assert "error: the picture of wide.html at 390px dark could not be drawn: " in checked.stdout
+
+
+@pytest.mark.browser
+def test_a_render_that_raises_fails_naming_its_page_width_and_error(tmp_path: Path) -> None:
+    """A render the check cannot finish fails as itself, each on an error line naming the page, the width, the theme
+    and the error."""
+    reason = chromium_unavailable()
+    if reason is not None:
+        pytest.skip(f"headless Chromium cannot launch: {reason}")
+    page = tmp_path / "broken.html"
+    page.write_text(
+        "<!doctype html><html><body><script>"
+        "document.querySelectorAll = () => { throw new Error('planted') };"
+        "</script></body></html>",
+        encoding="utf-8",
+    )
+    checked, runs = render_checked(page, tmp_path / "screenshots")
+    assert checked.returncode == 1 and len(runs) == 8 and all(line.startswith("FAIL") for line in runs), checked.stdout
+    errors = [line.strip() for line in checked.stdout.splitlines() if "raised" in line]
+    assert len(errors) == 8 and all("planted" in line for line in errors), checked.stdout
+    assert errors[0].startswith("error: the render of broken.html at 1200px light raised "), checked.stdout
 
 
 @pytest.mark.parametrize("name", REFERENCES)
@@ -152,6 +207,8 @@ def test_a_reference_passes_the_render_checks(name: str, tmp_path: Path) -> None
     checked, runs = render_checked(page, tmp_path / "screenshots")
     assert checked.returncode == 0, checked.stdout + checked.stderr
     assert len(runs) == 8 and all(line.startswith("ok") for line in runs), checked.stdout
+    # a passing render draws no picture
+    assert not (tmp_path / "screenshots").exists(), checked.stdout
 
 
 #: Reads the Kairo page's first-screen prose and its Method pairs once its script has drawn them.

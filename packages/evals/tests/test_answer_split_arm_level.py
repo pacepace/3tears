@@ -87,7 +87,7 @@ class _Read:
         alias_costs: Sequence[float | None] | None = None,
     ) -> None:
         """``alias_costs``, one per alias run, also has every alias run pass as often as the control: the arms then
-        differ on cost alone."""
+        differ on cost alone, which the question then asks about beside the quality."""
         trials: list[tuple[EvalRun, list[EvalResult]]] = []
         for arm, served_by, passing in ((_CONTROL, control_served, 5), (_ALIAS, alias_served, 1)):
             for index, served in enumerate(served_by):
@@ -113,7 +113,7 @@ class _Read:
             id="campaign-answer-split",
             label=ASPECT,
             run_ids=[run.id for run in runs],
-            design=minimal_aspect_design(merit_axes=[]),
+            design=minimal_aspect_design(merit_axes=[] if alias_costs is None else ["quality", "cost"]),
             question=QUESTION,
             asked_at=ASKED_AT,
             control=self.arms[0],
@@ -329,7 +329,9 @@ def test_the_aspect_page_gives_an_arm_answered_by_two_models_no_count_no_cost_no
         f"{_ALIAS} is not compared with {_CONTROL}: its trials were answered by more than one model, or by one no "
         "response named, so they are read per model."
     ) in first
-    assert "cannot tell" not in first and "more often" not in first, "a split arm is neither undecided nor ranked"
+    assert "undecided" not in first and "luck alone" not in first and "more often" not in first, (
+        "a split arm is neither undecided nor ranked"
+    )
     # Ran, usable, passed, failed by check, failed by judge, cost: what ran stays; what two models answered does not.
     assert _scoreboard_row(first, _ALIAS)[1:] == ["12", "12", "— (read per model)", "—", "—", "—"]
     assert _scoreboard_row(first, _CONTROL)[3] == "5", "the control, answered by one model, keeps its count"
@@ -349,7 +351,7 @@ def test_an_arm_answered_by_two_models_that_cost_differently_is_not_compared_and
     }
     assert separated == {"production_replicating_cost"}, "only cost reads apart, or this asserts nothing"
 
-    assert "cannot tell" not in first, first
+    assert "undecided" not in first and "luck alone" not in first, first
     assert (
         f"{_ALIAS} is not compared with {_CONTROL}: its trials were answered by more than one model, or by one no "
         "response named, so they are read per model."
@@ -361,7 +363,7 @@ def test_the_aspect_page_says_no_candidate_is_compared_with_a_control_answered_b
 
     # (The candidate's label is the readings', which name no arm a split control leaves unread: issue draft.)
     assert f" is not compared with {_CONTROL}: {_CONTROL}'s trials were answered by more than one model" in first
-    assert "cannot tell" not in first
+    assert "undecided" not in first and "luck alone" not in first
     assert _scoreboard_row(first, _CONTROL)[3] == "— (read per model)"
 
 

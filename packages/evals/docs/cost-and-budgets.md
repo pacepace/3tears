@@ -1,9 +1,27 @@
 # Cost and budgets
 
-**For** anyone launching runs that call paid models or tools, or writing reports. **Answers:** who sets the
-prices, what a launch or a report will cost, what stops it spending, how long it takes, and how spend is counted. If you are writing a host, read
-[Adopting the engine](adopting-a-host.md) first; the terms used here (arm, run, launcher, cell) are
-defined in [Concepts](concepts.md).
+**For** anyone whose evals call paid models. **Answers:** what an eval of your own costs and how to keep it cheap; then,
+for an app with its own host, who sets the prices, what a launch or a report will cost, what stops it, and how spend is
+counted. If you are writing a host, read [Adopting the engine](adopting-a-host.md) first; the terms used here (arm, run,
+launcher, cell) are defined in [Concepts](concepts.md).
+
+## An eval of your own
+
+- **Know the size.** An eval makes cases × versions × `k` calls, and as many again for each criterion a judge reads. Run
+  five cases first, read `total spend`, and multiply.
+- **Pay once.** Give each `Model` a `recording=` and commit it. Every later run is free, in CI too, and after an edit
+  `THREETEARS_EVALS_RECORD=missing` pays only for the calls that are new
+  ([recording](../examples/README.md#recording)).
+- **Set a cap.** `Eval(..., max_cost_usd=5)` stops the eval before its next case once it has spent that much. The cases
+  already running finish, so it can land a little over. A stopped eval gives no verdict and exits 1; raise the cap and
+  run it again, and it does only what is missing. Several versions share the cap equally.
+- **Report spend from your own client.** Calls through `Model` are counted for you. A runner on another client returns
+  `Answer(value, model=..., served_model=..., cost_usd=...)`; without it the spend is not seen, the cap cannot stop it, and the page has no
+  price.
+- **Read the price beside the gain.** A comparison's page gives each version's cost per 1,000 replies next to its pass
+  rate ([rung 3b](ladder.md#rung-3b-good-enough-within-a-margin) turns down a saving on it).
+
+The rest of this page is the engine in full.
 
 ## The rules, in plain words
 
@@ -22,10 +40,9 @@ There, the engine does not spend money it has not priced first:
 - **Writing a campaign report** is held to a budget the host sets, in dollars or, for a model with no price, in
   tokens and turns. Every turn is admitted before it is sent.
 
-With enforcement off, runs record themselves as `uncapped` (below) and nothing is refused on price. **The quick
-path (`Eval`) runs with enforcement off:** its runner is your own function, whose spend the engine sees only
-afterwards and only if it is reported (an `Answer`, or the calls it makes through a `Model`), so no cap could
-price it first or stop it. Bound a quick run's spend inside your runner or your client.
+With enforcement off, runs record themselves as `uncapped` (below) and nothing is refused on price. An `Eval` runs that
+way unless you give it `max_cost_usd=`. Even then its runner is your own function, which cannot be priced before it is
+called, so its cap is read between cases ([below](#caps)).
 
 The sections below state each rule exactly.
 
@@ -100,15 +117,14 @@ candidate is measured whole or never begun.
   which cases it never started is chance, but how many is not, and two stopped arms lack different cases. A paired
   contrast reads only the cases both arms ran, so it rests on fewer cases than either arm's count, and on the
   unpaired test below two shared. A cell never started has no result: it is in no lost-trial count, so
-  `differential_exclusions` does not flag it and no floor or campaign reading bounds it. The run's stop line
+  `differential_exclusions` does not flag it, no floor bounds it and it holds no call back. The run's stop line
   (`cells_not_started`) is the only place it is counted.
 - **Setting judging aside lowers the pass rate of what is left.** A trial whose judging the cap set aside is lost
   to the pass rate and pass^k (cause `cost_cap`) unless a check had already failed it: that trial stays failed, since
   no judge could rescue it. The trials set aside therefore leave behind every failure a check decided and none of
   the passes a judge would have confirmed, and the arm's pass rate over its usable trials reads below what all of
-  them would have given. A floor and a campaign reading give the lost trials their best and worst outcomes, so
-  they stay honest and read `undecided` more often; a bar, the frontier's pass^k and an aspect page's contrasts do
-  not. A re-judge (`result_regrade` with `apply`) removes the bias, since it scores the set-aside trials.
+  them would have given. A floor gives the lost trials their best and worst outcomes, and a gap they could close is
+  not called; a bar and the frontier's pass^k read only what is left. A re-judge (`result_regrade` with `apply`) removes the bias, since it scores the set-aside trials.
 
 Give every arm a cap its whole matrix fits (the launch estimate prices each arm), so that a cap is a guard that
 does not bind, never the thing that ends a comparison.
@@ -127,9 +143,11 @@ does not bind, never the thing that ends a comparison.
   phase beside it, each call only while the run is within its cap, so it can pass the cap by that last call alone.
   When the cap keeps such a phase's next dimension unasked after the judge had failed it on one, the cell is the
   judge's fault (excluded as one, and a re-judge recovers it), not set aside, and the stop record does not count it.
-  A judged run also starts no new cell once what has landed, what its running cells have spent and the judging they
-  hold reach the cap, reaching it exactly included: such a cell would pay for its candidate and have its judging set
-  aside. A cell whose deadline strikes while its judging waits for the cap's room is set aside the same way, but stops
+  A judged run also starts no new cell once what has landed and what its running cells have spent reach the cap,
+  reaching it exactly included: such a cell would pay for its candidate and have its judging set aside. Where it is
+  the judging the running cells hold that fills the cap, a new cell waits for a phase to end, since a phase is
+  seldom billed all it holds. **So a cap finishes the run when it holds the run's spend and, beside it, the most one
+  phase could be billed.** A cell whose deadline strikes while its judging waits for the cap's room is set aside the same way, but stops
   nothing: a phase waits only while another holds room it may not bill, so the cap's shortage was never established,
   and the cells after it are asked of the cap as every cell is. It is not counted on the cap's record either (its
   mark is its count: the summary's `n_not_judged`). So a hung judge call holding its room can see several cells pay
@@ -416,19 +434,33 @@ pivot as `predicted_cost`, and each prediction sits only in the cell of its mode
 launch ran, pass its run ids as `launched_run_ids` too, and each predicted cell says how many of its
 observations came from other runs — the history the prediction was drawn from among them.
 
+**The cap a judged run finishes under is larger than its price.** Its cap must hold, beside what the run spends, the
+most one trial's judging could be billed (above), so a cap set just over the estimate can stop a run with most of it
+unspent. Each run records the largest hold its judging asked for (`EvalRun.largest_judging_hold_usd`), and the
+estimate adds the largest of the runs it is priced from to the cap figure: `finishing_cap_usd`. It says so, and says
+when the launch's own cap is below it: `a cap of $0.31 lets it finish: ...`. The figure is never below the most one
+call is reserved at, since a launch refuses a smaller cap than that, and it is left out for an arm no cap would launch
+(a call nothing can price). It can be above the host's own ceiling (`host_ceiling_usd`), which a launch cannot raise, and
+the estimate says so. Where no run it is priced from recorded a hold (runs stored before this was recorded, run
+uncapped or lost), the figure leaves judging out and `finishing_cap_lower_bound` is true: the arm may need more, by an
+amount nothing says yet. The launch refuses nothing on it: a smaller cap is admitted, and bounds the run as any cap
+does.
+
 **What the launch could detect.** Beside the price, the estimate's `detectable_effect` block says, per
 reading a comparison would test, "with N cases and k repeats this campaign can detect Δ ≥ x (from runs …)".
-Δ is the smallest true difference the paired test finds four times in five, at the α/m the first step of
-Holm's correction asks of the family. Its variance comes from earlier runs of the same template: the repeat
+Δ is the smallest true difference called four times in five were the campaign decided on that reading, at the α/m the first step of
+Holm's correction asks of the family: a yes/no reading by the paired sign-flip that calls it, any other by the paired t-test. Its variance comes from earlier runs of the same template: the repeat
 noise, and how far two arms disagree about one case (measured where two earlier runs launched differently
 shared cases; otherwise one arm's case-to-case spread, counted twice). With no earlier run, or no repeated
 cases, a reading says it cannot estimate and why; no default variance is ever used. The block states its
-assumptions, among them near-normal per-case differences and that only the one comparison differs. **For a rate (a pass rate, a goal check, a pass or fail judgment) Δ is the least the launch could detect, not what it will.** The
-figure plans the paired t-test, and a rate is separated only where its bounded interval excludes zero too
+assumptions, among them near-normal per-case differences and that only the one comparison differs. **For a share that is no yes or no (a share of an answer's claims) Δ is the least the launch could detect, not what it
+will.** The figure plans the paired t-test, and such a share is called only where its bounded interval excludes zero too
 ([why](measuring-soundly.md#a-floor-is-held-only-on-the-bounded-interval)); that interval needs more cases. At the
-stated Δ, 20 to 80 planned cases separated a pass rate 37–62% of the time in simulation, against the 80% stated, and
-the bounded interval reached 80% at one and a half to two times the cases. Each rate's line says so
-(`DetectableEffect.rate`); plan a rate with that margin until the estimate plans the bounded test itself. The block
+stated Δ, 20 to 80 planned cases separated a rate 37–62% of the time in simulation, against the 80% stated, and
+the bounded interval reached 80% at one and a half to two times the cases. Each such line says so. The trial pass rate leads
+the block (`lead`): the gap a campaign decided on it alone would call better or worse four times in five, at its first look
+with no number of looks declared, and the larger one the stricter test a margin or a floor is read by calls as often. Every further
+row a campaign is decided on makes the gap it needs larger. The block
 reads every earlier run's results, a page at a time, keeping of each result only its per-case values, so its memory
 holds a page of results and those values (a few of them per reading), never the results themselves. Its read time still grows with the history, so for a template whose earlier runs
 (archived ones left out) hold more than `PLANNING_READ_BUDGET` results by their matrices, or by their stored keys, it
@@ -546,16 +578,21 @@ production runs: the contrasts, each decision-surface cell, its cost column and 
 refuses `cost_usd`); the report heads it `Production cost`. `cost_usd` and `program_cost` also sum what a judge
 spent, which is measuring cost: never tested between arms, and labelled `Measuring spend` wherever shown, except in a campaign whose every result is judge-kind (see below), where those dollars are the arm's own spend and read `Spend, all roles`, `Program spend`, `Total spend` and `Mean spend per result`. A judge campaign is the one place the judge is the subject: every call its cells make is the judge under test, metered under the judge role, so there that role is what the arm costs (`production_replicating_cost` reads the result's `candidate_kind`). Money reads
 one way per set: a column, an axis or a family of figures is spelled by one rule throughout. A cost per reply reads
-per 1,000 replies wherever one ruler applies, on every table and page of a campaign, and per 1,000,000 where an
-amount is under a cent there; the heading says so (`Cost per 1,000 replies`, `Production cost, per 1,000 replies`). Each money measure takes one form on every page of a campaign
-([the number policy](design.md#the-number-policy)). The rule is one count of significant figures, not one count of decimals (owner
-ruling Q3, 2026-11-07, which replaces the 2026-10-27 reading of one decimal count per set), so `$0.0080` sits beside
-`$0.11`, never `$0.1100`: below $1 an amount prints to two significant figures (`$0.020`), from $1 to under $10 in
-cents whether total or rate (`$1.90`, never `$1.9`), and from $10 up a total in cents (`$1,208.00`) and a rate to two
-significant figures (`$75`, its interval `$73 to $77`, `$120` for $123). Only an interval whose two ends would read
-alike takes a third figure, and a cost per 1,000 takes one where two would leave the month printed beside it more than
-half a percent off (`$0.302 per 1,000 calls` beside `$1,208.00 a month`). A difference takes the form of the amounts
-it compares, to the places its interval supports.
+per 1,000 replies, on every table, chart and page of a campaign alike, and per 1,000,000 where cents would say too
+little: where, per 1,000, any of the amounts is under a cent, or all are under ten cents, or all are under a dollar and
+a change between them, or an end of its range, is under a cent. So $0.045 and $0.044 per 1,000 read `$45.00` and
+`$44.00` per 1,000,000, $0.03 beside $3.48 stays per 1,000, and a change under a cent beside costs of dollars reads `under $0.01`, since it does not matter there. The heading
+says the count (`Cost per 1,000 replies`, `Production cost, per 1,000,000 replies`), and a total is never scaled.
+Where a report's prose types the count itself after a figure key (`{...} per 1k calls`), the amount is written on that
+count.
+
+**Money reads by one rule everywhere** (owner ruling, 2026-12-24): cents under $100 (`$16.23`, `$5.00`), whole dollars
+from $100 (`$4,576`), never one decimal. Each amount is decided by its own size, by what it reads as once rounded, so
+$99.996 reads `$100` and `$4.69` can sit beside `$135`. An interval's ends, a difference and a price a month
+read by it too, a difference with its sign (`+$0.49`). An amount cents would write as nothing reads `under $0.01`, and only an
+exact zero reads `$0`; a cost of something is stated per 1,000,000 of it before it comes to that. What somebody sets
+or a call is quoted at, a cap, a budget, the most a turn can cost, keeps two significant figures under ten cents
+(`$0.012`), since it is typed back; a price per token or per million tokens is the provider's figure as given.
 
 **What an arm costs and what the program spent count different results.** A comparison cost — the
 candidate's own spend, `production_replicating_cost`, and every mean of it (`mean_prod_cost_usd` in a run

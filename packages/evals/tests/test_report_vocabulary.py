@@ -68,7 +68,7 @@ async def test_a_comparison_s_first_two_screens_use_none_of_the_engine_s_nouns()
     )
     text = _screens_one_and_two(comparison.report)
     assert _banned(text) == []
-    assert "careful better than hasty" in text
+    assert "careful shown better than hasty" in text
 
 
 async def test_an_analysis_s_page_s_first_two_screens_use_none_of_the_engine_s_nouns() -> None:

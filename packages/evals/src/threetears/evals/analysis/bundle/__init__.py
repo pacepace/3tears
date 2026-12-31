@@ -14,8 +14,8 @@ those above it):
 - ``divergence`` — the divergence lens; ``coverage`` — the coverage map and factor aliasing;
   ``telemetry`` — the descriptive telemetry rollup.
 - ``cell_reads`` — per-cell populations and judged values; ``bars`` — bar adjudication;
-  ``cell_notes`` — the cells a reader must be told about; ``comparisons`` — multiple comparisons and
-  guardrails; ``judges`` — the judge-change reading; ``time_axis`` — the time axis; ``surface`` — the
+  ``cell_notes`` — the cells a reader must be told about; ``deciding`` — what an aspect is decided on;
+  ``comparisons`` — multiple comparisons and guardrails; ``judges`` — the judge-change reading; ``time_axis`` — the time axis; ``surface`` — the
   decision surface.
 - ``assemble`` — :func:`~threetears.evals.analysis.bundle.assemble.assemble_context_bundle`, composing them all.
 """

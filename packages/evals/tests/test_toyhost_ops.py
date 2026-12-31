@@ -11,7 +11,13 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from packages.evals.tests.doc_writer_support import FakeAnalystClient
+from packages.evals.tests.doc_writer_support import (
+    TOY_DOC,
+    FakeAnalystClient,
+    passing_review,
+    scripted_reply,
+    submission,
+)
 from packages.evals.tests.fixtures.toyhost.campaign import toyhost_campaign
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE
 from packages.evals.tests.fixtures.toyhost.ops import (
@@ -25,6 +31,9 @@ from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES
 from packages.evals.tests.off_loop import off_loop
 from threetears.evals.actions import Caller
 from threetears.evals.actions.report_writing import campaign_report_writer
+from threetears.evals.analysis.analyst.snapshot import analyst_input
+from threetears.evals.analysis.report.readable_arms import readable_arms
+from threetears.evals.analysis.service import assemble_campaign_bundle
 from threetears.evals.kernel import EvalStorage
 from threetears.evals.kernel.report_doc import EvalReportDoc
 from threetears.evals.ops import WRITER_KIND_MEASURES, JobStatus, OpsHost, analysis_generate, job_poll
@@ -36,7 +45,10 @@ _CALLER = Caller(scope_id=TOYHOST_SCOPE, identity="agent:test")
 
 
 def _host() -> tuple[OpsHost, str, list[FakeAnalystClient]]:
-    """The toy host's operations host over its stored corpus campaign, its ``analyst`` client scripted."""
+    """The toy host's operations host over its stored corpus campaign, its ``analyst`` client scripted.
+
+    The writer's profile keys the corpus's runs otherwise than the profile they ran under, so this host names their arms
+    otherwise than the corpus does, and the scripted document's table names them as this host's snapshot holds them."""
     storage = EvalStorage(InMemoryDocumentStore())
     campaign, corpus = toyhost_campaign()
     for run in corpus.load_eval_runs(campaign.run_ids, campaign.scope_id):
@@ -48,10 +60,15 @@ def _host() -> tuple[OpsHost, str, list[FakeAnalystClient]]:
 
     def clients(role: str, model: str | None, *, temperature: float | None = None) -> Any:
         assert role == "analyst", f"a report asks only the analyst role's client, not {role!r}'s"
-        analysts.append(FakeAnalystClient())
+        script = {"analyst": [scripted_reply(submission(doc))], "editor-1": [scripted_reply(passing_review())]}
+        analysts.append(FakeAnalystClient(script))
         return analysts[-1]
 
-    return toyhost_ops_host(storage=storage, clients=clients), campaign.id, analysts
+    host = toyhost_ops_host(storage=storage, clients=clients)
+    held = readable_arms(analyst_input(assemble_campaign_bundle(host.eval_host, campaign.id, campaign.scope_id)))
+    first, second = (arm.id for arm in held.arms)
+    doc = {**TOY_DOC, "compare": {"arms": [second], "against": first, "measures": ["passed"]}}
+    return host, campaign.id, analysts
 
 
 async def _settled(host: OpsHost, job_id: str) -> JobStatus:

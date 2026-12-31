@@ -21,6 +21,7 @@ import dataclasses
 import re
 from collections.abc import Mapping
 from dataclasses import replace
+from datetime import datetime, timedelta
 from fractions import Fraction
 from typing import Any
 
@@ -46,7 +47,7 @@ from packages.evals.tests.writer_promotion_support import (
     WriterMeasures,
     promotion_campaign,
 )
-from threetears.evals.analysis.style import CANNOT_TELL_APART
+from threetears.evals.analysis.style import UNDECIDED_TERM
 from threetears.evals.actions import eval_catalogue, read_only_tools, standard_tools
 from threetears.evals.analysis.report.verdict import MIN_CASES
 from threetears.evals.analysis.stats import (
@@ -72,6 +73,7 @@ from threetears.evals.ops.report_writer.writer_pairwise import (
 )
 from threetears.evals.ops.report_writer.writer_promotion import WriterPromotion, writer_promotion
 from threetears.evals.run.judge import CANNOT_TELL
+from threetears.evals.schema.models import JudgeRescore
 
 #: The share range the primary reading is on.
 _RANGE = (0.0, 1.0)
@@ -313,6 +315,38 @@ async def test_a_gated_reading_regressed_keeps_the_control_beside_an_improved_pr
     assert "the primary reading" not in read.why
 
 
+async def test_a_campaign_re_judged_past_its_plan_of_looks_neither_promotes_nor_keeps() -> None:
+    """One re-judge after the first read is a second look, and the design plans one: nothing it gates on can be called, so
+    nothing shown worse is no sign that nothing is."""
+    writer = tuple({document: {FINISHED_MEASURE: done} for document in TOYHOST_DOCUMENTS} for done in (True, False))
+    host, campaign_id = _campaign(prefers_the_candidate, writer=writer)
+    before = _read(host, campaign_id, await _pass(host, campaign_id))
+    assert before.decision == "keep" and "Report finished" in before.why
+
+    off_loop(_re_judge_one, host, campaign_id)
+    after = _read(host, campaign_id, await _pass(host, campaign_id))
+    assert after.primary is not None and after.primary.outcome == "improved"
+    assert "regressed" not in _outcomes(after, "contrast").values()
+    assert after.decision == "undecided", after.why
+    assert "past the one look its design plans" in after.why and "a new campaign" in after.why
+
+
+def _re_judge_one(host: EvalHost, campaign_id: str) -> None:
+    """Score one stored result's judge again, a day after everything ran."""
+    campaign = host.storage.load_campaign(campaign_id, TOYHOST_SCOPE)
+    assert campaign is not None
+    result = host.storage.query_eval_results_by_run(campaign.run_ids[0], TOYHOST_SCOPE)[0]
+    later = (datetime.fromisoformat(result.scored_at) + timedelta(days=1)).isoformat()
+    again = JudgeRescore(
+        dims=["extraction.layout_fidelity"],
+        prior_judge_error="cut off",
+        judge_model=SCORING_JUDGE,
+        cost_usd=None,
+        rejudged_at=later,
+    )
+    host.storage.save_eval_result(result.model_copy(update={"judge_rescores": [again]}))
+
+
 async def test_a_breached_guardrail_keeps_the_control_beside_an_improved_primary() -> None:
     host, campaign_id = _campaign(prefers_the_candidate, writer=_leaks(0.0, 1.0), measures=[_LEAKS])
     read = _read(host, campaign_id, await _pass(host, campaign_id))
@@ -347,7 +381,7 @@ async def test_a_primary_reading_not_separated_is_undecided_however_the_gated_re
     assert read.primary is not None and (read.primary.outcome, read.primary.reason) == ("not_separated", "no_margin")
     assert read.decision == "undecided", read.why
     # The undecided reading in the glossary's sentence (owner ruling).
-    assert "the evidence cannot tell " in read.why and " apart" in read.why
+    assert "the evidence leaves " in read.why and " undecided" in read.why
     assert read.cases_to_settle is None, "an estimate of zero is settled by no count of cases"
 
 
@@ -364,7 +398,7 @@ async def test_a_primary_reading_on_too_few_cases_is_undecided_and_named_by_its_
     detail = f"{len(_TOLD)} cases, under the {MIN_CASES} a rate needs"
     assert read.primary.reason_detail == detail
     assert f"too few cases to decide ({detail})" in read.why
-    reads = CANNOT_TELL_APART if outcome == "not_separated" else outcome.replace("_", " ")  # owner ruling
+    reads = UNDECIDED_TERM if outcome == "not_separated" else outcome.replace("_", " ")  # owner ruling
     assert f"| primary | {reads} (too few cases) |" in read.readout
 
 
@@ -523,7 +557,7 @@ def _read_editors(host: EvalHost, campaign_id: str, status: JobStatus, *, one_ed
 
 
 async def test_with_two_editors_a_keep_only_an_editors_own_reading_decides_names_the_primary_instead() -> None:
-    """Run 5's shape: the primary cannot tell the arms apart, and only must-fix findings open, which each arm's own
+    """Run 5's shape: the primary leaves the arms undecided, and only must-fix findings open, which each arm's own
     editor decides, regressed. The rule keeps the control; its sentence says what the primary came to and never names
     the reading the criterion's table reports not compared."""
     assert _computed(ties) == ("not_separated", "no_margin")
@@ -535,7 +569,7 @@ async def test_with_two_editors_a_keep_only_an_editors_own_reading_decides_names
     assert read.decision == "keep" and not read.one_editor
     assert read.why == (
         f"Keep the control: {CANDIDATE} was not shown better than {read.control}; on the primary reading the evidence "
-        "cannot tell them apart."
+        "leaves them undecided."
     )
     uncompared = uncompared_readings(one_editor=False)
     assert MUST_FIX_OPEN_MEASURE in uncompared

@@ -347,7 +347,9 @@ def test_the_aspect_page_gives_an_arm_read_under_two_definitions_no_count_no_ver
         f"{_CANDIDATE} is not compared with {_CONTROL}: its trials were read under more than one definition of a host "
         "measure, or under none recorded, so they are read per definition."
     ) in first
-    assert "cannot tell" not in first and "more often" not in first, "a split arm is neither undecided nor ranked"
+    assert "undecided" not in first and "luck alone" not in first and "more often" not in first, (
+        "a split arm is neither undecided nor ranked"
+    )
     # Ran, usable, passed, failed by check, failed by judge, cost: what ran stays; what a definition decided does not.
     assert _scoreboard_row(first, _CANDIDATE)[1:6] == ["12", "12", "— (read per definition)", "—", "—"]
     assert _scoreboard_row(first, _CANDIDATE)[6] != "—", "a definition reads what a reply scored, never its cost"
@@ -373,13 +375,13 @@ def test_the_aspect_page_never_compares_two_arms_that_share_no_setup_at_any_case
     for cases in (CASES, 3):  # 3 is under the case floor: the line that ranks arms by their passes
         first = _Read({_CONTROL: [_BEFORE], _CANDIDATE: [_AFTER]}, cases=cases).aspect_first_screen()
         assert said in first, first
-        for compared in ("cannot tell", "more often", "less often", "as often"):
+        for compared in ("undecided", "luck alone", "more often", "less often", "as often"):
             assert compared not in first, (cases, first)
         # Each arm's own row is its one cell's: nothing pooled, so nothing withheld.
         assert "read per" not in first
 
     unrecorded = _Read({_CONTROL: [None], _CANDIDATE: [None]}).aspect_first_screen()
-    assert said in unrecorded and "cannot tell" not in unrecorded
+    assert said in unrecorded and "undecided" not in unrecorded and "luck alone" not in unrecorded
 
 
 def test_the_report_input_scoreboard_row_of_an_arm_read_under_two_definitions_has_no_passes() -> None:

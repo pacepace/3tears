@@ -36,10 +36,17 @@ it rests on. Each cell's standard error is read as the separation module reads o
 quantile at the stated level, else its stated standard error. A binomial spread read off a count is not the cell's own
 spread, so it is not read here.
 
-**The level.** The interval is the overall figure, as stated, plus and minus the two-sided normal quantile at the
-cells' stated level times that standard error: a normal approximation, at the level the cells' intervals are stated
-at (the cell measure's ``level``). It is centred on the overall figure the input states, so a gate, the page and the
-interval read one number. Like a pooled figure's, its ends are not held to a rate's bounds.
+**The level.** The interval is the overall figure, as stated, plus and minus the cells' half-widths combined as
+their standard errors are, at the level the cells' intervals are stated at (the cell measure's ``level``). A cell that
+states an interval or a half-width brings its own, whatever multiplier its host built it on. A cell that states only a
+standard error brings that times the t multiplier at its own cases less one (its distinct cases, else its
+observations), never the normal one (#1183): over cells of three cases each the normal multiple covered 92% where it
+states 95%, and 73% where a cell of two cases carried most of the spread. Half-widths each on their own t multiplier,
+combined this way, cover at least their level on normal values at every count (Banerjee 1961; 95% to 100% in the same
+simulation). Only a cell whose standard error states no count takes the normal multiple, and the interval then says it
+is approximate (``CellMeanInterval.approximate``, which its basis sentence prints). It is centred on the overall figure
+the input states, so a gate, the page and the interval read one number. Like a pooled figure's, its ends are not held
+to a rate's bounds.
 
 **What it refuses** (:class:`NoCellMean`, its message saying why): an overall that states a spread of its own (there
 is nothing to derive); an input with no target matrix, or cells that do not cover it once each; an overall that is no
@@ -69,7 +76,8 @@ from decimal import Decimal
 from statistics import NormalDist
 
 from threetears.evals.analysis.report_input import Judged, Measure, ReportInput, Stat
-from threetears.evals.analysis.separation import NoSpread, level_share, stat_spread
+from threetears.evals.analysis.separation import NoSpread, Spread, level_share, stat_spread
+from threetears.evals.analysis.stats import t_critical_two_sided
 
 __all__ = ["CellMeanInterval", "NoCellMean", "cell_mean_interval"]
 
@@ -90,11 +98,15 @@ class CellMeanInterval:
     :ivar of: The measure or judged dimension whose cells the overall is the plain mean of, by key.
     :ivar mean: The overall figure, as the input states it.
     :ivar se: Its standard error, ``sqrt(sum(se_i ** 2)) / k`` over the ``k`` cells; where the figure fits their
-        case-weighted mean as well, the wider of that and ``sqrt(sum((w_i * se_i) ** 2))``.
+        case-weighted mean as well, the wider of that and ``sqrt(sum((w_i * se_i) ** 2))``. Each ``se_i`` is the
+        cell's half-width at ``level`` over the normal quantile there, so a cell that states only a standard error
+        over few cases counts for its t multiplier's worth (this module's The level).
     :ivar level: The level the interval is at, as a share: the cells' stated level.
     :ivar cells: The cells averaged, by id, in the input's order.
     :ivar weighted_too: Whether the figure fits the cells' case-weighted mean as well as their plain one, so ``se`` is
         the wider of the two readings'.
+    :ivar approximate: Whether some cell states a standard error and no count to read its t multiplier at, so the
+        interval is the normal approximation there and may be narrower than its level.
     """
 
     key: str
@@ -105,10 +117,12 @@ class CellMeanInterval:
     level: float
     cells: tuple[str, ...]
     weighted_too: bool = False
+    approximate: bool = False
 
     @property
     def half_width(self) -> float:
-        """The interval's half-width: the two-sided normal quantile at the level times the standard error."""
+        """The interval's half-width: the two-sided normal quantile at the level times the standard error, which
+        returns each cell's own half-width to the scale it was stated on."""
         return NormalDist().inv_cdf(0.5 + self.level / 2.0) * self.se
 
     @property
@@ -221,6 +235,24 @@ def _averaged(
     return found[0]
 
 
+def _own_multiplier(spread: Spread, held: Stat, level: float) -> float | None:
+    """A cell's standard error as its interval at ``level`` reads it: its half-width there over the normal quantile.
+
+    A spread read off the cell's stated interval or half-width is that already. One read off a stated standard error
+    is scaled by the t multiplier at the cell's cases less one over the normal quantile, so the overall's half-width
+    holds the cell's own t half-width (this module's The level).
+
+    :return: The standard error to combine; None where the cell states a standard error and no count of two or more to
+        read a multiplier at, so the caller keeps the stated one and marks the interval approximate.
+    """
+    if spread.basis != "sem":
+        return spread.se
+    cases = held.n_cases if held.n_cases is not None else held.n
+    if cases is None or cases < 2:
+        return None
+    return spread.se * t_critical_two_sided(level, cases - 1) / NormalDist().inv_cdf(0.5 + level / 2.0)
+
+
 def cell_mean_interval(report_input: ReportInput, key: str, arm: str) -> CellMeanInterval:
     """An arm's overall figure on ``key`` read as the plain mean of its target-matrix cells, with the interval derived
     from the cells' own (this module's design note).
@@ -252,6 +284,7 @@ def cell_mean_interval(report_input: ReportInput, key: str, arm: str) -> CellMea
             f"states its own at {table.level}: cells at a level other than the overall's are not combined"
         )
     errors: list[float] = []
+    approximate = False
     for cell in cells:
         held = report_input.cells[cell].per_arm.get(arm, {}).get(of)
         if held is None:
@@ -268,7 +301,9 @@ def cell_mean_interval(report_input: ReportInput, key: str, arm: str) -> CellMea
             raise NoCellMean(
                 f"cell {cell!r} states no spread of its own for {arm} on {of!r} ({none}), so nothing is derived"
             ) from none
-        errors.append(spread.se)
+        widened = _own_multiplier(spread, held, level)
+        approximate = approximate or widened is None
+        errors.append(spread.se if widened is None else widened)
     se = math.sqrt(sum(error**2 for error in errors)) / len(errors)
     weights = _case_weights(report_input, cells) if weighted_too else None
     if weights is not None:
@@ -277,5 +312,13 @@ def cell_mean_interval(report_input: ReportInput, key: str, arm: str) -> CellMea
             se, math.sqrt(sum((weight / total * error) ** 2 for weight, error in zip(weights, errors, strict=True)))
         )
     return CellMeanInterval(
-        key=key, arm=arm, of=of, mean=overall, se=se, level=level, cells=cells, weighted_too=weights is not None
+        key=key,
+        arm=arm,
+        of=of,
+        mean=overall,
+        se=se,
+        level=level,
+        cells=cells,
+        weighted_too=weights is not None,
+        approximate=approximate,
     )

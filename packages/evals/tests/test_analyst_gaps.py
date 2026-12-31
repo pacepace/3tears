@@ -653,3 +653,12 @@ async def test_gaps_that_cannot_be_read_ride_on_the_result_and_the_job_notes_it_
 
     assert status.status == "stored", "the generation's ending is unaffected"
     assert any("gaps and notices were not stored" in fault for fault in status.faults), status.faults
+
+
+def test_the_digest_says_code_notes_a_suspect_gap_too() -> None:
+    # An agent reading a package's own crash as an analyst's opinion would weigh it as one.
+    detail = next(each for each in eval_catalogue().actions if each.name == "analyst_gaps_list").detail
+    assert (
+        "suspect: an analyst tool whose own code broke on a call, or an internal id code printed on a stored page"
+        in detail
+    )

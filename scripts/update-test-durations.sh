@@ -40,7 +40,7 @@ trap 'rm -rf "$work"' EXIT
 
 echo "collecting packages/evals (the evals shards' selection)..." >&2
 # collect-only: the ids pytest-split will see, as ci-unit-tests.sh's evals session collects them
-uv run pytest packages/evals -m "not integration and not loop_timing" --collect-only -q >"$work/ids.txt" || {
+uv run pytest packages/evals -m "not integration and not loop_timing and not long_simulation" --collect-only -q >"$work/ids.txt" || {
     echo "collection failed; see the output above" >&2
     exit 1
 }

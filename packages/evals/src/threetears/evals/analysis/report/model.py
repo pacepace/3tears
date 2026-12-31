@@ -39,8 +39,8 @@ from typing import Literal, Self, get_args
 from pydantic import Field, model_validator
 
 from threetears.evals.analysis.style import (
-    CANNOT_TELL_APART,
-    CANNOT_TELL_APART_PHRASE,
+    UNDECIDED_TERM,
+    UNDECIDED_PHRASE,
     GLOSSARY,
     check_definition,
     code,
@@ -127,10 +127,9 @@ _NAMING_COLUMNS = frozenset({"reading", "measure"})
 
 
 def _said_terms(block: DisclosureBlock) -> list[str]:
-    """The glossary terms a line says in a form of its own: the undecided reading in its sentence form (``the evidence
-    cannot tell v2 and v1 apart``), which the page links where it says it."""
+    """The glossary terms a line says in a form of its own: the undecided reading in its sentence form (``the evidence leaves v2 and v1 undecided``), which the page links where it says it."""
     # prose-canary: allow — a DisclosureBlock's text is a line the report's code wrote, not anything a model wrote
-    return [CANNOT_TELL_APART] if CANNOT_TELL_APART_PHRASE.search(block.text) else []
+    return [UNDECIDED_TERM] if UNDECIDED_PHRASE.search(block.text) else []
 
 
 #: The count a money measure's name is drawn per, after it and a comma (``Production cost, per 1,000 replies``): not
@@ -590,7 +589,11 @@ class CampaignReport(EvalDocumentModel):
     def verdicts(self) -> list[Verdict]:
         """Every verdict code reaches on the campaign, typed: each aspect's page's, aspect by aspect in the campaign's
         order, each naming its aspect — what a gate reads."""
-        return [verdict for fold in self.aspects for verdict in fold.report.verdicts]
+        return [
+            verdict if verdict.aspect is not None else verdict.model_copy(update={"aspect": fold.aspect})
+            for fold in self.aspects
+            for verdict in fold.report.verdicts
+        ]
 
     def write(self, out_dir: Path | str) -> dict[str, Path]:
         """Write the page as one self-contained HTML file, its Markdown, its JSON, and each aspect's bundle.

@@ -34,6 +34,7 @@ from typing import Any
 
 import pytest
 
+from packages.evals.tests.retired_wording_support import RETIRED_UNDECIDED
 from threetears.evals.analysis import CampaignReport, campaign_report, campaign_report_html, report_html
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.report.serialize_md import report_markdown
@@ -44,6 +45,7 @@ from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock, Tabl
 from threetears.evals.kernel.chart_query import PlanChartKind
 from threetears.evals.analysis.report.figures import SHARE, UNITLESS
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.luck_words import LUCK_HEADER, SO_HEADER
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
 from threetears.evals.kernel.chart_query import ChartQuery, PlannedChart
 from threetears.evals.analysis.report.doc_page.build import build
@@ -57,7 +59,6 @@ from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.service import assemble_campaign_bundle
-from threetears.evals.kernel.numbers import MoneyForm, money_form
 from threetears.evals.kernel.report_doc import ReportDoc, ReportFinding
 from threetears.evals import Answer, Eval
 from threetears.evals.quick.files import load_evals
@@ -186,7 +187,9 @@ def test_every_grid_table_s_scale_line_spells_its_money_and_its_ends_as_its_cell
         money = _money_cells(block)
         if "$" in line:
             checked += 1
-            assert _decimals(line) <= {places for cell in money for places in _decimals(cell.text)}, (block.name, line)
+            # A zero end reads "$0", whatever the cells read to.
+            spelled = _decimals(line.replace("$0 ", " "))
+            assert spelled <= {places for cell in money for places in _decimals(cell.text)}, (block.name, line)
             assert "/1000" not in line
         for span in re.findall(r"drawn from (.*?)(?= and from | · |$)", line):
             low, _, high = span.partition(" to ")
@@ -233,32 +236,16 @@ def test_per_reply_cost_reads_per_1000_replies_and_totals_read_plain_dollars(
         heads = {column.key: column.header for column in block.columns}
         for row in block.rows:
             for key, cell in row.items():
-                # A money measure's cell in a scorecard table reads per 1,000 replies, as its header says, or in one
+                # A money measure's cell in a scorecard table reads per 1,000 replies, or per 1,000,000 of a cheap model's, as its header says, or in one
                 # arm's turned matrix, as its row's measure says.
                 if cell.is_number and cell.unit == "usd" and block.name == "scorecard":
                     named = row["measure"].text if "measure" in row else heads[key]
-                    assert named.endswith(", per 1,000 replies"), named
+                    assert re.search(r", per 1,000(,000)? replies$", named), named
     markdown = campaign_report_markdown(rung.page)
     (test_cost,) = [line for line in markdown.splitlines() if line.startswith("| Test cost |")]
     for found in _MONEY.finditer(test_cost):
-        whole, cents = found.group(1), found.group(2) or ""
-        significant = (whole.lstrip("0,") + cents).lstrip("0") if whole in ("0", "") else whole + cents
-        assert len(significant.replace(",", "")) <= 2 or (whole != "0" and len(cents) == 2), test_cost
-
-
-def test_an_interval_takes_one_figure_more_only_where_two_would_print_its_ends_alike() -> None:
-    """P19: ``$0.045 [$0.045, $0.045]`` hid the interval; one figure more tells its ends apart, and no more, for that
-    interval alone (owner ruling: "one more only where"): the set's other amounts keep two figures."""
-    plain = money_form([0.0451, 0.0448, 0.0453, 0.11])
-    assert plain.spell(0.0448) == plain.spell(0.0453) == "$0.045"
-    assert plain.spell_ends(0.0448, 0.0453) == ("$0.0448", "$0.0453")
-    assert plain.places_of([0.0451, 0.0448, 0.0453], ends=(0.0448, 0.0453)) == 4
-    assert plain.spell(0.11) == "$0.11", "the set's other amounts keep two figures"
-    # An interval one more figure does not tell apart is as narrow as the figures can say: no further.
-    assert plain.spell_ends(0.04512, 0.04513) == ("$0.0451", "$0.0451")
-    # An interval whose stored ends are equal is printed alike, as stored.
-    assert plain.spell_ends(0.045, 0.045) == ("$0.045", "$0.045")
-    assert plain.places_of([0.045], ends=(0.045, 0.045)) == 3
+        whole, cents = int(found.group(1).replace(",", "")), found.group(2)
+        assert (whole < 100 and len(cents or "") == 2) or (cents is None and (whole >= 100 or whole == 0)), test_cost
 
 
 @pytest.mark.parametrize("name", sorted(_RUNGS))
@@ -276,12 +263,12 @@ def test_rung_3_s_test_costs_read_alike_on_the_page_and_in_the_print(rungs: dict
     one precision, in plain dollars."""
     rung = rungs["rung3"]
     (row,) = [line for line in campaign_report_markdown(rung.page).splitlines() if line.startswith("| Test cost |")]
-    paged = dict(re.findall(r"(v\d) (\$[\d.]+)", row))
+    paged = dict(re.findall(r"(v\d) ((?:under )?\$[\d.]+)", row))
     printed = str(rung.result)
     for arm, amount in paged.items():
         block = printed.split(f"\n{arm}")[1]
         assert f"  total spend: {amount}, the results' cost" in block, (arm, amount)
-    assert paged == {"v1": "$0.0041", "v2": "$0.0063"}
+    assert paged == {"v1": "under $0.01", "v2": "$0.01"}
 
 
 def test_the_quick_print_states_rates_in_percent_with_their_trials_and_intervals_as_the_page_does(
@@ -328,7 +315,7 @@ def test_the_cost_chart_s_tips_and_values_table_print_a_cost_alike_and_its_axes_
 def test_a_change_chart_names_its_zero_as_the_control(kairo_document: str) -> None:
     """H4: "Change against September (P)" never said that zero is September. Every change chart against the control
     names its zero line with the control as its rows name arms, on the drawn page and on the static one: no change
-    against it, with its level where every row shares one (the cost forest's), a forest of several measures each
+    against it, with its level where every row shares one, a forest of several measures each
     carrying theirs in its group's head. Each chart is found by what it draws, not by its place on the page."""
     changes = [
         json.loads(html.unescape(data))
@@ -337,13 +324,15 @@ def test_a_change_chart_names_its_zero_as_the_control(kairo_document: str) -> No
     ]
     assert changes, "the Kairo document draws a change chart"
     labels = [chart.get("zero_label") for chart in changes]
-    assert all(label is not None and label.startswith("no change vs P · September") for label in labels), labels
+    assert all(label is not None and label.startswith("no change vs September") for label in labels), labels
     (cost,) = [chart for chart in changes if chart.get("fmt", "").startswith("+usd")]
-    assert cost["zero_label"] == "no change vs P · September ($1.89, mean of 294 cases)", cost["zero_label"]
+    assert cost["zero_label"] == "no change vs September", (
+        "each row is over its own shared cases, which the caption says"
+    )
     grouped = [chart for chart in changes if any(row.get("group") for row in chart["rows"])]
     assert grouped, "the Kairo document draws a forest of several measures"
     for chart in grouped:
-        assert chart["zero_label"] == "no change vs P · September", chart["zero_label"]
+        assert chart["zero_label"] == "no change vs September", chart["zero_label"]
         assert all(row["group"].split(" · ")[1].startswith("September ") for row in chart["rows"]), chart["rows"]
     assert "zero_label" in KIT_JS and "zeroLabel" in KIT_JS
 
@@ -468,7 +457,7 @@ def test_a_scale_of_levels_never_runs_below_zero_where_its_measure_cannot() -> N
     )
     (line,) = _AXIS.findall(grid_html(zeros))
     assert html.unescape(line).split(" · ")[1] == "Items delivered and Failed-reply notices drawn from 0 to 1", line
-    money = _quality_scorecard(("spend", "Spend", _FORMS.money_cell(MoneyForm(decimals=1), 0.4, (-0.2, 1.0))))
+    money = _quality_scorecard(("spend", "Spend", _FORMS.money_cell(0.4, (-0.2, 1.0))))
     drawn = grid_html(money)
     (line,) = _AXIS.findall(drawn)
     assert html.unescape(line).startswith("Spend drawn from $0 to "), line
@@ -655,16 +644,16 @@ def test_a_judged_dimension_drawn_as_a_chart_is_named_with_a_capital_and_keeps_i
     assert all(" on persona holds character" in note for note in notes), notes
 
 
-def test_a_written_page_s_tables_say_an_undecided_reading_in_the_glossary_s_words() -> None:
-    """Owner ruling, landed with rung 5's judge recorded again (2026-11-07): every table a written page draws, the
-    corrected comparisons and a chart's values table among them, says an undecided reading ``cannot tell apart``, never
-    ``not separated``. The writer's own sentences are its words, not the package's, so only the rows code lays out are
+def test_a_written_page_s_tables_never_say_two_arms_cannot_be_told_apart() -> None:
+    """Owner ruling (2026-12-22): every table a written page draws, the corrected comparisons and a chart's values table
+    among them, says how likely luck is and what the change comes to by it, never ``cannot tell apart`` or ``not
+    separated``. The writer's own sentences are its words, not the package's, so only the rows code lays out are
     held here."""
     text = _kairo_text()
     rows = [line for line in text.splitlines() if line.startswith("|")]
-    assert not [row for row in rows if _RETIRED.search(row)], [row for row in rows if _RETIRED.search(row)][:3]
-    assert any("| Cannot tell apart |" in row for row in rows), "the corrected comparisons' verdict"
-    assert any(row.endswith(" cannot tell apart |") for row in rows), "a chart's note"
+    said = [row for row in rows if _RETIRED.search(row) or RETIRED_UNDECIDED.search(row)]
+    assert not said, said[:3]
+    assert any(LUCK_HEADER in row and SO_HEADER in row for row in rows), "a chart's values table says the luck"
 
 
 def test_a_forest_s_values_table_reads_each_figure_at_its_unit_s_one_precision() -> None:
@@ -755,7 +744,7 @@ def test_a_gate_scatter_s_region_label_never_shares_a_row_with_the_budget_s_labe
 
 def test_the_full_print_states_its_figures_as_the_quiet_print_and_the_page_do(rungs: dict[str, _Rung]) -> None:
     """P43, A4: the full print (``render(full=True)``) wrote ``mean 0.8333``, ``95% CI 0.5687-1`` and a total of
-    ``$0.00413`` beside the page's ``$0.0041``. It writes every figure as the quiet print does."""
+    ``$0.00413`` beside the page's figure. It writes every figure as the quiet print does."""
     rung = rungs["rung3"]
     full = rung.result.render(full=True)
     quiet = str(rung.result)
@@ -763,7 +752,7 @@ def test_the_full_print_states_its_figures_as_the_quiet_print_and_the_page_do(ru
         if line.startswith("  total spend: ") or line.strip().startswith(("CAD:", "Accuracy:", "Number score:")):
             assert line.strip() in full, line
     assert not re.search(r"(?<!\$)\b0\.\d{4}\b|CI \d|: mean 0\.|\$0\.00\d{3}\b", full.split("\n# ")[0])
-    assert "Test cost | v1 $0.0041; v2 $0.0063" in full and "  total spend: $0.0041, the results' cost" in full
+    assert "Test cost | v1 under $0.01; v2 $0.01" in full and "  total spend: under $0.01, the results' cost" in full
 
 
 def test_a_scorecard_glyph_s_title_and_scale_read_in_the_cells_form() -> None:

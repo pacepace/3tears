@@ -166,7 +166,7 @@ async def test_one_arm_of_two_that_raised_on_every_case_is_named_and_compared_wi
     assert first.startswith(f"one: Exploratory: {silent} failed on all {cases} cases, so no answer was graded: ")
     assert first.endswith(f". Nothing is compared with {silent}.")
     # Never a pass share compared with an arm that answered nothing, nor a count of cases "ran" beside it.
-    assert "often" not in first and "ran " not in first and "cannot tell" not in first
+    assert "often" not in first and "ran " not in first and "undecided" not in first and "luck alone" not in first
 
 
 async def test_two_arms_whose_runners_raised_on_every_case_each_say_so_and_compare_nothing() -> None:
@@ -254,7 +254,7 @@ async def test_a_comparison_gates_on_a_bool_grader_with_no_annotation() -> None:
 
     assert result.exit_code() == 4
     assert (why := result.why_failed()) is not None and why.startswith(
-        "Right score: wrong worse than good, decided at 7 cases when the evidence reached 42."
+        "Right score: wrong shown worse than good, decided at 6 cases when the evidence reached 21."
     )
 
 
@@ -292,8 +292,8 @@ async def test_a_check_every_arm_ties_on_never_leads_and_the_next_grader_does() 
     ]
 
     assert advised == "tied: Advice: keep C."
-    assert line.startswith("tied: Exploratory: Nearness score: Bad worse than C")
-    assert lead.startswith("Advice: keep C. Nearness score: Bad worse than C")
+    assert line.startswith("tied: Exploratory: Nearness score: Bad shown worse than C")
+    assert lead.startswith("Advice: keep C. Nearness score: Bad shown worse than C")
     assert "Sourced" not in line and "Sourced" not in lead
 
 

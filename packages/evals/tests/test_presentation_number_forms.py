@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import html
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 import pytest
 
@@ -101,15 +101,21 @@ def scaled() -> CampaignReport:
     return campaign_report(corpus.host, corpus.campaign.id, HOT_PATH_SCOPE)
 
 
-def _comparisons(page: CampaignReport) -> TableBlock:
-    found = [
-        block
-        for aspect in page.aspects
-        for block in aspect.report.blocks
-        if isinstance(block, TableBlock) and block.name == "comparisons"
+def _with_intervals(blocks: Iterable[object]) -> TableBlock:
+    """The first contrasts table of some blocks with the leads' rows under it, each row with the interval its statistics
+    fold holds, or a lead's own range, the one range a lead prints."""
+    held = {block.name: block for block in reversed(list(blocks)) if isinstance(block, TableBlock)}
+    rows = [
+        {**row, "interval": stats.get("interval", row.get("interval", row.get("range")))}
+        for stem in ("", "exploratory_")
+        if f"{stem}comparisons" in held
+        for row, stats in zip(held[f"{stem}comparisons"].rows, held[f"{stem}comparison_statistics"].rows, strict=True)
     ]
-    found += [block for block in page.blocks if isinstance(block, TableBlock) and block.name == "comparisons"]
-    return found[0]
+    return held["comparisons"].model_copy(update={"rows": rows})
+
+
+def _comparisons(page: CampaignReport) -> TableBlock:
+    return _with_intervals(page.aspects[0].report.blocks)
 
 
 def _rows(table: TableBlock, reading: str) -> list[dict[str, str]]:
@@ -138,16 +144,14 @@ def test_a_change_in_points_reads_signed_at_its_rate_s_places_and_its_interval_s
     """Field accuracy's candidate-b change of -6.0 points printed ``-6 pts`` beside ``+3.6``'s ``3.6 pts``, and Refund
     amount check's interval ``[-6.9, 11] pts``. Every change reads signed at its rate's places, which its narrowest
     interval sets (Field accuracy's tenth, Refund amount check's tenth), both ends of its interval alike and
-    signed, the unit once; the pass rate's ``-0.03046`` end reads ``-0.03``, never ``-0`` or ``0``. Refund amount
-    check's narrowest interval is 6 points wide, so it reads to a tenth at two significant figures of that width."""
+    signed, the unit once, and no end off zero reads as ``0``. Refund amount check's narrowest interval is 6 points
+    wide, so it reads to a tenth at two significant figures of that width."""
     table = _comparisons(scaled)
     field = {row["contrast"]: row for row in _rows(table, "Field accuracy")}
     assert field["candidate-b"]["change"] == "-6.0 pts"
     assert field["candidate-a"]["change"] == "+3.6 pts"
     refund = {row["contrast"]: row for row in _rows(table, "Refund amount check")}
-    assert refund["candidate-a"]["interval"] == "-6.9 to +11.0 pts"
-    passes = {row["contrast"]: row for row in _rows(table, "Pass rate")}
-    assert passes["candidate-b"]["interval"] == "-15 to -0.03 pts"
+    assert refund["candidate-a"]["interval"] == "-3.1 to +6.5 pts"
     for row in table.rows:
         text = row["interval"].text
         if text.endswith(" pts"):
@@ -183,7 +187,7 @@ def _right(case: dict[str, int], answer: str) -> bool:
 
 def test_two_arms_that_never_varied_draw_no_interval_on_their_change() -> None:
     """Every trial on both arms cost the same, so each arm's own interval is a point and the change is exactly zero; the
-    page printed an interval on it as if it were noise. The row reads ``no variation (all $0.020)``, draws no glyph, and
+    page printed an interval on it as if it were noise. The row reads ``no variation (all $20.00)``, draws no glyph, and
     prints each arm's figure alone."""
     cases = [{"n": index} for index in range(12)]
     result = asyncio.run(
@@ -193,7 +197,7 @@ def test_two_arms_that_never_varied_draw_no_interval_on_their_change() -> None:
     )
     table = _comparisons(campaign_report(result.host, result.campaign_id, result.scope_id))
     (cost,) = [row for row in table.rows if row["reading"].text.startswith("Production cost")]
-    assert cost["interval"].text == "no variation (all $0.020)", cost["interval"].text
+    assert cost["interval"].text == "no variation (all $20.00)", cost["interval"].text
     assert cost["change"].low is None, "no glyph on a change no interval reads"
     assert "[" not in cost["control"].text and "[" not in cost["arm"].text
 
@@ -212,16 +216,19 @@ def test_the_corrected_comparisons_read_each_figure_at_its_measure_s_one_precisi
     kairo_tables: dict[str, TableBlock],
 ) -> None:
     """Kairo's Full results printed ``-6 pts`` beside ``-7.6 pts``, ``-0.2129 | -0.3065 to -0.1194`` for a judged score
-    with no scale, ``-0.00223 notices | -0.006919 notices to +0.00246 notices`` and a level of ``99.69%``."""
+    with no scale, ``-0.00223 notices | -0.006919 notices to +0.00246 notices`` and a level of ``99.69%`` with no word for why."""
     rows = [{key: cell.text for key, cell in row.items()} for row in kairo_tables["contrasts"].rows]
     said = {(row["arm"], row["measure"]): row for row in rows}
     held = said["qwen3.8-flash", "Persona holds character"]
-    assert (held["change"], held["interval"]) == ("-6.0 pts", "-11.6 to -2.2 pts")
+    assert (held["change"], held["interval"]) == (
+        "-6.1 pts",
+        "-11.6 to -2.2 pts",
+    ), "the change is the difference of the two rates the page prints, 85.4% and 91.5%"
     outcome = said["qwen3.8-flash", "Outcome (1–5)"]
     assert (outcome["change"], outcome["interval"]) == ("-0.21", "-0.31 to -0.12")
     notices = said["1017", "Failed-reply notices"]
     assert (notices["change"], notices["interval"]) == ("-0.0022 notices", "-0.0069 to +0.0025 notices")
-    assert {row["level"] for row in rows} == {"95% (adjusted for 16 comparisons)"}
+    assert {row["level"] for row in rows} == {"99.69% (adjusted for 16 comparisons)"}
 
 
 def test_a_change_of_float_residue_leaves_its_measure_s_other_changes_at_their_precision() -> None:
@@ -230,7 +237,7 @@ def test_a_change_of_float_residue_leaves_its_measure_s_other_changes_at_their_p
     rest at their measure's precision."""
     held = ReportInput.model_validate(snapshot_of("prototype5/kairo").report_input)
     residue = [
-        contrast.model_copy(update={"delta": 5.5e-17})
+        contrast.model_copy(update={"delta": 5.5e-17, **_LEVEL})
         if (contrast.arm, contrast.measure) == ("qwen3.8-flash", _NOTICES)
         else contrast
         for contrast in held.contrasts
@@ -419,6 +426,10 @@ def test_a_chart_s_values_table_reads_its_values_at_the_digits_its_format_names(
 #: Kairo round 2's failed-reply notices: a count per trial its host declares neither non-negative nor ranged.
 _NOTICES = "failed_reply_notices"
 
+#: The control's level over the few cases both arms ran, which a page prints beside a change in place of the arms' own
+#: figures, so the change it prints is the comparison's own.
+_LEVEL: dict[str, float | int] = {"baseline": 0.01, "baseline_n_cases": 1}
+
 
 def _kairo_contrasts(
     declared: dict[str, object] | None = None,
@@ -433,17 +444,13 @@ def _kairo_contrasts(
         catalog[_NOTICES] = catalog[_NOTICES].model_copy(update=declared)
         aspect = aspect.model_copy(update={"measure_catalog": catalog})
     report = build_code_only_report(aspect, assembled_at="2026-10-31T00:00:00+00:00")
-    table = _comparisons_of(report.blocks)
+    table = _with_intervals(report.blocks)
     rows = {
         row["contrast"].text: {key: cell.text for key, cell in row.items()}
         for row in table.rows
         if row["reading"].text == "Failed-reply notices"
     }
     return aspect, rows
-
-
-def _comparisons_of(blocks: object) -> TableBlock:
-    return next(block for block in blocks if isinstance(block, TableBlock) and block.name == "comparisons")  # type: ignore[attr-defined]
 
 
 def _notices_sentence(aspect: AnalysisContextBundle) -> str:
@@ -534,7 +541,7 @@ def test_a_key_and_the_full_results_read_a_measure_s_change_by_one_owner_of_its_
     ``-0.5000 notices`` in the key citing it. One owner places the set, for both, at the measure's four decimals."""
     held = ReportInput.model_validate(snapshot_of("prototype5/kairo").report_input)
     unkinded = [
-        contrast.model_copy(update={"kind": None, "delta": -0.5})
+        contrast.model_copy(update={"kind": None, "delta": -0.5, **_LEVEL})
         if (contrast.arm, contrast.measure) == ("qwen3.8-flash", _NOTICES)
         else contrast
         for contrast in held.contrasts
@@ -575,9 +582,8 @@ def test_a_figure_under_a_millionth_reads_as_its_bound_and_asks_for_no_decimals(
 
 
 def test_a_family_level_under_100_never_reads_100() -> None:
-    """A corrected level of 99.95% read ``100%``, which no interval holds at. Its heading now states the guarantee the
-    family holds at, and the level itself, where it is printed, reads its distance from 100% to two significant
-    figures, which keeps 99.95% off 100%."""
+    """A corrected level of 99.95% read ``100%``, which no interval holds at. It reads its distance from 100% to two
+    significant figures, which keeps 99.95% off 100%, and says what it was adjusted for."""
     held = ReportInput.model_validate(snapshot_of("prototype5/kairo").report_input)
     held = held.model_copy(
         update={
@@ -587,7 +593,7 @@ def test_a_family_level_under_100_never_reads_100() -> None:
     )
     look: PageLook = block_look(held, fact_arms(held))
     (contrasts,) = [table for table in every_table(held, look, forms=PageForms.of(held)) if table.name == "contrasts"]
-    assert {row["level"].text for row in contrasts.rows} == {"95% (adjusted for 16 comparisons)"}
+    assert {row["level"].text for row in contrasts.rows} == {"99.95% (adjusted for 16 comparisons)"}
     assert PageForms.of(held).confidence("99.95%").text == "99.95%"
 
 
@@ -631,7 +637,7 @@ def test_a_program_s_row_says_no_variation_where_the_page_does() -> None:
     page = campaign_report(result.host, result.campaign_id, result.scope_id)
     (aspect,) = page.aspects
     (cost,) = [row for row in contrast_rows(aspect.report.bundle) if str(row["reading"]).startswith("Production cost")]
-    assert cost["interval"] == "no variation (all $0.020)", cost
+    assert cost["interval"] == "no variation (all $20.00)", cost
 
 
 def test_only_the_statistics_a_table_prints_take_its_precision() -> None:

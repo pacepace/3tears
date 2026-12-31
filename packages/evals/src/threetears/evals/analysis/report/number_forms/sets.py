@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Literal
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME, AnalysisContextBundle
@@ -24,8 +24,8 @@ from threetears.evals.analysis.report.number_forms.kinds import Role, _MeasureKi
 from threetears.evals.analysis.report.unit_once import unit_spaced
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report_margins import aspect_board
-from threetears.evals.analysis.stats import mean_interval
-from threetears.evals.kernel.numbers import POINT_PLACES, MoneyForm, ends_places, spell_at
+from threetears.evals.analysis.stats import reading_mean_interval
+from threetears.evals.kernel.numbers import POINT_PLACES, ends_places, spell_at
 
 
 #: The values a chart draws of its measure, by the field each is held in, whose texts a chart of one measure records
@@ -165,13 +165,11 @@ def _signed_text(text: str, value: float) -> str:
     return f"+{text}" if value > 0 and shown and not text.startswith(("+", "<", ">")) else text
 
 
-def _amount(number: float, unit: str, places: int | None, money: MoneyForm | None, *, change: bool) -> str:
-    """A number of a table cell's, written in the form its builder decided: money in its form; a percent, a bare
+def _amount(number: float, unit: str, places: int | None, *, change: bool) -> str:
+    """A number of a table cell's, written in the form its builder decided: money by its one rule; a percent, a bare
     figure, points or another unit at ``places`` (a level of exactly zero whole, ``0%``, ``0 notices``); with no
     places, in its unit by the number rule (:func:`~threetears.evals.analysis.quantities.with_unit`)."""
-    if money is not None and is_money(unit):
-        return money.spell(number)
-    if places is None:
+    if places is None or is_money(unit):
         return with_unit(number, unit)
     if unit == PERCENT:
         # An exact zero reads whole, ``0%``, which states no precision.
@@ -189,7 +187,6 @@ def _glyph_ends(
     *,
     unit: str,
     places: int | None,
-    money: MoneyForm | None = None,
     change: bool,
 ) -> tuple[str, str]:
     """An interval's two ends as a glyph's title and the line under its table write them beside the cell's figure,
@@ -201,7 +198,6 @@ def _glyph_ends(
     :param high: The high end, in ``unit``.
     :param unit: The unit the ends are read in: the cell's own, else the one its column's head names.
     :param places: The decimals the cell's figure reads at; None where its unit's precision spells it.
-    :param money: Money's form, where the cell's figure is written in one.
     :param change: Whether the figure is a change, whose ends carry their signs.
     :return: The two ends' texts.
     """
@@ -220,7 +216,7 @@ def _glyph_ends(
 
         def spell(number: float) -> str:
             if unit or places is not None:
-                return _amount(number, unit, places, money, change=change)
+                return _amount(number, unit, places, change=change)
             return with_unit(number, unit)
 
         low_text, high_text = spell(low).removesuffix(PERCENT), spell(high).removesuffix(PERCENT)
@@ -262,22 +258,16 @@ def _key_role(figure: Figure) -> Role:
     return "money" if figure.scale in _MONEY_SCALES else "level"
 
 
-def _key_ruler(figure: Figure, *, per: int, start: int = 0, finer: bool = False) -> MoneyRuler:
+def _key_ruler(figure: Figure, *, per: int, start: int = 0) -> MoneyRuler:
     """How a money key's family is stated (#993), by the one owner of money's scale (:func:`money_ruler`): over the
-    family's whole set, never the figure alone; a change in the changes' form on the amounts' ruler, capped by its
-    interval's width. ``finer``: an interval whose two ends would read alike, one significant figure more, for it
-    alone."""
+    family's whole set, never the figure alone; a change on the ruler of the costs it is between. Where the prose around
+    the key types a count of its own, that count (:attr:`Figure.stated_per`)."""
+    if per and figure.stated_per:
+        return MoneyRuler(scale=figure.stated_per / per, counted=figure.stated_per)
     own = (
         figure.value if isinstance(figure.value, tuple) else (figure.value,) if isinstance(figure.value, float) else ()
     )
-    ruler = money_ruler(
-        figure.amounts or own, per=per, start=start, rate=not figure.total, reconciles=figure.reconciles
-    )
-    if finer and ruler.form.figures is not None:
-        ruler = replace(ruler, form=replace(ruler.form, figures=ruler.form.figures + 1))
-    if not figure.change:
-        return ruler
-    return ruler.for_changes(own, (figure.spread,) if figure.spread is not None else ())
+    return money_ruler(figure.amounts or own, per=per, start=start, beside=figure.beside)
 
 
 def _a_rate_cell(cell: TableCell, bare: bool) -> bool:
@@ -377,17 +367,16 @@ def _stated(page: str, widths: Iterable[_Gathered]) -> list[_Width]:
 
 def _reading_widths(
     within: tuple[float, float] | None,
-    gain: tuple[float, float] | None,
-    drop: tuple[float, float] | None,
+    called: tuple[float, float] | None,
     precision: float | None,
 ) -> list[float | None]:
     """A pass-rate reading's half-widths as shares (it is held in points), on the code page and on the written page
-    alike: its nominal interval's (the half-width its precision states, ``precision``, where it holds none), its
-    gain's and its drop's."""
+    alike: its nominal interval's (the half-width its precision states, ``precision``, where it holds none) and
+    that of the interval it is called on."""
     nominal = _half_width(within, 100.0)
     if nominal is None and precision is not None:
         nominal = float(precision) / 100.0
-    return [nominal, _half_width(gain, 100.0), _half_width(drop, 100.0)]
+    return [nominal, _half_width(called, 100.0)]
 
 
 def _readings_stated(readings: CampaignReadings) -> list[_Width]:
@@ -401,8 +390,7 @@ def _readings_stated(readings: CampaignReadings) -> list[_Width]:
             (_PASS_RATE, width, "change")
             for width in _reading_widths(
                 row.within_interval,
-                row.gain_interval,
-                row.drop_interval,
+                row.interval,
                 row.precision.half_width if row.precision is not None else None,
             )
         ]
@@ -439,8 +427,13 @@ def _bundle_stated(bundle: AnalysisContextBundle) -> list[_Width]:
             facts = surface.dimensions.get(judged.dimension)
             if judged.mean is None or judged.sem is None or facts is None:
                 continue
-            interval = mean_interval(
-                judged.mean, judged.sem, judged.n_independent, value_range=facts.value_range, floor=facts.interval_floor
+            interval = reading_mean_interval(
+                judged.mean,
+                judged.sem,
+                judged.n_independent,
+                n_observations=judged.n,
+                value_range=facts.value_range,
+                floor=facts.interval_floor,
             )
             found.append(((judged.dimension, "judged"), _half_width(interval), "judged_level"))
     if bundle.guardrails is not None:

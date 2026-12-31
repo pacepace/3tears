@@ -16,6 +16,7 @@ import pytest
 
 from threetears.evals.kernel import default_job_timeout
 from threetears.evals.kernel import EvalStorage
+from threetears.evals.kernel.result_reading import ReadingsRead
 from threetears.evals.kernel.run_pages import VERBATIM_RESULT_FIELDS
 from threetears.evals.schema import RubricScore
 from threetears.evals.schema.models import TRANSCRIPT_DIM_ID, EvalResult, EvalRun
@@ -293,6 +294,78 @@ def _two_dimension_scope(*, calibrated: tuple[str, ...]) -> EvalStorage:
                     ),
                 )
     return storage
+
+
+class _RecordsReadingReads(EvalStorage):
+    """Records the runs each read of result readings named, or None for a read of the whole scope."""
+
+    def __init__(self) -> None:
+        super().__init__(InMemoryDocumentStore())
+        self.read_runs: list[list[str] | None] = []
+
+    def iter_result_readings(
+        self, run_ids: Sequence[str] | None, scope_id: str, /, *, in_store_order: bool = False
+    ) -> ReadingsRead:
+        self.read_runs.append(None if run_ids is None else list(run_ids))
+        return super().iter_result_readings(run_ids, scope_id, in_store_order=in_store_order)
+
+
+def test_a_dimension_s_tiers_skip_runs_never_judged_on_it_and_keep_earlier_rated_ones() -> None:
+    """The ratings that calibrate the judge sit on two runs before the step, so a read of the step's runs alone would
+    withhold the alert; a run judged on another dimension can name no judge of this one, so it is not read."""
+    storage = _RecordsReadingReads()
+    history = (("old-1", True, True), ("old-2", True, True), ("run-a", True, False), ("run-b", False, False))
+    for order, (run_id, high, rated) in enumerate((*history, ("other", True, True))):
+        dimension = _CHARACTER if run_id == "other" else _GREETING
+        run = make_eval_run(
+            id=run_id,
+            scope_id=_SCOPE,
+            test_case_ids=_CASES,
+            status="completed",
+            created_at=f"2026-10-0{order + 1}T00:00:00Z",
+            judge_model=_JUDGE,
+            effective_judges={dimension: _JUDGE},
+            rubric_scales={dimension: "ordinal"},
+        )
+        off_loop(storage.save_eval_run, run)
+        for index, case in enumerate(_CASES):
+            score = (5 if index % 2 else 4) if high else (1 if index % 3 else 2)
+            result = make_eval_result(
+                id=f"{run_id}-{case}",
+                eval_run_id=run_id,
+                scope_id=_SCOPE,
+                test_case_id=case,
+                rubric_scores=[
+                    RubricScore(
+                        dim=dimension,
+                        score=score,
+                        scale="ordinal",
+                        served_model=_JUDGE,
+                        axis="capability",
+                        judge_temperature=0.0,
+                    )
+                ],
+            )
+            off_loop(storage.save_eval_result, result)
+            if rated:
+                off_loop(
+                    storage.save_calibration_rating,
+                    make_calibration_rating(
+                        scope_id=_SCOPE, run_id=run_id, result_id=result.id, rubric_dim=dimension, score=score
+                    ),
+                )
+    watch = RegressionWatch(
+        host=toyhost_host(storage=storage),
+        sink=_RecordingSink(),
+        measures=(_GREETING,),
+        rubric_dimensions={_GREETING: "ordinal", _CHARACTER: "ordinal"},
+    )
+
+    reading = off_loop(watch.read, "run-b", _SCOPE)
+
+    assert [(alert.measure, alert.evidence_tier) for alert in reading.alerts] == [(_GREETING, "calibrated")]
+    tier_read = storage.read_runs[-1]
+    assert tier_read is not None and set(tier_read) == {"old-1", "old-2", "run-a", "run-b"}
 
 
 def test_a_rubric_dimension_is_seriesed_by_its_name_from_its_counted_scores() -> None:

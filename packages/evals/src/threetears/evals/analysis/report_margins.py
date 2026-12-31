@@ -45,13 +45,15 @@ from returning, and nothing it clears changes the call.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
 from threetears.evals.analysis.cell_mean import NoCellMean, cell_mean_interval
 from threetears.evals.analysis.report_input import (
+    SHARE_UNIT,
     Aspect,
+    Cell,
     Criterion,
     Judged,
     Measure,
@@ -59,7 +61,13 @@ from threetears.evals.analysis.report_input import (
     ReportInput,
     ScoreboardRow,
     Stat,
+    Stratum,
+    Task,
 )
+from threetears.evals.analysis.separation import RerunRead, level_share, reading_rerun_level, rerun_read
+from threetears.evals.analysis.significance import looks_confidence
+from threetears.evals.analysis.stats import INTERVAL_LEVEL
+from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MATCH_MEASURE, goal_check_of
 
 __all__ = [
     "CriterionFigure",
@@ -74,14 +82,24 @@ __all__ = [
     "criterion_passes",
     "criterion_places",
     "criterion_place",
+    "higher_is_better",
     "criterion_unknowns",
+    "deciding_rows",
     "flip_margin",
+    "held_means",
+    "held_stats",
     "lead_aspect",
+    "margin_rerun_level",
     "margins",
+    "measures_named",
     "on_aspect",
+    "rate_scale",
+    "rerun_of",
     "surviving_arms",
+    "trial_share_scale",
     "undecided_arms",
     "weakest_margin",
+    "within_level",
 ]
 
 #: What a margin is read against: a declared criterion, an aspect's margin, or a floor the pipeline read.
@@ -137,9 +155,12 @@ class Margin:
     :ivar line: The threshold, or ``-margin``, in the same units.
     :ivar gap: How far the figure clears the line, signed toward passing.
     :ivar corrected: Whether a margin's worst end is read on the multiplicity-corrected interval of the arm's contrast
-        (the pass-rate contrast) rather than the plain interval at the nominal level.
+        (the pass-rate contrast) rather than the plain interval the reading's claim is read on.
     :ivar level: The corrected interval's confidence level, as the input states it (``99.69%``); None for a figure read
         on the plain interval, a criterion, or a level the input does not state.
+    :ivar own_level: The plain interval's level, as a share, where the claim read on it pays for its looks (a reading
+        against its aspect's margin); None for one read at the same level at every look (a floor, and a reading of an input
+        built before such a claim paid), and for a criterion.
     """
 
     arm: str
@@ -154,6 +175,7 @@ class Margin:
     gap: float
     corrected: bool = False
     level: str | None = None
+    own_level: float | None = None
 
     @property
     def relative(self) -> float:
@@ -177,11 +199,11 @@ def flip_margin(reading: Reading) -> float | None:
 def _corrected_interval(
     report_input: ReportInput, aspect: Aspect, reading: Reading
 ) -> tuple[tuple[float, float], str | None] | None:
-    """The multiplicity-corrected interval on a reading's change, in points, where the input holds one: the pass-rate
-    contrast of the arm against the control (kind ``trial``, how each trial ended) on the reading's aspect, which its
-    family corrected together. The plain interval a reading carries (``within_interval``) is at the nominal level with
-    no correction, so it can end well short of where the corrected one does; where both exist the worst case is read on
-    the corrected one.
+    """The multiplicity-corrected interval a margin is read on, on a reading's change, in points, where the input holds
+    one: that of the pass-rate contrast of the arm against the control (kind ``trial``, how each trial ended) on the
+    reading's aspect (``margin_interval``, else the one it is called on). The plain interval a reading carries
+    (``within_interval``) has no correction over the aspect's rows, so it can end well short of where the corrected one
+    does; where both exist the worst case is read on the corrected one.
 
     :param report_input: The report input.
     :param aspect: The aspect the reading is on.
@@ -190,15 +212,17 @@ def _corrected_interval(
         corrected interval for the reading (no such contrast, an untested one, or an end that is not finite).
     """
     for contrast in report_input.contrasts:
-        if contrast.kind != "trial" or contrast.arm != reading.arm or contrast.interval is None:
+        read = contrast.margin_interval or contrast.interval
+        if contrast.kind != "trial" or contrast.arm != reading.arm or read is None:
             continue
         # A contrast naming no aspect speaks for the report's one aspect.
         if contrast.aspect != aspect.id and not (contrast.aspect is None and len(report_input.aspects) == 1):
             continue
-        low, high = (float(end) * 100.0 for end in contrast.interval)
+        low, high = (float(end) * 100.0 for end in read)
         if not (math.isfinite(low) and math.isfinite(high)):
             continue
-        level = contrast.level or next(
+        own = contrast.margin_level if contrast.margin_interval is not None else contrast.own_level or contrast.level
+        level = own or next(
             (
                 family.level
                 for family in report_input.contrast_families
@@ -251,6 +275,41 @@ def lead_aspect(report_input: ReportInput) -> str | None:
     return asked[0] if asked else next((aspect.id for aspect in report_input.aspects), None)
 
 
+def higher_is_better(report_input: ReportInput, key: str, *, kind: str | None = None) -> bool | None:
+    """Which way a measure or judged dimension is better, the one answer every surface reads: the pass rate (a contrast
+    of kind ``trial``) up; a measure as it declares; a judged dimension as its reading states (false claims down), a
+    rubric's score up; else the one direction the criteria on it give; None where nothing says.
+
+    :param report_input: The report input.
+    :param key: The measure or judged dimension, by key.
+    :param kind: A contrast's kind, where the key is a contrast's; None otherwise.
+    :return: True where higher is better, False where lower is, None where the input does not say.
+    """
+    if kind == "trial":
+        return True
+    measure, judged = report_input.measures.get(key), report_input.judged.get(key)
+    if measure is not None and kind != "judged" and measure.higher_is_better is not None:
+        return measure.higher_is_better
+    if judged is not None and (measure is None or kind == "judged"):
+        if judged.higher_is_better is not None:
+            return judged.higher_is_better
+        if judged.instrument is None:
+            return True
+    directions = {criterion.direction for criterion in report_input.criteria if criterion.measure == key}
+    return directions.pop() == "higher_is_better" if len(directions) == 1 else None
+
+
+def measures_named(report_input: ReportInput, name: str) -> list[str]:
+    """The measures a declared name reads, by key: the one of that key, or the one a goal check is reported under, which a
+    bar and a floor name by the check's own text. The one join of a declared name to the input's measure table.
+
+    :param report_input: The report input.
+    :param name: The name, as the campaign declares it.
+    :return: Every measure it could be; empty where the input holds none.
+    """
+    return [key for key in report_input.measures if key == name or goal_check_of(key) == name]
+
+
 def aspect_of(report_input: ReportInput, aspect_id: str) -> Aspect:
     """One of the input's aspects, by id.
 
@@ -264,6 +323,68 @@ def aspect_of(report_input: ReportInput, aspect_id: str) -> Aspect:
             return aspect
     held = ", ".join(repr(aspect.id) for aspect in report_input.aspects) or "none"
     raise KeyError(f"the report input holds no aspect {aspect_id!r}; its aspects are {held}")
+
+
+def deciding_rows(report_input: ReportInput) -> int:
+    """How many rows the campaign is decided on, which its calls of better or worse are corrected over together: as its
+    families of contrasts state it, or, where no arm is the control, every pair of arms on every aspect.
+
+    :param report_input: The report input.
+    :return: The rows; 0 where nothing decides it.
+    """
+    stated = [int(family.family_size) for family in report_input.contrast_families if family.family_size]
+    return max([*stated, sum(len(aspect.pairs) for aspect in report_input.aspects)])
+
+
+def rerun_of(report_input: ReportInput, aspect: Aspect, *, fresh: bool = False) -> RerunRead:
+    """The read that would judge a rerun of a pass rate on an aspect, against no change
+    (:func:`~threetears.evals.analysis.separation.rerun_read`): the campaign's next look at it, over the rows the campaign is
+    decided on, or a new campaign's one look where this one's plan is spent.
+
+    :param report_input: The report input.
+    :param aspect: The aspect.
+    :param fresh: Whether only a new campaign can answer: a question or a pick set on this one's results.
+    :return: It.
+    """
+    looks = aspect.looks
+    planned, taken = (None, None) if looks is None else (looks.planned, looks.taken)
+    return rerun_read(planned, taken, deciding_rows(report_input), fresh=fresh)
+
+
+def within_level(aspect: Aspect, reading: Reading) -> float | None:
+    """The level the interval a reading is read against its aspect's margin on is at: the one it states, or, on an input
+    built before that claim paid for its looks, 95%, tightened by a plan of looks alone.
+
+    :param aspect: The aspect.
+    :param reading: An arm's reading on it.
+    :return: The level, as a share; None where the reading states no such interval.
+    """
+    if reading.within_interval is None:
+        return None
+    if reading.within_level is not None:
+        return float(reading.within_level)
+    return looks_confidence(INTERVAL_LEVEL, None if aspect.looks is None else aspect.looks.planned)
+
+
+def margin_rerun_level(aspect: Aspect, reading: Reading, *, line: float, fresh: bool = False) -> float:
+    """The level a rerun of a reading is judged at against its aspect's margin
+    (:func:`~threetears.evals.analysis.separation.reading_rerun_level`): at the campaign's next look, or a new one's.
+
+    :param aspect: The aspect.
+    :param reading: An arm's reading on it.
+    :param line: The margin's line, in points.
+    :param fresh: Whether only a new campaign can answer.
+    :return: The level, as a share.
+    """
+    looks = aspect.looks
+    planned, taken = (None, None) if looks is None else (looks.planned, looks.taken)
+    return reading_rerun_level(
+        level_share(reading.confidence),
+        change=float(reading.change),
+        line=line,
+        planned_looks=planned,
+        taken=None if fresh else taken or 1,
+    )
 
 
 def aspect_board(report_input: ReportInput, aspect_id: str | None) -> Mapping[str, ScoreboardRow]:
@@ -342,6 +463,82 @@ def _stat_at(
         if arm in per_arm:
             return per_arm[arm]
     return None
+
+
+def held_means(report_input: ReportInput, key: str) -> list[float]:
+    """Every mean the input holds for a measure or judged dimension: overall, per aspect, per task, stratum and cell.
+    A money ruler (:func:`~threetears.evals.analysis.report.keys.reads.money_set`), a rate's scale and a rubric's
+    bounds all read this set.
+
+    :param report_input: The report input.
+    :param key: The measure or judged dimension.
+    :return: The means, as stored.
+    """
+    return [float(stat.mean) for stat in held_stats(report_input, key) if stat.mean is not None]
+
+
+def held_stats(report_input: ReportInput, key: str) -> list[Stat]:
+    """Every row of figures the input holds for a measure or judged dimension: overall, per aspect, per task, stratum
+    and cell. The one walk of them (:func:`held_means` reads their means).
+
+    :param report_input: The report input.
+    :param key: The measure or judged dimension.
+    :return: The rows, as stored.
+    """
+    stats: list[Stat] = []
+    for table in (report_input.measures, report_input.judged):
+        if key in table:
+            stats.extend(table[key].per_arm.values())
+            stats.extend(stat for arms in table[key].by_aspect.values() for stat in arms.values())
+    slices: list[Task | Stratum | Cell] = [*report_input.tasks, *report_input.strata, *report_input.cells.values()]
+    for held in slices:
+        stats.extend(figures[key] for figures in held.per_arm.values() if key in figures)
+    return stats
+
+
+def rate_scale(values: Iterable[float | None]) -> Literal["share", "percent"]:
+    """A rate's scale read from its figures: shares when every one lies in 0 to 1, percents otherwise.
+
+    The input copies each rate as the pipeline gave it, and a judged pass rate carries no unit, so its scale is read
+    from the values themselves.
+
+    :param values: The rate's figures; one absent (None) says nothing.
+    :return: The scale.
+    """
+    present = [value for value in values if value is not None]
+    return "share" if all(0 <= value <= 1 for value in present) else "percent"
+
+
+#: The measures graded by class label whose figure is a share of counted trials: the ones the report input's build grades
+#: ``class_label`` (``report_input_build``'s grade rule). A figure graded so by another name may be a derived mean of
+#: shares (a balanced accuracy: the mean of each class's recall), which no binomial spread describes.
+_TRIAL_SHARE_LABELS = frozenset({MATCH_MEASURE, ACCURACY_MEASURE})
+
+
+def trial_share_scale(report_input: ReportInput, key: str) -> Literal["share", "percent"] | None:
+    """The scale a figure that is a share of counted trials is on: a measure graded pass/fail (each observation a pass
+    or a fail, the figure the share that passed), one graded by class label that the build's grade rule names a share
+    of trials (:data:`_TRIAL_SHARE_LABELS`), a pass/fail judged dimension. Its spread is a binomial's and its interval
+    Wilson's, so whoever reads either asks here.
+
+    :param report_input: The report input.
+    :param key: The measure or judged dimension.
+    :return: The scale; None for any other figure, a derived mean of shares graded by class label under another name
+        among them.
+    """
+    measure, judged = report_input.measures.get(key), report_input.judged.get(key)
+    trial_share = measure is not None and (
+        measure.grade == "pass_fail" or (measure.grade == "class_label" and key in _TRIAL_SHARE_LABELS)
+    )
+    if not trial_share and (judged is None or judged.scale != "pass_fail"):
+        return None
+    if measure is None:
+        return rate_scale(held_means(report_input, key))
+    if measure.unit == "pct":
+        return "percent"
+    # A measure that states no unit is on 0 to 1 where it is graded right or wrong.
+    unitless = not measure.unit and measure.grade in ("pass_fail", "class_label")
+    return "share" if unitless or measure.unit == SHARE_UNIT else None
 
 
 def criterion_figures(report_input: ReportInput, criterion: Criterion, arm: str) -> list[CriterionFigure]:
@@ -535,6 +732,7 @@ def _interval_margins(report_input: ReportInput, surviving: set[str]) -> Iterato
                 gap=low + float(margin),
                 corrected=corrected is not None,
                 level=corrected[1] if corrected is not None else None,
+                own_level=None if reading.within_level is None else float(reading.within_level),
             )
     for floor in report_input.floors:
         if floor.arm not in surviving or floor.interval is None or floor.margin is None:

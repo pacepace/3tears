@@ -32,8 +32,10 @@ from threetears.evals.kernel.host.attribution import HostAttributed
 from threetears.evals.kernel.metrics import (
     CLAIMS_FAMILY,
     ENGINE_FAMILIES,
+    MEASURE_PRESENTATION_FIELDS,
     METRIC_DESCRIPTORS,
     containment_defects,
+    describe_measure,
     measure_definition_digests,
     reader_name_defects,
 )
@@ -110,6 +112,13 @@ class ViewedClaim:
     :ivar attributed: Whether the text reports it without vouching for it.
     :ivar unit: Its segment's unit, or None for a segment outside every unit.
     :ivar segment: The position of its segment among the view's ``segments``.
+    :ivar web: Its web check: ``checked`` (searched, whatever the pages settled); ``skipped_cap`` (nominated and not
+        checked: past the cell's web budget, refused by the cost cap, cut by the cell's deadline, or, in a grade made
+        again from what its cell stored, with no stored check of it); ``lost`` (nominated within the budget and left
+        undecided by a web step that failed, which a re-judge finishes); or ``none`` (never nominated, a session
+        claim, or a grade from before the web check). A restatement reads its original's. A share over the claims the
+        web got to check leaves out the states its definition names, and is read beside a share over the same
+        population: the engine's own claim counts are over every asserted world claim, specific or not.
     """
 
     text: str
@@ -121,6 +130,7 @@ class ViewedClaim:
     attributed: bool
     unit: int | None
     segment: int
+    web: Literal["checked", "skipped_cap", "lost", "none"] = "none"
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,10 +204,11 @@ class ClaimView:
 #: Read one cell's grade under a claim criterion into the host's own readings of it: the measures it
 #: declares with ``derived_from`` naming that criterion (:attr:`~threetears.evals.kernel.metrics.MetricDescriptor.derived_from`),
 #: by name. Pure and synchronous, and handed a frozen :class:`ClaimView` of the cell: its claims (each one's ``scope``,
-#: excerpt, tags and verdict), the items its extraction dropped, its segments with their ``tags``, and the run's own
-#: ``session`` record (a play order, a game state). Host code the engine calls from the claims phase, a re-judge, the
-#: settling of a pending row and a re-measure, and never inspects; launch runs it first on three synthetic views (one
-#: whose only listed item was dropped) and refuses a reader that fails there.
+#: excerpt, tags, verdict and web check), the items its extraction dropped, its segments with their ``tags``, and the
+#: run's own ``session`` record (a play order, a game state). Host code the engine calls from the claims phase, a
+#: re-judge, the settling of a pending row and a re-measure, and never inspects; launch runs it first on three synthetic
+#: views (one whose only world claim the web left unchecked, one whose only listed item was dropped) and refuses a
+#: reader that fails there.
 #: A reading it leaves out is one the cell does not carry (none of its claims is about what the reading counts), never
 #: a zero. Where it raises, or answers what its measures cannot hold, on a graded cell, the cell keeps its grade and
 #: tally, its derived readings are marked unread with the defect, and a re-measure with a fixed reader reads them.
@@ -215,6 +226,17 @@ class ClaimReaderDefect(RuntimeError):
 
 class MeasureRegistrationError(ValueError):
     """A measure declaration contradicts what this registry promises."""
+
+
+def _says_nothing(descriptor: MetricDescriptor) -> bool:
+    """Whether a descriptor is the engine's own answer for a name nobody describes, given at most a reader's words.
+
+    Registered, it declares nothing: every resolver answers the name as it does unregistered. Anything a host states of
+    its measure (a type, a unit, a range, a class, a description of its own) differs from that answer.
+    """
+    undescribed = describe_measure(descriptor.name, MeasureRegistry(()))
+    said, answered = (each.model_dump(exclude=set(MEASURE_PRESENTATION_FIELDS)) for each in (descriptor, undescribed))
+    return said == answered
 
 
 class MeasureRegistry(HostAttributed):
@@ -311,6 +333,12 @@ class MeasureRegistry(HostAttributed):
                 )
             if descriptor.derived_from is not None:
                 defects.extend(self._derived_defects(descriptor, graded_by))
+            if descriptor.family is None and not _says_nothing(descriptor):
+                defects.append(
+                    f"{descriptor.name} declares no family — a report describes such a measure as a phase timing, in "
+                    "milliseconds and lower is better, whatever it declares; declare family='mechanical' for a number "
+                    "code computes, another of the engine's families, or a MeasureFamily of your own"
+                )
             if descriptor.name in seen:
                 defects.append(
                     f"{descriptor.name} is declared twice — lookups key by name, so one would shadow the other"

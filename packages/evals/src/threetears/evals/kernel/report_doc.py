@@ -1,18 +1,25 @@
 """The report document: a campaign report as the analyst writes it, and as it is stored (``report-doc/1``).
 
 An analyst (a model with the ``evals_analyst`` tool and the analyst skill) reads a frozen report snapshot and writes
-one :class:`ReportDoc`: the story it tells, its headline and lede, the call (``recommends``), how sure the call is and
-on which caveats, the decision block, the claims in page order with the evidence each rests on, what a reader can
-explore, what it left out and why, the next steps and the method. ``docs/eval-report-kit/ANALYST.md`` §5 is the
+one :class:`ReportDoc`: the story it tells, its headline, what page one compares (``compare``), the call
+(``recommends``), how sure the call is and on which caveats, page one's entries, the claims in page order with the
+evidence each rests on, what a reader can explore, what it left out and why, the next steps and the method. ``docs/eval-report-kit/ANALYST.md`` §5 is the
 program design, and ``docs/eval-report-kit/schema/report-doc.schema.json`` is :func:`report_doc_json_schema` written
 out, which a test holds byte-identical to this model.
 
 **Code computes and verifies; the analyst chooses.** Nothing here reads ``story``, a slot's word, a claim's weight or
 a block's kind to decide anything: each is a choice the renderer draws as written. ``story`` is read by no code at all,
-so a page and its checks are byte-identical when only it changes. What the renderer adds (the masthead, the arms key,
-the options table with ``recommends`` marked, the form words, each block's level, unit and axis, the full-results
-appendix, the omitted list and the made line) is computed, never written here. ``recommends`` holds only the arms the
+so a page and its checks are byte-identical when only it changes. What the renderer adds (the masthead, page one's
+comparison table, the order the caveats read in, the arms key, the options table with ``recommends`` marked, each
+block's level, unit and axis, the full-results appendix, the omitted list and the made line) is computed, never
+written here. ``recommends`` holds only the arms the
 report recommends: a tradeoff's lean stays in its prose, and an empty list (no call) is valid.
+
+**Page one is short, and its caps are here.** A reader takes the answer, why, how sure and what could overturn it from
+page one in under a minute, so each of its parts has a cap (:data:`HEADLINE_CHARS` and the constants beside it) on the
+text **as the page prints it**, every figure key written out: a key's braces say nothing of the length a reader reads.
+An arm's name counts at most :data:`NAME_CHARS` of it, however long the campaign made it.
+The model bounds the text as written, loosely; the invariants hold the caps, and say the length and how to mend it.
 
 **Where the prose is.** :data:`_PROSE_FIELDS` names every field a reader reads as prose, by path. Three of
 them (``explore[].outcome``, ``next[].settles``, ``confidence.caveats[].label``) are not typed :data:`ModelProse`,
@@ -23,16 +30,17 @@ facts) reads it through :func:`report_doc_prose`, which walks this tuple, never 
 **Three layers of refusal, each with its own owner:**
 
 - **The model** (:class:`ReportDoc`) refuses a document out of shape: an unknown field, slot, block kind or reference
-  line; a count outside its bounds (1 to 8 decision entries, 1 to 12 claims, 1 or 2 evidence blocks a claim, up to 3
+  line; a count outside its bounds (1 to 4 decision entries, 1 or 2 arms and measures compared, 1 to 12 claims, 1 or 2 evidence blocks a claim, up to 3
   explore rows, up to 6 next steps, 1 to 12 method items); a caveat that is both checked and conditional, or neither;
   an ``analyst:`` caveat with no label, or one a claim or method item names that the confidence does not declare; two
-  claims of one id; an arm recommended twice.
+  claims of one id; an arm recommended, or an arm or a measure compared, twice.
 - **Validity** (:func:`report_doc_validity`) refuses a well-shaped document that names what its snapshot does not
-  hold: a recommended arm that is no arm, a caveat id that is neither one code assigns on the snapshot nor
+  hold: a recommended or compared arm that is no arm, a caveat id that is neither one code assigns on the snapshot nor
   ``analyst:<slug>``. It is a precondition of the invariants, not one of them.
 - **The invariants** (``analysis/report/doc_page/checks.py``) refuse what code can prove wrong about a valid document on its
   snapshot: a number not given by a key, a block that does not render, a caveat landing short, a confidence form its
-  caveats contradict, an internal id above the appendix.
+  caveats contradict, an internal id above the appendix, a page one past its caps, comparing what was not compared, or
+  silent on what an aspect tests.
 
 **Caveats** are named by the id code assigns
 (:func:`~threetears.evals.analysis.report.call.report_caveats` and
@@ -52,13 +60,16 @@ session. Both are derived and regenerable like the snapshot: writing the report 
 ``EvalStorage.drop_derived`` sweeps them, and a bump of their own version
 (:data:`~threetears.evals.schema.versioning.REPORT_DOC_SCHEMA_VERSION`) refuses them on read.
 
-**Reads are strict, so every change to the stored report's shape ships with a bump of its version.** A stored document
-is never half-read: one this build's :class:`ReportDoc` does not accept is refused whole. That is safe only because a
-change to :class:`ReportDoc` (or to anything it holds), to the generation record or to a stored session always moves
+**Reads are strict, so a change this build could not read an older document through ships with a bump of its
+version.** A stored document is never half-read: one this build's :class:`ReportDoc` does not accept is refused whole.
+That is safe only because a change that makes an older document unreadable (a field removed, renamed, required or
+given another meaning, in :class:`ReportDoc` or anything it holds, the generation record or a stored session) moves
 :data:`~threetears.evals.schema.versioning.REPORT_DOC_SCHEMA_VERSION`, so a stale document is refused by its version
 first, before its body is read, with the remedy to drop it and write the report again; and a document at the current
-version always reads. A stored document that no longer validates therefore reaches a reader only as that version
-refusal, never as a page read in part.
+version always reads. A field added with a default, and left out of the stored document while unset
+(``ReportDoc.tests``, ``ReportFinding.raised_as`` and ``reverses``), moves no version: every older document still
+reads. The other direction is refused, since every object is closed: a build before the field refuses a document
+that carries it, which the release's migration note says, so readers are upgraded before writers.
 """
 
 from __future__ import annotations
@@ -92,10 +103,13 @@ Story = Literal["decision", "tradeoff", "diagnosis", "status", "exploratory"]
 #: material; ``low``, the evidence is weak whatever the caveats.
 ConfidenceForm = Literal["high", "high_if_immaterial", "low"]
 
-#: ANALYST §5: the decision block's shared vocabulary. Each entry is titled by its word; the analyst picks the words
-#: that fit its story, in its own order, and may repeat one.
+#: ANALYST §5: the entries' shared vocabulary. Each entry opens on its word's title, or on the analyst's own lead-in;
+#: the analyst picks the words that fit its story, in its own order, and may repeat one.
 DecisionSlotWord = Literal[
     "recommendation",
+    "what_explains_it",
+    "in_its_favour",
+    "against_it",
     "why_not",
     "watch",
     "next",
@@ -106,6 +120,29 @@ DecisionSlotWord = Literal[
     "what_is_tangled",
     "known_despite_it",
 ]
+
+#: The most characters each part of page one may print, its figure keys written out (this module's page one).
+HEADLINE_CHARS: Final = 90
+LEDE_CHARS: Final = 180
+FLAG_CHARS: Final = 180
+ALSO_TESTED_CHARS: Final = 180
+ENTRY_CHARS: Final = 180
+TEST_CHARS: Final = 130
+CONDITION_CHARS: Final = 140
+
+#: The most characters a claim's heading (its first sentence) may print: a heading a reader takes in at a glance.
+CLAIM_HEADING_CHARS: Final = 120
+
+#: The most characters an entry's own lead-in, and an analyst caveat's label, may print.
+TITLE_CHARS: Final = 40
+LABEL_CHARS: Final = 110
+
+#: The most characters an arm's name counts for in any of these caps: a writer keeps a sentence short, and has no say in
+#: how long the campaign's names are.
+NAME_CHARS: Final = 14
+
+#: The most entries page one holds.
+_ENTRIES: Final = 4
 
 #: How much a claim carries, which sets its type size and nothing else.
 ClaimWeight = Literal["lead", "support", "detail"]
@@ -130,8 +167,11 @@ _PROSE_FIELDS: Final[tuple[str, ...]] = (
     "headline",
     "lede",
     "flag",
+    "tests[].text",
+    "also_tested",
     "confidence.caveats[].label",
     "confidence.caveats[].material_if",
+    "decision[].title",
     "decision[].text",
     "claims[].text",
     "claims[].evidence[].caption",
@@ -197,14 +237,18 @@ class DocCaveat(_Doc):
     label: str | None = Field(
         default=None,
         min_length=1,
-        description="The caveat's name as the page prints it. Optional for a code caveat, which code labels by its "
-        "kind; required for an `analyst:` caveat.",
+        max_length=330,
+        description=f"The caveat as one short sentence, the fact alone, at most {LABEL_CHARS} characters as printed, with "
+        "no full stop: `The two models ran on "
+        "different hosts`. Required for an `analyst:` caveat; leave it out for a code caveat, which code words.",
     )
     material_if: ModelProse | None = Field(
         default=None,
         min_length=1,
-        description="For an open caveat: what would make it material, figures by key. Exactly one of this and "
-        "`checked`.",
+        description=f"For an open caveat: what would make it change the call. One clause, at most {CONDITION_CHARS} "
+        "characters as printed, that finishes the page's sentence `<the caveat>, which matters if ...`: `the judge "
+        "favours one model's way of talking`. Caveats of one cause that share a condition say it in the same words, "
+        "and the page says it once. Exactly one of this and `checked`.",
     )
     checked: _Checked | None = Field(
         default=None,
@@ -243,10 +287,66 @@ class DocConfidence(_Doc):
 
 
 class DecisionEntry(_Doc):
-    """One entry of the decision block: the slot word that titles it, and what it says."""
+    """One entry of page one: a bold lead-in (its slot word's title, or the analyst's own), then one or two sentences."""
 
-    slot: DecisionSlotWord
-    text: ModelProse = Field(min_length=1, description="What the entry says, figures by key.")
+    slot: DecisionSlotWord = Field(description="What the entry is for; its title is the entry's lead-in.")
+    title: ModelProse | None = Field(
+        default=None,
+        min_length=1,
+        max_length=160,
+        description=f"The analyst's own lead-in where it says more than the slot's title, at most {TITLE_CHARS} characters "
+        "as printed: `Why it costs more`. The page "
+        "writes the colon. Null for the slot's title.",
+    )
+    text: ModelProse = Field(
+        min_length=1,
+        description=f"What the entry says: one or two sentences, at most {ENTRY_CHARS} characters as printed, figures "
+        "by key.",
+    )
+
+
+class AspectTest(_Doc):
+    """What one aspect tests, for a reader who has never seen the eval."""
+
+    aspect: _DocId = Field(description="The aspect, by id.")
+    text: ModelProse = Field(
+        min_length=1,
+        max_length=300,
+        description=f"The situation, then what is asked of it, at most {TEST_CHARS} characters as printed, in at most two "
+        "short sentences: `A customer asks for a refund past the deadline. Does the agent refuse and say why?` From the "
+        "aspect's `definition` in campaign_overview; no result, no figure, and no count of checks, which code prints.",
+    )
+
+
+class PageCompare(_Doc):
+    """What page one's table compares with the control, or with no control another arm: code draws a row for each aspect, arm and measure."""
+
+    arms: list[_DocId] = Field(
+        min_length=1, max_length=2, description="The one or two candidates the call turns on, by id; never the control."
+    )
+    against: _DocId | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="In a campaign with no control, the arm those are read against, by id: null for the reference arm, "
+        "where the campaign marks one.",
+    )
+    measures: list[_DocId] = Field(
+        min_length=1,
+        max_length=2,
+        description="The one or two measures the headline rests on, by key, the first the most important: `passed` "
+        "for the pass rate, else a measure or judged dimension contrasts_list reads.",
+    )
+
+    @model_validator(mode="after")
+    def _each_once(self) -> Self:
+        """Refuse an arm or a measure named twice.
+
+        :raises ValueError: ``arms`` or ``measures`` repeats an entry.
+        """
+        for name, held in (("arms", self.arms), ("measures", self.measures)):
+            if len(set(held)) < len(held):
+                raise ValueError(f"compare.{name} names each once; repeated: {held}")
+        return self
 
 
 class Evidence(_Doc):
@@ -270,8 +370,12 @@ class Claim(_Doc):
     """One claim of the story, in page order, with the evidence that shows it and the caveats said beside it."""
 
     id: _DocId = Field(description="The claim's id, unique in the document; the editor's findings name it.")
-    text: ModelProse = Field(min_length=1, description="The claim, figures by key.")
-    weight: ClaimWeight = Field(description="How much it carries; it sets the claim's type size and nothing else.")
+    text: ModelProse = Field(
+        min_length=1,
+        description=f"The claim, figures by key. Its first sentence is the claim's heading, at most "
+        f"{CLAIM_HEADING_CHARS} characters as printed; what follows it is set as text under the heading.",
+    )
+    weight: ClaimWeight = Field(description="How much it carries; it sets the heading's type size and nothing else.")
     evidence: list[Evidence] = Field(min_length=1, max_length=2, description="The one or two blocks that show it.")
     caveats: list[_DocId] = Field(
         default_factory=list, description="The ids of the caveats stated beside this claim; may be empty."
@@ -319,8 +423,9 @@ class MethodItem(_Doc):
 
 
 class ReportDoc(_Doc):
-    """A campaign report as the analyst writes it, report-doc/1: the story, the call and how sure it is, the decision
-    block, the claims in page order with their evidence, and the appendix's parts. Its prose names every figure by key.
+    """A campaign report as the analyst writes it, report-doc/1: the story, page one (the headline, what it compares,
+    its entries, the call and how sure it is), the claims in page order with their evidence, and the appendix's parts.
+    Its prose names every figure by key.
     """
 
     model_config = ConfigDict(
@@ -333,20 +438,54 @@ class ReportDoc(_Doc):
 
     schema_id: Literal["report-doc/1"] = Field(alias="schema")
     story: Story = Field(description="The story the report tells; no code reads it.")
-    headline: ModelProse = Field(min_length=1, max_length=240, description="The finding, figures by key.")
-    lede: ModelProse = Field(min_length=1, max_length=420, description="What the headline rests on, figures by key.")
+    headline: ModelProse = Field(
+        min_length=1,
+        max_length=240,
+        description=f"The call and its one reason, at most {HEADLINE_CHARS} characters as printed: `Keep v1: v2 costs "
+        "twice as much for no clear gain`, with no full stop. Figures by key.",
+    )
+    lede: ModelProse | None = Field(
+        default=None,
+        min_length=1,
+        max_length=420,
+        description=f"One sentence under the headline, at most {LEDE_CHARS} characters as printed, for what the table "
+        "below it cannot show; null for none, which is usual.",
+    )
     flag: ModelProse | None = Field(
         default=None,
         min_length=1,
         max_length=300,
-        description="One line above the decision for what a reader must know first; null for none.",
+        description=f"One sentence, at most {FLAG_CHARS} characters as printed, for what a reader must know before "
+        "the table; null for none, which is usual: a caveat goes in confidence.",
+    )
+    # Left out of the document while empty, so one stored before the field reads, draws and digests as it did.
+    tests: list[AspectTest] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="What each aspect tests, one line each, printed under the headline: every aspect campaign_overview "
+        "states a `definition` for, in its order.",
+    )
+    compare: PageCompare | None = Field(
+        default=None,
+        description="What page one's table compares with the control, or with no control another arm. Null only where the "
+        "snapshot compares no two arms.",
+    )
+    also_tested: ModelProse | None = Field(
+        default=None,
+        min_length=1,
+        max_length=420,
+        description=f"One or two sentences under the table, at most {ALSO_TESTED_CHARS} characters as printed, on the arms it "
+        "leaves out and why; null where it leaves none out.",
     )
     recommends: list[_DocId] = Field(
         description="The arms the report recommends, by id, each once; empty for no call. The options table marks them."
     )
     confidence: DocConfidence
     decision: list[DecisionEntry] = Field(
-        min_length=1, max_length=8, description="The decision block's entries, in page order; a slot may repeat."
+        min_length=1,
+        max_length=_ENTRIES,
+        description="Page one's entries. Code prints what favours each side first, under a heading that names what "
+        "they are about, then the rest in the order given.",
     )
     claims: list[Claim] = Field(min_length=1, max_length=12, description="The story's claims, in page order.")
     explore: list[ExploreRow] = Field(max_length=3, description="What a reader could change; may be empty.")
@@ -358,13 +497,16 @@ class ReportDoc(_Doc):
     def _ids_hold_together(self) -> Self:
         """Refuse two claims of one id, an arm recommended twice, and an analyst caveat named but not declared.
 
-        :raises ValueError: A claim id repeats; an arm is recommended twice; a claim or method item names an
+        :raises ValueError: A claim id repeats; an aspect's test is said twice; an arm is recommended twice; a claim or method item names an
             ``analyst:`` caveat the confidence does not carry.
         """
         claims = [claim.id for claim in self.claims]
         repeated = sorted({claim for claim in claims if claims.count(claim) > 1})
         if repeated:
             raise ValueError(f"each claim has its own id; repeated: {repeated}")
+        tested = [test.aspect for test in self.tests]
+        if again := sorted({aspect for aspect in tested if tested.count(aspect) > 1}):
+            raise ValueError(f"tests says what each aspect tests once; repeated: {again}")
         twice = sorted({arm for arm in self.recommends if self.recommends.count(arm) > 1})
         if twice:
             raise ValueError(f"recommends names each arm once; repeated: {twice}")
@@ -423,6 +565,14 @@ def report_doc_validity(doc: ReportDoc, *, arms: Collection[str], caveats: Colle
         if arm not in arms
     ]
     faults += [
+        (f"compare.arms[{i}]", f"names arm {arm!r}, which the snapshot does not hold; {_ARM_REMEDY}")
+        for i, arm in enumerate(doc.compare.arms if doc.compare is not None else ())
+        if arm not in arms
+    ]
+    if doc.compare is not None and doc.compare.against is not None and doc.compare.against not in arms:
+        why = f"names arm {doc.compare.against!r}, which the snapshot does not hold; {_ARM_REMEDY}"
+        faults.append(("compare.against", why))
+    faults += [
         (where, f"names caveat {named!r}, which code does not assign on the snapshot; {_CAVEAT_REMEDY}")
         for where, named in _caveat_mentions(doc)
         if not is_analyst_caveat(named) and named not in caveats
@@ -444,13 +594,18 @@ def report_doc_json_schema() -> dict[str, Any]:
 class ReportFinding(_Doc):
     """One review finding the editor left unresolved, which the page prints in Method.
 
-    ``severity`` ``must_fix`` always blocks a review from clearing. A ``should_fix`` blocks only where it was first
-    raised in round 1 as a ``must_fix`` and is carried now at ``should_fix`` (owner rulings 2026-10-29, 2026-10-31 and
-    2026-11-09): downgraded is not resolved. Any other ``should_fix`` blocks nothing, whatever round raised it, though
+    ``severity`` ``must_fix`` blocks a review from clearing, but for a reversal (below). A ``should_fix`` blocks only
+    where it was first raised in round 1 as a ``must_fix`` and is carried now at ``should_fix`` (owner rulings
+    2026-10-29, 2026-10-31 and 2026-11-09): downgraded is not resolved. Any other ``should_fix`` blocks nothing, whatever round raised it, though
     it is sent back for revision while revisions remain. ``id``, ``since`` and ``raised_as`` say which: code gives each
     finding its id where it is first raised, and a later review that marks a finding as continuing an earlier one keeps
     that finding's id and round, and the severity it was first raised with where the review carries it at another. A
     finding stored before ids carries none of them (``""``, ``0`` and ``None``).
+
+    ``reverses`` names the editor's own earlier finding, since resolved, whose fix this one asks the analyst to undo:
+    the analyst did what that finding asked, and the editor now asks otherwise. Such a finding blocks nothing at
+    either severity, since no revision could have avoided it; it is sent back while a revision remains and then
+    listed open.
     """
 
     claim: str = Field(description="The claim it is about, by id; empty for the page as a whole.")
@@ -468,6 +623,14 @@ class ReportFinding(_Doc):
         default=None,
         description="The severity it was first raised with, where a later review carries it at another; None where it "
         "keeps the one it was raised with, or was stored before this was kept.",
+    )
+    # Left out of every dump while unset, so a finding that reverses none is stored and digested as it was before
+    # the field (the writer eval's evidence digest reads a finding's whole dump).
+    reverses: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The id of the editor's own earlier finding, since resolved, whose fix this one asks the analyst "
+        "to undo; None for a finding that reverses none.",
     )
 
 
@@ -571,7 +734,7 @@ class EvalReportDoc(EvalDocumentModel):
         Code decides it from how the loop ended and the review's structured findings, never from prose (owner rulings
         2026-10-29, 2026-10-31 and 2026-11-09): every ending but ``stored`` keeps a draft, since only a review with no
         blocking finding open ends the loop ``stored``. A ``stored`` document may carry ``should_fix`` findings that
-        block nothing and leave it finished; one carrying a finding with no id was stored by a build
+        block nothing, and findings that reverse an earlier one of the editor's own, and stay finished; one carrying a finding with no id was stored by a build
         before findings had ids, which stored its ``should_fix`` findings open, and is a draft.
 
         :return: True for a draft; False for a finished document.
@@ -613,16 +776,21 @@ class EvalReportDoc(EvalDocumentModel):
         :return: This document, unchanged.
         :rtype: EvalReportDoc
         :raises ValueError: A finding names a claim id the document does not hold; a ``stored`` document carries a
-            ``must_fix`` finding. A ``stored_with_findings`` one may carry none, since a review fails on its scores
-            alone too.
+            ``must_fix`` finding that reverses no earlier one (``ReportFinding.reverses``). A ``stored_with_findings``
+            one may carry none, since a review fails on its scores alone too.
         """
         claims = {claim.id for claim in ReportDoc.model_validate(self.doc).claims}
         findings = [ReportFinding.model_validate(finding) for finding in self.findings]
         for finding in findings:
             if finding.claim and finding.claim not in claims:
                 raise ValueError(f"a finding names claim {finding.claim!r}, which the document does not hold")
-        if self.ending == "stored" and any(finding.severity == "must_fix" for finding in findings):
-            raise ValueError("a report stored after a passing review carries no must_fix finding")
+        if self.ending == "stored" and any(
+            finding.severity == "must_fix" and finding.reverses is None for finding in findings
+        ):
+            raise ValueError(
+                "a report stored after a passing review carries no must_fix finding, but for one that reverses an "
+                "earlier finding of the editor's own"
+            )
         return self
 
 
@@ -693,15 +861,28 @@ class EvalReportSession(EvalDocumentModel):
 #: the invariants and the editor's facts read its prose through report_doc_prose. The store reads and writes the stored
 #: report and its sessions, and the writing loop mints the report's id before its sessions are named by it.
 __all__ = [
+    "ALSO_TESTED_CHARS",
+    "CLAIM_HEADING_CHARS",
+    "CONDITION_CHARS",
     "Claim",
     "ConfidenceForm",
+    "DecisionEntry",
     "DecisionSlotWord",
     "DocCaveat",
+    "ENTRY_CHARS",
     "EvalReportDoc",
     "EvalReportSession",
     "Evidence",
+    "FLAG_CHARS",
+    "HEADLINE_CHARS",
+    "LABEL_CHARS",
+    "LEDE_CHARS",
+    "NAME_CHARS",
+    "PageCompare",
     "ReportDoc",
     "ReportFinding",
+    "TEST_CHARS",
+    "TITLE_CHARS",
     "is_analyst_caveat",
     "new_report_doc_id",
     "report_doc_json_schema",

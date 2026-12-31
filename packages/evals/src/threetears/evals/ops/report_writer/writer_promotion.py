@@ -12,6 +12,10 @@ the completed ``writer_pairwise`` job's result), and the campaign's corrected ve
 - ``undecided`` otherwise: the primary not separated, improved on too few cases, untested, void or not read at all, or
   a guardrail not shown held. **Undecided never promotes.**
 
+**Past its plan of looks the campaign decides nothing.** An aspect read more often than its design plans has spent all it
+may on calling a difference, so none of its readings can read regressed, and one that does not is no sign that nothing
+is. The read is ``undecided`` whatever the primary says, and says to ask the question again of a new campaign.
+
 A reading the package's gate calls regressed keeps the control whatever its reason, one read on fewer cases than a
 rate needs (reason ``too_few_cases``) included, and its row states that reason beside it: too few cases only stops an
 improved primary from promoting. A gated reading that is not separated decides nothing either way: the campaign's
@@ -68,11 +72,12 @@ from pydantic import Field, ValidationError
 
 from threetears.evals.analysis.analyst.skill import load_skill
 from threetears.evals.analysis.analyst.skill_ledger import ShippedSkill, skill_record
+from threetears.evals.analysis.campaign_bundle import CampaignBundle
 from threetears.evals.analysis.report.blocks import Verdict
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.service import assemble_campaign_bundle, campaign_verdicts
 from threetears.evals.analysis.stats import INTERVAL_LEVEL, PROJECTION_CASE_CAP, bounded_cases_to_clear
-from threetears.evals.analysis.style import CANNOT_TELL_APART, cannot_tell_apart
+from threetears.evals.analysis.style import UNDECIDED_TERM, left_undecided
 from threetears.evals.kernel.declaration import CampaignArm, resolve_control_arm
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 from threetears.evals.kernel.host import CANDIDATE_MODEL_LEVER, EvalHost
@@ -346,9 +351,8 @@ def _cases_to_settle(report: WriterPairwiseReport) -> int | None:
 
 
 def _reads(verdict: Verdict) -> str:
-    """What a verdict reads, as its row prints it: its outcome (the undecided one in the glossary's words, ``cannot tell
-    apart``), with too few cases beside it when it was read on fewer cases than a rate needs."""
-    outcome = CANNOT_TELL_APART if verdict.outcome == "not_separated" else verdict.outcome.replace("_", " ")
+    """What a verdict reads, as its row prints it: its outcome (the undecided one in the glossary's words, ``undecided``), with too few cases beside it when it was read on fewer cases than a rate needs."""
+    outcome = UNDECIDED_TERM if verdict.outcome == "not_separated" else verdict.outcome.replace("_", " ")
     if verdict.reason == "too_few_cases":
         return f"{outcome} (too few cases)"
     # An untested reading names why, in the one sentence its row has.
@@ -389,14 +393,18 @@ def _decided(
     candidate: str,
     control: str,
     uncompared: Sequence[str] = (),
+    spent: str | None = None,
 ) -> tuple[PromotionDecision, str]:
-    """The decision rule (the module docstring), and its sentence.
+    """The decision rule (the module docstring), and its sentence. ``spent`` says which aspect was read past its plan of
+    looks (:func:`_past_its_plan`), which decides alone.
 
     The rule reads every verdict. The sentence names only the readings the comparison counts, never one in
     ``uncompared`` (with two editors, each arm's own editor's): a keep that only those decide says what the counted
     readings came to (``Keep the control: v2 was not shown better than v1; on the primary reading the evidence cannot
     tell them apart.``).
     """
+    if spent is not None:
+        return "undecided", f"Undecided: {spent}. Compare {candidate} with {control} again in a new campaign."
     standing = None if void is not None else primary
     unheld_any = any(verdict.kind == "guardrail" and verdict.outcome != "held" for verdict in verdicts)
     decision: PromotionDecision = (
@@ -432,13 +440,27 @@ def _decided(
         because = f"the primary reading has too few cases to decide{detail}"
     elif primary.outcome == "not_separated":
         # A keep's sentence has named both arms already, so its clause says them once.
-        apart = "the evidence cannot tell them apart" if decision == "keep" else cannot_tell_apart([candidate], control)
+        apart = "the evidence leaves them undecided" if decision == "keep" else left_undecided([candidate], control)
         because = f"on the primary reading {apart}"
     else:
         because = f"the primary reading is {primary.outcome.replace('_', ' ')}{detail}"
     if decision == "keep":
         return decision, f"Keep the control: {candidate} was not shown better than {control}; {because}."
     return decision, f"Undecided: {because}, and only an improved primary reading promotes."
+
+
+def _past_its_plan(bundle: CampaignBundle) -> str | None:
+    """Which aspect was read more often than its design plans, and what that leaves unsaid; None where none was."""
+    for aspect in bundle.aspects:
+        looks = aspect.reading_scope.looks
+        if looks is not None and (spent := looks.past_plan) is not None:
+            taken, planned = spent
+            allowed = "one look" if planned == 1 else f"{planned} looks"
+            return (
+                f"{aspect.aspect} was read {taken} times, past the {allowed} its design plans, so nothing here can "
+                "be called better or worse"
+            )
+    return None
 
 
 def _named(label: str, verdict: Verdict) -> str:
@@ -607,6 +629,7 @@ def writer_promotion(
         candidate=arm.label,
         control=control.label,
         uncompared=uncompared_readings(one_editor=one_editor),
+        spent=_past_its_plan(bundle),
     )
     boards = [board for aspect in bundle.aspects for board in aspect.scoreboard]
     costs = {

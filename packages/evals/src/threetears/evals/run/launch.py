@@ -55,7 +55,7 @@ from threetears.evals.kernel.arguments import normalize_blank
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 from threetears.evals.kernel.host.sweepables import CORE_SWEEPABLES
 from threetears.evals.kernel.metrics import RUN_MARGIN_MEASURES, declaration_of, run_margin_refusal
-from threetears.evals.kernel.numbers import format_number, round_half_even, spell_declared
+from threetears.evals.kernel.numbers import cents_up, format_number, round_half_even, spell_declared
 from threetears.evals.kernel.identity import derive_context_identity, variant_levers_of_run
 from threetears.evals.schema.models import (
     DEFAULT_JUDGE_TEMPERATURE,
@@ -83,6 +83,7 @@ from threetears.evals.kernel.capped_completion import refresh_prices
 from threetears.evals.kernel.out_of_run import AdmittedGeneration, OutOfRunBudget, plan_variation_calls
 from threetears.evals.run.authoring import (
     refuse_claim_names_a_measure_holds,
+    refuse_dimension_names_a_measure_holds,
     refuse_unsound_claim_readers,
     refuse_ignored_template_fields,
     refuse_undeclared_judges,
@@ -90,7 +91,7 @@ from threetears.evals.run.authoring import (
 )
 from threetears.evals.run.budget import EvalRunCostCap
 from threetears.evals.run.case_sets import resolve_case_set
-from threetears.evals.run.definition_digests import measured_template_digest
+from threetears.evals.kernel.template_content import run_template_digest
 from threetears.evals.run.ceilings import CeilingRaisedError, refuse_raised_ceiling
 from threetears.evals.kernel.cassettes import CassetteMode
 from threetears.evals.run.jobs import (
@@ -118,10 +119,10 @@ from threetears.evals.run.runner import (
     RunnerOptions,
     StoredCells,
     execute_run,
-    template_as_graded,
 )
 from threetears.evals.run.simulator import SIMULATOR_REQUEST_SETTINGS, simulator_prompt_digest
 from threetears.evals.schema.logs import contain, get_logger
+from threetears.evals.kernel.template_content import template_as_graded
 from threetears.evals.kernel.remedies import FIND_JUDGE_CONFIG, FIND_RUN, FIND_TEMPLATE
 
 if TYPE_CHECKING:
@@ -442,6 +443,12 @@ class ArmPlan:
     :ivar served_checks: What each provider's model list said of the arm's candidate, judge and simulator models
         (:class:`ServedCheck`), which the engine sets once the plan is made; empty when the host's clients read no
         model list for any of them.
+    :ivar overlays: The arm's overlays with what its launch left open settled, for a kind whose plan settles some of
+        them; the arm is priced, launched and recorded with these in place of the launch's. ``None`` keeps the
+        launch's own.
+    :ivar pinned_overlays: The same as a later launch names them, so that it settles nothing afresh and runs exactly
+        this arm: what a sweep records its arm launches with, since a sequential one's later arms launch hours after
+        they were announced. ``None`` where the launch's own overlays already say it.
     """
 
     case_count: int
@@ -451,6 +458,8 @@ class ArmPlan:
     call_ceiling: CallCeiling | None = None
     call_unpriced: UnpricedCall | None = None
     served_checks: tuple[ServedCheck, ...] = ()
+    overlays: BaseModel | None = None
+    pinned_overlays: BaseModel | None = None
 
     def __post_init__(self) -> None:
         """Refuse a plan of no cases, or one naming no model.
@@ -534,6 +543,10 @@ class ArmPrice:
         range pricer whose upper end is the prediction itself.
     :ivar method_id: The estimator, so two predictions by different methods are never silently compared;
         ``None`` for a pricer that names none.
+    :ivar judging_hold_usd: The largest price ceiling a judge phase asked its run's cap to hold, over the runs the
+        prediction is drawn from (``EvalRun.largest_judging_hold_usd``): what an arm's cap needs beside its spend for
+        its last trial to be judged. It moves no price and no refusal; an estimate names a cap from it. ``None`` where
+        no run says.
     """
 
     predicted_usd: float | None
@@ -542,6 +555,7 @@ class ArmPrice:
     low_usd: float | None = None
     band_high_usd: float | None = None
     method_id: str | None = None
+    judging_hold_usd: float | None = None
 
     def __post_init__(self) -> None:
         """Refuse a negative or non-finite figure, a range out of order, and a blank basis.
@@ -550,7 +564,7 @@ class ArmPrice:
             given without a prediction or out of order (``low <= central <= band high <= predicted``); or ``basis`` is
             blank.
         """
-        for name in ("predicted_usd", "central_usd", "low_usd", "band_high_usd"):
+        for name in ("predicted_usd", "central_usd", "low_usd", "band_high_usd", "judging_hold_usd"):
             value = getattr(self, name)
             if value is not None and not (math.isfinite(value) and value >= 0):
                 raise ValueError(f"a predicted cost is a finite amount, 0 or more; got {name}={value!r}")
@@ -1246,7 +1260,7 @@ class LaunchRequest:
         at once, and their latency is stamped read under concurrency.
     :ivar refused_goal_checks: Each of the stored template's goal checks the current grammar refuses, with why
         (:func:`~threetears.evals.schema.models.refused_goal_checks`). ``template`` already leaves them
-        out (:func:`~threetears.evals.run.runner.template_as_graded`), so every launcher and every cell
+        out (:func:`~threetears.evals.kernel.template_content.template_as_graded`), so every launcher and every cell
         grades the rest, and the run records these (``EvalRun.refused_goal_checks``).
     :ivar cell_timeout_s: The per-cell deadline the launch named, in seconds, already checked positive and within
         the host's declared ceiling (:attr:`LaunchSettings.max_cell_timeout_s`); ``None`` runs every cell under
@@ -1878,6 +1892,7 @@ def _launchable(
         )
     refuse_ignored_template_fields(template, launchable)
     refuse_claim_names_a_measure_holds(template, profile=host.eval_host.profile)
+    refuse_dimension_names_a_measure_holds(template, profile=host.eval_host.profile)
     refuse_unsound_claim_readers(template, profile=host.eval_host.profile)
     _refuse_a_variation_model_the_launch_cannot_use(
         template, n_variations=n_variations, variation_model=variation_model
@@ -2325,10 +2340,11 @@ async def admit_resumed_run(
     """Admit a stored run taken up again as its own launch would be admitted now, from the arguments it recorded.
 
     The inverse of what :func:`launch_run` stamps: the run's template, subject, model, repeats, cassette, overlays,
-    apparatus settings, margins, latency declaration and arm schedule, each as the run recorded it, and every role
-    pin it recorded replayed as chosen — its judge, the judge configs it was judged by (by id, so a config the scope
-    has since replaced is still the one replayed), and its simulator — so the launch makes every refusal a launch
-    makes, prices the arm, and the kind's launcher wires it as it would now. Its cost cap is the take-up's
+    apparatus settings, margins, latency declaration, arm schedule, spend mode (``apparatus`` for a run stored before
+    the mode was) and the schedule that launched it, each as the run recorded it, and every role pin it recorded
+    replayed as chosen — its judge, the judge configs it was judged by (by id, so a config the scope has since replaced
+    is still the one replayed), and its simulator — so the launch makes every refusal a launch makes, prices the arm,
+    and the kind's launcher wires it as it would now. Its cost cap is the take-up's
     (:attr:`RunResumption.max_cost_usd`); a metered-call ceiling or a deadline the run's launch named is replayed, and
     one it inherited is inherited again.
     It generates nothing: the run's cases are its own
@@ -2340,7 +2356,8 @@ async def admit_resumed_run(
     :param attach: Records the run before its group starts: the take-up's own write of it. ``None`` with
         ``launch_group``, whose caller records its members.
     :param launch_group: Prepare the run into this group, beside the other arms its caller takes up or launches with
-        it, instead of starting it in a group of its own; the caller admits and starts the group.
+        it, instead of starting it in a group of its own; the caller admits and starts the group, whose mode and
+        schedule are what the run's kind reads.
     :return: The admitted launch of the one run; prepared only, with ``launch_group``.
     :raises ValidationFailedError: The run is ad hoc (no template), or any refusal a launch of it would make now.
     :raises NotFoundError: Its template is gone.
@@ -2378,6 +2395,9 @@ async def admit_resumed_run(
         margins=run.declared_margins,
         measure_latency=bool(run.measure_latency),
         arm_schedule=run.arm_schedule,
+        # Together: a monitoring run's mode without the schedule that launched it is refused as a hand launch's.
+        spend_mode=run.spend_mode or "apparatus",
+        schedule=run.schedule,
         resuming=resuming,
         attach=attach,
         replicate=replicate_of(run.apparatus_settings),
@@ -2936,12 +2956,16 @@ def _arm_requests(
     ]
 
 
-async def _planned(host: LaunchHost, launchable: LaunchableKind, request: LaunchRequest) -> ArmPlan | None:
+async def _planned(
+    host: LaunchHost, launchable: LaunchableKind, request: LaunchRequest, *, case_count: int | None = None
+) -> ArmPlan | None:
     """Ask the kind what one arm will run, and refuse a plan the arm contradicts.
 
     :param host: The host, whose blocking executor the plan is asked through — a plan may read the store.
     :param launchable: The kind's registry entry.
     :param request: The arm.
+    :param case_count: The case count to put in place of the plan's before its largest call is priced, so a quote of a
+        hypothetical grid asks the kind about the grid it prices; ``None``, as a launch passes, keeps the plan's own.
     :return: The plan, or ``None`` for a kind that plans nothing (:attr:`LaunchableKind.plan_arm`). It carries what
         the providers' model lists said of its models (:attr:`ArmPlan.served_checks`) and, for a kind that prices its
         calls (:attr:`LaunchableKind.price_largest_call`), its largest call's ceiling or the call it could not price.
@@ -2978,14 +3002,23 @@ async def _planned(host: LaunchHost, launchable: LaunchableKind, request: Launch
             f"kind {kind!r} planned an arm the launch pinned to simulator {request.simulator_model!r} on "
             f"{plan.simulator_model!r}; a pinned simulator is the simulator"
         )
+    if case_count is not None:
+        plan = replace(plan, case_count=case_count)
     plan = replace(plan, served_checks=await _served_checks(host, launchable, plan))
     price_largest_call = launchable.price_largest_call
     if price_largest_call is None:
         return plan
-    priced = await price_largest_call(replace(request, arm_plan=plan))
+    priced = await price_largest_call(_as_planned(request, plan))
     if isinstance(priced, UnpricedCall):
         return replace(plan, call_unpriced=priced)
     return replace(plan, call_ceiling=priced)
+
+
+def _as_planned(request: LaunchRequest, plan: ArmPlan | None) -> LaunchRequest:
+    """The arm carrying its plan, with the overlays the plan settled (:attr:`ArmPlan.overlays`) in place of its own."""
+    if plan is None or plan.overlays is None:
+        return replace(request, arm_plan=plan)
+    return replace(request, arm_plan=plan, overlays=plan.overlays)
 
 
 async def _served_checks(host: LaunchHost, launchable: LaunchableKind, plan: ArmPlan) -> tuple[ServedCheck, ...]:
@@ -3180,6 +3213,7 @@ class ArmVerdict:
     :ivar outcome: What the rule made of it (:data:`ArmOutcome`).
     :ivar refusal: The refusal the launch makes of it, word for word; ``None`` unless ``outcome`` is ``refused``.
     :ivar remedy: What brings the arm under its cap, or names one; set exactly when ``refusal`` is.
+    :ivar host_ceiling_usd: The largest cap a launch may name, the host's own; ``None`` when the host enforces no cap.
     """
 
     described: str
@@ -3191,6 +3225,35 @@ class ArmVerdict:
     outcome: ArmOutcome
     refusal: str | None
     remedy: str | None = None
+    host_ceiling_usd: float | None = None
+
+    @property
+    def judged(self) -> bool:
+        """Whether a judge scores the arm; true for a kind that plans nothing, which does not say."""
+        return self.plan is None or self.plan.judge is not None
+
+    @property
+    def finishing_cap_usd(self) -> float | None:
+        """The smallest cap a run that spends its cap figure is launched under and finishes under, which may be above
+        :attr:`host_ceiling_usd`, the most a launch may name.
+
+        A judged arm's cap must hold, beside that spend, the most one trial's judging could be billed
+        (:attr:`ArmPrice.judging_hold_usd`), and no arm launches under a cap below its largest call's ceiling. ``None``
+        with no prediction, and where no cap would launch the arm: a call nothing can price, or a model its provider
+        does not serve.
+        """
+        plan, predicted = self.plan, self.price.predicted_usd
+        if predicted is None:
+            return None
+        if plan is not None and (
+            plan.call_unpriced is not None or any(check.listed is False for check in plan.served_checks)
+        ):
+            return None
+        held = self.price.judging_hold_usd if self.judged else None
+        needed = predicted if held is None else cents_up(predicted + held)
+        if plan is not None and plan.call_ceiling is not None and plan.call_ceiling.usd > needed:
+            return cents_up(plan.call_ceiling.usd)
+        return needed
 
 
 def _cap_of(request: LaunchRequest) -> tuple[float | None, Literal["chosen", "inherited"] | None]:
@@ -3211,11 +3274,6 @@ def _cap_of(request: LaunchRequest) -> tuple[float | None, Literal["chosen", "in
     if cap is None or origin == "uncapped":
         return None, None
     return cap, origin
-
-
-def _cents_up(usd: float) -> float:
-    """``usd`` rounded up to the next whole cent, so a cap named at it is never below it."""
-    return math.ceil(usd * 100 - 1e-9) / 100
 
 
 #: Why an arm whose one call is priced above its whole cap is refused, as the refusal states it. A run's cap refuses no
@@ -3243,7 +3301,7 @@ def _largest_call_over_cap(
     :param refused: When the refusal is made, in words.
     :return: The refusal and the remedy.
     """
-    needed = _cents_up(ceiling.usd)
+    needed = cents_up(ceiling.usd)
     host_ceiling = request.settings.max_cost_usd
     if ceiling.lower_bound:
         # A floor: the real call carries its transcript on top, so the cap it needs is MORE than this, by an amount
@@ -3272,7 +3330,7 @@ def _largest_call_over_cap(
         f"past it. {_ONE_CALL_PAST_THE_CAP} {refused}"
     )
     room = (
-        f" (${round_half_even(_cents_up(ceiling.usd + price.predicted_usd), 2)} also leaves room for the arm's "
+        f" (${round_half_even(cents_up(ceiling.usd + price.predicted_usd), 2)} also leaves room for the arm's "
         f"{format_number(price.predicted_usd, prefix='$')} cap figure around it)"
         if price.predicted_usd is not None
         else ""
@@ -3325,6 +3383,7 @@ def _judged(request: LaunchRequest, price: ArmPrice) -> ArmVerdict:
             outcome=outcome,
             refusal=refusal,
             remedy=remedy,
+            host_ceiling_usd=None if cap is None else request.settings.max_cost_usd,
         )
 
     if (unserved := _unserved(request)) is not None:
@@ -3389,7 +3448,11 @@ def _judged(request: LaunchRequest, price: ArmPrice) -> ArmVerdict:
 
 
 async def _planned_arms(
-    host: LaunchHost, launchable: LaunchableKind, requests: Sequence[LaunchRequest]
+    host: LaunchHost,
+    launchable: LaunchableKind,
+    requests: Sequence[LaunchRequest],
+    *,
+    case_count: int | None = None,
 ) -> list[LaunchRequest]:
     """Every arm, carrying what its kind planned — all planned before any is priced.
 
@@ -3399,11 +3462,14 @@ async def _planned_arms(
     :param host: The host, whose executor each plan is asked through.
     :param launchable: The kind's registry entry.
     :param requests: The launch's arms, in order.
+    :param case_count: As :func:`_planned` takes it.
     :return: The requests with their plans.
     :raises ValidationFailedError: The kind cannot plan an arm.
     :raises ValueError: A plan contradicts what its arm named.
     """
-    return [replace(request, arm_plan=await _planned(host, launchable, request)) for request in requests]
+    return [
+        _as_planned(request, await _planned(host, launchable, request, case_count=case_count)) for request in requests
+    ]
 
 
 async def price_arms(
@@ -3507,6 +3573,8 @@ async def quote_launch(
     cell_timeout_s: float | None = None,
     case_set: CaseSetRef | None = None,
     spend_mode: SpendMode = "apparatus",
+    measure_latency: bool = False,
+    arm_schedule: ArmSchedule | None = None,
 ) -> LaunchQuote:
     """What :func:`start_run` with the same arguments would make of its arms' prices — read-only.
 
@@ -3537,12 +3605,16 @@ async def quote_launch(
     :param max_metered_calls: As :func:`start_run` takes it.
     :param scope_id: As :func:`start_run` takes it.
     :param case_count: A case count to quote every planned arm at in place of its plan's, for a hypothetical
-        grid; ``None`` quotes each at its plan, as the launch prices it.
+        grid: the kind's ``price_largest_call`` and the host's pricer both read it. ``None`` quotes each at its plan,
+        as the launch prices it.
     :param cell_timeout_s: As :func:`start_run` takes it; refused as the launch refuses it, and prices nothing.
     :param case_set: As :func:`start_run` takes it; resolved and refused as the launch resolves and refuses it.
     :param spend_mode: As :func:`start_run` takes it, and refused as a launch no schedule makes refuses it
         (``monitoring``). The provisional group the arms are planned and priced in carries it
         (:attr:`LaunchGroup.spend_mode`), so a kind reads the mode of the launch being quoted.
+    :param measure_latency: As :func:`start_run` takes it; carried on each arm's request, and prices nothing.
+    :param arm_schedule: As :func:`start_run` takes it, and refused beside latency under test as the launch refuses
+        it; carried on the provisional group, and prices nothing.
     :return: The quote, carrying what the arms' kind disclosed on the group (:attr:`LaunchQuote.notices`).
     :raises NotFoundError: The template is not found.
     :raises ValidationFailedError: Any refusal :func:`start_run` makes before it prices an arm (a kind's refusal in
@@ -3554,6 +3626,7 @@ async def quote_launch(
             f"case_count prices a grid of at least one case; got {case_count}",
             remedy="pass one of at least 1, or omit it to price each arm at its plan",
         )
+    resolve_arm_schedule(arm_schedule, measure_latency=measure_latency)
     refuse_monitoring_without_a_schedule(spend_mode, None)
     settings = host.settings()
     mode = _refuse_launch_arguments(
@@ -3586,7 +3659,9 @@ async def quote_launch(
     )
     # A provisional group: nothing joins it, and its id stamps only a budget nothing is admitted to. It carries the
     # launch's mode, which a kind may plan or price by, and keeps what the kind discloses for the quote to say.
-    group = LaunchGroup(candidate_models=models, group_id=str(host.ids()), spend_mode=spend_mode)
+    group = LaunchGroup(
+        candidate_models=models, arm_schedule=arm_schedule, group_id=str(host.ids()), spend_mode=spend_mode
+    )
     planned = await _planned_arms(
         host,
         dispatched.launchable,
@@ -3608,17 +3683,13 @@ async def quote_launch(
             cassette_corpus_id=cassette_corpus_id,
             max_cost_usd=max_cost_usd,
             max_metered_calls=max_metered_calls,
+            cell_timeout_s=cell_timeout_s,
+            measure_latency=measure_latency,
         ),
+        case_count=case_count,
     )
     for notice in _served_notices(planned):
         group.disclose(notice)
-    if case_count is not None:
-        planned = [
-            replace(request, arm_plan=replace(request.arm_plan, case_count=case_count))
-            if request.arm_plan is not None
-            else request
-            for request in planned
-        ]
     return LaunchQuote(
         template_id=dispatched.template.id,
         subject_id=subject_id,
@@ -4108,6 +4179,23 @@ def _refuse_wiring_the_request_contradicts(request: LaunchRequest, wiring: KindW
     return candidate_model
 
 
+def _results_priced(cells: Sequence[CellSummary], *, resuming: bool, observed: bool) -> bool | None:
+    """Whether any result a run stored carries a cost, from what its loop accounted for (``EvalRun.results_priced``).
+
+    :param cells: One summary per cell the loop ended with, the ones it was handed as done among them.
+    :param resuming: Whether the run is taken up again: the rows it was to write over are not among ``cells``, and any
+        it did not reach still stand.
+    :param observed: Whether the cells it was handed are another run's, whose results are that run's.
+    :return: The answer; ``None`` where the cells do not say: they count another run's among its own, or none is priced
+        and the run may hold rows beside them.
+    """
+    if observed:
+        return None
+    if any(cell.persisted and cell.cost_usd is not None for cell in cells):
+        return True
+    return None if resuming else False
+
+
 def _cap_checked_on_estimates(request: LaunchRequest, cap_usd: float | None) -> Literal[True] | None:
     """``True`` when the run's cap is in force and its arm's largest call was bounded on an estimate; else ``None``.
 
@@ -4391,7 +4479,7 @@ async def launch_run(host: LaunchHost, request: LaunchRequest, wiring: KindWirin
         identity = derive_context_identity(run, host.eval_host.profile)
         # What the template said that the run measures, frozen: the template is editable, and a take-up of the run
         # refuses one edited in it since.
-        run.template_digest = measured_template_digest(template)
+        run.template_digest = run_template_digest(template, run)
         run.context_key = identity.context_key
         run.context_components = identity.context_components
         run.identity_version = identity.identity_version
@@ -4524,6 +4612,9 @@ async def launch_run(host: LaunchHost, request: LaunchRequest, wiring: KindWirin
                             run.scope_id,
                             cells,
                             metered=metered_calls.tally(),
+                            results_priced=_results_priced(
+                                cells, resuming=request.resuming is not None, observed=wiring.observed is not None
+                            ),
                             leases=job_manager.leases,
                         )
                     )

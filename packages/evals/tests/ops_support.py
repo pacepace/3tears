@@ -20,6 +20,7 @@ from typing import Any
 from threetears.evals.actions.report_writing import campaign_report_writer
 from threetears.evals.kernel import EvalCampaign, EvalStorage
 from threetears.evals.kernel.host import CompletionRole, HostProfile
+from threetears.evals.kernel.stored_parts import LISTED_FIELD
 from threetears.evals.ops import (
     AnalysisGeneration,
     JobsStarted,
@@ -49,6 +50,7 @@ from packages.evals.tests.fixtures.toyhost.launch import TOYHOST_LAUNCH_SETTINGS
 from packages.evals.tests.fixtures.toyhost.run import RUN_MODELS, toyhost_template
 from packages.evals.tests.doc_writer_support import ANALYST_MODEL, FakeAnalystClient
 from packages.evals.tests.factories import declared
+from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.fixtured_client import FIXTURED_CALL_CEILING_USD, FixturedClient
 from packages.evals.tests.writer_host_support import CALLER
 
@@ -191,6 +193,16 @@ async def settled(host: OpsHost, job_id: str, scope_id: str = TOYHOST_SCOPE) -> 
         while not (status := await job_poll(host, job_id, scope_id)).done:
             await asyncio.sleep(0.01)
     return status
+
+
+async def words_kept(store: DocumentStore, analysis_id: str, scope_id: str = TOYHOST_SCOPE) -> dict[str, Any]:
+    """A generated analysis's stored row, once what a listing says of it is kept there.
+
+    The generation keeps it after the attempt's ending is written, so a job read as done may not have kept it yet."""
+    async with asyncio.timeout(10):
+        while (row := off_loop(store.get, analysis_id, scope_id)) is None or LISTED_FIELD not in row:
+            await asyncio.sleep(0.01)
+    return row
 
 
 async def launched_runs(host: OpsHost, started: JobsStarted, scope_id: str = TOYHOST_SCOPE) -> list[str]:

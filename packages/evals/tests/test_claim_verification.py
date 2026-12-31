@@ -31,7 +31,7 @@ import re
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -2571,6 +2571,55 @@ async def test_a_reask_that_cites_nothing_leaves_the_claim_nominated_for_the_web
     )
 
 
+@pytest.mark.parametrize("nominate", ["doubted", "uncited"])
+async def test_an_undoubted_claim_citing_nothing_is_asked_again_only_where_the_criterion_sends_it_to_the_web(
+    nominate: Literal["doubted", "uncited"],
+) -> None:
+    """Under ``uncited`` a claim citing nothing goes to the web though the model did not doubt it, so it gets a doubted
+    claim's second look: a key fact the re-ask cites decides it from the case, and no page can confirm what that fact
+    contradicts. Under the default it is never searched, and nothing asks it again."""
+    replies: list[_Reply | Exception] = [_batch(_answer(0))]
+    if nominate == "uncited":
+        replies.append(_reasked((0, [_IN_LEEDS])))
+    client = _FakeScriptedClient(replies)
+
+    verification = await _verify(
+        client, (_LIVES_IN_YORK,), key=_key(("Ann Lee", _LEEDS)), documents=(), nominate=nominate
+    )
+    (claim,) = graded_claims((_LIVES_IN_YORK,), verification, calls_before=0, nominate=nominate)
+
+    assert len(client.calls) == len(replies)
+    if nominate == "doubted":
+        assert (claim.verdict, claim.nominated_by, claim.web) == ("unverifiable", None, "none")
+    else:
+        assert _schema(client.calls[1]) == "claim_reask" and "Its evidence: K1" in client.calls[1]["user"]
+        assert (claim.verdict, claim.graded_against, claim.nominated_by, claim.web, claim.decided_by) == (
+            "contradicted",
+            "case",
+            None,
+            "none",
+            1,
+        )
+
+
+async def test_an_undoubted_claim_the_reask_cites_nothing_for_goes_to_the_web_as_the_criterions() -> None:
+    client = _FakeScriptedClient([_batch(_answer(0)), _reasked((0, []))])
+
+    verification = await _verify(
+        client, (_LIVES_IN_YORK,), key=_key(("Ann Lee", _BORN_IN_LEEDS)), documents=(), nominate="uncited"
+    )
+    (claim,) = graded_claims(
+        (_LIVES_IN_YORK,), verification, calls_before=0, web={0: WebGraded("true")}, nominate="uncited"
+    )
+
+    assert (claim.suspect, claim.nominated_by, claim.verdict, claim.web) == (
+        False,
+        "criterion",
+        "true_ungrounded",
+        "checked",
+    )
+
+
 async def test_more_doubted_claims_than_the_repair_budget_are_all_asked_in_one_reask_and_all_graded() -> None:
     """Every doubted claim naming a key entity is in the one re-ask, whatever their number and wherever they stand: a
     cell with more of them than its truth step may repair loses nothing and grades them all from the key."""
@@ -2872,6 +2921,7 @@ def test_the_identity_names_the_model_and_moves_with_every_budget_and_setting() 
         _verifier(client, grounded_in=("run",)).identity,
         _verifier(client, grounded_in=("case",)).identity,
         _verifier(client, grounded_in=("case", "run")).identity,
+        _verifier(client, nominate="uncited").identity,
     ]
     assert base.identity not in others
     assert len(set(others)) == len(others)
@@ -2880,3 +2930,4 @@ def test_the_identity_names_the_model_and_moves_with_every_budget_and_setting() 
         == _verifier(client, grounded_in=("case", "run")).identity
     )
     assert _verifier(client, guidance="  ").identity == base.identity, "blank guidance is no guidance"
+    assert _verifier(client, nominate="doubted").identity == base.identity, "the default is the identity it had"

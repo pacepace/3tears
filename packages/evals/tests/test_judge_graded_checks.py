@@ -26,7 +26,13 @@ from packages.evals.tests.factories import make_eval_result, make_eval_run
 from threetears.evals.analysis.bundle.trials import read_trial
 from threetears.evals.kernel import MeasureFamily, MetricDescriptor
 from threetears.evals.kernel.host import MeasureRegistrationError, MeasureRegistry
-from threetears.evals.kernel.scoring import compute_pass_hat_k, failed_checks, measure_catalog_of, pass_hat_k_at
+from threetears.evals.kernel.scoring import (
+    PassStandard,
+    compute_pass_hat_k,
+    failed_checks,
+    measure_catalog_of,
+    pass_hat_k_at,
+)
 from threetears.evals.schema.models import EvalResult, EvalRun
 
 _JUDGED = MeasureFamily(name="table_feel", graded_by="judge", description="How a table felt, as a judge read it.")
@@ -136,7 +142,9 @@ def test_a_check_no_code_graded_fails_no_trial_and_leaves_pass_k_where_it_was(fa
     judged = {CHECK: _check(family)}
 
     assert all(not failed_checks(result, judged) for result in results)
-    assert all(read_trial(result, rubric_threshold=THRESHOLD, catalog=judged).state == "passed" for result in results)
+    assert all(
+        read_trial(result, PassStandard(threshold=THRESHOLD, catalog=judged)).state == "passed" for result in results
+    )
     held = compute_pass_hat_k(results, catalog=judged, rubric_threshold=THRESHOLD)[("m", run.id)]
     unheld = compute_pass_hat_k(results, catalog={}, rubric_threshold=THRESHOLD)[("m", run.id)]
     assert held["pass_hat_k"] == unheld["pass_hat_k"] == 1.0
@@ -165,7 +173,7 @@ def test_a_check_in_a_code_graded_host_family_fails_its_trials_in_pass_k_and_the
 
     failed = {(r.test_case_id, r.k_iteration) for r in results if failed_checks(r, catalog)}
     assert failed == {(f"tc-{case}", k) for case, k in FAILING}
-    states = [read_trial(r, rubric_threshold=THRESHOLD, catalog=catalog).state for r in results]
+    states = [read_trial(r, PassStandard(threshold=THRESHOLD, catalog=catalog)).state for r in results]
     census = Fraction(states.count("passed"), len(states))
     assert census == Fraction(CASES * K - len(FAILING), CASES * K)
 

@@ -270,6 +270,10 @@ def test_dominance_names_the_decisions_survivors_dominant_options_and_call(name:
             assert row["dominated_by"] == [], f"{name}: dominant {arm} is dominated by {row['dominated_by']}"
         elif len(dominant) == 1:
             assert f"arm:{dominant[0]}" in row["dominated_by"], f"{name}: {arm} is not dominated by the one dominant"
+    beaten = [row["arm"] for row in result["survivors"] if row["dominated_by"]]
+    pairs = [note for note in result["notes"] if "pair by pair" in note]
+    assert bool(pairs) == (bool(beaten) and not dominant), f"{name}: one option beating another is not one beating all"
+    assert all(arm in note for note in pairs for arm in beaten)
     for row in result["out"]:
         assert row["gates"] or row["breached"], f"{name}: {row['arm']} was removed with no reason"
     code = result["code_call"]

@@ -36,6 +36,10 @@ measure of a watch whose history read was refused. Each is logged at WARNING (ER
 measure, and returned, so a schedule hands it on as an ``unwatched`` outcome. A watch that found nothing is then never
 mistaken for one that looked.
 
+**A judged step's tiers are read over every run that can name its judges.** A rating or a judge repeat on an earlier
+run calibrates the same judge as one on the step, so the read is never narrowed to the step's runs. Where every judged
+measure watched is a rubric dimension or a dual axis, the runs never judged on one of them are left out.
+
 **The history is read for the run's own subject.** Every series the watch alerts on is one of the run's
 contestants, so it reads that subject's history: in a scope past the read tier's budget
 (:data:`~threetears.evals.analysis.reads.READING_BUDGET`) the run is still checked when its subject fits, reading
@@ -75,6 +79,7 @@ from threetears.evals.analysis.reporting import (
     METRIC_TOTAL_MS,
     METRIC_TRANSCRIPT,
 )
+from threetears.evals.analysis.lenses.aggregation import resolve_measure_name
 from threetears.evals.analysis.lenses.history import (
     HistoryError,
     HistoryResult,
@@ -522,6 +527,20 @@ class RegressionWatch:
                 )
         return WatchReading(alerts=alerts, unchecked=unchecked)
 
+    def _judged_dimensions(self) -> frozenset[str] | None:
+        """The rubric dimensions and dual axes the watched judged measures are read off, or None where one of them,
+        the composite, is read off every dimension a result was scored on."""
+        dimensions: set[str] = set()
+        for measure in self.measures:
+            metric = resolve_measure_name(measure)
+            if metric == METRIC_COMPOSITE:
+                return None
+            if metric in _JUDGED_MEASURES or (
+                metric not in _HISTORY_MEASURES and self.host.profile.measures.get(metric) is None
+            ):
+                dimensions.add(metric)
+        return frozenset(dimensions)
+
     def _step_read(self, run_id: str, scope_id: str, against: Sequence[str]) -> _StepRead:
         """The completed runs a named step is read over, ``against`` and ``run_id``, and their results' readings."""
         run_ids = [*dict.fromkeys([*against, run_id])]
@@ -558,17 +577,38 @@ class RegressionWatch:
 
     def _judged_results(self, scope_id: str, subject_id: str | None, *, narrowed: str | None) -> list[ResultView]:
         """The results a judged step's tiers are read over: the scope's, or, when the history read one subject's runs
-        alone (``narrowed`` is its disclosure), that subject's runs' results, every status and archived ones too."""
+        alone (``narrowed`` is its disclosure), that subject's runs' results, every status and archived ones too.
+
+        Where every judged measure watched is read off a rubric dimension or a dual axis, the runs never judged on one
+        of them are left out: no result of theirs names a judge of those dimensions, so none can move a tier the watch
+        reads. Every other run is read whole, the step's or not, since a rating or a judge repeat on an earlier run is
+        evidence about the same judge.
+        """
         # Read as readings (``iter_result_readings``): no judged tier reads a result's verbatim fields or its judge's
         # prose, which a reading leaves out.
+        dimensions = self._judged_dimensions()
         if narrowed is None or subject_id is None:
             # The scope the history read whole: its listing's estimate and what its read returned were both within
             # the read tier's budget, or the history would have read the subject's runs instead (below) or refused.
-            scope: list[ResultView] = list(self.host.storage.iter_result_readings(None, scope_id))
+            run_ids: list[str] | None = None
+            if dimensions is not None:
+                listed = list_runs(self.host, scope_id, include_archived=True)
+                judged = [run.id for run in listed if _may_be_judged_on(run, dimensions)]
+                run_ids = judged if len(judged) < len(listed) else None
+            # In the store's order across runs, as a read of the whole scope is: which of two identical outputs a
+            # rating is paired through follows that order.
+            scope: list[ResultView] = list(
+                self.host.storage.iter_result_readings(run_ids, scope_id, in_store_order=run_ids is not None)
+            )
             return scope
         runs = list_runs(self.host, scope_id, include_archived=True)
-        subject_runs = [run for run in runs if run.subject_snapshot.subject_id == subject_id]
-        # The subject's runs the history read: held to the budget here too, off the listing above and before any
+        subject_runs = [
+            run
+            for run in runs
+            if run.subject_snapshot.subject_id == subject_id
+            and (dimensions is None or _may_be_judged_on(run, dimensions))
+        ]
+        # Among the subject's runs the history read: held to the budget here too, off the listing above and before any
         # result is read, so the tiers are bounded by their own read and never by the history's alone. Read run by run,
         # in the listing's order, as the history read them.
         budget = read_tier.READING_BUDGET
@@ -588,6 +628,17 @@ class _StepRead:
 
     runs: Sequence[EvalRun]
     results: Sequence[ResultView]
+
+
+def _may_be_judged_on(run: EvalRun, dimensions: frozenset[str]) -> bool:
+    """Whether a result of ``run`` can hold a judge's score on one of ``dimensions``.
+
+    A run records which judge scores each dimension it is judged on, and nothing scores one it did not record; a run
+    that recorded no attribution cannot say, so it is read.
+    """
+    if run.effective_judges is None:
+        return True
+    return not dimensions.isdisjoint({*run.effective_judges, *run.rubric_scales})
 
 
 #: The read a judged step's evidence tiers are refused as past the read budget.

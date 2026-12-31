@@ -696,6 +696,71 @@ class GuardrailCell(EvalDocumentModel):
     apparatus_class_id: str = Field(min_length=1, description="The rig — the other half of the cell.")
     n_cases: int = Field(ge=0, description="Cases read on this side: the shared ones when paired, all otherwise.")
     mean: float | None = Field(default=None, description="Mean of those per-case values. None when n_cases is 0.")
+    n_unread: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description="The arm's trials nothing read on it (the judge could not tell or was never asked, the check was not "
+        "recorded, or the arm failed first). The decision holds with every one of them at either end of its scale, and "
+        "the interval covers both. 0 where all were read, and where the reading declares no range "
+        "(`n_unread_left_out`).",
+    )
+    n_unread_left_out: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description="The same trials where the reading declares no range: nothing bounds what they would have read, so the "
+        "decision is read without them. 0 everywhere else.",
+    )
+    n_failed_left_out: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description="Of those left out, the trials this side failed, where the control's keep a breach from being called: the "
+        "arm is beyond the margin only over trials the control did not fail. 0 everywhere else.",
+    )
+
+
+class GuardrailCount(EvalDocumentModel):
+    """What a guardrail declared at 0 is decided on: the arm must never do worse than the control, which is a count of cases
+    and no test (owner ruling, 2026-12-26).
+
+    ``breached``: on at least one case the arm did worse, whatever a trial with no reading would have read, with no
+    allowance for luck. ``held``: every trial the runs planned was read, on every case of both arms, and on none did the arm
+    do worse. ``undecided``: neither, since something was not read.
+    """
+
+    cases: int = Field(ge=0, description="The cases read on both arms.")
+    worse: int = Field(ge=0, description="Of those, the cases the arm did worse on than the control.")
+    worse_case: str | None = Field(
+        default=None, description="One of them, by id: the one it did worst on against the control. None when none."
+    )
+    in_doubt: int = Field(
+        default=0,
+        ge=0,
+        description="How many more it did worse on as read, where a trial with no reading could undo that: one the test "
+        "setup lost, one the arm failed, or one its run planned and holds no result of.",
+    )
+    in_doubt_case: str | None = Field(
+        default=None, description="One of them, by id: the one it did worst on against the control. None when none."
+    )
+    could_be_worse: float | None = Field(
+        default=None,
+        description="Of cases like these, the most the arm could still do worse on: the one-sided 95% bound on a count of "
+        "none, 1 - 0.05^(1/cases). Stated where every case was read and none was worse; None otherwise.",
+    )
+    control_short: int | None = Field(
+        default=None,
+        ge=0,
+        description="Of the cases read on both arms, those the control itself fell short of the reading's best on (failed a "
+        "check at least once). Over 0, two versions exactly alike could breach the guardrail by luck. None where the reading "
+        "declares no range, so it has no best.",
+    )
+    tries: tuple[int, int] | None = Field(
+        default=None,
+        description="How many trials of the cases read on both arms the control ran, then the arm, where the two differ: "
+        "more tries are more chances to fail a case. None where they ran as many.",
+    )
 
 
 class GuardrailCheck(EvalDocumentModel):
@@ -707,7 +772,14 @@ class GuardrailCheck(EvalDocumentModel):
     95% two-sided (so each one-sided claim errs at most 2.5% of the time), not corrected across
     guardrails: more guardrails make a false ``breached`` likelier, which errs toward caution. On a
     declared range the interval is the bounded test's, which holds that rate at every n on coarse values;
-    with no declared range ``held`` is never read, since no test holds its rate there.
+    with no declared range ``held`` is never read, since no test holds its rate there. Where some trials were not read on
+    it (``n_unread``), ``held`` and ``breached`` each need the same decision with the arm's unread trials at the
+    reading's worst and the control's at its best, and with the reverse; with no declared range those trials have no such
+    ends and are left out, and counted (``n_unread_left_out``). A breach favours the control, so it is not called where the
+    control failed some of those (``n_failed_left_out``).
+
+    **A margin declared as 0 means never**, and is decided on a count of cases, with no interval (:class:`GuardrailCount`).
+    One declared as nothing at all is held at zero change by the interval.
     """
 
     reading: Literal["measure", "judged"] = Field(description="Whether `name` is a measure or a judged dimension.")
@@ -730,7 +802,7 @@ class GuardrailCheck(EvalDocumentModel):
         description=(
             "The 95% interval on `delta` the decision read. None when no interval exists (fewer than two cases a "
             "side, a value outside the declared range, or a difference with no spread on a reading with no "
-            "declared range)."
+            "declared range), and where the margin is declared as 0, which is a count (`count`)."
         ),
     )
     interval_basis: Literal["t", "bounded"] | None = Field(
@@ -748,7 +820,7 @@ class GuardrailCheck(EvalDocumentModel):
         description=(
             "The worsening tolerated before `breached`, in the reading's units: the measure's declared "
             "`materiality_threshold`, or the judged dimension's margin its campaign declares (`guardrail_margins`); "
-            "0 when none is declared (held at zero change)."
+            "0 when none is declared (held at zero change), or when 0 is, which means never (`count`)."
         ),
     )
     margin_declared: bool = Field(description="Whether `margin` was declared, rather than 0 for want of one.")
@@ -757,8 +829,14 @@ class GuardrailCheck(EvalDocumentModel):
             "`held` = a `bounded` interval lies wholly on the good side of −margin (no worse than the margin); "
             "`breached` = the interval lies wholly beyond it (worse by more than the margin); `undecided` = it "
             "straddles the line, does not exist, or is a `t` interval on the good side: with no declared range a "
-            "hold is never claimed, and `undecided_reason` names the remedy."
+            "hold is never claimed, and `undecided_reason` names the remedy. With `count`, it is that count's."
         )
+    )
+    count: GuardrailCount | None = Field(
+        default=None,
+        exclude_if=lambda count: count is None,
+        description="What the decision was read off where the margin is declared as 0, so the arm must never do worse; None "
+        "on every other guardrail, decided on its interval.",
     )
     undecided_reason: str | None = Field(
         default=None, description="Why the check could not decide, when `decision` is undecided. None otherwise."
@@ -770,6 +848,18 @@ class GuardrailCheck(EvalDocumentModel):
         if (self.decision == "undecided") != (self.undecided_reason is not None):
             raise ValueError("a guardrail check carries an undecided_reason exactly when its decision is undecided")
         return self
+
+    @property
+    def line(self) -> float:
+        """The change it is decided against: its margin, on the worse side."""
+        return -self.margin if self.higher_is_better else self.margin
+
+    @property
+    def straddles(self) -> bool:
+        """Whether its interval holds :attr:`line`, so the evidence itself leaves it undecided. One undecided with its whole
+        interval on one side is so for its ``undecided_reason`` alone: a run still going, a version that came late, a
+        reading with no declared range."""
+        return self.interval is not None and self.interval[0] <= self.line <= self.interval[1]
 
 
 class ArmGuardrails(NamedTuple):
@@ -937,6 +1027,7 @@ __all__ = [
     "EarlierControl",
     "GuardrailCell",
     "GuardrailCheck",
+    "GuardrailCount",
     "GuardrailDecision",
     "GuardrailReadings",
     "JudgedDimensionFacts",

@@ -24,7 +24,7 @@ from typing import Any
 
 import pytest
 
-from packages.evals.tests.report_doc_support import converted_doc, snapshot_of
+from packages.evals.tests.report_doc_support import converted_doc, snapshot_of, strict_only
 from packages.evals.tests.report_kit_support import chromium_unavailable, report_of, rendered
 from threetears.evals.analysis import report_html
 from threetears.evals.analysis.report.blocks import ChartBlock
@@ -174,19 +174,20 @@ def test_the_kit_draws_each_head_the_page_decided(tmp_path: Path) -> None:
 
 @cache
 def _doc_page(name: str) -> DocPage:
-    held = ReportInput.model_validate(snapshot_of(name).report_input)
+    # The levels are the strict intervals', which a chart draws where no likely range is held.
+    held = strict_only(ReportInput.model_validate(snapshot_of(name).report_input))
     return build(ReportDoc.model_validate(converted_doc(name)), held, strict=True)
 
 
 def test_a_written_report_states_its_main_level_once_across_its_claims() -> None:
-    """s2's written report draws three charts at 95%: the first states it, the others are drawn without a head. s1's
-    draws its adjusted level four times and 95% three: the adjusted level heads its first chart alone, and each 95%
-    chart keeps its own head, the mark of a level other than the main one."""
+    """s2's written report draws three charts of its arms' own figures at 95%: the first states it, the others are drawn
+    without a head. s1's draws two of them beside five of changes, which are headed by what their ranges are and no level
+    (owner ruling, 2026-12-25): both of its own figures then state their 95%, since a head left empty would read as the range
+    of the chart before it."""
     plain = _drawn_heads(doc_page_html(_doc_page("prototype2/s2"), static=True))
-    assert plain == ["95% intervals"] * 3, plain
+    assert plain == ["$ per 1,000 replies · 95% intervals"] * 3, plain
     mixed = _drawn_heads(doc_page_html(_doc_page("prototype2/s1"), static=True))
-    adjusted = "95% intervals (adjusted for 11 comparisons)"
-    assert mixed == [adjusted] * 3 + ["95% intervals"] * 9, mixed
+    assert mixed == ["$ per 1,000 replies · 95% intervals"] * 3 + ["95% intervals"] * 3, mixed
 
 
 def _own_heads(page: DocPage) -> list[str]:
@@ -197,6 +198,15 @@ def _own_heads(page: DocPage) -> list[str]:
 
 def test_the_written_reports_draw_the_levels_the_test_reads() -> None:
     """The fixtures read above draw what the test says they draw, so a change to them fails here, not as a miscount."""
-    assert [head for head in _own_heads(_doc_page("prototype2/s2")) if head] == ["95% intervals"] * 3
+    assert [head for head in _own_heads(_doc_page("prototype2/s2")) if head] == [
+        "$ per 1,000 replies · 95% intervals",
+        "95% intervals",
+        "95% intervals",
+    ]
     s1 = [head for head in _own_heads(_doc_page("prototype2/s1")) if head]
-    assert s1.count("95% intervals (adjusted for 11 comparisons)") == 4 and s1.count("95% intervals") == 3
+    assert (
+        s1.count("Range the margin is read on (adjusted for 18 comparisons)") == 3
+        and s1.count("Range the margin is read on") == 1
+        and s1.count("Interval it is called on (adjusted for 18 comparisons)") == 1
+        and sum(head.endswith("95% intervals") for head in s1) == 2
+    ), s1

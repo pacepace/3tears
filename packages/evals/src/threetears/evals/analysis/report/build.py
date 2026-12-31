@@ -28,13 +28,14 @@ module holds the entry points, lays the screens out in order, and names what hos
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Literal, NamedTuple
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Literal, NamedTuple
 
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, refuse_a_bundle_of_another_shape
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.campaign_bundle import CampaignBundle
 from threetears.evals.analysis.report.aspect.common import (
+    _floor_verdicts,
     NO_STRATUM,
     _arm_names,
     case_namer,
@@ -48,6 +49,7 @@ from threetears.evals.analysis.report.aspect.contrasts import (
     aspect_verdict,
     contrast_advice,
     contrast_evidence,
+    contrast_lead,
     contrast_rows,
     contrast_verdicts,
     report_cell_labels,
@@ -66,12 +68,17 @@ from threetears.evals.analysis.report.aspect.question import _contrast_blocks, _
 from threetears.evals.analysis.report.aspect.readings import TOO_FEW_CASES
 from threetears.evals.analysis.report.aspect.scoreboard import _scoreboard_blocks, _short_names
 from threetears.evals.analysis.report.aspect.trials import _case_blocks, _trial_blocks
-from threetears.evals.analysis.report.blocks import bare_columns
+from threetears.evals.analysis.report.blocks import Verdict, bare_columns
 from threetears.evals.analysis.report.campaign.names import AspectNames, aspect_name
-from threetears.evals.analysis.report.campaign.provenance import aspect_provenance_blocks, caveat_blocks, timing_caveats
+from threetears.evals.analysis.report.campaign.provenance import (
+    aspect_provenance_blocks,
+    caveat_blocks,
+    luck_blocks,
+    timing_caveats,
+)
 from threetears.evals.analysis.report.campaign.scorecard import campaign_verdict
 from threetears.evals.analysis.report.campaign.warnings import campaign_warnings
-from threetears.evals.analysis.report.figures import report_rulers
+from threetears.evals.analysis.report.figures import bundle_rulers
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.model import (
     FOLDED_SECTIONS,
@@ -85,9 +92,10 @@ from threetears.evals.analysis.report.model import (
 )
 from threetears.evals.analysis.report.verdict import arms_tie_on_pass_rate, unfinished_line, verdict_line
 from threetears.evals.analysis.report.words import input_arm_tags, reader_arm_labels
-from threetears.evals.analysis.style import CANNOT_TELL_APART, EVIDENCE_TERM
+from threetears.evals.analysis.style import EVIDENCE_TERM, LUCK_TERM, UNDECIDED_TERM
 from threetears.evals.kernel.campaign import EvalAnalysis
-from threetears.evals.analysis.completeness import bundle_stopped_short
+from threetears.evals.kernel.declaration import RateDrop
+from threetears.evals.analysis.completeness import bundle_has_no_verdict
 
 
 def analysis_writer(analysis: EvalAnalysis) -> str:
@@ -230,14 +238,33 @@ def analysis_campaign_bundle(analysis: EvalAnalysis) -> CampaignBundle:
     :raises RefusedInput: The analysis was written over a bundle of another shape, refused before any aspect's bundle
         is read.
     """
-    what = f"analysis {analysis.id}"
-    remedy = "generate the analysis again (analysis_generate), which assembles the campaign's evidence as it stands"
-    # Every aspect's stored shape is checked before any is read: reading one is the costly half, and an analysis
-    # whose later aspect no longer reads is refused without paying for the earlier ones.
-    for held in analysis.aspects:
-        refuse_a_bundle_of_another_shape(held.bundle, what=what, remedy=remedy)
+    # Every stored shape is checked before any bundle is read: reading one is the costly half, and an analysis whose
+    # later aspect no longer reads is refused without paying for the earlier ones.
+    refuse_an_analysis_of_another_shape(
+        analysis.id, bundles=[held.bundle for held in analysis.aspects], frame=analysis.campaign_bundle
+    )
     bundles = [AnalysisContextBundle.from_dict(dict(held.bundle)) for held in analysis.aspects]
-    return CampaignBundle.from_frame(analysis.campaign_bundle, bundles, what=what)
+    return CampaignBundle.from_frame(analysis.campaign_bundle, bundles, what=f"analysis {analysis.id}")
+
+
+def refuse_an_analysis_of_another_shape(
+    analysis_id: str, *, bundles: Sequence[Mapping[str, Any]], frame: Mapping[str, Any]
+) -> None:
+    """Refuse an analysis whose frozen evidence is of a shape this build does not read, in the reader's words.
+
+    Only each stored bundle's ``schema_version``, and whether the frame holds ``readings``, are read, so a listing that
+    keeps those alone is refused as the whole evidence would be.
+
+    :param analysis_id: The analysis, as the refusal names it.
+    :param bundles: Each aspect's stored bundle, in order.
+    :param frame: The stored campaign bundle's frame.
+    :raises RefusedInput: One of them is of another shape; the remedy is to generate the analysis again.
+    """
+    what = f"analysis {analysis_id}"
+    remedy = "generate the analysis again (analysis_generate), which assembles the campaign's evidence as it stands"
+    for bundle in bundles:
+        refuse_a_bundle_of_another_shape(bundle, what=what, remedy=remedy)
+    CampaignBundle.refuse_another_shape(frame, what=what, remedy="generate the analysis again (analysis_generate)")
 
 
 class AnalysisLead(NamedTuple):
@@ -245,10 +272,9 @@ class AnalysisLead(NamedTuple):
 
     :ivar caveats: What warns on the analysis's page, then its one caveat line on when its criteria were set, in the
         page's own words; empty with neither.
-    :ivar verdict: The verdict alone; over evidence with a run that did not finish, what stopped it, with no verdict
-        on the aspect it stopped.
-    :ivar stopped: Whether a run of the evidence did not finish
-        (:func:`~threetears.evals.analysis.completeness.bundle_stopped_short`), so :attr:`verdict` opens on what
+    :ivar verdict: The verdict alone; on an aspect an unfinished run leaves with none, what stopped it.
+    :ivar stopped: Whether some aspect has no verdict for a run that did not finish
+        (:func:`~threetears.evals.analysis.completeness.bundle_has_no_verdict`), so :attr:`verdict` opens on what
         stopped it and the line leads with it.
     """
 
@@ -299,9 +325,9 @@ def analysis_lead(analysis: EvalAnalysis, *, bundle: CampaignBundle | None = Non
         *campaign_warnings(readings, names, forms=PageForms.off_page()),
         *timing_caveats(campaign.aspects, names),
     ]
-    stopped = [aspect for aspect in campaign.aspects if bundle_stopped_short(aspect) is not None]
+    stopped = [aspect for aspect in campaign.aspects if bundle_has_no_verdict(aspect)]
     if len(analysis.aspects) > 1:
-        # An aspect with a run that did not finish is listed by what stopped it, first, and never by a reading.
+        # An aspect an unfinished run leaves with no verdict is listed by what stopped it, first, and never by a reading.
         arm_labels = readings.arm_labels()
         opened = [
             f"{names(aspect.aspect)}: {line.text}"
@@ -311,8 +337,8 @@ def analysis_lead(analysis: EvalAnalysis, *, bundle: CampaignBundle | None = Non
         unfinished = {aspect.aspect for aspect in stopped}
         finished = [aspect.label for aspect in analysis.aspects if aspect.label not in unfinished]
         held = {aspect.aspect: aspect for aspect in campaign.aspects}
-        # An aspect whose arms tie on the pass rate is listed by what its own verdict line decides, as its fold and the
-        # campaign's lead say it, never by its tied rows; read over its graders' order and its page's forms.
+        # An aspect whose arms tie on the pass rate is listed by what its own verdict line decides, as its fold says it,
+        # never by its tied rows; read over its graders' order and its page's forms.
         tied = [label for label in finished if arms_tie_on_pass_rate(held[label])]
         orders = {
             declared.label: declared.design.measure_order if declared.design is not None else []
@@ -364,7 +390,7 @@ def _page(
     on the way, for the scoreboard's one line about what was not charted.
     """
     surface = bundle_decision_surface(bundle)
-    rulers = report_rulers(surface, bundle.measure_catalog)
+    rulers = bundle_rulers(bundle)
     # Every figure the page states is decided once, for the whole page, by the bundle: by the forms its caller built
     # over it, which a campaign's page also reads the page's verdict sentences in.
     if forms.bundle is not bundle:
@@ -374,13 +400,19 @@ def _page(
     cell_name = _cell_namer(surface, names)
     charts = _ChartLedger(bundle, arm)
     guardrails_read = guardrail_verdicts(
-        surface, bundle.guardrails, cell_name, rulers, check_names=bundle.named_checks(), forms=forms
+        surface,
+        bundle.guardrails,
+        cell_name,
+        rulers,
+        check_names=bundle.named_checks(),
+        case_name=case_namer(bundle),
+        forms=forms,
     )
     bars_read = bar_verdicts(surface, cell_name, check_names=bundle.named_checks())
     contrasts_read = contrast_verdicts(bundle, surface, arm_labels=arm_labels, forms=forms)
     # The readings no declared question asked about are said with what was not tested, after what code says there.
     noted = _question_blocks(bundle)
-    # The leads beside declared primary readings, for their own table: no verdict line reads one.
+    # The leads, for their own table: no verdict line reads one.
     leads_read = contrast_verdicts(bundle, surface, arm_labels=arm_labels, forms=forms, exploratory=True)
     contrasts = _contrast_blocks(
         bundle, surface, contrasts_read, guardrails_read, charts, names, rulers, forms, leads_read
@@ -393,6 +425,7 @@ def _page(
     name = source.campaign_name or f"Campaign {source.campaign_id}"
     # The aspect as every line of the page names it: an engine-given label gives way to the campaign's name.
     printed = aspect_name(bundle, campaign=source.campaign_name or None)
+    on_page = AspectNames.of([bundle], campaign=source.campaign_name or None)
     verdict = verdict_line(
         bundle,
         arm,
@@ -401,6 +434,7 @@ def _page(
         order=measure_order,
         evidence=contrast_evidence(bundle, forms=forms),
         advice=contrast_advice(bundle, forms=forms),
+        words=contrast_lead(bundle, forms=forms),
     )
     blocks: list[ReportBlock] = [
         # Under the title: the question and the arms, the verdict, then what warns and each report-wide caveat once.
@@ -419,17 +453,18 @@ def _page(
                 "exploratory"
                 if verdict.rule == "exploratory" or (verdict.rule == "too_small" and not bundle.question_declared)
                 # Read off the verdicts the line states, never off its words.
-                else CANNOT_TELL_APART
+                else LUCK_TERM
+                if verdict.by_luck
+                else UNDECIDED_TERM
                 if verdict.undecided
                 else EVIDENCE_TERM
                 if verdict.graded
                 else None
             ),
         ),
+        *luck_blocks([bundle], names=on_page, section="header", whole=False),
         *_floor_warning_blocks(bundle, arm, printed, forms),
-        *caveat_blocks(
-            [bundle], section="header", names=AspectNames.of([bundle], campaign=source.campaign_name or None)
-        ),
+        *caveat_blocks([bundle], section="header", names=on_page),
         *_scoreboard_blocks(
             bundle, arm, _short_names(bundle, names, arm_labels or {}, arm_short_names or {}), forms, tags
         ),
@@ -470,9 +505,42 @@ def _page(
         title=name,
         source=source,
         blocks=blocks,
-        verdicts=[*guardrails_read, *bars_read, *contrasts_read],
+        verdicts=_disclosed(bundle, [*guardrails_read, *bars_read, *contrasts_read], arm),
         bundle=bundle,
     )
+
+
+def _disclosed(bundle: AnalysisContextBundle, verdicts: list[Verdict], arm: Callable[[str], str]) -> list[Verdict]:
+    """The verdicts, each with what a gate has to say beside it: how often its aspect was looked at, where that is more than
+    its design planned or could not be counted; and of a version inside the margin accepted, called worse or not, a floor it
+    breaks all the same."""
+
+    def inside(one: Verdict) -> bool:
+        return one.shown_worse or (one.outcome == "equivalent" and one.margin_source == "campaign")
+
+    looks = bundle.reading_scope.looks
+    spent = None if looks is None else looks.past_plan
+    least = looks.taken if looks is not None and looks.lower_bound else None
+    broken: dict[str, float] = {}
+    if any(map(inside, verdicts)):
+        for key, read in _floor_verdicts(bundle, arm).items():
+            points = [
+                held.floor.clause.max_points
+                for held in read
+                if held.outcome == "broken" and isinstance(held.floor.clause, RateDrop)
+            ]
+            if points:
+                broken[key] = min(points)
+    return [
+        one.model_copy(
+            update={
+                "past_plan": spent,
+                "looks_at_least": least,
+                "breaks_floor": broken.get(one.variant_key) if inside(one) else None,
+            }
+        )
+        for one in verdicts
+    ]
 
 
 def _anchored(blocks: Sequence[ReportBlock]) -> list[ReportBlock]:

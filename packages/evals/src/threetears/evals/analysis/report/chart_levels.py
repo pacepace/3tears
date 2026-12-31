@@ -13,6 +13,11 @@ and marks a chart whose level differs from the page's main one, by each chart's 
   level differing only in its gloss (``95% (adjusted for 3 comparisons)`` or ``95% unpaired`` beside ``95%``) is
   marked by the gloss its head keeps.
 
+**A range of changes is headed by what it is** (``range_name``: ``Likely range``, ``Range the margin is read on``) and no
+level, which the page's method states (owner, 2026-12-25). The rule above is for what each arm did by itself: on a page that
+draws both, every chart of those intervals prints its own level, since a head left empty would read as the range of the
+chart before it.
+
 The charts are read in the order a reader meets them; one chart, or charts all without a level, are left as they are.
 """
 
@@ -72,6 +77,8 @@ def levels_said[T](blocks: Sequence[T]) -> list[T]:
     :return: The blocks, each chart's ``level_head`` set where the rule moves it from the level's own head, which a
         chart whose head the rule leaves as it is keeps unset.
     """
+    if any(isinstance(block, ChartBlock) and getattr(block.data, "range_name", None) for block in blocks):
+        return list(blocks)
     levels = [_chart_level(block) if isinstance(block, ChartBlock) else None for block in blocks]
     counted = Counter(level for level in levels if level is not None)
     if sum(counted.values()) < 2:

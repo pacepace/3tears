@@ -158,7 +158,7 @@ def hooked_repo(repo: Path) -> Path:
     """
     shutil.copy2(_INSTALLER, repo / "scripts" / "install-hooks.sh")
     hooks = Path(_run("git", "rev-parse", "--path-format=absolute", "--git-path", "hooks", cwd=repo).stdout.strip())
-    for name in ("commit-msg", "commit-msg.chained"):
+    for name in ("commit-msg", "commit-msg.chained", "pre-push", "pre-push.chained"):
         (hooks / name).unlink(missing_ok=True)
     return repo
 
@@ -246,6 +246,30 @@ class TestTheHookInstaller:
         assert str(hook) in result.stderr
         assert hook.read_text() == "#!/bin/sh\nexit 0\n"
         assert (hook.parent / "commit-msg.chained").read_text() == "#!/bin/sh\nexit 1\n"
+
+    @pytest.mark.parametrize("kept", [None, "#!/bin/sh\nexit 0\n"], ids=["alone", "over-another"])
+    def test_a_pre_push_hook_an_earlier_version_installed_is_taken_away(
+        self, hooked_repo: Path, kept: str | None
+    ) -> None:
+        """it installed one whose check is gone; a hook that one had moved aside is put back."""
+        hook = _hook(hooked_repo).with_name("pre-push")
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text("#!/bin/sh\n# installed by scripts/install-hooks.sh\nexit 1\n")
+        if kept is not None:
+            hook.with_name("pre-push.chained").write_text(kept)
+        for _ in range(2):
+            assert _install(hooked_repo).returncode == 0
+            assert (hook.read_text() if hook.exists() else None) == kept
+            assert not hook.with_name("pre-push.chained").exists()
+
+    def test_a_pre_push_hook_it_did_not_write_is_left_alone(self, hooked_repo: Path) -> None:
+        hook = _hook(hooked_repo).with_name("pre-push")
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        for path in (hook, hook.with_name("pre-push.chained")):
+            path.write_text(f"#!/bin/sh\n# {path.name}, somebody else's\n")
+        assert _install(hooked_repo).returncode == 0
+        for path in (hook, hook.with_name("pre-push.chained")):
+            assert path.read_text() == f"#!/bin/sh\n# {path.name}, somebody else's\n"
 
     def test_a_commit_in_another_worktree_is_checked_too(
         self, hooked_repo: Path, tmp_path_factory: pytest.TempPathFactory

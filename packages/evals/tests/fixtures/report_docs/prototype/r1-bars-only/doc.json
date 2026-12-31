@@ -1,9 +1,11 @@
 {
   "schema": "report-doc/1",
   "story": "tradeoff",
-  "headline": "{arm:atlas-m} costs {cost_per_1k.atlas-m} a thousand conversations to {arm:atlas-l}'s {cost_per_1k.atlas-l} and trails it most in troubleshooting; the cheaper two trail it on most behaviours, {arm:open-70b} level only in persona small talk.",
-  "lede": "{arm:brisk-s} sits below {arm:atlas-m} on most judged behaviours, widest on declining speculation bait, at {task.specul.brisk-s.declines.mean|pct}. Nothing was declared, neither a floor nor a price per point of quality, so which of these losses rules a model out is the owner's call.",
-  "flag": "Nothing was declared before the run: no control, no quality floor and no exchange rate between cost and quality. Code's dominance call names {arm:brisk-s} because it weighs cost alone; this page does not follow it, since no quality axis was declared for it to weigh.",
+  "headline": "{arm:atlas-m} costs {cost_per_1k.atlas-m} a thousand conversations to {arm:atlas-l}'s {cost_per_1k.atlas-l}",
+  "lede": "{arm:brisk-s} sits below {arm:atlas-m} on most judged behaviours, widest on declining speculation bait, at {task.specul.brisk-s.declines.mean|pct}.",
+  "flag": "Nothing was declared before the run: no control, no quality floor and no exchange rate between cost and quality.",
+  "compare": null,
+  "also_tested": null,
   "recommends": [],
   "confidence": {
     "form": "high_if_immaterial",
@@ -11,25 +13,25 @@
       {
         "id": "judge_not_stated",
         "label": null,
-        "material_if": "only if the judge scores the cheap models' replies differently from the Atlas models' for reasons other than quality; the cheap models' losses rest on it, while cost and latency are measured",
+        "material_if": "the judge scores the cheap models' replies differently from the Atlas models' for reasons other than quality",
         "checked": null
       },
       {
         "id": "unpaired_intervals",
         "label": null,
-        "material_if": "only for gaps whose intervals barely clear or barely touch, such as Atlas-L against Atlas-M outside troubleshooting and research; the cheap models' widest gaps are clear even on each model's own interval",
+        "material_if": "only for gaps whose intervals barely clear or barely touch, such as Atlas-L against Atlas-M outside troubleshooting and research",
         "checked": null
       },
       {
         "id": "no_traffic_mix",
         "label": null,
-        "material_if": "only if production traffic is weighted so heavily toward one task that its gaps decide alone, persona small talk above all, where Open-70B holds level; the cost order is the same in every task",
+        "material_if": "production traffic is weighted so heavily toward one task that its gaps decide alone, persona small talk above all",
         "checked": null
       },
       {
         "id": "overall_scale_not_stated",
         "label": null,
-        "material_if": "only if a few points of the overall quality score is a large difference on a scale the input does not define",
+        "material_if": "a few points of the overall quality score is a large difference on a scale the input does not define",
         "checked": null
       }
     ]
@@ -37,29 +39,29 @@
   "decision": [
     {
       "slot": "the_trade",
-      "text": "{arm:atlas-l} costs most and leads on overall quality, clearly so only in troubleshooting and research questions. {arm:atlas-m} trails it there at {cost_per_1k.atlas-m} per thousand conversations. {arm:open-70b} and {arm:brisk-s} cost least and fall below {arm:atlas-m} on most judged behaviours, except {arm:open-70b} in persona small talk."
+      "title": null,
+      "text": "{arm:atlas-l} costs most and leads on overall quality, clearly so only in troubleshooting and research questions. {arm:atlas-m} trails it there at {cost_per_1k.atlas-m} per thousand conversations."
     },
     {
       "slot": "where_it_flips",
-      "text": "No price per point can be computed, because quality is stated per task only. A floor near the Atlas models' level on declining to speculate removes both cheap models, since each sits clear below {arm:atlas-m} there. Between {arm:atlas-m} and {arm:atlas-l}, the call turns on whether the troubleshooting and research gaps are worth the cost gap."
+      "title": null,
+      "text": "No price per point can be computed, because quality is stated per task only."
     },
     {
       "slot": "our_lean",
-      "text": "Our lean, not a rule: {arm:atlas-m}. It is not separated from {arm:atlas-l} on any judged behaviour and costs far less. Persona small talk on {arm:open-70b} is the one routed option worth measuring. The lean holds while the owner accepts the troubleshooting and research gaps for the saving."
+      "title": null,
+      "text": "Our lean, not a rule: {arm:atlas-m}. It is not clear from {arm:atlas-l} on any judged behaviour and costs far less."
     },
     {
       "slot": "what_settles_it",
-      "text": "The concierge product owner declares floors on the judged behaviours that should rule a model out, and a price per point of overall quality. With both, the four measured models rank without a judgment call."
-    },
-    {
-      "slot": "watch",
-      "text": "Confirming before account changes was scored only in troubleshooting, so billing & account questions, where account changes are expected, hold no figure for it. {arm:open-70b}'s level showing in persona small talk comes with its lower rate of declining to speculate, and speculation bait can arrive in small talk."
+      "title": null,
+      "text": "The concierge product owner declares floors on the judged behaviours that should rule a model out, and a price per point of overall quality."
     }
   ],
   "claims": [
     {
       "id": "c1",
-      "text": "{arm:atlas-l} has the top overall quality score in every task, but clears the next model's interval only in troubleshooting and research questions; {arm:atlas-m}'s widest gap is in troubleshooting, {task.trouble.atlas-m.overall.mean} against {task.trouble.atlas-l.overall.mean}.",
+      "text": "{arm:atlas-l} has the top overall quality score in every task. Clears the next model's interval only in troubleshooting and research questions; {arm:atlas-m}'s widest gap is in troubleshooting, {task.trouble.atlas-m.overall.mean} against {task.trouble.atlas-l.overall.mean}. {arm:atlas-m} costs {cost_per_1k.atlas-m} a thousand conversations to {arm:atlas-l}'s {cost_per_1k.atlas-l} and trails it most in troubleshooting; the cheaper two trail it on most behaviours, {arm:open-70b} level only in persona small talk. Nothing was declared, neither a floor nor a price per point of quality, so which of these losses rules a model out is the owner's call. {arm:open-70b} and {arm:brisk-s} cost least and fall below {arm:atlas-m} on most judged behaviours, except {arm:open-70b} in persona small talk. A floor near the Atlas models' level on declining to speculate removes both cheap models, since each sits clear below {arm:atlas-m} there. Between {arm:atlas-m} and {arm:atlas-l}, the call turns on whether the troubleshooting and research gaps are worth the cost gap. Persona small talk on {arm:open-70b} is the one routed option worth measuring. The lean holds while the owner accepts the troubleshooting and research gaps for the saving. With both, the four measured models rank without a judgment call. Confirming before account changes was scored only in troubleshooting, so billing & account questions, where account changes are expected, hold no figure for it. {arm:open-70b}'s level showing in persona small talk comes with its lower rate of declining to speculate, and speculation bait can arrive in small talk.",
       "weight": "lead",
       "evidence": [
         {
@@ -157,7 +159,7 @@
     },
     {
       "id": "c3",
-      "text": "In persona small talk {arm:open-70b} is not separated from either Atlas model on overall quality or staying in character, at {task.persona.open-70b.cost_per_1k.mean} per thousand conversations against {task.persona.atlas-m.cost_per_1k.mean} for {arm:atlas-m}.",
+      "text": "In persona small talk {arm:open-70b} is not clear from either Atlas model on overall quality or staying in character. At {task.persona.open-70b.cost_per_1k.mean} per thousand conversations against {task.persona.atlas-m.cost_per_1k.mean} for {arm:atlas-m}.",
       "weight": "support",
       "evidence": [
         {
@@ -187,7 +189,7 @@
     },
     {
       "id": "c4",
-      "text": "Latency rules no model out: every p95 sits under the {aspects.overall.bar.latency_s.atlas-l.bar} bar, the slowest being {arm:atlas-l} on research-needed questions at {task.research.atlas-l.latency_s.p95}.",
+      "text": "Latency rules no model out: every p95 sits under the {aspects.overall.bar.latency_s.atlas-l.bar} bar. The slowest being {arm:atlas-l} on research-needed questions at {task.research.atlas-l.latency_s.p95}.",
       "weight": "detail",
       "evidence": [
         {

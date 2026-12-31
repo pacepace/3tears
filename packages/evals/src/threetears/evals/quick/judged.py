@@ -62,6 +62,7 @@ from threetears.evals.schema.models import SCALES
 from threetears.evals.kernel.eval_file import beside_eval_file
 from threetears.evals.kernel.host import CompletionClients, CompletionRole
 from threetears.evals.kernel import AuthoredJudgeCase, AuthoredVerdict
+from threetears.evals.kernel.declaration import JUDGED_NEVER_REFUSED
 
 #: Renders the material one case's answer is judged against: takes the case, returns non-blank text.
 CaseMaterial = Callable[[Mapping[str, Any]], str]
@@ -288,7 +289,7 @@ class Judge:
             items a host's judge campaign calibrates it on (:meth:`authored_cases`).
         :param labels: A CSV of a person's verdicts on judged answers: the labels saved from the ``blind_read.html``
             that :meth:`~threetears.evals.quick.contract.Result.write` writes, or its ``blind_read.csv`` filled in.
-            The result reports how far the judge agrees with them (kappa, its bounds and the evidence tier), whether
+            The result reports how far the judge agrees with them (on how many answers, and what it caught of what they failed), whether
             they were answered from the top (a random sample) or out of order (not drawn at random), and, of two arms, which
             the person preferred. A ``to_label.csv`` an earlier version wrote still reads, as not drawn at random. A file that
             is not there yet reads as no labels, said by name. A relative path is read beside the eval file being
@@ -331,6 +332,8 @@ class Judge:
                 )
             low, high = SCALES[dim.scale].value_range
             if isinstance(margin, bool) or not isinstance(margin, int | float) or not 0 < margin < high - low:
+                if margin == 0 and not isinstance(margin, bool):
+                    raise ValueError(f"the guard on {key!r} cannot be 0: {JUDGED_NEVER_REFUSED}")
                 forms = PageForms.off_page()
                 ends = [forms.echoed(end, measure=dim.name, kind="judged").text for end in (low, high)]
                 raise ValueError(

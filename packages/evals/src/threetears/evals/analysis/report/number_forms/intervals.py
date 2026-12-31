@@ -6,12 +6,17 @@ from __future__ import annotations
 
 import re
 
+from threetears.evals.analysis.caveats import plan_unshown
 from threetears.evals.analysis.report.keys.figure import Figure
 from threetears.evals.analysis.checks import Looks
-from threetears.evals.analysis.report.keys.vocabulary import joint_level, plan_unshown
+from threetears.evals.analysis.report.keys.vocabulary import joint_level
 from threetears.evals.analysis.report.parts.look import Quantity, figure_text
 from threetears.evals.analysis.report.number_forms.policy import policy_level
-from threetears.evals.analysis.report.parts.words import FAMILY_LEVEL_TEMPLATE, UNSHOWN_PLAN_LEVEL
+from threetears.evals.analysis.report.parts.words import (
+    FAMILY_LEVEL_TEMPLATE,
+    UNSHOWN_LOOKS_LEVEL,
+    UNSHOWN_PLAN_LEVEL,
+)
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.report_input import ContrastFamily
 from threetears.evals.kernel.numbers import spell_count
@@ -21,15 +26,18 @@ from threetears.evals.kernel.numbers import spell_count
 
 
 def interval_level(level: str, family: ContrastFamily | None, looks: Looks | None = None) -> str:
-    """An interval's level as every heading prints it, a chart's head and a table's column alike: where ``family``
-    corrects its comparisons together at this level, the joint guarantee they hold at, in plain words (``95% (adjusted
-    for 16 comparisons)``, which a chart's head prints ``95% intervals (adjusted for 16 comparisons)``), so a reader
-    meets the guarantee they act on; any other level as the one rule prints a level as text
+    """An interval's level as a table's cell prints it and a chart's data holds it: where ``family`` corrects its
+    comparisons together at this level, the joint guarantee they hold at, in plain words (``95% (adjusted for 16
+    comparisons)``), so a reader meets the guarantee they act on. The head over a range of changes says what it is and no
+    level (owner ruling, 2026-12-25). Where the campaign is decided on the family (``ContrastFamily.decides``) no interval
+    is at that level, so it is the level each is read at that stands before what it was adjusted for (``99.69% (adjusted
+    for 16 comparisons)``). Any other level reads as the one rule prints a level as text
     (:func:`~threetears.evals.analysis.report.number_forms.policy.policy_level`: ``95%``, an uncorrected 98.33% as
-    ``98.3%``), so a level reads alike in a head, a cell and the prose (owner ruling, 2026-11-14). A level the input
+    ``98.3%``), so a level reads alike in a cell and the prose (owner ruling, 2026-11-14). A level the input
     states in no percent's digits reads as stated. The per-interval level is Method's and the glossary's. Where the
-    family's plan of looks is not shown held (:func:`plan_unshown`), no level (:data:`UNSHOWN_PLAN_LEVEL`), whatever the
-    family's size: a family of one's level is the one each look reads at under the plan, corrected for its looks.
+    family's level is not shown to hold over the looks taken (:func:`plan_unshown`), no level, whatever the family's
+    size: :data:`UNSHOWN_PLAN_LEVEL` where its comparisons or a plan's looks were corrected for, else
+    :data:`UNSHOWN_LOOKS_LEVEL`.
 
     :param level: The level as the input states it (``99.69%``).
     :param family: The contrast family the interval belongs to, or None.
@@ -39,14 +47,16 @@ def interval_level(level: str, family: ContrastFamily | None, looks: Looks | Non
     stated = level.strip()
     if family is None or family.level != level:
         return level_text(stated)
-    # The plan's decision first, for a family of any size: a family of one states no joint level, and its stated level
+    # The looks' decision first, for a family of any size: a family of one states no joint level, and its stated level
     # is the one each look reads at, which holds no better over several looks than a larger family's.
-    if plan_unshown(looks) is not None:
-        return UNSHOWN_PLAN_LEVEL
     joint = joint_level(family)
+    if (unshown := plan_unshown(looks)) is not None:
+        return UNSHOWN_LOOKS_LEVEL if joint is None and (unshown.planned or 1) < 2 else UNSHOWN_PLAN_LEVEL
     if joint is None:
         return level_text(stated)
-    return FAMILY_LEVEL_TEMPLATE.format(joint=policy_level(joint[0] * 100), size=joint[1])
+    # The calls of a campaign are held to its level together, one after another, and no interval of theirs is at it.
+    at = level_text(stated) if family.decides else policy_level(joint[0] * 100)
+    return FAMILY_LEVEL_TEMPLATE.format(joint=at, size=joint[1])
 
 
 #: A level as an input states it in percent: its digits, then ``%``.

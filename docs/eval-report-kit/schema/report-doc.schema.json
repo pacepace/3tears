@@ -1,5 +1,30 @@
 {
   "$defs": {
+    "AspectTest": {
+      "additionalProperties": false,
+      "description": "What one aspect tests, for a reader who has never seen the eval.",
+      "properties": {
+        "aspect": {
+          "description": "The aspect, by id.",
+          "minLength": 1,
+          "title": "Aspect",
+          "type": "string"
+        },
+        "text": {
+          "description": "The situation, then what is asked of it, at most 130 characters as printed, in at most two short sentences: `A customer asks for a refund past the deadline. Does the agent refuse and say why?` From the aspect's `definition` in campaign_overview; no result, no figure, and no count of checks, which code prints.",
+          "maxLength": 300,
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "aspect",
+        "text"
+      ],
+      "title": "AspectTest",
+      "type": "object"
+    },
     "ChartQuery": {
       "additionalProperties": false,
       "description": "What a chart reads from the report input, structured so code can check it names things that exist.\n\nPlanner-written. An empty list or string means no filter there: every arm, every measure, every stratum, no\naspect, no limit (``limit`` 0).",
@@ -24,7 +49,8 @@
             "bar_reads",
             "compare",
             "settle",
-            "levers"
+            "levers",
+            "cost_sources"
           ],
           "title": "Source",
           "type": "string"
@@ -108,13 +134,13 @@
           "type": "string"
         },
         "text": {
-          "description": "The claim, figures by key.",
+          "description": "The claim, figures by key. Its first sentence is the claim's heading, at most 120 characters as printed; what follows it is set as text under the heading.",
           "minLength": 1,
           "title": "Text",
           "type": "string"
         },
         "weight": {
-          "description": "How much it carries; it sets the claim's type size and nothing else.",
+          "description": "How much it carries; it sets the heading's type size and nothing else.",
           "enum": [
             "lead",
             "support",
@@ -160,11 +186,15 @@
     },
     "DecisionEntry": {
       "additionalProperties": false,
-      "description": "One entry of the decision block: the slot word that titles it, and what it says.",
+      "description": "One entry of page one: a bold lead-in (its slot word's title, or the analyst's own), then one or two sentences.",
       "properties": {
         "slot": {
+          "description": "What the entry is for; its title is the entry's lead-in.",
           "enum": [
             "recommendation",
+            "what_explains_it",
+            "in_its_favour",
+            "against_it",
             "why_not",
             "watch",
             "next",
@@ -178,8 +208,23 @@
           "title": "Slot",
           "type": "string"
         },
+        "title": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The analyst's own lead-in where it says more than the slot's title, at most 40 characters as printed: `Why it costs more`. The page writes the colon. Null for the slot's title.",
+          "title": "Title"
+        },
         "text": {
-          "description": "What the entry says, figures by key.",
+          "description": "What the entry says: one or two sentences, at most 180 characters as printed, figures by key.",
           "minLength": 1,
           "title": "Text",
           "type": "string"
@@ -205,6 +250,7 @@
         "label": {
           "anyOf": [
             {
+              "maxLength": 330,
               "minLength": 1,
               "type": "string"
             },
@@ -213,7 +259,7 @@
             }
           ],
           "default": null,
-          "description": "The caveat's name as the page prints it. Optional for a code caveat, which code labels by its kind; required for an `analyst:` caveat.",
+          "description": "The caveat as one short sentence, the fact alone, at most 110 characters as printed, with no full stop: `The two models ran on different hosts`. Required for an `analyst:` caveat; leave it out for a code caveat, which code words.",
           "title": "Label"
         },
         "material_if": {
@@ -227,7 +273,7 @@
             }
           ],
           "default": null,
-          "description": "For an open caveat: what would make it material, figures by key. Exactly one of this and `checked`.",
+          "description": "For an open caveat: what would make it change the call. One clause, at most 140 characters as printed, that finishes the page's sentence `<the caveat>, which matters if ...`: `the judge favours one model's way of talking`. Caveats of one cause that share a condition say it in the same words, and the page says it once. Exactly one of this and `checked`.",
           "title": "Material If"
         },
         "checked": {
@@ -458,12 +504,60 @@
       ],
       "title": "Omitted",
       "type": "object"
+    },
+    "PageCompare": {
+      "additionalProperties": false,
+      "description": "What page one's table compares with the control, or with no control another arm: code draws a row for each aspect, arm and measure.",
+      "properties": {
+        "arms": {
+          "description": "The one or two candidates the call turns on, by id; never the control.",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 1,
+          "title": "Arms",
+          "type": "array"
+        },
+        "against": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "In a campaign with no control, the arm those are read against, by id: null for the reference arm, where the campaign marks one.",
+          "title": "Against"
+        },
+        "measures": {
+          "description": "The one or two measures the headline rests on, by key, the first the most important: `passed` for the pass rate, else a measure or judged dimension contrasts_list reads.",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 1,
+          "title": "Measures",
+          "type": "array"
+        }
+      },
+      "required": [
+        "arms",
+        "measures"
+      ],
+      "title": "PageCompare",
+      "type": "object"
     }
   },
   "$id": "report-doc/1",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "A campaign report as the analyst writes it, report-doc/1: the story, the call and how sure it is, the decision\nblock, the claims in page order with their evidence, and the appendix's parts. Its prose names every figure by key.",
+  "description": "A campaign report as the analyst writes it, report-doc/1: the story, page one (the headline, what it compares,\nits entries, the call and how sure it is), the claims in page order with their evidence, and the appendix's parts.\nIts prose names every figure by key.",
   "properties": {
     "schema": {
       "const": "report-doc/1",
@@ -483,18 +577,26 @@
       "type": "string"
     },
     "headline": {
-      "description": "The finding, figures by key.",
+      "description": "The call and its one reason, at most 90 characters as printed: `Keep v1: v2 costs twice as much for no clear gain`, with no full stop. Figures by key.",
       "maxLength": 240,
       "minLength": 1,
       "title": "Headline",
       "type": "string"
     },
     "lede": {
-      "description": "What the headline rests on, figures by key.",
-      "maxLength": 420,
-      "minLength": 1,
-      "title": "Lede",
-      "type": "string"
+      "anyOf": [
+        {
+          "maxLength": 420,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "One sentence under the headline, at most 180 characters as printed, for what the table below it cannot show; null for none, which is usual.",
+      "title": "Lede"
     },
     "flag": {
       "anyOf": [
@@ -508,8 +610,43 @@
         }
       ],
       "default": null,
-      "description": "One line above the decision for what a reader must know first; null for none.",
+      "description": "One sentence, at most 180 characters as printed, for what a reader must know before the table; null for none, which is usual: a caveat goes in confidence.",
       "title": "Flag"
+    },
+    "tests": {
+      "description": "What each aspect tests, one line each, printed under the headline: every aspect campaign_overview states a `definition` for, in its order.",
+      "items": {
+        "$ref": "#/$defs/AspectTest"
+      },
+      "title": "Tests",
+      "type": "array"
+    },
+    "compare": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PageCompare"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "What page one's table compares with the control, or with no control another arm. Null only where the snapshot compares no two arms."
+    },
+    "also_tested": {
+      "anyOf": [
+        {
+          "maxLength": 420,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "One or two sentences under the table, at most 180 characters as printed, on the arms it leaves out and why; null where it leaves none out.",
+      "title": "Also Tested"
     },
     "recommends": {
       "description": "The arms the report recommends, by id, each once; empty for no call. The options table marks them.",
@@ -524,11 +661,11 @@
       "$ref": "#/$defs/DocConfidence"
     },
     "decision": {
-      "description": "The decision block's entries, in page order; a slot may repeat.",
+      "description": "Page one's entries. Code prints what favours each side first, under a heading that names what they are about, then the rest in the order given.",
       "items": {
         "$ref": "#/$defs/DecisionEntry"
       },
-      "maxItems": 8,
+      "maxItems": 4,
       "minItems": 1,
       "title": "Decision",
       "type": "array"
@@ -584,7 +721,6 @@
     "schema",
     "story",
     "headline",
-    "lede",
     "recommends",
     "confidence",
     "decision",

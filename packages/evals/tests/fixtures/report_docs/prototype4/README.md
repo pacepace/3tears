@@ -69,3 +69,5 @@ Files in each directory, as `analyst_cli.py write` leaves them:
 - `generation.json`: the tally, the reviews and every session.
 - `record.json`, `doc.json`: the stored record and its document.
 - `page.html`, `page.md`: the page, rendered again from `record.json` through the store's path, after the kit's 390 px fix. Rendering again changed only the inlined kit in `page.html`, and no `page.md`.
+
+**Shortened to page one's caps, 2026-12-22.** Report documents are held to a short page one (a headline of 90 characters as printed, at most four entries, one-clause conditions, `compare`). These documents were written before it, so each `doc.json` and the `doc` in each `record.json` was cut by rule at its own sentence and clause ends, its cut sentences moved into the first claim's text, and `compare` and `also_tested` filled from the snapshot. The retired undecided phrases were replaced one for one. No figure, block, caveat, ending or cost moved, and a draft that was sent back for a fault still holds it. The words are no longer verbatim what a model wrote: read them for shape, not for style.

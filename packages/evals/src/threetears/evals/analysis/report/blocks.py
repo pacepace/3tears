@@ -160,9 +160,12 @@ FOLD_SECTION_TITLES: dict[str, str] = {"methods": "Aspect methods"}
 #: The sections the first screen is made of: a campaign's answer and warnings are on it too.
 FIRST_SCREEN: frozenset[str] = frozenset({"header", "answer", "warnings", "scoreboard"})
 
-#: The report-wide caveat a page sets apart as its one flag, by the id it carries: criteria set after their results
-#: existed, which changes how every reading is read. Every other report-wide caveat is a plain line under it.
-FLAGGED_CAVEATS: frozenset[str] = frozenset({"caveat-late"})
+#: The id of the line an eval's page opens with where a runner's or a grader's code changed after its cases ran.
+CHANGED_SINCE_ANCHOR = "changed-since"
+
+#: The report-wide caveats a page sets apart as a flag, by the id each carries: criteria set after their results
+#: existed, and code changed since the cases ran, each of which changes how every reading is read. Every other report-wide caveat is a plain line under it.
+FLAGGED_CAVEATS: frozenset[str] = frozenset({"caveat-late", CHANGED_SINCE_ANCHOR})
 
 
 #: Who a disclosure speaks for. ``arms``: the first screen's arms line, each arm named in full once by the version
@@ -170,7 +173,7 @@ FLAGGED_CAVEATS: frozenset[str] = frozenset({"caveat-late"})
 #: scoreboard that changes how the verdict is read, in normal weight: the case floor, an arm's label that its own row
 #: contradicts. ``basis``: the question declared, quoted whole under the title. ``timing``: under it, each criterion
 #: set after the readings it judges were visible, with when, or that its time is not recorded. ``floor``: on the first
-#: screen, a broken floor's warning, the page's first line; in the Decision section, the lines under the floors table
+#: screen, a broken floor's warning; in the Decision section, the lines under the floors table
 #: saying a floor warns and never decides, and how the cases that would settle one were counted. ``verdict``: the
 #: verdict line. ``design``, ``charts`` and ``cost``: how the run was laid out, what was not charted and where a cost
 #: is a floor, in the methods; ``cost`` is also the detail saying each cost figure is its runs' provider routing's. ``memo``: where the campaign's report is, where it has one. ``runs``: member runs left out, unfinished or short. ``measurement``: how and when the runs
@@ -229,13 +232,15 @@ VERDICT_OUTCOMES: dict[str, frozenset[str]] = {
 
 #: Why a verdict came out as it did, as a code a program branches on (``reason_detail`` says it in words where
 #: there is more to say). A contrast: ``separated`` (its Holm-adjusted p is below α and its interval excludes 0),
-#: ``inside_margin`` (the equivalence test shows the difference inside the margin), ``no_margin`` (not separated,
+#: ``inside_margin`` (the difference is shown inside the margin, whether or not it is also shown worse), ``no_margin`` (not separated,
 #: and with no margin it could not be shown equivalent), ``margin_untested`` (not separated, a margin is declared
 #: and no equivalence test could run), ``not_inside_margin`` (not separated, and the equivalence test did not show
 #: it inside the margin), ``untestable`` (no test could run), ``too_few_cases`` (an arm had fewer cases than a rate
 #: is read on, so the report states no difference). A bar: ``interval_clears``, ``interval_misses``,
 #: ``interval_straddles``, ``too_few_observations``, ``no_observations``. A guardrail: ``within_margin`` (held),
-#: ``beyond_margin`` (breached), ``interval_straddles`` or ``no_interval`` (undecided).
+#: ``beyond_margin`` (breached), ``interval_straddles``, ``no_interval`` or ``interval_clears`` (undecided: the last for the
+#: reason the check carries, such as a run still going). Any of the three:
+#: ``failed_left_out`` (the measure declares no range, and the side the claim would favour failed trials it leaves out).
 VerdictReason = Literal[
     "separated",
     "inside_margin",
@@ -252,6 +257,7 @@ VerdictReason = Literal[
     "within_margin",
     "beyond_margin",
     "no_interval",
+    "failed_left_out",
 ]
 
 
@@ -260,14 +266,14 @@ class Verdict(EvalDocumentModel):
 
     The source of truth for every verdict the report prints: the contrasts table's ``verdict`` cell and the
     guardrails table's ``decision`` cell are each a verdict's :attr:`words`, rendered from it, never the reverse; an
-    undecided contrast's cell in its short form (:data:`~threetears.evals.analysis.style.CANNOT_TELL_APART`), since
-    its row names both arms.
+    contrast's cell in its short form (``shown worse``), since its row names both arms and has a column for its luck.
     """
 
     kind: VerdictKind = Field(description="A contrast against the control, a bar on one cell, or a guardrail.")
     outcome: ContrastOutcome | BarOutcome | GuardrailOutcome = Field(
         description=(
-            "What it came to. A contrast: improved, regressed, equivalent, not_separated (says nothing about whether "
+            "What it came to. A contrast: improved, regressed, equivalent (its difference is shown inside the margin, "
+            "one shown worse included, which `words` then says), not_separated (says nothing about whether "
             "the arms differ) or untested. A bar: cleared, missed, undecided, no_interval or no_data. A guardrail: "
             "held, breached or undecided. `undecided`, `no_interval`, `no_data`, `not_separated` and `untested` "
             "are never a pass."
@@ -292,7 +298,7 @@ class Verdict(EvalDocumentModel):
         default=None,
         description=(
             "The aspect whose question's family tested a contrast; None for the family of an aspect asked no question, "
-            "and for a bar or guardrail."
+            "and for a bar or guardrail. A campaign's verdicts each name the aspect they were read on."
         ),
     )
     delta: float | None = Field(default=None, description="Arm mean minus control mean; None for a bar.")
@@ -302,6 +308,27 @@ class Verdict(EvalDocumentModel):
     )
     interval_level: float | None = Field(default=None, description="The interval's level, 0 to 1.")
     p_adjusted: float | None = Field(default=None, description="A contrast's Holm-adjusted p; None otherwise.")
+    luck: float | None = Field(
+        default=None,
+        ge=0,
+        le=1,
+        description=(
+            "How often luck alone would give two identical arms a contrast's difference, 0 to 1: what `words` says an "
+            "undecided contrast by, never what `outcome` was decided on. None where the arms were not paired case by "
+            "case, or ran too different numbers of repeats, and for a bar or guardrail."
+        ),
+    )
+    strong_evidence_worse: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Whether an undecided contrast on the reading the advice is read on holds strong evidence that the arm is "
+            "worse than the control (10 or more for each comparison tested together, 20 on a score with no question or "
+            "one set after the results), while its advice is to keep the control. "
+            "Never a decision: `outcome` is. With every arm identical to the control, any reads so at most one time in "
+            "ten."
+        ),
+    )
     value: float | None = Field(default=None, description="A bar's cell value; None otherwise.")
     threshold: float | None = Field(default=None, description="A bar's threshold; None otherwise.")
     margin: float | None = Field(
@@ -315,8 +342,10 @@ class Verdict(EvalDocumentModel):
         default=None,
         description=(
             "Where the margin came from: `measure` = the measure's declared materiality threshold; `run` = a margin "
-            "every run declared at launch on a core rate measure; `campaign` = a judged guardrail's margin its "
-            "campaign declares (`guardrail_margins`). None when no margin was declared."
+            "every run declared at launch on a core rate measure; `campaign` = one its campaign declares: a judged "
+            "guardrail's (`guardrail_margins`), or the drop its aspect accepts on the pass rate or on the reading "
+            "a quick comparison's question is asked of. None when no margin "
+            "was declared."
         ),
     )
     materiality: Literal["material", "immaterial"] | None = Field(
@@ -325,6 +354,43 @@ class Verdict(EvalDocumentModel):
     )
     guardrail: bool = Field(
         default=False, description="Whether the reading is a guardrail — true exactly for a guardrail verdict."
+    )
+    shown_worse: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Whether an `equivalent` contrast is also shown worse than the control: both hold, and the drop is inside the "
+            "margin accepted. A gate passes it, and says so."
+        ),
+    )
+    past_plan: tuple[int, int] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The looks its aspect has had and the looks its design planned, where it has had more. The plan is then "
+            "spent: nothing is called better or worse, whatever the figures, and no gate passes on it. None otherwise."
+        ),
+    )
+    looks_at_least: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The fewest looks its aspect can have had, where not every one could be counted (a run deleted before a delete "
+            "recorded when it was read). More may then have been taken than its level allows for. None otherwise."
+        ),
+    )
+    margin_after_results: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether the margin it read was set after the aspect's first result, or carries no time.",
+    )
+    breaks_floor: float | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "On a version inside the margin accepted, shown worse or not, the floor in points its aspect declares that the "
+            "arm breaks all the same, the tightest where it breaks several. None for none."
+        ),
     )
     words: str = Field(min_length=1, description="The verdict as the report prints it, rendered from these fields.")
 
@@ -364,6 +430,12 @@ class TableColumn(EvalDocumentModel):
     header: str = Field(min_length=1, description="The column's header, carrying its unit where it has one.")
     term: str | None = Field(
         default=None, description="The glossary term the header links to, where it is a term of art; None for none."
+    )
+    better: Literal["higher", "lower"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Which way the column's measure is better; None for a column that is no measure, or one with no "
+        "better direction.",
     )
 
     @model_validator(mode="after")
@@ -493,6 +565,31 @@ class TableCell(EvalDocumentModel):
         min_length=1,
         exclude_if=lambda value: value is None,
         description="The interval's high end as its page decided it, written as `low_text` is; set with `high`.",
+    )
+    luck: float | None = Field(
+        default=None,
+        ge=0,
+        le=1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "How often two identical arms would differ by at least this arm's gap from the control on the figure, 0 to "
+            "1: what a page orders its rows by, never printed from here. None for the control, and where no comparison "
+            "paired the arms."
+        ),
+    )
+    read_as: Literal["decides", "lead"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "What that gap is to its campaign: one it is decided on, whose luck allows for every other, or a lead, whose "
+            "luck is its own and which is called neither better nor worse. On a quick comparison, None on every gap but "
+            "a lead."
+        ),
+    )
+    called: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether that gap is shown: called better or worse by the test that decides it.",
     )
     status: ChartStatus | None = Field(
         default=None,
@@ -1115,26 +1212,24 @@ class ChartBlock(_Block):
         ]
         return BarsChart(rows=rows, domain=(0, 100), fmt="pct", legend=legend)
 
-    def _cost_drawn(self) -> tuple[Callable[[float], str], float, str, int | None]:
+    def _cost_drawn(self) -> tuple[Callable[[float], str], float, str]:
         """How a cost/quality chart draws its costs: the speller of one cost as stored, the scale it is drawn at, and
         the words of the count it is drawn per. Money is on the one owner's ruler over every point's cost and its
         interval's ends (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`, #993): per 1,000 replies, or
-        per 1,000,000 where a cost is under a cent per 1,000, every amount in the chart's one form; any other unit per
-        1,000 replies by the number rule. The last is money's decimals, which the axis's ticks are written to; None for
-        any other unit."""
+        per 1,000,000 where cents say too little of a cost per 1,000; any other unit per 1,000 replies by the number rule."""
         if not is_money(self.unit):
             return (
                 lambda amount: with_unit(amount * _REPLIES_PER_COST_UNIT, self.unit),
                 _REPLIES_PER_COST_UNIT,
                 per_count(REPLIES),
-                None,
             )
         ruler = money_ruler(
-            (amount for point in self.points for amount in (point.cost, point.cost_low, point.cost_high)),
+            (point.cost for point in self.points),
             per=1,
             start=_REPLIES_PER_COST_UNIT,
+            beside=(end for point in self.points for end in (point.cost_low, point.cost_high)),
         )
-        return ruler.spell, ruler.scale, ruler.words(REPLIES), ruler.form.decimals
+        return ruler.spell, ruler.scale, ruler.words(REPLIES)
 
     def _cost_quality_scatter(self) -> ScatterChart:
         """A cost/quality chart as the kit's scatter: each arm a point in its colour and mark at its cost per 1,000
@@ -1143,11 +1238,11 @@ class ChartBlock(_Block):
         little below the lowest interval end to a little above the highest, the cost never below zero and the pass
         rate within 0 to 100%, so arms that sit close are drawn apart and their intervals show whether they overlap
         (the review's P46); a scatter reads positions, never lengths from a baseline. Cost is drawn per 1,000 replies,
-        since a reply's own cost is a fraction of a cent an axis cannot print, its ticks in the chart's one money form.
+        since a reply's own cost is a fraction of a cent an axis cannot print.
         No frontier is drawn, since none is tested. Money's ruler is the one owner's over every point's cost and
         interval (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`, #993): per 1,000 replies, or per
-        1,000,000 where a cost is under a cent per 1,000, each tip's cost and its interval in the chart's one form."""
-        cost, scale, per, decimals = self._cost_drawn()
+        1,000,000 where cents say too little of a cost per 1,000."""
+        cost, scale, per = self._cost_drawn()
         x_domain = _data_domain(
             [end * scale for point in self.points for end in (point.cost_low, point.cost_high, point.cost)], floor=0.0
         )
@@ -1204,7 +1299,7 @@ class ChartBlock(_Block):
             points=points,
             x_domain=x_domain,
             y_domain=y_domain,
-            x_fmt=f"usd:{decimals}" if decimals is not None else cost_axis_format(x_domain[1], money=False),
+            x_fmt="usd" if is_money(self.unit) else cost_axis_format(x_domain[1]),
             y_fmt="pct",
             x_title=f"Cost {per}{unit}",
             y_title=self.rate_heading or "Pass rate",
@@ -1242,7 +1337,7 @@ class ChartBlock(_Block):
             # other unit is named once in the head.
             money = is_money(self.unit)
             cost = f" ({self.unit})" if self.unit and not money else ""
-            spelled, scale, per, _ = self._cost_drawn()
+            spelled, scale, per = self._cost_drawn()
 
             def said(amount: float) -> str:
                 return spelled(amount) if money else number_in(amount * scale, self.unit)
@@ -1290,8 +1385,8 @@ class ChartBlock(_Block):
         return headers, body
 
 
-#: The replies a cost/quality chart states each cost over: a reply's cost per 1,000 replies, as the scoreboard's
-#: cost ruler states a cost under a cent.
+#: The replies a cost/quality chart states each cost over at the least: a reply's cost per 1,000 replies, as the
+#: scoreboard's cost ruler states it.
 _REPLIES_PER_COST_UNIT = 1000
 
 #: How far past the data's ends a scatter's axis runs, as a share of the data's span, so no mark sits on its edge.
@@ -1428,7 +1523,13 @@ class DisclosureBlock(_Block):
 
     kind: Literal["disclosure"] = Field(default="disclosure", description="Which kind of block this is.")
     source: DisclosureSource = Field(description="What the disclosure speaks for.")
-    text: str = Field(min_length=1, description="The disclosure, one sentence or a few.")
+    text: str = Field(
+        min_length=1,
+        description=(
+            "The disclosure, one sentence or a few. On the verdict line a newline starts a line of its own, as a campaign "
+            "page of several versions has one for each."
+        ),
+    )
     term: str | None = Field(
         default=None, description="The glossary term the line links to, where it uses one; None for none."
     )
@@ -1514,6 +1615,22 @@ class DisclosureBlock(_Block):
             at = end
         return [piece for piece in [*pieces, (self.text[at:], False)] if piece[0]]
 
+    def verdict_lines(self) -> list[list[tuple[str, bool]]]:
+        """The verdict's lines, each as its own pieces of :meth:`emphasis_pieces`: every page that lays a verdict out
+        takes its lines from here, so none decides for itself where one starts.
+
+        :return: A list of pieces for each line of ``text``, a blank one left out.
+        :raises ValueError: as :meth:`emphasis_pieces` refuses the phrases.
+        """
+        lines: list[list[tuple[str, bool]]] = [[]]
+        for piece, bold in self.emphasis_pieces():
+            for index, part in enumerate(piece.split("\n")):
+                if index:
+                    lines.append([])
+                if part:
+                    lines[-1].append((part, bold))
+        return [line for line in lines if line]
+
     @model_validator(mode="after")
     def _each_emphasis_is_said_in_order(self) -> Self:
         """Refuse a phrase to set in bold that the line does not say, says out of order, or says cutting a code span.
@@ -1539,6 +1656,7 @@ ReportBlock = Annotated[TableBlock | ChartBlock | TrialBlock | DisclosureBlock, 
 
 
 __all__ = [
+    "CHANGED_SINCE_ANCHOR",
     "FIRST_SCREEN",
     "FLAGGED_CAVEATS",
     "FOLD_SECTION_TITLES",

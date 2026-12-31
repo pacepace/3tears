@@ -91,7 +91,9 @@ V0701_BLOCKS = [
     ("header", "disclosure", 2),
     ("scoreboard", "table", 1),
     ("scoreboard", "chart", 1),
-    ("contrasts", "table", 3),
+    # The pass rate the aspect is decided on and its statistics, then every other reading as a lead and theirs (owner ruling,
+    # 2026-12-24): one table of each before.
+    ("contrasts", "table", 5),
     ("cases", "table", 1),
     ("trials", "disclosure", 1),
     ("trials", "table", 1),
@@ -100,7 +102,8 @@ V0701_BLOCKS = [
     ("not_tested", "disclosure", 3),
     ("not_tested", "table", 1),
     ("methods", "table", 1),
-    ("methods", "disclosure", 6),
+    # What decides the aspect and what its leads are, each said once; how to read the luck figure closes it.
+    ("methods", "disclosure", 8),
 ]
 
 QUESTION = "Does the candidate answer support requests as well as production?"
@@ -658,8 +661,7 @@ def _timing(page: CampaignReport) -> list[str]:
 #: What :func:`_build_two` says once when its aspects are asked after their readings, its margins and control set
 #: before.
 _SET_LATE = (
-    "The aspect, bar and floor on every aspect were set after the results there existed, so they were not fixed in "
-    "advance."
+    "Each aspect, its bar and its floor were chosen after its results existed, so they were not fixed in advance."
 )
 
 
@@ -928,25 +930,23 @@ async def test_a_choice_s_call_on_an_arm_shown_behind_is_recorded_and_the_page_w
 
     assert recorded.call.arm == "production"
     first = _first_screen(off_loop(campaign_report, held.host, choice.id, SCOPE))
-    assert "candidate is shown ahead of production on tone." in first
+    assert "candidate is shown better than production on tone." in first
 
 
 async def test_a_campaign_changed_while_its_readings_were_read_refuses_the_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The second read — the one under the write lock — finds the floors changed since the first: the call was read
-    against another campaign, so it is refused and nothing is written."""
+    """The read the write is made from finds the floors changed since the readings were read: the call was read against
+    another campaign, so it is refused and nothing is written."""
     held, two = await _build_two()
     storage = held.host.storage
-    read = storage.load_campaign
-    reads: list[str] = []
+    read = storage.load_campaign_with_etag
 
-    def changing(campaign_id: str, scope_id: str) -> EvalCampaign | None:
-        reads.append(campaign_id)
-        found = read(campaign_id, scope_id)
-        return found if found is None or len(reads) == 1 else found.model_copy(update={"floors": []})
+    def changed(campaign_id: str, scope_id: str) -> tuple[EvalCampaign | None, str | None]:
+        found, etag = read(campaign_id, scope_id)
+        return found if found is None else found.model_copy(update={"floors": []}), etag
 
-    monkeypatch.setattr(storage, "load_campaign", changing)
+    monkeypatch.setattr(storage, "load_campaign_with_etag", changed)
     with pytest.raises(ConflictError, match="changed while its readings were read"):
         _record(held, two, arm="production")
     monkeypatch.undo()

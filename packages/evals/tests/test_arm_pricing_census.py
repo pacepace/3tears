@@ -33,11 +33,9 @@ from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, ArmPr
 from threetears.evals.analysis.campaign_bundle import CampaignBundle
 from threetears.evals.analysis.report_input import report_input_digest
 from threetears.evals.analysis.report.block_spec import block_look
-from threetears.evals.analysis.report.parts.tables import arms_table
+from threetears.evals.analysis.report.parts.tables import arms_key
 from threetears.evals.analysis.report.parts.words import (
     ALL_PRICED_TEMPLATE,
-    SERVED_BY_TEMPLATE,
-    TOOL_SPEND_TEMPLATE,
 )
 from threetears.evals.analysis.report_input import Pricing
 from threetears.evals.analysis.report_input_build import report_input
@@ -112,7 +110,7 @@ def test_the_census_reads_an_arms_pricing_off_its_production_usage_rows() -> Non
     assert row.pricing == Pricing(
         sources=["openrouter:reported"], providers=[], tool_providers=["searx"], calls=4 * CASES, priced_calls=3 * CASES
     )
-    table = arms_table(built, block_look(built, fact_arms(built)), (), forms=PageForms.of(built))
+    table = arms_key(built, block_look(built, fact_arms(built)), forms=PageForms.of(built)).table
     assert any(
         cell == f"{3 * CASES} of {4 * CASES} calls priced" for cell in (r["cost_per_1k"].value for r in table.rows)
     )
@@ -150,7 +148,7 @@ _SEARCHED = [
 
 
 def test_a_tool_the_model_called_is_tool_spend_and_never_a_provider_of_the_model() -> None:
-    """The census, the report input, the options table and the analyst's overview name DeepInfra alone as serving the
+    """The census, the report input, the arms key and the analyst's overview name DeepInfra alone as serving the
     model's calls; searxng is named as tool spend, and its spend and calls stay in the cost."""
     trials = _trials(_SEARCHED)
     _, bundle, _ = aspect_bundle(trials)
@@ -170,11 +168,9 @@ def test_a_tool_the_model_called_is_tool_spend_and_never_a_provider_of_the_model
     assert (row.pricing.providers, row.pricing.tool_providers) == (["DeepInfra"], ["searxng"])
     assert row.reply_cost_usd == pytest.approx(0.003), "the search spend stays in the report input's cost"
 
-    table = arms_table(built, block_look(built, fact_arms(built)), (), forms=PageForms.of(built))
-    (fast,) = [r for r in table.rows if r["priced_by"].flag and "DeepInfra" in r["priced_by"].flag]
-    assert fast["priced_by"].flag == "; ".join(
-        [SERVED_BY_TEMPLATE.format(providers="DeepInfra"), TOOL_SPEND_TEMPLATE.format(providers="searxng")]
-    )
+    table = arms_key(built, block_look(built, fact_arms(built)), forms=PageForms.of(built)).table
+    (fast,) = [r for r in table.rows if r["served_by"].value]
+    assert (fast["served_by"].value, fast["tools"].value) == ("DeepInfra", "searxng")
     assert ALL_PRICED_TEMPLATE.format(calls=3 * CASES) in (fast["cost_per_1k"].flag or "")
 
     served = [(arm.served_by, arm.tool_spend) for arm in campaign_overview(built, "snap").arms if arm.served_by]
@@ -191,21 +187,21 @@ def test_an_arm_whose_rows_name_no_provider_carries_no_served_or_tool_key() -> N
         assert not {"served_by", "tool_spend"} & set(row.model_dump())
 
 
-# --- the options table, end to end ---------------------------------------------------------------------------------
+# --- the arms key, end to end ---------------------------------------------------------------------------------
 
 
-def test_the_options_table_of_an_assembled_campaign_shows_each_arms_source_provider_and_priced_share() -> None:
+def test_the_arms_key_of_an_assembled_campaign_shows_each_arms_source_provider_and_priced_share() -> None:
     usage = [
         [_row_of("candidate", cost=0.002, calls=2, source="openrouter:reported", provider="DeepInfra")]
         for _ in range(CASES)
     ]
     built = report_input(campaign_over(_trials(usage)))
-    table = arms_table(built, block_look(built, fact_arms(built)), (), forms=PageForms.of(built))
+    table = arms_key(built, block_look(built, fact_arms(built)), forms=PageForms.of(built)).table
     assert "priced_by" in {column.key for column in table.columns}
-    by_option = {row["option"].value: row for row in table.rows}
+    by_option = {row["arm"].value: row for row in table.rows}
     (fast,) = [row for option, row in by_option.items() if option is not None and FAST in str(option)]
     assert fast["priced_by"].value == "openrouter:reported"
-    assert fast["priced_by"].flag == SERVED_BY_TEMPLATE.format(providers="DeepInfra")
+    assert fast["served_by"].value == "DeepInfra"
     assert ALL_PRICED_TEMPLATE.format(calls=2 * CASES) in (fast["cost_per_1k"].flag or "")
 
 

@@ -8,9 +8,11 @@
   "doc": {
     "schema": "report-doc/1",
     "story": "decision",
-    "headline": "Ship Brisk-S with high reasoning and one retry: the cheapest configuration that clears the pass-rate gate by more than noise, at {cost_per_month.brisk-s.high.r1|usd_whole} a month.",
-    "lede": "It passes {measure.pass_rate.brisk-s.high.r1.mean} of tasks, its whole interval above the {criteria.pass_rate.threshold} gate. The cheaper low-reasoning setting passes only on its estimate, by {settle.criteria.pass_rate.brisk-s.low.r1.overall.distance|abs} points; if the gate is meant that way, it saves {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_cost_gap|abs} a month.",
+    "headline": "Ship Brisk-S with high reasoning and one retry",
+    "lede": "It passes {measure.pass_rate.brisk-s.high.r1.mean} of tasks, its whole interval above the {criteria.pass_rate.threshold} gate.",
     "flag": null,
+    "compare": null,
+    "also_tested": null,
     "recommends": [
       "brisk-s.high.r1"
     ],
@@ -20,19 +22,19 @@
         {
           "id": "no_control",
           "label": null,
-          "material_if": "Only if the choice is meant relative to the planner now in production, which was not run; the gate is absolute and every configuration is read against it.",
+          "material_if": "the choice is meant relative to the planner now in production, which was not run",
           "checked": null
         },
         {
           "id": "point_estimate:pass_rate",
           "label": null,
-          "material_if": "Only for the low-reasoning alternative, whose interval {spread.brisk-s.low.r1.pass_rate.overall.interval} straddles the gate; the recommendation clears it on its whole computed interval.",
+          "material_if": "Only for the low-reasoning alternative, whose interval {spread.brisk-s.low.r1.pass_rate.overall.interval} straddles the gate",
           "checked": null
         },
         {
           "id": "best_of_n",
           "label": null,
-          "material_if": "If the recommendation's clearance of {settle.criteria.pass_rate.brisk-s.high.r1.overall.distance|abs} point is mostly selection luck among {n_candidates|words} configurations, so a fresh case set reads it below the gate.",
+          "material_if": "the recommendation's clearance of {settle.criteria.pass_rate.brisk-s.high.r1.overall.distance|abs} point is mostly selection luck among {n_candidates|words} configurations",
           "checked": null
         }
       ]
@@ -40,29 +42,29 @@
     "decision": [
       {
         "slot": "recommendation",
+        "title": null,
         "text": "Ship Brisk-S with high reasoning and one retry. It passes {measure.pass_rate.brisk-s.high.r1.mean} of tasks, clear of the {criteria.pass_rate.threshold} gate on its whole interval, at {cost_per_1k.brisk-s.high.r1} per thousand calls ({cost_per_month.brisk-s.high.r1|usd_whole} a month)."
       },
       {
         "slot": "why_not",
-        "text": "Brisk-S with low reasoning and one retry is the cheapest configuration that passes on its estimate, and so the declared rule's pick, but it clears by {settle.criteria.pass_rate.brisk-s.low.r1.overall.distance|abs} points: a fresh run this size would read it below the gate {settle.criteria.pass_rate.brisk-s.low.r1.overall.wrong_side} of the time, and settling it would take {settle.criteria.pass_rate.brisk-s.low.r1.overall.cases_needed_two_sided} cases. High reasoning instead costs {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_cost_gap|abs} more a month."
+        "title": null,
+        "text": "Brisk-S with low reasoning and one retry is the cheapest configuration that passes on its estimate, and so the declared rule's pick, but it clears by {settle.criteria.pass_rate.brisk-s.low.r1.overall.distance|abs} points."
       },
       {
         "slot": "why_not",
-        "text": "Atlas-M: no setting is separated from Brisk-S at the same settings, and its cheapest passing setting costs {cost_per_month.atlas-m.low.r1|usd_whole} a month. Nano-XS: no setting reaches the gate; its best passes {measure.pass_rate.nano-xs.high.r1.mean}."
+        "title": null,
+        "text": "Atlas-M: no setting is separated from Brisk-S at the same settings, and its cheapest passing setting costs {cost_per_month.atlas-m.low.r1|usd_whole} a month."
       },
       {
         "slot": "watch",
-        "text": "The pick is the best of {n_candidates|words} configurations near one line, so a fresh case set may read it lower; if today's estimate is the truth, a fresh run this size reads it below the gate {settle.criteria.pass_rate.brisk-s.high.r1.overall.wrong_side} of the time. Multi-hop questions are its weakest task at {task.multihop.brisk-s.high.r1.pass_rate.mean}, and its slow tail reaches {measure.latency_ms.brisk-s.high.r1.p95}."
-      },
-      {
-        "slot": "next",
-        "text": "Confirm the pick on a fresh case set of today's size; if it holds above the gate, ship. In parallel, the gate's owner says whether the gate is read on the estimate, which decides whether the low-reasoning setting is eligible."
+        "title": null,
+        "text": "The pick is the best of {n_candidates|words} configurations near one line, so a fresh case set may read it lower; if today's estimate is the truth."
       }
     ],
     "claims": [
       {
         "id": "gate-and-cost",
-        "text": "Of the {n_candidates|words} configurations, {count.passing.pass_rate|words} reach the {criteria.pass_rate.threshold} pass-rate gate, and the two Brisk-S ones with reasoning and a retry cost a fraction of the three Atlas-M ones.",
+        "text": "Of the {n_candidates|words} configurations, {count.passing.pass_rate|words} reach the {criteria.pass_rate.threshold} pass-rate gate. The two Brisk-S ones with reasoning and a retry cost a fraction of the three Atlas-M ones. Ship Brisk-S with high reasoning and one retry: the cheapest configuration that clears the pass-rate gate by more than noise, at {cost_per_month.brisk-s.high.r1|usd_whole} a month. The cheaper low-reasoning setting passes only on its estimate, by {settle.criteria.pass_rate.brisk-s.low.r1.overall.distance|abs} points; if the gate is meant that way, it saves {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_cost_gap|abs} a month. Brisk-S with low reasoning and one retry is the cheapest configuration that passes on its estimate, and so the declared rule's pick, but it clears by {settle.criteria.pass_rate.brisk-s.low.r1.overall.distance|abs} points: a fresh run this size would read it below the gate {settle.criteria.pass_rate.brisk-s.low.r1.overall.wrong_side} of the time, and settling it would take {settle.criteria.pass_rate.brisk-s.low.r1.overall.cases_needed_two_sided} cases. High reasoning instead costs {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_cost_gap|abs} more a month. Nano-XS: no setting reaches the gate; its best passes {measure.pass_rate.nano-xs.high.r1.mean}. The pick is the best of {n_candidates|words} configurations near one line, so a fresh case set may read it lower; if today's estimate is the truth, a fresh run this size reads it below the gate {settle.criteria.pass_rate.brisk-s.high.r1.overall.wrong_side} of the time. Multi-hop questions are its weakest task at {task.multihop.brisk-s.high.r1.pass_rate.mean}, and its slow tail reaches {measure.latency_ms.brisk-s.high.r1.p95}. Confirm the pick on a fresh case set of today's size; if it holds above the gate, ship. In parallel, the gate's owner says whether the gate is read on the estimate, which decides whether the low-reasoning setting is eligible.",
         "weight": "lead",
         "evidence": [
           {
@@ -90,7 +92,7 @@
       },
       {
         "id": "clear-of-line",
-        "text": "Only high reasoning clears the gate by more than noise: its interval's lower end is {spread.brisk-s.high.r1.pass_rate.overall.low}, while low reasoning sits on the line at {measure.pass_rate.brisk-s.low.r1.mean}.",
+        "text": "Only high reasoning clears the gate by more than noise: its interval's lower end is {spread.brisk-s.high.r1.pass_rate.overall.low}. Low reasoning sits on the line at {measure.pass_rate.brisk-s.low.r1.mean}.",
         "weight": "lead",
         "evidence": [
           {
@@ -146,7 +148,7 @@
       },
       {
         "id": "atlas-buys-nothing",
-        "text": "Atlas-M is not separated from Brisk-S at the same settings, so its extra cost buys nothing measurable: the best Atlas-M setting costs {price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.monthly_cost_gap|abs} more a month than the pick.",
+        "text": "Atlas-M is not clear from Brisk-S at the same settings, so its extra cost buys nothing measurable. The best Atlas-M setting costs {price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.monthly_cost_gap|abs} more a month than the pick.",
         "weight": "support",
         "evidence": [
           {
@@ -170,7 +172,7 @@
             },
             "reference": null,
             "emphasis": "",
-            "caption": "Pass-rate change from moving the model or the reasoning level alone, with a retry on, with unpaired intervals; the step from low to high reasoning is not separated either."
+            "caption": "Pass-rate change from moving the model or the reasoning level alone, with a retry on, with unpaired intervals; the step from low to high reasoning is not clear either."
           }
         ],
         "caveats": [],
@@ -273,7 +275,7 @@
       {
         "control": "Price of a pass-rate point",
         "binds": "How far up the cost frontier to go",
-        "outcome": "Low to high reasoning on Brisk-S costs {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point} a month per point; Brisk-S to Atlas-M at high reasoning costs {price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.monthly_per_point} a month per point. Neither step's gain is separated from zero; the first buys distance from the gate, not a measured improvement."
+        "outcome": "Low to high reasoning on Brisk-S costs {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point} a month per point; Brisk-S to Atlas-M at high reasoning costs {price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.monthly_per_point} a month per point. Neither step's gain is clear; the first buys distance from the gate, not a measured improvement."
       }
     ],
     "omitted": [

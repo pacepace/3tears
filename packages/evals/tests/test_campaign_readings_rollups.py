@@ -53,6 +53,7 @@ def _a_drop_past_the_margin() -> Shape:
             AspectTrials("tone", [ArmTrials("production", passing=10), ArmTrials("v2", passing=10)]),
         ],
         control=True,
+        planned=1,
     )
 
 

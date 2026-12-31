@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import re
 import typing
+from types import MappingProxyType
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
 from threetears.evals.analysis.arms import (
     ELISION,
@@ -26,25 +27,30 @@ from threetears.evals.analysis.arms import (
     elide_level,
     naming_levels,
 )
-from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, ComparisonVerdict
+from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME, AnalysisContextBundle, ComparisonVerdict
+from threetears.evals.analysis.bundle.surface import bundle_decision_surface
+from threetears.evals.analysis.report.parts.appendix_words import listed
+from threetears.evals.analysis.report.parts.words import AT_EACH_LOOK
 from threetears.evals.kernel.analysis_measures import BarDecision
 from threetears.evals.analysis.stats import UNIFORM_MOVE_NEEDS_RANGE
 from threetears.evals.analysis.style import (
+    COUNTED_SINCE,
     named_arm_labels,
     printed_arm_labels,
-    cannot_tell_apart,
+    left_undecided,
     lever_reader_name,
     humanize,
     judged_name,
     measure_name,
 )
-from threetears.evals.kernel.host.kinds import EMPTY_VALUE_DISPLAY, NO_VALUE_DISPLAY
+from threetears.evals.analysis.report.number_forms.fixed import FixedForms
+from threetears.evals.analysis.report.level_words import EMPTY, NOT_CHANGED, is_empty, is_unset
 from threetears.evals.kernel.campaign import (
     ConfidenceTier,
 )
-from threetears.evals.kernel.declaration import CampaignArm
-from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MATCH_MEASURE, goal_check_of
-from threetears.evals.kernel.surface import DecisionSurface, GuardrailDecision
+from threetears.evals.kernel.declaration import PASS_RATE_READING, CampaignArm
+from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MATCH_MEASURE, goal_check_measure, goal_check_of
+from threetears.evals.kernel.surface import DecisionSurface, GuardrailCheck, GuardrailDecision
 
 if TYPE_CHECKING:
     from threetears.evals.analysis.campaign_bundle import ArmSpelling, CampaignBundle
@@ -101,10 +107,10 @@ CONFIDENCE_WORDS = worded(
 #: Filled by :func:`comparison_words`.
 COMPARISON_VERDICT_WORDS = worded(
     {
-        "improved": "{arm} better than {control}{better_end}",
-        "regressed": "{arm} worse than {control}{better_end}",
+        "improved": "{arm} shown better than {control}{better_end}",
+        "regressed": "{arm} shown worse than {control}{better_end}",
         "equivalent": "{arm} and {control} equivalent, within the measure's margin",
-        "not_separated": cannot_tell_apart(["{arm}"], "{control}"),
+        "not_separated": left_undecided(["{arm}"], "{control}"),
         "untested": "untested",
     },
     ComparisonVerdict,
@@ -123,46 +129,94 @@ _STORED_REASON_WORDS: dict[str, str] = {
         "declare value_range on this measure for a uniform move to be tested: every case moved by the same amount, "
         "and with no declared range no test of a mean can tell that from no move (the exact sign-flip test asks "
         "whether the move is symmetric about zero, not whether the mean moved, and an unbounded value can hide a rare "
-        "large move the other way), so the evidence cannot tell the two apart, and nothing here says they are alike"
+        "large move the other way), so this change is undecided, and nothing here says they are alike"
     ),
 }
 
+#: The same reason in a written report, which says how likely luck is and never that two arms cannot be told apart.
+_UNIFORM_MOVE_WRITTEN = (
+    "every case moved by the same amount, and the measure declares no range, so the test cannot rule out a rare "
+    "large move the other way; declaring value_range on the measure lets it be tested"
+)
 
-#: A campaign reading's stored reason for a superiority row whose interval reaches zero
-#: (``its interval reaches zero, so v2 and v1 are not separated``), stored with an analysis's readings (its frame):
-#: the arms it names, ``{arm} and {control}``, are kept and said in the glossary's sentence (:func:`cannot_tell_apart`).
-_STORED_UNSEPARATED = re.compile(r"its interval reaches zero, so (?P<arms>.+?) are not separated")
 
-#: A stored reason naming the level a corrected family read a row at (``clears zero at 95%, not at the 97.5% its gains
-#: are read at, corrected across v2's aspects``): a page says what the correction does, never the adjusted level,
-#: which is the Method's (owner ruling, level in headings).
+#: How a campaign reading's stored reason ends for a superiority row called nothing (``its interval reaches zero, so v2
+#: and v1 are not separated``), stored with an analysis's readings (its frame): the arms it names, ``{arm} and
+#: {control}``, are kept and said in the glossary's sentence (:func:`left_undecided`).
+_STORED_UNSEPARATED = re.compile(r", so (?P<arms>[^,;]+?) are not separated")
+
+#: A reason stored with an analysis's readings while a row was corrected across its arm's aspects alone, naming the level
+#: that read it at (``clears zero at 95%, not at the 97.5% its gains are read at, corrected across v2's aspects``): a page
+#: says what the correction does, never the adjusted level, which is the Method's (owner ruling, level in headings).
 _STORED_CORRECTED_LEVEL = re.compile(
     r"clears zero at (?P<nominal>\S+%), not at the \S+% its (?P<side>gain|drop)s are read at, corrected across "
 )
 
-
 #: A family's stored disclosure naming its per-interval level beside its joint one (``Each interval is at 99.55%, so
 #: the family's intervals hold together at 95%.``).
 _STORED_PER_INTERVAL = re.compile(
-    r"Each interval is at \S+%, so the family's intervals hold together at (?P<joint>\S+%)\."
+    r"Each interval is at \S+%, so the family's intervals hold together at (?P<joint>\S+%(?: at each look)?)\."
+)
+
+#: The same sentence's claim, which is one look's: a family under a plan of looks states its own over the plan.
+_STORED_JOINT = re.compile(r"(so the family's intervals hold together at \S+%)\.")
+
+#: A campaign's stored disclosure saying how often it calls anything wrongly, which its looks may not be shown to hold.
+_STORED_CALLED = re.compile(
+    rf"(in at most \S+% of campaigns whose versions behave alike)\.(?: {re.escape(COUNTED_SINCE)})?"
+)
+
+#: What the other stored disclosures say of an interval's own level: a quick comparison's bet's, its even hedge's and a lead's.
+_STORED_AT_LEVEL = (
+    (re.compile(r"Each interval is at \S+%: "), "Each interval holds "),
+    (
+        re.compile(
+            r"Each interval is the even hedge's at \S+%: (every difference no read so far has ruled out), each end a \S+% bound "
+            r"on its own side\."
+        ),
+        r"Each interval is the even hedge's: \g<1>.",
+    ),
+    (re.compile(r"Each interval is at \S+%, read on its own\."), "Each interval is read on its own."),
+)
+
+#: Its sentence on each interval's own level.
+_STORED_OWN_LEVEL = re.compile(
+    r"Each interval is read on its own, at \S+% unless it states another level: every difference its row's test does not "
+    r"reject there, so it leaves out zero exactly where the row is called\."
 )
 
 
+def disclosure_at_each_look(disclosure: str) -> str:
+    """A family's stored disclosure where its level is not shown to hold over the looks taken
+    (:func:`~threetears.evals.analysis.caveats.plan_unshown`): how often a campaign calls anything wrongly
+    is said not to be shown over them, and what a quick comparison's intervals hold together at is said of each look. The
+    stored sentence is not reworded: looks are counted after it, and are no part of the input's digest.
+
+    :param disclosure: The disclosure as stored.
+    :return: The disclosure, its level said to be shown no further than it is.
+    """
+    said = _STORED_JOINT.sub(rf"\g<1>{AT_EACH_LOOK}.", disclosure)
+    return _STORED_CALLED.sub(r"\g<1>, which is not shown to hold over the looks taken.", said)
+
+
 def disclosure_words(disclosure: str) -> str:
-    """A family's disclosure, as the bundle stores it, as a page says it: what the family's intervals guarantee
-    together, never each interval's own adjusted level, which is the Method's and the glossary's (owner ruling, level
-    in headings). Any other disclosure reads unchanged.
+    """A family's disclosure, as the bundle stores it, as a page says it: what the family guarantees together, never each
+    interval's own level, which the method states once for the page
+    (:func:`~threetears.evals.analysis.report.luck_words.range_levels`). Any other disclosure reads unchanged.
 
     :param disclosure: The disclosure as stored.
     :return: The disclosure in the page's words.
     """
-    return _STORED_PER_INTERVAL.sub(r"The family's intervals hold together at \g<joint>.", disclosure)
+    said = _STORED_PER_INTERVAL.sub(r"The family's intervals hold together at \g<joint>.", disclosure)
+    for stored, reworded in _STORED_AT_LEVEL:
+        said = stored.sub(reworded, said)
+    return _STORED_OWN_LEVEL.sub("Each interval leaves out zero exactly where its row is called better or worse.", said)
 
 
 def reason_words(reason: str | None) -> str | None:
     """A reason a bundle stores, as a page says it: each stored text :data:`_STORED_REASON_WORDS` rewords in the
     reader's words wherever it appears, a reading's stored "are not separated" sentence (:data:`_STORED_UNSEPARATED`)
-    says the evidence cannot tell its arms apart, and any other reason reads unchanged.
+    says the evidence leaves its arms undecided, and any other reason reads unchanged.
 
     :param reason: The reason as the bundle stores it, or None where it stores none.
     :return: The reason in the page's words, or None.
@@ -172,12 +226,27 @@ def reason_words(reason: str | None) -> str | None:
     for stored, said in _STORED_REASON_WORDS.items():
         reason = reason.replace(stored, said)
     reason = _STORED_CORRECTED_LEVEL.sub(r"clears zero at \g<nominal> on its own, not once corrected across ", reason)
-    return _STORED_UNSEPARATED.sub(r"its interval reaches zero, so the evidence cannot tell \g<arms> apart", reason)
+    return _STORED_UNSEPARATED.sub(r", so the evidence leaves \g<arms> undecided", reason)
+
+
+def written_reason(reason: str | None) -> str | None:
+    """A reason a bundle stores, as a written report's figures say it: as :func:`reason_words`, but where the reason is
+    that a pass rate's interval reaches zero, that much alone, never that its two arms cannot be told apart: the report
+    says how likely luck is, and the interval allows for every comparison the campaign is decided on.
+
+    :param reason: The reason as the bundle stores it, or None where it stores none.
+    :return: The reason in the report's words, or None.
+    """
+    if reason is None:
+        return None
+    reason = _STORED_UNSEPARATED.sub("", reason)
+    reason = reason.replace(UNIFORM_MOVE_NEEDS_RANGE, _UNIFORM_MOVE_WRITTEN)
+    return reason_words(reason)
 
 
 def comparison_words(verdict: ComparisonVerdict, arm: str, control: str, *, higher_is_better: bool = True) -> str:
-    """A contrast's verdict in words, each arm by its label: ``v2 better than v1``, ``v2 worse than v1 (lower is
-    better)``, ``the evidence cannot tell v2 and v1 apart``.
+    """A contrast's verdict in words, each arm by its label: ``v2 shown better than v1``, ``v2 shown worse than v1 (lower is
+    better)``, ``the evidence leaves v2 and v1 undecided``.
 
     :param verdict: What the contrast's test came to.
     :param arm: The arm read against the control, as the page names it.
@@ -190,7 +259,7 @@ def comparison_words(verdict: ComparisonVerdict, arm: str, control: str, *, high
 
 
 #: Where an arm stands against the control on a reading the bet read and did not decide: the lead's direction, said
-#: before its estimate, its interval and its evidence, never "cannot tell apart", which a reader takes for "the same".
+#: before its estimate, its interval and its evidence, never a bare "undecided", which a reader takes for "the same".
 _StandingSide = Literal["ahead", "behind", "level"]
 
 #: Filled by :func:`standing_words`.
@@ -208,9 +277,9 @@ _STANDING_WORDS = worded(
 #: points ahead of v1.`` Filled by :func:`standing_words`'s caller through :func:`estimate_sentence`.
 _ESTIMATE_WORDS = worded(
     {
-        "ahead": "{now}ver {cases} paired cases, {arm} is {size} ahead of {control}.",
-        "behind": "{now}ver {cases} paired cases, {arm} is {size} behind {control}.",
-        "level": "{now}ver {cases} paired cases, {arm} and {control} are level.",
+        "ahead": "Over {cases} paired cases, {arm} is {size} ahead of {control}.",
+        "behind": "Over {cases} paired cases, {arm} is {size} behind {control}.",
+        "level": "Over {cases} paired cases, {arm} and {control} are level.",
     },
     _StandingSide,
     "an estimate",
@@ -224,14 +293,19 @@ def standing_side(delta: float | None, *, higher_is_better: bool) -> _StandingSi
     return "ahead" if (delta > 0) == higher_is_better else "behind"
 
 
-#: Where an arm stands on a question's primary that its bet has not yet decided, which the bet can still decide: what the
-#: proof line says beside the advice above it, never "undecided", which beside an advice to switch reads as "nobody knows
-#: what to do". Filled by :func:`standing_words`.
+#: What a question's primary still waits for, said after what its change comes to so far
+#: (:data:`PROOF_PENDING`, :func:`standing_words`): its bet can yet decide it.
+_PENDING = "proof pending"
+PROOF_PENDING = f"; {_PENDING}"
+
+#: Where an arm stands on a question's primary that its bet has not yet decided, which the bet can still decide, where
+#: no luck speaks for it: what the proof line says beside the advice above it, never "undecided", which beside an advice
+#: to switch reads as "nobody knows what to do". Filled by :func:`standing_words`.
 _UNPROVEN_WORDS = worded(
     {
-        "ahead": "{arm} ahead of {control}{better_end}, proof pending",
-        "behind": "{arm} behind {control}{better_end}, proof pending",
-        "level": "{arm} level with {control}, proof pending",
+        "ahead": "{arm} ahead of {control}{better_end}, " + _PENDING,
+        "behind": "{arm} behind {control}{better_end}, " + _PENDING,
+        "level": "{arm} level with {control}, " + _PENDING,
     },
     _StandingSide,
     "an unproven standing",
@@ -241,8 +315,8 @@ _UNPROVEN_WORDS = worded(
 def standing_words(
     side: _StandingSide, arm: str, control: str, *, higher_is_better: bool = True, provable: bool = False
 ) -> str:
-    """An undecided contrast the bet read, in words: ``v2 ahead of v1, undecided``; on a question's primary, which the bet
-    can still decide (``provable``), ``v2 ahead of v1, proof pending``.
+    """An undecided contrast the bet read that its luck says nothing of, in words: ``v2 ahead of v1, undecided``; on a
+    question's primary, which the bet can still decide (``provable``), ``v2 ahead of v1, proof pending``.
 
     :param side: Where the arm stands (:func:`standing_side`).
     :param arm: The arm read against the control, as the page names it.
@@ -270,45 +344,107 @@ def proof_bar_words(figure: str) -> str:
 
 #: What the advice line does, by its value (``FamilyComparison.advice``). Filled by :func:`advice_words`.
 _ADVICE_ACTIONS = worded(
-    {"switch": "Advice: switch to {arm}.", "keep": "Advice: keep {control}."},
+    {"switch": "Advice{on}: switch to {arm}.", "keep": "Advice{on}: keep {control}."},
     Literal["switch", "keep"],
     "an advice",
 )
 
 
-def advice_words(advice: Literal["switch", "keep"], arm: str, control: str) -> str:
-    """The advice line's action, the one owner of it: ``Advice: switch to v2.`` or ``Advice: keep v1.``
+#: What the same sentence says of a switch advised before the gap is called: the advice takes less evidence than a call.
+_COULD_BE_LUCK = ", though the gap could still be luck"
+
+
+def advice_words(
+    advice: Literal["switch", "keep"],
+    arm: str,
+    control: str,
+    *,
+    on: str = "",
+    uncalled: bool = False,
+    alone: str | None = None,
+) -> str:
+    """The advice line's action, the one owner of it: ``Advice: switch to v2.`` or ``Advice: keep v1.``; on a page of
+    several aspects, ``Advice on billing: switch to v2.``; ahead of a call, ``Advice: switch to v2, though the gap could still
+    be luck.``; after a breach the arm is said to have made, ``Advice on Right score alone: switch to v2.``
 
     :param advice: What the advice says.
     :param arm: The arm it advises switching to, as the page names it.
     :param control: The control it advises keeping, as the page names it.
+    :param on: The aspect it is about, opening on its space (`` on billing``); empty on a page of one aspect.
+    :param uncalled: Whether it switches on a gap not called better, on a question with no margin.
+    :param alone: The reading the advice rests on, as the page heads it, where the arm broke a guardrail that reading does
+        not hold: the advice is said to be on it alone. None elsewhere.
     :return: The sentence, with its closing stop.
     """
-    return _ADVICE_ACTIONS[advice].format(arm=arm, control=control)
+    on = on if alone is None else f" on {alone}{on} alone"
+    said = _ADVICE_ACTIONS[advice].format(arm=arm, control=control, on=on)
+    return f"{said.removesuffix('.')}{_COULD_BE_LUCK}." if uncalled else said
 
 
-def advice_worst_words(
-    side: _StandingSide, arm: str, control: str, size: str, *, allowed: str | None = None, keep: bool = False
-) -> str:
+class Accepted(NamedTuple):
+    """The drop a question accepts, its margin, on the reading the advice reads.
+
+    :ivar size: It in the reading's units, in the page's form, its unit with it (``25 points``).
+    :ivar scale: On a reading that is no 0 to 1 rate, whose units the margin was not written in, what share of the scale it
+        is: `` (5% of its 1 to 5 scale)``. Empty on a rate.
+    """
+
+    size: str
+    scale: str = ""
+
+    @property
+    def said(self) -> str:
+        """What a sentence calls it: ``the 5 points you accept``, ``the 0.2 you accept (5% of its 1 to 5 scale)``."""
+        return f"the {self.size} you accept{self.scale}"
+
+
+def advice_worst_words(side: _StandingSide, control: str, size: str) -> str:
     """The advice line's one caveat where its interval matters most: how far the arm could be behind the control at
     worst (the interval's low end), or the gain the low end still holds where it is above zero: ``At worst it is 25
-    points behind v1.``, ``At worst it is 21 points ahead of v1.``; past a question's margin, ``..., past the 5 points
-    you allow.``; advising keep, ``v2 could be up to 16 points behind v1, past the 5 points you allow.``
+    points behind v1.``, ``At worst it is 21 points ahead of v1.`` A question with a margin says what its margin's test
+    shows instead (:func:`advice_margin_words`).
 
     :param side: Which side of the control the low end lies on (:func:`standing_side` of it).
-    :param arm: The arm, as the page names it.
     :param control: The control, as the page names it.
     :param size: The low end's size in the page's form, its unit with it; unread where ``side`` is level.
-    :param allowed: The question's margin in the page's form, where the low end lies past it.
+    :return: The sentence, with its closing stop.
+    """
+    if side == "level":
+        return f"At worst it is level with {control}."
+    return f"At worst it is {size} {'ahead of' if side == 'ahead' else 'behind'} {control}."
+
+
+def advice_margin_words(arm: str, accepted: Accepted, *, shown: bool, worse: bool, keep: bool) -> str:
+    """The advice line's one caveat on a question with a margin: what the margin's own test shows, with no worst case of its
+    own beside the likely range's: ``It is worse, but by less than the 25 points you accept.``, ``It is no more than 25
+    points worse, the most you accept.``, or, where that test does not show it, ``It could still be worse by more than the 25
+    points you accept.``
+
+    :param arm: The arm, as the page names it, which a line that keeps the control says it of.
+    :param accepted: The margin.
+    :param shown: Whether that test shows the arm inside the margin.
+    :param worse: Whether the arm is shown worse all the same.
     :param keep: Whether the advice keeps the control, so the caveat is why.
     :return: The sentence, with its closing stop.
     """
-    past = f", past the {allowed} you allow" if allowed is not None else ""
     if keep:
-        return f"{arm} could be up to {size} behind {control}{past}."
-    if side == "level":
-        return f"At worst it is level with {control}."
-    return f"At worst it is {size} {'ahead of' if side == 'ahead' else 'behind'} {control}{past}."
+        return f"{arm} could be worse by more than {accepted.said}."
+    if not shown:
+        return f"It could still be worse by more than {accepted.said}."
+    if worse:
+        return f"It is worse, but by less than {accepted.said}."
+    return f"It is no more than {accepted.size} worse, the most you accept{accepted.scale}."
+
+
+def margin_test_words(arm: str, size: str) -> str:
+    """What the test a question's margin is read by allows, for the method of a page whose rows draw a yes/no reading by its
+    own bet: ``The margin is read by its own test, which allows v2 to be as much as 15 points worse.``
+
+    :param arm: The arm, as the page names it.
+    :param size: How far behind the control that test leaves the arm at worst, in the page's form, its unit with it.
+    :return: The sentence, with its closing stop.
+    """
+    return f"The margin is read by its own test, which allows {arm} to be as much as {size} worse."
 
 
 def advice_held_words(side: _StandingSide, arm: str, *, grade: str, figure: str, bar: str, hard: bool) -> str:
@@ -332,43 +468,100 @@ def advice_held_words(side: _StandingSide, arm: str, *, grade: str, figure: str,
     return f"{arm} is ahead, but {which} needs evidence of {bar} and this is {grade} ({figure})."
 
 
-def advice_decided_words(arm: str, control: str, *, better: bool, cases: int | None) -> str:
-    """The advice line's one caveat where a standing decision holds it against where the arm stands now: the decision,
-    and when it was made. ``It was proven better than v1, decided at 6 cases.`` (advising switch while behind) or ``v2
-    was proven worse than v1, decided at 6 cases.`` (advising keep while ahead).
+def advice_lost_words(arm: str, *, accepted: Accepted | None = None, switching: bool = False) -> str:
+    """The advice line's one caveat on a row held for the trials the test setup lost
+    (:func:`~threetears.evals.analysis.shown.lost_trials`): that they leave the arm's lead open, or, on a question with a
+    margin, whether it is within it, which is what a switch there rests on.
 
     :param arm: The arm, as the page names it.
-    :param control: The control, as the page names it.
-    :param better: Whether the decision is better (advising switch), else worse (advising keep).
-    :param cases: The paired cases it was decided at, where recorded.
+    :param accepted: The question's margin; None where it has none, and the arm leads.
+    :param switching: Whether the advice is to switch, on a margin no lost trial could take the arm past.
     :return: The sentence, with its closing stop.
     """
-    subject = "It" if better else arm
-    when = f", decided at {cases} cases" if cases is not None else ""
-    return f"{subject} was proven {'better' if better else 'worse'} than {control}{when}."
+    if switching and accepted is not None:
+        return f"The trials that were not graded could not take {arm} past {accepted.said}."
+    if accepted is not None:
+        return f"The trials that were not graded leave open whether {arm} is within {accepted.said}."
+    return f"{arm} is ahead, but the trials that were not graded leave that open."
 
 
-#: What an engine comparison's first line says in place of advice: its test is read once, at a fixed count, by a bet
-#: whose stakes are tuned to that count, and keeps no running evidence an advice could be read off with its promise.
-NO_ADVICE_SENTENCE = (
-    "No advice: this comparison's test is read once at a fixed count, which keeps no running evidence to advise on, "
-    "so read what is proven."
+def advice_fallen_words(bar: str, cases: int) -> str:
+    """The advice line's one caveat where a switch stands on evidence that has fallen since: ``Its evidence reached the 3 a
+    switch needs at 4 cases, and has fallen since.``
+
+    :param bar: The bar the advice switches at, in the page's form.
+    :param cases: The paired cases at which it was reached.
+    :return: The sentence, with its closing stop.
+    """
+    return f"Its evidence reached the {bar} a switch needs at {cases} cases, and has fallen since."
+
+
+#: The advice line's one caveat where the earlier cases and the later ones show different changes, so the control is kept.
+ADVICE_CASES_DISAGREE = "The cases disagree: run it again as a new comparison."
+
+
+#: What an engine comparison's first line says where a quick one's advises: what to read, which is the proof under it.
+#: Its test is tuned to the count it is read at, and keeps no running evidence an advice could be read off with its
+#: promise. It says what to do, never what is missing (owner, 2026-12-22: engine comparisons give no advice).
+DECIDE_BY_PROOF_SENTENCE = "Decide by what is proven: this comparison is tested at a set number of cases."
+
+
+#: Whose read a planning estimate is for: this campaign's next look, or a new campaign's one.
+SizedFor = Literal["next_look", "new_campaign"]
+
+#: That read, as the estimate opens with it.
+_SIZED_FOR: Final[Mapping[SizedFor, str]] = MappingProxyType(
+    {
+        "next_look": ", at this campaign's next look",
+        "new_campaign": ", in a new campaign with one look planned, as this one's are spent",
+    }
 )
 
 
-def estimate_sentence(side: _StandingSide, arm: str, control: str, *, cases: int, size: str, now: bool = False) -> str:
-    """The estimate's sentence: ``Over 8 paired cases, v2 is 29 points ahead of v1.``; after a decision made earlier,
-    where it stands now: ``Now, over 40 paired cases, v2 is 15 points ahead of v1.``
+def cases_to_decide_sentence(
+    arm: str,
+    control: str,
+    needs: Sequence[tuple[str, bool, str]],
+    *,
+    paired: bool = True,
+    sized_for: SizedFor | None = None,
+) -> str:
+    """About how many cases would decide readings a comparison leaves undecided, said as an estimate to plan by and
+    with how often a run of them does: ``Planning estimate for v2 against v1: if new cases come out like these, about
+    26 cases in all would decide A and B four times in five; more than 500 cases, C.`` Where the read is one of a
+    campaign's looks it says which: ``Planning estimate for v2 against v1, at this campaign's next look: ...``
+
+    :param arm: The arm, as the page names it.
+    :param control: The control, as the page names it.
+    :param needs: Each count, fewest first: its figure in the page's form, whether more than it is needed (the count
+        an estimate stops at), and the readings it would decide, as a list reads.
+    :param paired: Whether both arms ran the same cases; else each count is each arm's.
+    :param sized_for: The look the count is for; None where the comparison is read after every case, so no look is.
+    :return: The sentence, with its closing stop.
+    """
+    counted = "in all" if paired else "on each arm"
+    if sized_for == "new_campaign" and paired:
+        counted = "of its own"
+    said = [
+        f"{'more than' if beyond else 'about'} {figure} cases"
+        + (f" {counted} would decide {readings} four times in five" if index == 0 else f", {readings}")
+        for index, (figure, beyond, readings) in enumerate(needs)
+    ]
+    which = "" if sized_for is None else _SIZED_FOR[sized_for]
+    return f"Planning estimate for {arm} against {control}{which}: if new cases come out like these, {'; '.join(said)}."
+
+
+def estimate_sentence(side: _StandingSide, arm: str, control: str, *, cases: int, size: str) -> str:
+    """The estimate's sentence: ``Over 8 paired cases, v2 is 29 points ahead of v1.``
 
     :param side: Where the arm stands (:func:`standing_side`).
     :param arm: The arm, as the page names it.
     :param control: The control, as the page names it.
     :param cases: The paired cases the bet read.
     :param size: The change's size in the page's form, its unit with it (``29 points``).
-    :param now: Whether a decision made at an earlier count heads it, so this is where the arm stands now.
     :return: The sentence, with its closing stop.
     """
-    return _ESTIMATE_WORDS[side].format(arm=arm, control=control, cases=cases, size=size, now="Now, o" if now else "O")
+    return _ESTIMATE_WORDS[side].format(arm=arm, control=control, cases=cases, size=size)
 
 
 def evidence_sentence(
@@ -392,8 +585,7 @@ def evidence_sentence(
 
 
 def decided_words(cases: int, figure: str) -> str:
-    """When a decision was made, said after it: ``, decided at 24 cases when the evidence reached 22``. A decision
-    stands once made; the figures after it say where the arm stands now.
+    """When a decision was made, said after it: ``, decided at 24 cases when the evidence reached 22``.
 
     :param cases: The paired cases it was decided at.
     :param figure: The evidence it had reached then, in the page's form.
@@ -421,6 +613,75 @@ def guardrail_words(decision: GuardrailDecision, arm: str, control: str) -> str:
     return GUARDRAIL_DECISION_WORDS[decision].format(arm=arm, control=control)
 
 
+#: How a stored reason names the two sides of a guardrail, each said by its label where a page names them.
+_STORED_SIDE = re.compile(r"\bthe (arm|control)\b")
+
+
+def guardrail_reason_words(check: GuardrailCheck, *, arm: str, control: str) -> str:
+    """Why a guardrail is undecided, as the bundle stores it, each arm by its label.
+
+    :param check: The guardrail.
+    :param arm: The arm checked, by its label.
+    :param control: The control, by its label.
+    :return: The reason, with no closing stop.
+    """
+    named = {"arm": arm, "control": control}
+    return _STORED_SIDE.sub(lambda side: named[side[1]], reason_words(check.undecided_reason) or "")
+
+
+def guardrail_count_words(
+    check: GuardrailCheck, *, arm: str, control: str, case_name: Callable[[str], str], forms: FixedForms
+) -> str:
+    """What a guardrail that must never get worse came to, in words for beside its decision: ``worse on 3 of 60 cases,
+    double-charge among them``. After it, what a reader must know of the count: how often each arm was tried where that
+    differs, and that luck alone could make the breach where the control fell short itself.
+
+    :param check: The guardrail, decided on a count (:attr:`~threetears.evals.kernel.surface.GuardrailCheck.count`).
+    :param arm: The arm checked, by its label.
+    :param control: The control, by its label.
+    :param case_name: Names a case as the page does.
+    :param forms: The page's forms, which hand out its figures.
+    :return: The words, with no closing stop.
+    :raises ValueError: The guardrail was not decided on a count.
+    """
+    count = check.count
+    if count is None:
+        raise ValueError(f"the guardrail {check.name!r} was decided on its interval, not on a count of cases")
+    said = []
+    if check.decision == "held" and count.could_be_worse is not None:
+        said.append(
+            f"worse on none of {forms.count(count.cases).text} cases, though up to "
+            f"{forms.bound_share(count.could_be_worse).text} of cases like these could still be"
+        )
+    elif count.worse_case is not None:
+        among = "" if count.worse == 1 else " among them"
+        said.append(
+            f"worse on {forms.count(count.worse).text} of {forms.count(count.cases).text} cases, "
+            f"{case_name(count.worse_case)}{among}"
+        )
+    else:
+        reason = guardrail_reason_words(check, arm=arm, control=control)
+        if count.in_doubt_case is None:
+            return f"worse on no case read, but {reason}"
+        several = "" if count.in_doubt == 1 else "s"
+        among = " among them" if several else ""
+        return (
+            f"worse on {forms.count(count.in_doubt).text} case{several} read, {case_name(count.in_doubt_case)}{among}, "
+            f"which the trials not read could undo: {reason}"
+        )
+    if count.tries is not None:
+        ours, theirs = count.tries
+        times = "time" if theirs == 1 else "times"
+        said.append(f"{arm} was tried {forms.count(theirs).text} {times} and {control} {forms.count(ours).text}")
+    if count.worse:
+        short = count.control_short
+        cases = "" if short is None else f"{forms.count(short).text} case{'' if short == 1 else 's'}"
+        why = "its score has no declared best" if short is None else f"{control} itself fell short on {cases}"
+        if short != 0:
+            said.append(f"{why}, so luck alone could breach this: give it an allowance")
+    return "; ".join(said)
+
+
 #: What a bar came to on one arm, as a reader says it.
 BAR_DECISION_WORDS = worded(
     {
@@ -433,6 +694,10 @@ BAR_DECISION_WORDS = worded(
     BarDecision,
     "a bar decision",
 )
+
+
+#: What a bar came to where its interval clears it and failed trials it leaves out keep it from being called cleared.
+BAR_UNCALLED_WORDS: Final = "undecided: the interval clears the bar only over the trials that were read"
 
 
 def reading_name(name: str) -> str:
@@ -466,6 +731,56 @@ def reading_heading(
     if reading == "judged":
         return judged_heading(name, declared)
     return reading_name(surface.measure_heading(name, reading))
+
+
+def decided_readings(bundle: AnalysisContextBundle) -> tuple[str, ...]:
+    """The readings an aspect's question is decided on where they are fewer than its evidence holds, as its page heads
+    them: a quick question's one reading, or those its design declared.
+
+    :param bundle: The aspect's evidence.
+    :return: The headings; empty where the pass rate or every reading decides, or nothing does.
+    """
+    surface = bundle_decision_surface(bundle)
+    for family in bundle.multiple_comparisons.families:
+        if (measure := family.primary) is not None:
+            # A grader's own measure, whatever its name: one called as the pass rate's reading is keyed is no pass rate.
+            return (reading_heading(surface, measure, declared=bundle.check_name(measure)),)
+        if family.decided_by == "declared" and family.primary_readings:
+            return tuple(primary_heading(bundle, surface, reading) for reading in family.primary_readings)
+    return ()
+
+
+#: The most readings a lead names as those its question is decided on; with more it says how many.
+_NAMED_DECIDING = 2
+
+
+def decided_instead(bundle: AnalysisContextBundle) -> str | None:
+    """What an aspect's question is decided on, said beside a reading that is a lead there.
+
+    :param bundle: The aspect's evidence.
+    :return: ``the question is decided on Right score``; None where no reading is named (:func:`decided_readings`).
+    """
+    if not (named := decided_readings(bundle)):
+        return None
+    by = listed(named) if len(named) <= _NAMED_DECIDING else f"{len(named)} other readings"
+    return f"the question is decided on {by}"
+
+
+def primary_heading(bundle: AnalysisContextBundle, surface: DecisionSurface, reading: str) -> str:
+    """A primary reading, as the design names it, as the page heads it (:func:`reading_heading`): the pass rate, a goal
+    check by its name, a judged dimension or a measure by its own.
+
+    :param bundle: The aspect's evidence.
+    :param surface: Its decision surface.
+    :param reading: The reading, as the design names it.
+    :return: The heading.
+    """
+    if reading == PASS_RATE_READING:
+        return reading_heading(surface, TRIAL_PASS_NAME, "trial")
+    if any(judged.name == reading for judged in bundle.judged_measures):
+        return reading_heading(surface, reading, "judged", declared=bundle.judged_label(reading))
+    measure = reading if reading in bundle.measure_catalog else goal_check_measure(reading)
+    return reading_heading(surface, measure, declared=bundle.check_name(measure))
 
 
 #: The overall pass rate as every surface names it: a name, capitalised as every other reading's is.
@@ -714,33 +1029,57 @@ def campaign_arm_tags(
 # A computed arm name is spelled from its levels (:func:`~threetears.evals.analysis.arms.arm_names`), and that spelling
 # is frozen with the evidence: a derived arm's label, the bundle's arms and the census order read it, so it never
 # changes. What a reader is shown is decided here, at render time only (owner ruling, 2026-11-07): a level too long
-# to print whole is never shown cut, and the engine's placeholder for an empty text level never shows at all.
-
-#: The engine's placeholders for an empty level (:mod:`~threetears.evals.kernel.host.kinds`).
-_PLACEHOLDERS = frozenset({NO_VALUE_DISPLAY, EMPTY_VALUE_DISPLAY})
+# to print whole is never shown cut, and the engine's placeholders never show at all. A level the arm did not set and
+# one it set to nothing are two facts, told apart by :mod:`~threetears.evals.analysis.report.level_words`: an arm that left
+# its directives alone is not one with no directives.
 
 #: What tells two arms that would read alike apart in a computed name: a digest (``(arm 0123456789ab)``, or the bare
 #: ``(0123456789ab)`` a page adds) or a taken label's number (``(2)``). A lettered name needs neither.
 _TELL_APART = re.compile(r"^(?P<name>.*?)(?P<apart> \((?:arm )?[0-9a-f]{12,64}\)| \(\d+\))?$")
 
-#: How an empty text level reads.
+#: How a text lever set to nothing reads in a name; any other lever so set reads its name, then ``empty``.
 EMPTY_LEVEL = "no {lever}"
+
+
+def _placeholder_part(lever: str, display: str, *, text: bool) -> str | None:
+    """A level with no text of its own as a name's part: ``directives not changed`` for one the arm did not set, ``no
+    system prompt`` for a text it set to nothing; None for any other level."""
+    if is_unset(display):
+        return f"{lever} {NOT_CHANGED}"
+    if is_empty(display):
+        return EMPTY_LEVEL.format(lever=lever) if text else f"{lever} {EMPTY}"
+    return None
 
 
 def _whole(display: str) -> str:
     return " ".join(display.split())
 
 
-def _too_long(display: str) -> bool:
-    """Whether a level cannot be printed whole in a name: past the cut, or cut already by its host."""
+def cut_level(display: str) -> bool:
+    """Whether a level cannot be printed whole in a name: past the cut, or cut already by its host.
+
+    :param display: The level, as it is displayed.
+    :return: Whether a name says it by its lever alone.
+    """
     shown = _whole(display)
     return len(shown) > LABEL_LEVEL_CHARS or shown.endswith(ELISION)
 
 
+def joined_change(cut: Sequence[str], whole: Sequence[str]) -> str:
+    """What an arm changed, as its name: ``changed directives and goals, temperature 0.7``.
+
+    :param cut: The levers whose levels are too long to print, by reader name; one named twice is one change.
+    :param whole: Each other level, its lever's name before it.
+    :return: The name, opening in lower case.
+    """
+    *first, last = list(dict.fromkeys(cut)) or [""]
+    changed = f"changed {', '.join(first)} and {last}" if first else f"changed {last}" if last else ""
+    return ", ".join(part for part in (changed, *dict.fromkeys(whole)) if part)
+
+
 def text_levers(levels: Iterable[Mapping[str, object]]) -> frozenset[str]:
     """The levers that hold text among some arms' levels: one some arm carries at a level that reads as words (a
-    prompt, instructions), never a number or a single token. Only such a lever's empty level means the arm carries
-    nothing on it; an empty ``temperature`` is the provider's default, which ``no temperature`` would misstate.
+    prompt, instructions), never a number or a single token. Only such a lever set to nothing reads ``no <lever>``.
 
     :param levels: Each arm's levels, lever to display.
     :return: The text levers.
@@ -749,15 +1088,15 @@ def text_levers(levels: Iterable[Mapping[str, object]]) -> frozenset[str]:
         axis
         for held in levels
         for axis, display in held.items()
-        if isinstance(display, str) and _whole(display) not in _PLACEHOLDERS and " " in _whole(display)
+        if isinstance(display, str) and not is_unset(display) and not is_empty(display) and " " in _whole(display)
     )
 
 
 def _read_part(
     part: str, levels: Mapping[str, object], text: Collection[str], declared: Mapping[str, str] | None
 ) -> tuple[str, bool] | None:
-    """One part of a computed name as a reader reads it, and whether it was a cut: a cut level as its lever alone, an
-    empty text level as ``no <lever>``, each lever by its stored reader name (``declared``); None for a part no level of
+    """One part of a computed name as a reader reads it, and whether it was a cut: a cut level as its lever alone, a
+    placeholder in words (:func:`_placeholder_part`), each lever by its stored reader name (``declared``); None for a part no level of
     ``levels`` spells, and for one several levels spell (two long settings cut to one text): which lever it names
     cannot be told, so it keeps its level's text rather than take one lever's name."""
     matched: list[tuple[str, str]] = []
@@ -773,11 +1112,10 @@ def _read_part(
         return None
     ((axis, shown),) = matched
     reader = lever_reader_name(axis, declared)
-    if _too_long(shown):
+    if cut_level(shown):
         return reader, True
-    if shown in _PLACEHOLDERS and axis in text:
-        return EMPTY_LEVEL.format(lever=reader), False
-    return None
+    said = _placeholder_part(reader, shown, text=axis in text)
+    return (said, False) if said is not None else None
 
 
 def _spelled_reader_name(
@@ -787,11 +1125,12 @@ def _spelled_reader_name(
     *,
     text: Collection[str],
     declared: Mapping[str, str] | None = None,
+    knobs: Mapping[str, str] = MappingProxyType({}),
 ) -> str:
     """What a page prints for a derived arm code spelled from several levers, read from its spelling lever by lever,
     never from its printed name's text: :func:`reader_arm_name`'s rule, each part matched by position. A level too long
-    to print whole is printed as its lever alone, and then the suffix that told the arm from another spelled alike goes
-    (:func:`told_apart` tells such arms apart by their tags); an empty level of a text lever reads ``no <lever>``.
+    to print whole is said as what changed, its lever's name alone (:func:`joined_change`), and then the suffix that told the arm from another spelled alike goes
+    (:func:`told_apart` tells such arms apart by their tags); a placeholder reads in words (:func:`_placeholder_part`).
     Where no level reads otherwise, ``name`` is printed as it is.
 
     :param name: The name the page would print (:func:`printed_arm_labels`).
@@ -800,25 +1139,31 @@ def _spelled_reader_name(
     :param levels: The arm's levels, whole, by lever id.
     :param text: The campaign's text levers.
     :param declared: Each lever's stored reader name, by id (:func:`~threetears.evals.analysis.style.lever_reader_name`).
+    :param knobs: For each resolved setting, the one written into it; the two are one change.
     :return: The name a reader is shown.
     """
     parts: list[str] = []
-    cut = moved = False
+    cut: list[str] = []
+    moved = False
     for lever, level in zip(spelling.levers, spelling.levels, strict=True):
+        if knobs.get(lever) in spelling.levers:
+            # What a setting resolved into is that setting's change, which the name says.
+            moved = True
+            continue
         reader = lever_reader_name(lever, declared)
         display = levels.get(lever)
         shown = _whole(display) if isinstance(display, str) else None
-        if shown is not None and _too_long(shown):
-            parts.append(reader)
-            cut = moved = True
-        elif shown is not None and shown in _PLACEHOLDERS and lever in text:
-            parts.append(EMPTY_LEVEL.format(lever=reader))
+        if cut_level(shown if shown is not None else level) or ELISION in level:
+            cut.append(reader)
+            moved = True
+        elif shown is not None and (said := _placeholder_part(reader, shown, text=lever in text)) is not None:
+            parts.append(said)
             moved = True
         else:
             parts.append(f"{reader} {level}")
     if not moved:
         return name
-    words = ", ".join(parts)
+    words = joined_change(cut, parts)
     # A computed name opens upper case, as every page prints it (``arm_display_name``).
     words = words[:1].upper() + words[1:]
     return words if cut else words + spelling.suffix()
@@ -830,10 +1175,11 @@ def reader_arm_name(
     """What a page prints for an arm whose name code computed from its levels, at render time only.
 
     A level too long to print whole (past :data:`~threetears.evals.analysis.arms.LABEL_LEVEL_CHARS`, or cut by its
-    host) is printed as its lever alone, ``Extractor instructions``, never as a cut of itself; the digest or number a
+    host) is said as what changed, ``Changed extractor instructions``, never as a cut of itself; the digest or number a
     frozen name carried to tell it from another arm cut alike goes, and :func:`told_apart` tells such arms apart by
-    their tags. An empty level of a text lever (:func:`text_levers`) reads ``no <lever>``: ``no system prompt``, never
-    ``(none)``. Any other name, and a name a person gave, is printed as it is.
+    their tags. A level the arm did not set reads ``<lever> not changed``, and one of a text lever (:func:`text_levers`)
+    it set to nothing ``no <lever>``; neither placeholder is shown. Any other name, and a name a person gave, is printed
+    as it is.
 
     :param name: The name as the page would print it (a frozen label through
         :func:`~threetears.evals.analysis.style.arm_display_name`).
@@ -849,8 +1195,11 @@ def reader_arm_name(
     read = [_read_part(part, levels, text, declared) for part in parts]
     if all(one is None for one in read):
         return name
-    cut = any(one is not None and one[1] for one in read)
-    words = ", ".join(one[0] if one is not None else part for part, one in zip(parts, read, strict=True))
+    cut = [one[0] for one in read if one is not None and one[1]]
+    words = joined_change(
+        cut,
+        [one[0] if one is not None else part for part, one in zip(parts, read, strict=True) if not (one and one[1])],
+    )
     # A name opening on a lever's reader name opens upper case, as every computed name does (``arm_display_name``).
     if name[:1].isupper() or (read[0] is not None and read[0][1]):
         words = words[:1].upper() + words[1:]
@@ -863,7 +1212,7 @@ TOLD_APART = "{name} ({tag})"
 
 def told_apart(names: Mapping[str, str], tags: Mapping[str, str], read: Collection[str]) -> dict[str, str]:
     """Names with every one of ``read`` that another arm also prints told apart by its tag (:data:`TOLD_APART`,
-    ``Extractor instructions (B)``), the tag the page prints that arm by; keys of one arm share a tag, and are one arm.
+    ``Changed extractor instructions (B)``), the tag the page prints that arm by; keys of one arm share a tag, and are one arm.
 
     :param names: Each arm's name, by key (a variant key, or a report input's arm id).
     :param tags: Each arm's tag on the page, by the same key.
@@ -904,12 +1253,13 @@ def reader_arm_labels(bundle: CampaignBundle, tags: Mapping[str, str]) -> dict[s
         if (spelling := bundle.arm_spellings.get(arm.variant_key)) is not None
         for key in bundle.arm_keys(arm)
     }
+    knobs = {lever: facts.knob for lever, facts in bundle.lever_facts.items() if facts.knob is not None}
     names = dict(printed)
     for key, name in printed.items():
         if key not in given and key in entries:
             levels = {level.axis_id: level.display for level in naming_levels(entries[key], distinguishing)}
             names[key] = (
-                _spelled_reader_name(name, spellings[key], levels, text=text, declared=bundle.lever_names)
+                _spelled_reader_name(name, spellings[key], levels, text=text, declared=bundle.lever_names, knobs=knobs)
                 if key in spellings
                 else reader_arm_name(name, levels, text=text, declared=bundle.lever_names)
             )
@@ -967,12 +1317,20 @@ def counted(n: int, of: int, what: str) -> str:
 
 __all__ = [
     "BAR_DECISION_WORDS",
-    "NO_ADVICE_SENTENCE",
-    "advice_decided_words",
+    "BAR_UNCALLED_WORDS",
+    "DECIDE_BY_PROOF_SENTENCE",
+    "disclosure_at_each_look",
+    "ADVICE_CASES_DISAGREE",
+    "advice_fallen_words",
     "advice_held_words",
+    "advice_lost_words",
+    "advice_margin_words",
+    "Accepted",
     "advice_words",
     "advice_worst_words",
+    "decided_instead",
     "decided_words",
+    "PROOF_PENDING",
     "proof_bar_words",
     "evidence_sentence",
     "estimate_sentence",
@@ -987,6 +1345,8 @@ __all__ = [
     "LOWER_IS_BETTER",
     "arm_tags",
     "campaign_arm_tags",
+    "SizedFor",
+    "cases_to_decide_sentence",
     "TOLD_APART",
     "input_arm_tags",
     "reader_arm_labels",
@@ -1011,5 +1371,6 @@ __all__ = [
     "reading_verb",
     "reading_name",
     "reason_words",
+    "written_reason",
     "worded",
 ]

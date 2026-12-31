@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from dataclasses import dataclass
 import math
+import re
 from typing import Any, Final, Literal
 
 from pydantic import Field, ValidationInfo, computed_field, field_validator, model_validator
@@ -59,6 +60,7 @@ from threetears.evals.analysis.bundle.evidence import (
     unnamed_levels,
     unpresented,
 )
+from threetears.evals.analysis.shown import HeldBack
 from threetears.evals.analysis.stats import (
     MIN_PAIRS_FOR_CORRELATION,
     MULTIPLE_COMPARISON_CORRECTION,
@@ -299,6 +301,10 @@ OBSERVED_MECHANISM_PREFIX = "observed:"
 #: Prefixed for the same reason: the surface is a lever name too, and where some other cohort does not fold
 #: it, it is named there as a confound of its own with its own reason, which a bare name would overwrite.
 UNVERIFIED_FOLD_PREFIX = "unverified_fold:"
+
+#: The longest text of one level a bundle keeps whole (:attr:`LeverFacts.texts`): a standing prompt fits, and a corpus
+#: pasted into a setting does not weigh down every read of the bundle.
+LEVEL_TEXT_CHARS: Final[int] = 40_000
 
 #: The prefix a served-model confound's dimension carries — the role whose served model it names follows it.
 #: Prefixed for the reason the two above are: it shares ``confound_catalog`` with lever names, and a host
@@ -1017,13 +1023,37 @@ class JudgedArm(EvalDocumentModel):
             "different shares of cells unread."
         ),
     )
+    n_claim_unchecked: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: not value,
+        description=(
+            "On a claim truth reading: cells with nothing on record as able to check their claims (no key fact, case "
+            "document or web search), left out of `n` and the mean and counted as no loss: not checked, never 0 false "
+            "claims. A cell stored before its tally recorded this counts only where no cell read with it shows any "
+            "claim was checked. Counted as unread, beside lost cells, by the test that withholds a reading whose arms "
+            "left different shares of cells unread."
+        ),
+    )
+    n_claims_dropped: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: not value,
+        description=(
+            "On a claim reading that is no groundedness reading: claims (items, not cells) the extraction dropped over "
+            "the arm's cells, since what the model copied could not be found in the output. None has a verdict, so an "
+            "arm that lost more of them can read fewer false claims. Read off the tallies' `dropped`."
+        ),
+    )
     n_web_skipped: int = Field(
         default=0,
         ge=0,
         exclude_if=lambda value: not value,
         description=(
-            "On a claim reading: cells where the web check skipped a claim past its budget. Each claim skipped reads "
-            "unverifiable, never false, so a cell's truth readings count fewer claims checked than its suspicion asked."
+            "On a claim reading: cells where the web check skipped a claim the judge doubted past its budget. Each "
+            "claim skipped reads unverifiable, never false, so a cell's truth readings count fewer claims checked than "
+            "its suspicion asked. A claim only a criterion's opt-in nominated is counted where the cost cap or the "
+            "deadline cut it, not where it was past the budget."
         ),
     )
     n_web_unstored: int = Field(
@@ -1585,6 +1615,22 @@ class RunSummary(EvalDocumentModel):
             "bundle was assembled before the field existed."
         ),
     )
+    # Left out of the document when unset, so a bundle of runs that all finished reads as it did.
+    n_planned: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description=(
+            "On an aspect a run of which did not finish: how many results this run was launched to produce. None where "
+            "every run finished, or the run's record does not say."
+        ),
+    )
+    n_missing: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description="Beside `n_planned`: how many of those left no usable measurement, for any cause.",
+    )
 
 
 class DeclaredLevelCoverage(EvalDocumentModel):
@@ -2019,9 +2065,44 @@ class ComparedCell(EvalDocumentModel):
         default=0,
         ge=0,
         description=(
-            "Cases this side carried the reading on that the test did not read, because the other side did not run "
-            "them: a paired test reads only the cases both ran. 0 when the test read every case this side has."
+            "Cases this side carried the reading on that the test did not read, because the other side holds no value "
+            "on them: a paired test reads only the cases both do. 0 when the test read every case this side has."
         ),
+    )
+    n_left_unread: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description="Of those left out, the cases the other side took a turn on and was not read on, rather than never ran, "
+        "lost, or failed on without answering.",
+    )
+    n_left_failed: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description="Of those left out, the cases the other side ran and failed on without answering, on every try it was not "
+        "lost on.",
+    )
+    n_left_waiting: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description="Of those left out, the cases both sides hold that wait on an earlier one: a quick comparison reads its "
+        "cases in one order, fixed before any answer, up to the first some arm has still to run.",
+    )
+    n_failed_left_out: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description="Where the measure declares no range and the side `delta` favours failed some of the trials it leaves out "
+        "(`unread_left_out`): how many of this side's its candidate failed. Nothing bounds what they would have read, so "
+        "the comparison claims nothing. 0 everywhere else.",
+    )
+    n_ran: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description="The trials this side ran, stated where a side's `n_failed_left_out` is.",
     )
 
 
@@ -2045,6 +2126,31 @@ class PairingCorrelation(EvalDocumentModel):
     )
 
 
+class UnknownPasses(EvalDocumentModel):
+    """The trials of a contrast that were not read on it, and its values with every one of them at each end of its scale.
+    On the pass, one its arm answered whose own pass is unknown: a declared check nothing recorded, or judging the pass
+    needs and the judge could not give or was never asked for (one its arm failed has failed the pass). On a check, a
+    judged dimension or a score, one it applies to (its case was read on it elsewhere, or the judge was asked and could
+    not tell) that holds none of it, one its arm failed included. Each would have read one way or the other and nothing
+    says which, so a claim stands only where it holds both ways."""
+
+    control: int = Field(ge=0, description="The control's unread trials.")
+    contrast: int = Field(ge=0, description="The arm's.")
+    control_ran: int = Field(ge=0, description="The trials the control ran.")
+    contrast_ran: int = Field(ge=0, description="The trials the arm ran.")
+    paired: bool = Field(description="Whether the two samples are aligned case by case.")
+    at_worst: tuple[list[float], list[float]] = Field(
+        description="The control's and the arm's per-case values with every unread trial of the control at the reading's "
+        "best (passed) and every one of the arm at its worst (failed)."
+    )
+    at_best: tuple[list[float], list[float]] = Field(
+        description="The same with the control's at its worst and the arm's at its best."
+    )
+    case_trials: tuple[list[int], list[int]] = Field(
+        description="The trials each of those values is over, unread ones counted, aligned with them."
+    )
+
+
 class FamilyComparison(EvalDocumentModel):
     """One contrast against the control on one reading, tested and corrected within its family."""
 
@@ -2052,11 +2158,21 @@ class FamilyComparison(EvalDocumentModel):
         description=(
             "Whether `name` is a measure, a judged dimension, or `trial`: how each trial ended, with `name` "
             f"`{TRIAL_PASS_NAME}`, the share of a case's usable trials that passed (the scoreboard's passed of usable, "
-            "read per case). A `trial` comparison is in the family exactly when the aspect declares a margin."
+            "read per case)."
         )
     )
     name: str = Field(min_length=1, description="The measure or judged dimension compared, as the bundle spells it.")
     higher_is_better: bool = Field(description="Which way is better on this reading — how `verdict` reads `delta`.")
+    # Left out of the document while false, so a reading that is not the pass reads as it did.
+    whole_pass: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Whether this is the overall pass rate here, case for case: the one check a pass is made of, or, on a quick "
+            "comparison, a reading it calls that every trial passed exactly where it did. The row is then the pass rate "
+            "under its own name, no `trial` row repeats it, and it decides wherever the pass rate would."
+        ),
+    )
     control: ComparedCell = Field(description="The control arm's cell under this rig.")
     contrast: ComparedCell = Field(description="The contrast arm's cell under the same rig.")
     delta: float | None = Field(
@@ -2069,33 +2185,57 @@ class FamilyComparison(EvalDocumentModel):
     interval: tuple[float, float] | None = Field(
         default=None,
         description=(
-            "The interval on `delta` at the family's `interval_level`: simultaneous over the family, so every "
-            "interval in it covers its true difference together at least 95% of the time. A separation needs it to "
-            "exclude zero. On a rate (the pass rate, a check's, a goal check's or accuracy's rate, or a judged "
-            "dimension scored pass or fail) it is `bounded_interval`, the method every reading of a rate is read by, "
-            "from shape 65; on any other reading it is the t interval of "
-            "the test `p_raw` came from, except where the values have no spread (every shared case moved by one "
-            "amount, or each side constant), where it is the bounded test's on the declared range (`basis` "
-            "`bounded`). None when no test ran."
+            "The interval on `delta` at `interval_level`: every difference the row's own test (`basis`) does not reject "
+            "there, so it excludes zero exactly where `verdict` calls the row better or worse. On a yes/no reading over "
+            "the same cases that is the paired sign-flip turned around, whose model is one shift alike on every case; "
+            "every other row's is its test's. On a quick comparison it is every difference that no read so far has ruled out, "
+            "one read after each case. None when no test ran, when a row can claim nothing (`held_back`), past the last "
+            "read planned, and, by the sign-flip, where every case moved by the same amount, `delta`."
         ),
     )
     # Left out of the document when unset, so a comparison no test ran on serializes as it did before the field.
-    interval_basis: Literal["t", "bounded"] | None = Field(
+    interval_basis: Literal["t", "bounded", "sign_flip", "direction"] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
         description=(
-            "Which method `interval` was drawn by: `bounded` = the bounded test's on the declared range (a rate's, "
-            "or a reading whose values have no spread), so `interval` is `bounded_interval`; `t` = the t interval "
-            "of the test `p_raw` came from. None where `interval` is."
+            "Which method `interval` was drawn by: `sign_flip` = the paired sign-flip turned around; `direction` = a quick "
+            "comparison's bet on which way each case falls, turned around and held to the bounded test's; `bounded` = the "
+            "bounded test's on the declared range; `t` = the t interval of the test `p_raw` came from. None where "
+            "`interval` is."
+        ),
+    )
+    interval_level: float | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The level `interval` is at, where it is not its family's `interval_level`: a row read by the bounded "
+            "test, which fixes its level before the campaign's rows are corrected, or a quick comparison's arm on a "
+            "yes/no question whose repeats are too uneven for the bet that reads the others."
+        ),
+    )
+    held_back: HeldBack | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Why a row that decides can claim nothing whatever its gap, so its `p_raw` is 1: `repeats` = its two sides "
+            "average too different numbers of trials; `unread` = the trials nobody could read turn its gap round, "
+            "counted at one end and at the other; `lost` = the trials the setup lost leave it open: they could close it, or one "
+            "side lost clearly more than the other; `disagree` = on a quick comparison read as cases are added, the change "
+            "over all of them is one an earlier read ruled out; `failed` = the "
+            "side it favours failed trials on a measure that declares no range; `unfinished` = a run it reads has "
+            "trials to come. It stays in the family all the same. `late` = its version or its aspect came once the "
+            "campaign's first comparison could be read, under a plan of looks: its `p_raw` is its own, and it is not in "
+            "the family. The last two carry no `p_adjusted`. None on every other row."
         ),
     )
     bounded_interval: tuple[float, float] | None = Field(
         default=None,
         description=(
-            "The bounded test's interval on `delta` on the reading's declared range, at the family's `interval_level`: "
-            "valid for every distribution on the range at every n, where a t interval is not. A claim that the "
-            "contrast is no worse than the control by more than a margin, such as a floor on a rate, reads this one. On a rate it is `interval` itself. None when no test ran, when "
-            "the reading declares no range, and in a bundle before shape 55."
+            "The bounded test's interval on `delta` on the reading's declared range, at its family's `bounded_level`: "
+            "valid for every distribution on the range at "
+            "every n, where a t interval and the sign-flip's are not. A claim that the contrast is no worse than the "
+            "control by more than a margin reads this test, never `interval`. None when no test ran and when the "
+            "reading declares no range."
         ),
     )
     case_values: tuple[list[float], list[float]] | None = Field(
@@ -2105,6 +2245,48 @@ class FamilyComparison(EvalDocumentModel):
             "`test` is `paired`: carried wherever `bounded_interval` is, so a floor's projection can compute "
             "that interval again at more cases. Left out of what the writer is shown. None where `bounded_interval` "
             "is None, and in a bundle before shape 58."
+        ),
+    )
+    # The two below are left out of the document while unset, so a comparison assembled before them reads as it did.
+    paired_values: tuple[list[float], list[float]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The same per-case values, aligned case by case, on a paired comparison where `case_values` holds none (the "
+            "reading declares no range, so no bounded test read them): what a report's luck figure is read from. None "
+            "where `case_values` holds them, where the arms share too few cases to pair, and where not recorded."
+        ),
+    )
+    case_observations: tuple[list[int], list[int]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "How many observations of this reading each case's value is the mean of, the control's and the contrast's, "
+            "aligned with the values: fewer than the case's trials where only some carried the reading. None where not "
+            "recorded."
+        ),
+    )
+    # Left out of the document while unset, so a contrast with no unknown trial reads as it did.
+    unknown_passes: UnknownPasses | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The trials that were not read on it, those an arm failed before it could be read included, and the values "
+            "with every one of them at each end of its scale. The interval then covers both readings and the one over "
+            "the trials read, the p is the largest of theirs (1 where they differ in direction), and a verdict stands "
+            "only where it holds in all. None where every trial was read, and on a measure that declares no range, whose "
+            "unread trials nothing bounds (`unread_left_out`)."
+        ),
+    )
+    unread_left_out: tuple[int, int] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "On a measure that declares no range, the control's trials and the arm's that it applies to and that were "
+            "not read on it: nothing bounds what they would have read, so the comparison is made without them and a page "
+            "says how many. Where the side `delta` favours failed some of them (`ComparedCell.n_failed_left_out`) it "
+            "claims nothing: the p is 1 and there is no interval. None where every trial was read, and where a range "
+            "bounds them (`unknown_passes`)."
         ),
     )
     hedges_g: float | None = Field(
@@ -2130,10 +2312,13 @@ class FamilyComparison(EvalDocumentModel):
             "cases, and where either side has no spread."
         ),
     )
-    basis: Literal["t", "bounded", "identical"] | None = Field(
+    basis: Literal["t", "bounded", "identical", "sign_flip", "direction"] | None = Field(
         default=None,
         description=(
-            "Which test produced `p_raw`: `t` = a paired t-test, or Welch's t statistic on Hsu's conservative "
+            "Which test produced `p_raw`: `sign_flip` = how often luck alone would give the gap if the two versions "
+            "behaved alike on each case (`luck.luck_p`), on a yes/no reading of a deciding row over the same cases; "
+            "`direction` = the same question asked of a quick comparison, read after every case: one over the evidence on "
+            "the side it favours (`stats.direction_bet`), where the row was called or, where it was not, now; `t` = a paired t-test, or Welch's t statistic on Hsu's conservative "
             "min(n) − 1 degrees of freedom when unpaired; `bounded` = the bounded test by betting on the reading's "
             "declared range, valid for the mean at every n: on a reading on 0 to 1 whatever its spread, and on any "
             "other range where the values have no spread (every shared case moved by one amount, or each side "
@@ -2143,13 +2328,20 @@ class FamilyComparison(EvalDocumentModel):
     p_raw: float | None = Field(
         default=None,
         description=(
-            "The test's own two-sided p, before correction. Kept for audit; never the figure a verdict rests on, "
-            "and withheld from the analysis writer. None when no p exists."
+            "The test's own two-sided p, before correction: on a deciding row, how often luck alone would give this "
+            "row's gap. Kept for audit; never the figure a verdict rests on, and withheld from the analysis writer. "
+            "None when no p exists."
         ),
     )
     p_adjusted: float | None = Field(
         default=None,
-        description="The Holm-adjusted p within this comparison's family — the one figure a separation rests on.",
+        description=(
+            "The one figure a call rests on. On a campaign's deciding row: `p_raw` over the part of the 5% this read of "
+            "the aspect may spend, Holm-adjusted over every deciding row of the campaign, so it says how often luck "
+            "alone would give a gap this big somewhere among them, however often it was read. On a quick comparison, "
+            "`bet_luck`, or Holm-adjusted within its family on a score whose question leans toward one side. None on a lead, "
+            "which is corrected with nothing."
+        ),
     )
     equivalence_margin: float | None = Field(
         default=None,
@@ -2186,13 +2378,18 @@ class FamilyComparison(EvalDocumentModel):
     )
     equivalence_p_adjusted: float | None = Field(
         default=None,
-        description="The TOST p adjusted within the family — the one figure an `equivalent` verdict rests on.",
+        description=(
+            "The TOST p adjusted within the family: what an `equivalent` verdict on a measure with a margin rests on."
+        ),
     )
     verdict: ComparisonVerdict = Field(
         description=(
-            "improved or regressed when `p_adjusted` is below the family's alpha and `interval` excludes zero, in the "
-            "direction `delta` moved on this reading; else equivalent when `equivalence_p_adjusted` is below it; else "
-            "not_separated, which says nothing about whether the arms differ; untested when no test could run."
+            "improved or regressed when `p_adjusted` is at most the family's alpha and `interval` excludes zero, in the "
+            "direction `delta` moved on this reading, whatever the margin; else equivalent when the margin accepted on it "
+            "is shown to hold by its own test (the aspect's, on a campaign's pass rate; else the measure's, by "
+            "`equivalence_p_adjusted`, at the part of the alpha this look may spend); else "
+            "not_separated, which says nothing about whether the arms differ; untested when no test could run. A lead "
+            "(`MultipleComparisons.exploratory`) is not_separated whatever its figures: it is called nothing."
         )
     )
     untested_reason: str | None = Field(
@@ -2203,9 +2400,22 @@ class FamilyComparison(EvalDocumentModel):
         description=(
             "Set when `verdict` is not_separated with no test run: every shared case moved by the same amount (or "
             "each side is constant) on a reading that declares no `value_range`, where no test of the mean can call "
-            "the gap, or a value lies outside the declared range; the sentence names the remedy. Set too where "
-            "`p_adjusted` is below the family's alpha but `interval` reaches zero, or a rate has none, which "
-            "withholds the separation; the sentence says so. None otherwise."
+            "the gap, or a value lies outside the declared range; the sentence names the remedy. Set too on a row "
+            "`held_back`, past the last read planned, and where `p_adjusted` is at most the family's alpha but "
+            "`interval` reaches zero, which withholds the call; the sentence says so. On a lead, that it is one. None "
+            "otherwise."
+        ),
+    )
+    # Left out of the document while false.
+    within_margin: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "On a `regressed` comparison, whether the drop is also shown inside the margin accepted on it, by that "
+            "margin's own test: the drop the aspect accepts on its pass rate where it declares one, else the measure's "
+            "own margin (`equivalence_p_adjusted`); on a quick comparison's question, the margin it allows on its own "
+            "reading (`bounded_interval`). Both hold: it is worse, and by less than was accepted, so it fails no build. "
+            "False on every other verdict."
         ),
     )
     materiality: Materiality | None = Field(
@@ -2269,10 +2479,12 @@ class FamilyComparison(EvalDocumentModel):
         ge=0.0,
         exclude_if=lambda value: value is None,
         description=(
-            "Where the mixture bet read the contrast (a quick-path comparison): the graded evidence that the contrast "
-            "arm is better, the e-value its upward bet on the better side holds now (`stats.bet_evidence`). Under no "
-            "difference it ever reaches c at most 1/c of the time. Never a verdict: `verdict` is decided on the "
-            "family's primary alone. None where no bet read the contrast."
+            "Where a bet read the contrast (a quick-path comparison): the graded evidence that the contrast arm is "
+            "better, what the bet on its better side holds now (`stats.direction_bet` on a yes/no reading, "
+            "`stats.bet_evidence` on a score). Where the arms behave alike, or for a score where their means do, it ever "
+            "reaches c at most 1/c of the time. Never a verdict: `verdict` is decided on the family's primary alone, on a "
+            "yes/no reading once this has reached 20 for each comparison the family decides. None where no bet read the "
+            "contrast."
         ),
     )
     evidence_worse: float | None = Field(
@@ -2286,8 +2498,8 @@ class FamilyComparison(EvalDocumentModel):
         ge=1,
         exclude_if=lambda value: value is None,
         description=(
-            "Where the mixture bet decided the contrast (`verdict` improved or regressed): the count of paired cases, "
-            "in the order bet on, at which its capital first reached the level it was decided at. A decision stands "
+            "Where a bet decided the contrast (`verdict` improved or regressed): the count of paired cases, "
+            "in the order bet on, at which it first reached the level it was decided at. A decision stands "
             "once made, however the evidence moves after it. None otherwise."
         ),
     )
@@ -2304,84 +2516,148 @@ class FamilyComparison(EvalDocumentModel):
             "On a family's primary the bet read: what to do, beside the proof `verdict`. `switch` once the evidence that "
             "the contrast arm is better (no worse than the margin, on a question with one) has reached the family's "
             "`advice_bar` at some count, in the order bet on, while the arm is still ahead (within the margin) and the "
-            "evidence against it has not reached the bar now (`stats.advice_path`); `keep` otherwise; a standing "
-            "`verdict` leads it (improved reads `switch` once the evidence reached the bar, regressed reads `keep`). If "
-            "the arm is not really better (on a question with a margin: worse by more than the margin), it reads "
+            "evidence against it has not reached the bar now (`stats.advice_path`; on a yes/no reading asked with no "
+            "margin, off the evidence it is decided on: `stats.DirectionBet.advises`); `keep` otherwise. A `verdict` of "
+            "`improved` reads `switch`; one of `regressed` reads `keep`, but on a question with a margin, which the "
+            "margin's own evidence answers; and a row that can claim nothing (`held_back`) reads `keep` there too. If "
+            "the arm is not really better (on a question with a margin: worse by more than the margin; on a yes/no "
+            "reading with none: behaves as the control does on each case), it reads "
             "`switch` at most one time in the bar per arm, for all its arms together, however often it is read. None "
             "where no advice is read: a secondary reading, or a contrast no bet read (an engine campaign's)."
         ),
     )
 
+    advised_at_cases: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Where `advice` is `switch` on a question with no margin, the paired cases, in the order bet on, at which the "
+            "evidence that the arm is better first reached the family's `advice_bar`. It may have fallen since: "
+            "`evidence_better` is what it is now."
+        ),
+    )
+    bet_luck: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Where a bet read the contrast: at most how often luck alone would bring its evidence as far, over every arm "
+            "it is read with and every read it may have. One over the strongest evidence it has reached at any read, called "
+            "or not, for the way `delta` now points, times the comparisons the family decides; 1 where it points neither "
+            "way. `evidence_better` and `evidence_worse` are what it holds now. It is 5% or less exactly where `interval` "
+            "leaves zero out, which on what the family decides is where `verdict` calls it. None on a row that can claim nothing (`held_back`), and on a score whose question leans toward one side, "
+            "which a page reads by its cases as they stand."
+        ),
+    )
+    bet_luck_read: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Beside `bet_luck`, the same over the trials that were read alone, where some trial went unread on it "
+            "(`unknown_passes`): the difference is what those could change."
+        ),
+    )
+
+    @property
+    def failed_left_out(self) -> int:
+        """How many failed trials keep it from claiming a direction, both sides' together
+        (`ComparedCell.n_failed_left_out`); 0 where none does."""
+        return self.control.n_failed_left_out + self.contrast.n_failed_left_out
+
+    @property
+    def sample(self) -> tuple[list[float], list[float]] | None:
+        """The paired per-case values, wherever this comparison holds them; None where unpaired or not held."""
+        if self.paired_values is not None:
+            return self.paired_values
+        return self.case_values if self.test == "paired" else None
+
 
 class ComparisonFamily(EvalDocumentModel):
-    """Every comparison the aspect's question could draw a verdict from, corrected as one family.
+    """The comparisons one aspect is decided on, its part of the campaign's one family; or its leads, corrected with nothing.
 
-    Ten comparisons at α=0.05 find a "difference" by chance more often than not, so the readings a
-    question asks about (each contrast against the control, on every reading on the aspect's merit
-    axes) are adjusted together, and a verdict stands only on the adjusted p.
+    Ten comparisons at α=0.05 find a "difference" by chance more often than not, so the readings an aspect is decided
+    on (each contrast against the control, on each of them) are few, are corrected together over every aspect of the
+    campaign (:mod:`~threetears.evals.analysis.shown`), and a verdict stands only on the corrected p. Which they are:
+    :func:`~threetears.evals.analysis.bundle.deciding.what_decides`. A quick comparison's family is its aspect's alone.
     """
 
     aspect: str | None = Field(
         min_length=1,
         description=(
-            "The aspect whose question this family serves, the leads beside its declared primary readings "
-            "(`MultipleComparisons.exploratory`) included. None for the family an aspect asked no "
-            "question gets: every comparison it holds, on every reading on a merit "
-            "axis, corrected as one — so a chance difference is no more a finding for an aspect that asked nothing "
-            "than for one that asked."
+            "The aspect whose question this family serves, its leads (`MultipleComparisons.exploratory`) included. "
+            "None for the families of an aspect asked no question."
         ),
     )
     merit_axes: list[MeritAxis] = Field(
         default_factory=list,
-        description="The axes the aspect's question names. Empty = an unscoped question, whose family covers every axis.",
+        description="The axes the aspect's question names. Empty = an unscoped question, or none.",
     )
-    correction: Literal["holm"] = Field(
-        default=MULTIPLE_COMPARISON_CORRECTION, description="The family-wise correction applied."
+    correction: Literal["holm", "bonferroni"] = Field(
+        default=MULTIPLE_COMPARISON_CORRECTION,
+        description=(
+            "The family-wise correction applied: `holm`, or `bonferroni` on a quick comparison decided on a yes/no "
+            "reading, where every comparison is held to the one bar its page prints, one arm's included. It is `holm` "
+            "there too where some arm's repeats are too uneven for the bet that reads the others."
+        ),
     )
     alpha: float = Field(
         default=SIGNIFICANCE_ALPHA,
         description=(
-            "The family-wise error rate the plan is for: the verdicts hold it over every look the aspect's plan allows "
-            "whose size was fixed before its data; over extends sized by the planner from the readings, only where "
-            "the simulation of looks shows it (`significance.plan_kept`: on the bounded test in the simulated "
-            "setting, not on the t test). Under a plan each look is read at `look_alpha`."
+            "The family-wise error rate: of campaigns whose versions behave alike, at most this share calls any row "
+            "better or worse, over every read whose size was fixed before its data; over extends sized by the planner "
+            "from the readings, as far as the simulation of looks shows it (`significance.plan_kept`)."
         ),
     )
-    # Left out with no plan, so a family read at alpha dumps as it did.
+    # Left out where the read may spend all of alpha.
     look_alpha: float | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
         description=(
-            "The level each look's verdicts are read at under a plan of L looks (`AspectDesign.planned_looks`): "
-            "alpha / L, so the family holds `alpha` over all L where each look's size was fixed before its data (over "
-            "planner-sized extends, only where `significance.plan_kept` shows it). Its intervals are at "
-            "1 − look_alpha / family_size. "
-            "None with no plan in force, where each look reads at `alpha`."
+            "What this read of the aspect may spend of alpha, on a campaign's family (`significance.read_share`): "
+            "alpha / L under a plan of L looks (`AspectDesign.planned_looks`), 0 past the L-th, where nothing is "
+            "called; with no plan, alpha / (j(j+1)) at the j-th look. On its leads, the level one look is read at: "
+            "alpha / L under a plan. None where that is alpha itself, and on a quick comparison's family."
         ),
     )
     family_size: int = Field(
         ge=0,
         description=(
-            "How many comparisons carried a separation p and were corrected together — the m the adjustment "
-            "divides by, and the most hypotheses that can be true at once when equivalence tests join them."
+            "How many comparisons were corrected together: every deciding row of the campaign, over every aspect; on a "
+            "quick comparison, the family's own. 0 for an aspect's leads, which are corrected with nothing."
         ),
     )
     n_equivalence_tests: int = Field(
         default=0,
         ge=0,
         description=(
-            "Equivalence tests corrected in the same family, one per paired comparison on a measure that declares "
-            "a margin. A comparison's difference is either zero or at least its margin, never both, so the two "
-            "tests of one comparison cannot both be wrong and the family's error stays at alpha over every verdict."
+            "Equivalence tests, one per paired comparison on a measure that declares a margin, corrected together "
+            "over the aspect, apart from what calls a row better or worse. A comparison's difference is either zero or "
+            "at least its margin, never both, so the two tests of one comparison cannot both be wrong."
         ),
     )
     interval_level: float | None = Field(
         default=None,
         description=(
-            "The level of each comparison's `interval`: 1 − alpha / family_size, Bonferroni's, so the family's "
-            "intervals hold together at 1 − alpha (under a plan of looks, 1 − look_alpha / family_size, so they hold "
-            "together at 1 − alpha over its looks where each look's size was fixed before its data; over "
-            "planner-sized extends, only where `significance.plan_kept` shows it). None when no comparison carried a p."
+            "The level of each comparison's `interval` that states no `interval_level` of its own. On a campaign's "
+            "family it is one minus what this read may spend over the campaign's rows not called (over none, where "
+            "every row is), the level at which each row's test calls it exactly where its interval excludes zero: each "
+            "interval holds at it alone, never all of them together. On a quick comparison, 1 − alpha / family_size, or "
+            "1 − 2 alpha / family_size where its question is decided by a bet that leans toward one side. "
+            "A lead's interval is read on its own, at 1 − alpha, or 1 − look_alpha under a plan. None when no "
+            "comparison carried a p, and past the last read planned."
+        ),
+    )
+    bounded_level: float | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "On a campaign's family, the level of each comparison's `bounded_interval`, which a claim of no worse than a "
+            "margin reads: 1 − what this look may spend of alpha, over the aspect's own deciding rows. On a "
+            "quick question decided by a bet that leans to neither side, 1 − 2 alpha / family_size. None on leads and "
+            "every other quick comparison, whose `bounded_interval` is at `interval_level`."
         ),
     )
     n_untested: int = Field(ge=0, description="Comparisons in the family that could run no test, so carry no p.")
@@ -2395,8 +2671,8 @@ class ComparisonFamily(EvalDocumentModel):
         exclude_if=lambda value: value is None,
         description=(
             "On a quick-path comparison whose question is asked: the one reading the question is decided on, its "
-            "first grader's, tested alone at `alpha` (Holm only across its arms) with the bet staked toward the asked "
-            "direction. Every other comparison in the family is a secondary reading: its estimate, interval and "
+            "first grader's, tested alone at `alpha` (corrected only across its arms), a score with its bet staked toward "
+            "the asked direction. Every other comparison in the family is a secondary reading: its estimate, interval and "
             "evidence are shown, its verdict is not_separated and its `p_adjusted` None, and it decides nothing. None "
             "where every comparison is corrected together as one family."
         ),
@@ -2405,8 +2681,8 @@ class ComparisonFamily(EvalDocumentModel):
         default=None,
         exclude_if=lambda value: value is None,
         description=(
-            "With a `primary`: the side the question asks about, which the bet deciding it is staked nine tenths "
-            "toward: `better` for a question whether the arm does better, `worse` for one with a margin (a gate: is the "
+            "With a `primary`: the side the question asks about, which the bet deciding a score is staked nine tenths "
+            "toward (a yes/no reading's leans no way, whatever is asked): `better` for a question whether the arm does better, `worse` for one with a margin (a gate: is the "
             "arm no worse). None reads the even hedge: no question asked, or a question, control or margin set after "
             "the first result, where a lean picked after the readings were seen would be a second look."
         ),
@@ -2417,9 +2693,20 @@ class ComparisonFamily(EvalDocumentModel):
         exclude_if=lambda readings: not readings,
         description=(
             "The readings the aspect's design declared its question is decided on (`AspectDesign.primary_readings`), "
-            "as it names them: this family is the contrasts on those alone, corrected together, and every other "
-            "reading it would have held is in `multiple_comparisons.exploratory`. Empty where none is declared, and "
-            "the family is every reading on the asked axes."
+            "as it names them: declared before the first result, this family is the contrasts on those alone; not "
+            "declared before it, on every reading they could have been picked from (`disclosure` says which). Empty "
+            "where none is declared, and the family is the pass rate and the readings on each axis but quality the "
+            "question names, or, with no pass rate, every reading on the asked axes."
+        ),
+    )
+    decided_by: Literal["declared", "late", "pass_rate", "asked", "nothing"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "What settled which readings are in this family (`deciding.what_decides`): primary readings `declared` "
+            "before the first result; ones declared `late`, so the family is every reading they could have been picked "
+            "from; the `pass_rate`, with the readings on each axis but quality the question names; every reading "
+            "`asked` about, where the aspect has no pass rate; or `nothing`. None on leads and quick comparisons."
         ),
     )
     advice_bar: float | None = Field(
@@ -2427,10 +2714,12 @@ class ComparisonFamily(EvalDocumentModel):
         gt=1.0,
         exclude_if=lambda value: value is None,
         description=(
-            "With a `primary` the bet read: the evidence its advice switches at (`stats.ADVICE_BARS`): 3 where the "
-            "switch is easy to undo (the default), 10 where it was declared hard to undo before the results, each "
-            "times the arms read against the control. A switch that was declared hard to undo after the results "
-            "reads the default, and `disclosure` says so. None where no advice is read."
+            "On a quick comparison the bet read: the evidence its advice switches at (`stats.ADVICE_BARS`): 3 where the "
+            "switch is easy to undo (the default), 10 where it was declared hard to undo, each for every comparison the "
+            "family decides together, twice over on a score nothing was asked of before its results "
+            "(`comparisons.tested_together`); an earlier build counted the arms alone. A switch declared easy to undo "
+            "after the results, over an earlier hard one, is ignored, and `disclosure` says so. None where no advice is "
+            "read."
         ),
     )
 
@@ -2481,6 +2770,23 @@ class FloorContrast(EvalDocumentModel):
             "is its passed over its trials. Carried with `case_trials`, None without them."
         ),
     )
+    # Left out of the document while unset, so a contrast assembled before it reads as it did.
+    case_observations: tuple[list[int], list[int]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How many observations each value in `case_values` is the mean of, aligned with it. None where not "
+        "recorded.",
+    )
+
+    # Left out of the document while unset, so a contrast with no unknown trial reads as it did.
+    unknown_passes: UnknownPasses | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "On the overall pass rate, the trials whose pass is unknown and the shares with every one failed or passed: "
+            "every interval read from this contrast covers both. None where every trial's pass is known."
+        ),
+    )
 
     @model_validator(mode="after")
     def _trials_line_up(self) -> FloorContrast:
@@ -2504,16 +2810,76 @@ class FloorContrast(EvalDocumentModel):
         return self
 
 
+class DescriptiveContrast(EvalDocumentModel):
+    """One arm against the control under one rig on a measure with no better end, held case by case and never tested.
+
+    How often an arm calls a tool is neither good nor bad, so it is in no family and can win or lose nothing; it can
+    still be what explains a difference that was tested. So the figures are held here for a reader, apart from every
+    family: no verdict, correction, gate, floor or call reads them.
+    """
+
+    name: str = Field(min_length=1, description="The measure's key.")
+    control: ComparedCell = Field(description="The control arm's cell under this rig.")
+    contrast: ComparedCell = Field(description="The other arm's cell under the same rig.")
+    test: Literal["paired", "unpaired"] = Field(
+        description="How the two samples line up: `paired` over the cases both cells ran when they share at least two."
+    )
+    case_values: tuple[list[float], list[float]] = Field(
+        description="The control's and the arm's per-case values, in the measure's own units, aligned when paired."
+    )
+    case_observations: tuple[list[int], list[int]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How many observations each value is the mean of, aligned with `case_values`. None where not "
+        "recorded.",
+    )
+
+
+class ArmCases(EvalDocumentModel):
+    """One arm's figures under one rig case by case, on an aspect no control resolved for: held, never tested.
+
+    With no control no family compares the arms, though they ran the same cases. What a reader is told of two arms is
+    read from these; no verdict, correction, gate, floor or call reads them.
+    """
+
+    variant_key: str = Field(min_length=1, description="The arm.")
+    apparatus_class_id: str = Field(min_length=1, description="The rig its results were measured under.")
+    cases: list[str] = Field(
+        description="The cases it ran, by id, in order: what each list of `values` is aligned with."
+    )
+    values: dict[Literal["trial", "measure", "judged"], dict[str, list[tuple[float, int] | None]]] = Field(
+        description="By kind of reading, then its key: for each case, its value and how many observations that is the mean "
+        "of, or None where the case holds none."
+    )
+    # Left out of the document while empty, so an arm with no unknown trial reads as it did.
+    unknown_passes: dict[Literal["trial", "measure", "judged"], dict[str, list[int]]] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="By kind of reading, then its key, for each reading some trial of the arm was not read on: for each "
+        "case, how many trials the arm ran on it, and the setup did not lose, that the reading holds nothing of (on the "
+        "pass, whose pass is unknown). Empty where every trial was read on everything that applies.",
+    )
+    failed_left_out: dict[Literal["measure", "judged"], dict[str, int]] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="By kind of reading, then its key, for each that declares no range: how many of those trials the "
+        "candidate failed. Nothing bounds what they would have read, so a gap in the arm's favour claims nothing.",
+    )
+    ran: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The trials the arm ran, where some arm of the aspect has one that was not read on something.",
+    )
+
+
 class MultipleComparisons(EvalDocumentModel):
-    """The aspect's comparisons: its question's family, or, asked none, one family over every reading; and, where its
-    design declares primary readings, the question's other readings in a family of their own (:attr:`exploratory`)."""
+    """The aspect's comparisons: the family it is decided on, and every other reading as a lead (:attr:`exploratory`)."""
 
     families: list[ComparisonFamily] = Field(
         default_factory=list,
         description=(
-            "The aspect's one deciding family: its question's, where one is asked (with primary readings declared, "
-            "those alone), else one exploratory family over every reading (`aspect` None). Empty only with "
-            "`withheld` set."
+            "The aspect's one deciding family (`aspect` None where no question asks it), which holds no comparison "
+            "where nothing decides the aspect. Empty only with `withheld` set."
         ),
     )
     withheld: str | None = Field(
@@ -2523,22 +2889,41 @@ class MultipleComparisons(EvalDocumentModel):
             "arms is tested and none may be claimed. None when families exist."
         ),
     )
-    # Left out of the document while unset, so a bundle whose design declares no primary readings serializes, and is
-    # fingerprinted, as it did.
+    # Left out of the document while unset, so a bundle with no lead holds no key for one.
     exploratory: ComparisonFamily | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
         description=(
-            "Where the aspect's design declares its primary readings (`families[0].primary_readings`): every other "
-            "reading the question's family would have held, each contrast against the control, corrected by Holm's "
-            "method as a family of its own at the same alpha. Reported as exploratory, a lead and never a decision: "
-            "no verdict, gate or call reads it. None where none are declared."
+            "The aspect's leads: every other reading its question asks about (with none asked, every other reading on a "
+            "merit axis), each contrast against the control with its own figures, corrected with nothing and called "
+            "nothing. No verdict, gate or call reads one. None where every reading decides, and on a quick comparison, "
+            "whose one family holds every reading."
+        ),
+    )
+    # Left out of the document while empty, so a bundle whose measures all have a better end reads as it did.
+    descriptive: list[DescriptiveContrast] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description=(
+            "Each arm against the control on each measure with no better end, held for a reader and read by no family, "
+            "verdict, gate or call. Empty where no measure is one, no control resolved, or the bundle was assembled "
+            "before they were compared."
+        ),
+    )
+    # Left out of the document while empty, so a bundle with a control reads as it did.
+    arm_cases: list[ArmCases] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description=(
+            "Where no control resolved, each arm's figures case by case on every reading a comparison with one would "
+            "read, held for a reader and read by no family, verdict, gate or call. Empty where a control resolved, or "
+            "the bundle was assembled before they were held."
         ),
     )
 
     def stated_families(self) -> list[ComparisonFamily]:
-        """Every family the bundle states, the decision's (:attr:`families`) and then the exploratory one beside
-        declared primary readings (:attr:`exploratory`).
+        """Every family the bundle states, the decision's (:attr:`families`) and then its leads
+        (:attr:`exploratory`).
 
         For what states, formats or fills in a comparison (the page's number forms, the judge's re-score noise, the
         confound catalog), so a lead reads as a decision contrast is read. Never for what decides: a verdict, gate or
@@ -2551,9 +2936,67 @@ class MultipleComparisons(EvalDocumentModel):
 
 #: What a criterion is: ``aspect``, the aspect put to the campaign's question; ``control``, the arm every other arm is
 #: read against; ``margin``; ``bar``, one of the aspect's absolute bars; ``primary_reading``, one of the readings its
-#: question is declared to be decided on; ``guardrail``, the margin of one of its judged guardrails; ``floor``, one of
+#: question is declared to be decided on; ``pass_rule``, the checks its pass is declared to be made of; ``guardrail``, the margin of one of its judged guardrails; ``floor``, one of
 #: its floors.
-CriterionKind = Literal["aspect", "control", "margin", "bar", "primary_reading", "guardrail", "floor"]
+CriterionKind = Literal["aspect", "control", "margin", "bar", "primary_reading", "pass_rule", "guardrail", "floor"]
+
+
+class VersionsCounted(EvalDocumentModel):
+    """Which versions an aspect counts, where its results alone do not say
+    (:mod:`~threetears.evals.analysis.bundle.counted`)."""
+
+    counted: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "How many versions the campaign counts here, the control aside: each one it named or ever launched, whether "
+            "a result of its is here or not. None on an aspect read without the campaign's others."
+        ),
+    )
+    late: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda keys: not keys,
+        description=(
+            "The variant keys of the versions called nothing here and not counted: under a plan of looks, one named or "
+            "launched only once the campaign's first comparison could be read, or every one where the aspect was."
+        ),
+    )
+    unfinished: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda keys: not keys,
+        description=(
+            "The variant keys of the versions, the control among them, with a run here that has trials to come: running, "
+            "or stopped with trials no run of the version has run since. Nothing is claimed of a comparison that reads one."
+        ),
+    )
+    called_at_most: float | None = Field(
+        default=None,
+        gt=0,
+        le=1,
+        exclude_if=lambda share: share is None,
+        description=(
+            "The most of campaigns whose versions behave alike that call any difference at all, over every aspect, where "
+            "that is more than 5%: some comparisons joined after the first results and were not counted until then. None "
+            "otherwise."
+        ),
+    )
+    untimed: bool = Field(
+        default=False,
+        exclude_if=lambda untimed: not untimed,
+        description=("Whether when some comparison was added is not recorded, so that share is not known."),
+    )
+    ran_apart: bool = Field(
+        default=False,
+        exclude_if=lambda apart: not apart,
+        description=(
+            "Whether some version ran at another time than the one it is compared with, no run of either overlapping one of "
+            "the other: anything else that changed in between is part of the difference."
+        ),
+    )
+
+    def waits_on(self, first: str, second: str) -> tuple[bool, bool]:
+        """Whether a run of each of two versions has trials to come."""
+        return first in self.unfinished, second in self.unfinished
 
 
 class LateCriterion(EvalDocumentModel):
@@ -2568,18 +3011,21 @@ class LateCriterion(EvalDocumentModel):
     """
 
     # Spelled out rather than through `CriterionKind`, which is this module's shorthand and no public name.
-    criterion: Literal["aspect", "control", "margin", "bar", "primary_reading", "guardrail", "floor"] = Field(
-        description=(
-            "Which kind of criterion: `aspect` (the aspect put to the campaign's question), `control`, `margin`, "
-            "`bar`, `primary_reading` (a reading the question is declared to be decided on), `guardrail` (a judged "
-            "guardrail's margin) or `floor`."
+    criterion: Literal["aspect", "control", "margin", "bar", "primary_reading", "pass_rule", "guardrail", "floor"] = (
+        Field(
+            description=(
+                "Which kind of criterion: `aspect` (the aspect put to the campaign's question), `control`, `margin`, "
+                "`bar`, `primary_reading` (a reading the question is declared to be decided on), "
+                "`pass_rule` (the checks a pass is declared to be made of), `guardrail` (a judged "
+                "guardrail's margin) or `floor`."
+            )
         )
     )
     name: str | None = Field(
         default=None,
         description=(
             "Which one: a bar's measure, a primary reading as the design names it, a guardrail's dimension, a floor's "
-            "key (`Floor.key`). None for the aspect, the control and the margin."
+            "key (`Floor.key`). None for the aspect, the control, the margin and the pass rule."
         ),
     )
     # The two below are left out of the document when unset, so a criterion that is no floor serializes as before.
@@ -2625,11 +3071,11 @@ def _page_date(instant: datetime) -> str:
 
 
 class ReadingScope(EvalDocumentModel):
-    """Which readings the aspect's question asked about — and which it reads only exploratorily.
+    """Which readings the aspect's question is decided on — and which it reads only exploratorily.
 
-    A reading no question asked about can still be reported, as a lead: it was not looked for, so a
+    A reading that decides nothing can still be reported, as a lead: it was not looked for, so a
     pattern in it is the kind a reader finds in any data. Labelled where a question was asked, on the
-    readings outside it only; where none was, the whole aspect is exploratory and that is said once
+    readings outside it only; where none was, what decides the aspect and what is a lead is said once
     (``disclosure``), never on every row — a label that fires on every row is one readers learn to skip.
     """
 
@@ -2644,8 +3090,8 @@ class ReadingScope(EvalDocumentModel):
         default_factory=list,
         description=(
             "Each criterion this aspect's readings are judged by that was set after its first result was stored "
-            "(`first_result_at`), or carries no time: the aspect itself and its control where a question asks it, "
-            "then its margin and bars, its primary readings where a question asks it, its guardrails' margins where no question does (under one they carry the "
+            "(`first_result_at`), or carries no time: the aspect itself and its control (where no question asks it, only "
+            "as recorded late, and never on a quick comparison), then its margin and bars, its primary readings where a question asks it, its guardrails' margins where no question does (under one they carry the "
             "aspect's time, which its entry names), and its floors. Every page, listing and page JSON reading this "
             "aspect names each once. It changes no reading. Empty when every criterion came first, or no result with "
             "an orderable time is stored yet."
@@ -2663,7 +3109,7 @@ class ReadingScope(EvalDocumentModel):
     exploratory_measures: list[str] = Field(
         default_factory=list,
         description=(
-            "Measures in `measure_catalog` on no axis the aspect's question names, sorted — exploratory: reportable "
+            "Measures in `measure_catalog` the aspect's question is not decided on, sorted — exploratory: reportable "
             "as leads, never as a confirmed answer. Empty when no question is asked (see `disclosure`). A "
             "guardrail is never listed: it is held because it was declared one."
         ),
@@ -2671,16 +3117,16 @@ class ReadingScope(EvalDocumentModel):
     exploratory_dimensions: list[str] = Field(
         default_factory=list,
         description=(
-            "Capability judged dimensions the aspect's question does not cover (its axes leave out `quality`), "
-            "sorted. Empty when no question is asked."
+            "Capability judged dimensions the aspect's question is not decided on, sorted. Empty when no question is "
+            "asked."
         ),
     )
     disclosure: str | None = Field(
         default=None,
         description=(
-            "Set when the campaign asks this aspect no question: the one sentence saying every finding is "
-            "exploratory, and, when the aspect declared no design at all (`declared` null), that its design was "
-            "inferred from the runs. None when a question is asked, where the two lists above carry the label."
+            "Set when the campaign asks this aspect no question: what then decides it, and that every other reading is a "
+            "lead; and, when the aspect declared no design at all (`declared` null), that its design was inferred from "
+            "the runs. None when a question is asked, where the two lists above carry the label."
         ),
     )
     # Left out of the document when unset, so a bundle assembled before the field existed serializes, and is
@@ -2690,28 +3136,6 @@ class ReadingScope(EvalDocumentModel):
         exclude_if=lambda value: value is None,
         description="How often the aspect's test was looked at, against how often it planned to be.",
     )
-
-
-#: The one sentence an aspect whose campaign asks no question gets, in place of a label on every reading.
-NO_QUESTION_EXPLORATORY = (
-    "This campaign declares no question, so every finding it supports is exploratory: nothing was asked "
-    "before the evidence was read, and a pattern found in it is a lead for a campaign that asks, not an answer."
-)
-
-#: The same sentence for an aspect that declared no design at all — an exploratory one, which is a valid one: it has
-#: no question either, and the arms its comparisons read were inferred from the runs.
-NO_DESIGN_EXPLORATORY = (
-    "This campaign declares no design, so it is exploratory and its readings confirm nothing: nothing was asked "
-    "before the evidence was read, a pattern found in it is a lead for a campaign that declares one, not an "
-    "answer, and the design its comparisons read was inferred from the runs, not declared."
-)
-
-#: The sentence an aspect gets when its campaign asks a question that names none of this aspect's merit axes: the
-#: question is the campaign's, and this aspect is not asked about.
-NO_AXIS_EXPLORATORY = (
-    "This campaign's question names no axis this aspect measures, so every finding this aspect supports is "
-    "exploratory: nothing here was asked about, and a pattern found in it is a lead, not an answer."
-)
 
 
 #: The first bundle shape that reads one aspect of its campaign: a bundle of an earlier shape holds a declaration this
@@ -2733,6 +3157,19 @@ _FROZEN_WITH_NAMES = (
 )
 
 
+#: The first bundle shape called by the one rule over the whole campaign (owner ruling, 2026-12-24): a bundle of an
+#: earlier shape holds verdicts, corrected figures and intervals read within each aspect by another rule, which this
+#: build's pages would state as this rule's, so none is read, and a stored analysis frozen over one is regenerated once.
+_CALLED_OVER_THE_CAMPAIGN: Final[int] = 67
+
+#: Why a bundle frozen before :data:`_CALLED_OVER_THE_CAMPAIGN` is refused, in a reader's words.
+_CALLED_BY_ANOTHER_RULE = (
+    "{what} holds an evidence bundle of shape {shape}, whose verdicts were called within each aspect: this build (shape "
+    "{current}) calls every comparison a campaign is decided on together, over its aspects and its looks, so it cannot "
+    "read them as its own"
+)
+
+
 def refuse_a_bundle_of_another_shape(data: Mapping[str, Any], *, what: str, remedy: str) -> None:
     """Refuse a stored bundle of any shape but this build's, naming what holds it and the remedy.
 
@@ -2748,7 +3185,8 @@ def refuse_a_bundle_of_another_shape(data: Mapping[str, Any], *, what: str, reme
     :raises RefusedInput: The bundle's ``schema_version`` is missing, or is not this build's
         (``AnalysisContextBundle.schema_version``'s default); one frozen before :data:`ASPECT_BUNDLE_SHAPE` is refused
         saying it predates a bundle reading one aspect, one frozen before :data:`_NAMES_LEFT_THE_EVIDENCE` saying it
-        was frozen with names.
+        was frozen with names, one frozen before :data:`_CALLED_OVER_THE_CAMPAIGN` saying its verdicts were called by
+        another rule.
     """
     shape = data.get("schema_version")
     current = AnalysisContextBundle.model_fields["schema_version"].default
@@ -2760,6 +3198,8 @@ def refuse_a_bundle_of_another_shape(data: Mapping[str, Any], *, what: str, reme
         )
     if shape < _NAMES_LEFT_THE_EVIDENCE:
         raise RefusedInput(_FROZEN_WITH_NAMES.format(what=what, shape=shape, current=current), remedy=remedy)
+    if shape < _CALLED_OVER_THE_CAMPAIGN:
+        raise RefusedInput(_CALLED_BY_ANOTHER_RULE.format(what=what, shape=shape, current=current), remedy=remedy)
     if shape != current:
         raise RefusedInput(
             f"{what} holds an evidence bundle of shape {shape}, and this build reads shape {current} only, so it "
@@ -2779,9 +3219,10 @@ def asks_a_question(declared: AspectDeclaration | None) -> bool:
 
 def late_criteria(declared: AspectDeclaration | None, first_result_at: str | None) -> list[LateCriterion]:
     """Each criterion ``declared`` judges the aspect's readings by that was set after the first of them was stored,
-    or carries no time, in the order a page names them: the aspect and its control (where a question asks it), its
-    margin, its bars, its primary readings (where a question asks it), its guardrails' margins (where no question asks it: under one they carry the aspect's time, which
-    its line names), its floors.
+    or carries no time, in the order a page names them: the aspect and its control (where no question asks it, only as
+    recorded late), its margin, its bars, its primary readings (where a question asks it), what its pass is made of, its
+    guardrails' margins (where no question asks it: under one they carry the aspect's time, which its line names), its
+    floors.
 
     **Disclosed, never enforced** (owner, 2026-10-21 and 2026-10-23): a criterion set once its readings were visible
     reads as one set before them, and this is what lets a reader judge. Each is read on its own time: the aspect's
@@ -2807,18 +3248,16 @@ def late_criteria(declared: AspectDeclaration | None, first_result_at: str | Non
         floor.key: (floor.aspect, floor.clause.reading if isinstance(floor.clause, RateDrop) else None)
         for floor in declared.floors
     }
-    # The aspect and its control bear only on what a question confirms and on recommending a candidate, which needs an
-    # asked aspect: where none is asked every reading is a lead and the control is kept whenever they were chosen, so
-    # they are timed only under a question. An eval's campaign asks none, so one filed once its arms had run (as every
-    # eval before #919 was) never reads late for its control. A margin, a bar, a guardrail's margin and a floor each
-    # read or warn on the page whatever is asked (a guardrail breached or not yet shown safe opens the first screen),
-    # so each is timed always. Under a question a guardrail's margin carries the aspect's own time, which the aspect's
-    # line already names, so it is not listed again.
+    # The aspect and its control settle what is compared, and the pass rate is called better or worse whether or not a
+    # question is asked, so each is timed always. With no question a missing time says nothing: only a question's own is
+    # owed one. A margin, a bar, a guardrail's margin and a floor each read or warn on the page whatever is asked (a
+    # guardrail breached or not yet shown safe opens the first screen), so each is timed always too. Under a question a
+    # guardrail's margin carries the aspect's own time, which the aspect's line already names, so it is not listed again.
     asked_aspect = asks_a_question(declared)
-    if asked_aspect:
-        timed.append(("aspect", None, asked))
-        if declared.control is not None:
-            timed.append(("control", None, declared.control.named_at))
+    chosen: list[tuple[CriterionKind, str | None]] = [("aspect", asked)]
+    if declared.control is not None:
+        chosen.append(("control", declared.control.named_at))
+    timed += [(kind, None, at) for kind, at in chosen if asked_aspect or _ordered(at) is not None]
     if declared.margin is not None:
         timed.append(("margin", None, declared.margin_declared_at))
     timed += [("bar", bar.measure_id, asked) for bar in declared.design.bars]
@@ -2827,6 +3266,9 @@ def late_criteria(declared: AspectDeclaration | None, first_result_at: str | Non
     if asked_aspect:
         primaries_at = declared.primary_readings_declared_at or asked
         timed += [("primary_reading", reading, primaries_at) for reading in declared.design.primary_readings]
+    # What a pass is decides every pass rate the aspect states, asked or not, so it is timed always, once for the rule.
+    if declared.design.pass_checks:
+        timed.append(("pass_rule", None, declared.pass_checks_declared_at or asked))
     if not asked_aspect:
         timed += [("guardrail", guard.dimension, asked) for guard in declared.design.guardrail_margins]
     timed += [("floor", floor.key, floor.declared_at or asked) for floor in declared.floors]
@@ -2880,33 +3322,15 @@ def _instant(stamp: str, what: str) -> datetime:
     return instant
 
 
-def exploratory_disclosure(declared: AspectDeclaration | None) -> str | None:
-    """The one sentence saying a whole aspect is exploratory, or None when an asked question confirms it.
-
-    One derivation for the bundle's ``reading_scope`` and the report built from a stored analysis, so the two
-    cannot word it differently. An aspect with no design (``declared is None``) is exploratory by definition — that
-    is derived here, never stored as a flag of its own — and says so as such; one whose campaign asks no question
-    gets the no-question line; and one whose campaign asks a question naming no axis of this aspect (its
-    ``merit_axes`` None) the no-axis line. When anything was set is no part of it (:func:`late_criteria`).
-
-    :param declared: What the campaign declared, as the aspect reads it, or None when it declared no design.
-    :return: The disclosure, or None when a question is asked.
-    """
-    if declared is None:
-        return NO_DESIGN_EXPLORATORY
-    if asks_a_question(declared):
-        return None
-    return NO_AXIS_EXPLORATORY if declared.question.strip() else NO_QUESTION_EXPLORATORY
-
-
 class ArmExclusions(EvalDocumentModel):
     """How many of one arm's trials were left out of its measures, and why: the per-arm count by cause.
 
     One per cell (the arm, under one rig), over every member result the cell holds. A trial is excluded for one
     cause (:func:`~threetears.evals.kernel.result_condition.trial_exclusion`): ``infra`` (the harness faulted it),
-    ``truncated`` (a judge reply ran out of room at the cap it was sent, and was not re-bought) or
+    ``truncated`` (a judge reply ran out of room at the cap it was sent, and was not re-bought),
     ``judge_cannot_tell`` (the judge could not score a capability dimension, which leaves the trial out of pass^k
-    and the composite only). A candidate's failure is not an exclusion: it fails, and is counted.
+    and the composite only) or ``pass_unread`` (a check the aspect declares its pass is made of was not read on it,
+    which leaves it out of the pass only). A candidate's failure is not an exclusion: it fails, and is counted.
     """
 
     variant_key: str = Field(min_length=1, description="The arm's variant — its key into variant_index.")
@@ -2968,9 +3392,10 @@ class DifferentialExclusion(EvalDocumentModel):
     )
 
 
-#: Why a trial was lost to the test setup, as :func:`~threetears.evals.kernel.result_condition.trial_exclusion` names
-#: it: ``infra`` (the harness faulted it), ``judge_cannot_tell`` (the judge said it could not score a dimension the
-#: trial needs), ``truncated`` (the judge's reply was cut off at its output cap). A string rather than the kernel's
+#: Why a trial was lost, as :data:`~threetears.evals.kernel.result_condition.ExclusionCause` names it: ``infra`` (the
+#: harness faulted it), ``judge_cannot_tell`` (the judge said it could not score a dimension the trial needs),
+#: ``truncated`` (the judge's reply was cut off at its output cap), ``pass_unread`` (a check the aspect declares
+#: its pass is made of, and that applies to its case, was not read on it). A string rather than the kernel's
 #: ``Literal`` so a cause a newer build names reads as itself rather than failing the bundle.
 LossCause = str
 
@@ -3061,14 +3486,28 @@ class TrialRow(EvalDocumentModel):
         default=None,
         description="Why it failed (`FailCause`) or was lost (`LossCause`); None for a passed trial.",
     )
-    failed_checks: list[TrialCheck] = Field(default_factory=list, description="Each check it failed.")
+    failed_checks: list[TrialCheck] = Field(
+        default_factory=list, description="Each check it failed, of those the aspect's pass holds."
+    )
+    # Left out while empty, so a row of an aspect declaring no pass checks is the row it was.
+    outside_checks: list[TrialCheck] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description=(
+            "Each check it failed that the aspect's declared pass leaves out (`AspectDesign.pass_checks`): none of "
+            "them failed the trial."
+        ),
+    )
     judged: dict[str, int] = Field(
         default_factory=dict, description="Each judged dimension's score, by its id (`RubricDim.name`, `__outcome__`)."
     )
     judge: list[TrialJudgement] = Field(
         default_factory=list, description="What the judge said, dimension by dimension."
     )
-    first_input: str = Field(default="", description="What the case asked, as the judge was shown it; capped.")
+    first_input: str = Field(
+        default="",
+        description="What the case asked, as the judge was shown it; capped, its own words kept before any world state.",
+    )
     excerpt: str = Field(
         default="",
         description=(
@@ -3080,6 +3519,39 @@ class TrialRow(EvalDocumentModel):
         default=None, description="The recorded error, as the run wrote it, for a lost or failed trial; capped."
     )
     result_id: str = Field(min_length=1, description="The stored result, for `result_get`.")
+
+
+class CaseOutcomes(EvalDocumentModel):
+    """How every trial of one case ended, on every arm: what a page's per-case readings are made of where the bundle
+    holds a row for only some of the trials. States and causes alone, so thousands of trials stay a few hundred
+    kilobytes."""
+
+    case_id: str = Field(min_length=1, description="The test case.")
+    label: str | None = Field(
+        default=None,
+        exclude_if=lambda label: label is None,
+        description=(
+            "The case's label, as its trials' rows carry it (`TrialRow.case_label`). None where only what the case "
+            "asked could label it and no trial of it is held, so none was read; a page then numbers it."
+        ),
+    )
+    place: int | None = Field(
+        default=None,
+        ge=1,
+        exclude_if=lambda place: place is None,
+        description="The case's place from 1 in the member runs' case lists (`TrialRow.case_place`).",
+    )
+    stratum: str | None = Field(
+        default=None,
+        exclude_if=lambda stratum: stratum is None,
+        description="The case's stratum; None when it declares none.",
+    )
+    arms: list[list[tuple[TrialState, str | None]]] = Field(
+        description=(
+            "Each arm's trials of the case, in the order of `scoreboard`, each trial's state and its cause (None for "
+            "a passed one), repeat by repeat; an empty list for an arm that did not run it."
+        ),
+    )
 
 
 class RoleUnanswered(EvalDocumentModel):
@@ -3216,15 +3688,117 @@ class ArmPricing(EvalDocumentModel):
     )
 
 
+class CostSourceSpend(EvalDocumentModel):
+    """What one source of an arm's production cost spent, over the replies the arm's cost per reply reads."""
+
+    usd: float | None = Field(
+        description=(
+            "Its dollars per reply, over every one of those replies: one it made no call in counts nothing. None where "
+            "it made calls and no price was observed for any of them: not known, never zero."
+        )
+    )
+    unpriced: int = Field(
+        default=0,
+        ge=0,
+        description="Replies in which it made a call no price was observed for. Above 0, `usd` is at least this much.",
+    )
+
+
+class ArmCostSources(EvalDocumentModel):
+    """What an arm's production cost per reply is made of, so a page can say why one arm costs more than another.
+
+    The three parts are means over the same replies `ArmScoreboard.reply_cost_usd` is the mean over, so they sum to it.
+    """
+
+    replies: int = Field(ge=1, description="The replies the parts, and the cost per reply, are means over.")
+    candidate: CostSourceSpend = Field(description="The arm's own model calls (the judge under test's, for a judge).")
+    inner_agent: CostSourceSpend = Field(description="The calls of the models its tools ran.")
+    external: CostSourceSpend = Field(description="The metered tools it called, such as a web search.")
+    by_case: dict[str, tuple[float, float, float]] = Field(
+        description="Each case's dollars per reply by source, in the three's order, by case id: the independent draws a "
+        "contrast of a source is read on. A call nobody priced counts nothing here, as in the source's own figure."
+    )
+
+    @property
+    def total(self) -> float:
+        """The parts' sum: the arm's cost per reply."""
+        return math.fsum(part.usd or 0.0 for part in (self.candidate, self.inner_agent, self.external))
+
+
+class EveryCheckCount(EvalDocumentModel):
+    """An arm's pass count with every check held, beside the count its aspect's declared pass gives."""
+
+    passed: int = Field(ge=0, description="Trials that held every check they were graded on.")
+    usable: int = Field(
+        ge=0,
+        description=(
+            "Trials every check decided. It can be under `ArmScoreboard.usable`: a judge that could not tell on a "
+            "check the declared pass leaves out decides nothing here."
+        ),
+    )
+
+
+class OutsideCheckCount(EvalDocumentModel):
+    """How often an arm held one check its aspect's declared pass leaves out."""
+
+    name: str = Field(min_length=1, description="The check's measure key, or the judged dimension's name.")
+    passed: int = Field(ge=0, description="Trials that held it: a judged dimension's, at the bar a pass would ask.")
+    graded: int = Field(ge=1, description="Trials it graded.")
+
+
+class UnreadPassCheck(EvalDocumentModel):
+    """How far an arm was read on one check its aspect's declared pass is made of, where not on every trial."""
+
+    read: int = Field(ge=0, description="Of `trials`, those it was read on.")
+    trials: int = Field(
+        ge=0,
+        description=(
+            "Trials the candidate answered on the cases the check applies to: those any arm was read on it. 0 = none."
+        ),
+    )
+    cases: int = Field(ge=0, description="The arm's cases it applies to.")
+
+
 class ArmScoreboard(EvalDocumentModel):
     """One arm's census: how many trials it ran, lost, could use, passed and failed, and what it cost."""
 
     variant_key: str = Field(min_length=1, description="The arm.")
     ran: int = Field(ge=0, description="Trials run.")
-    lost: dict[str, int] = Field(default_factory=dict, description="Trials lost to the test setup, by cause.")
+    lost: dict[str, int] = Field(
+        default_factory=dict, description="Trials lost, counted neither passed nor failed, by cause (`LossCause`)."
+    )
     usable: int = Field(ge=0, description="Trials not lost: `ran` less every lost one.")
     passed: int = Field(ge=0, description="Usable trials that passed.")
     failed: dict[str, int] = Field(default_factory=dict, description="Usable trials that failed, by cause.")
+    # Left out while unset, so an arm of an aspect declaring no pass checks is the document, and the evidence, it was.
+    held_every_check: EveryCheckCount | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The count with every check held, where the aspect declares the checks its pass is made of "
+            "(`AspectDesign.pass_checks`). None = none declared, and `passed` is that count."
+        ),
+    )
+    # Left out while empty, for the same reason.
+    outside_checks: list[OutsideCheckCount] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description=(
+            "Each check the arm's trials were graded on that the aspect's declared pass leaves out, by name, with how "
+            "many held it. A guardrail is read in `guardrails`, never here. Empty = no pass checks declared, or none "
+            "left out."
+        ),
+    )
+    # Left out while empty, for the same reason.
+    unread_pass_checks: dict[str, UnreadPassCheck] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description=(
+            "Each check the aspect declares its pass is made of that was not read on every trial the arm's candidate "
+            "answered: how many it was read on, of those on the cases it applies to. By measure key, or by judged "
+            "dimension. Empty = none, or no pass checks declared."
+        ),
+    )
     cases: int = Field(ge=0, description="Distinct cases run.")
     usable_cases: int = Field(ge=0, description="Distinct cases with at least one usable trial.")
     no_criterion: int = Field(
@@ -3268,6 +3842,15 @@ class ArmScoreboard(EvalDocumentModel):
             "no row of a production role was recorded."
         ),
     )
+    # Left out of the document while unset, so an arm assembled before the field existed reads as not held.
+    cost_sources: ArmCostSources | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "What `reply_cost_usd` is made of, by who spent it. None = not held: no reply was priced, or the bundle was "
+            "assembled before the split was read; never that a source spent nothing."
+        ),
+    )
 
     @field_validator("lost", "failed")
     @classmethod
@@ -3294,6 +3877,45 @@ class ArmScoreboard(EvalDocumentModel):
                 f"arm {self.variant_key}: {self.passed} passed + {sum(self.failed.values())} failed != {self.usable} usable"
             )
         return self
+
+    @model_validator(mode="after")
+    def _the_sources_make_the_cost(self) -> ArmScoreboard:
+        """Refuse a cost split that is not of the cost beside it.
+
+        :raises ValueError: The sources do not sum to the cost per reply, or there is no cost for them to sum to.
+        """
+        if self.cost_sources is None:
+            return self
+        total = self.cost_sources.total
+        if self.reply_cost_usd is None or not math.isclose(total, self.reply_cost_usd, rel_tol=1e-9, abs_tol=1e-15):
+            raise ValueError(
+                f"arm {self.variant_key}: cost sources sum to {total}, not {self.reply_cost_usd} per reply"
+            )
+        return self
+
+
+class LeverFacts(EvalDocumentModel):
+    """What a page needs to say what an arm was set to on one lever, beyond the level it is joined on."""
+
+    unset_means: str | None = Field(
+        default=None,
+        exclude_if=lambda words: words is None,
+        description="What applies where a run leaves the lever unset, as its host declares it "
+        "(`Sweepable.unset_means`): `the subject's own directives`. None = the host declares nothing.",
+    )
+    knob: str | None = Field(
+        default=None,
+        exclude_if=lambda lever: lever is None,
+        description="For a resolved surface, the fixed lever written into it (`Sweepable.resolves_into`): the two are one "
+        "change under two ids, so a page says it once. None = the lever is no knob's surface.",
+    )
+    texts: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda texts: not texts,
+        description="The whole text of each level the arms differ on whose display is cut short, by the level's content "
+        "hash: a string as it was set, anything else as its canonical JSON. One longer than `LEVEL_TEXT_CHARS` characters is "
+        "cut there and ends on `…`. A cut level absent here is not held whole.",
+    )
 
 
 class AnalysisContextBundle(EvalDocumentModel):
@@ -3415,6 +4037,8 @@ class AnalysisContextBundle(EvalDocumentModel):
     # in the variant index, the coverage or the declared design (`LEVEL_PRESENTATION_FIELDS`), nor a trial's
     # `case_label` (`_TRIAL_PRESENTATION_FIELDS`): a bundle naming nothing is this shape byte for byte, and naming or
     # renaming a measure, a lever, a level or a test case moves no fingerprint.
+    # Unmoved by what a page says of a level: `lever_facts` and `unreported_names` are additive and optional, top-level
+    # fields outside `_V2_FIELDS`, written only where they hold something.
     # Unmoved by the run apparatus and the unanswered calls: each run summary's `apparatus` and each arm's
     # `scoreboard[].unanswered` are written only when the run recorded one or a usage row counted them, so a bundle over
     # runs that recorded neither is this shape byte for byte and its fingerprint stays put. A run recording either moves
@@ -3423,14 +4047,29 @@ class AnalysisContextBundle(EvalDocumentModel):
     # Unmoved by pricing: each arm's `scoreboard[].pricing` (its price sources, providers and priced calls) is written
     # only when a production usage row was recorded, and is no part of the fingerprint whether written or not (owner
     # ruling, 2026-10-28), so a bundle over unchanged runs fingerprints as it did.
+    # Unmoved by cost sources: each arm's `scoreboard[].cost_sources` is additive and optional, a split of a cost the
+    # bundle already states, and no part of a version 2 pre-image (`_ADDED_SINCE_V2`).
     # Unmoved by case places: each trial's `case_place` (#1209) is additive and optional, read off the member runs'
     # frozen case lists, which the evidence already holds, and no part of a version 2 pre-image (`_ADDED_SINCE_V2`).
     # Nor is `case_lists_differ`, written only when those lists differ, a top-level field outside `_V2_FIELDS`.
+    # Unmoved by every trial's outcome: `case_outcomes` (#1226) is written only when `trials` leaves some out, a
+    # top-level field outside `_V2_FIELDS`. Nor by the trials' order (#1243): a version 2 pre-image is read with its
+    # trials in the order version 2 listed them (`_with_v2_trials`).
     # Unmoved by primary readings: `multiple_comparisons.exploratory`, a family's `primary_readings` and a late
     # criterion of kind `primary_reading` are written only where the aspect's design declares primary readings, so a
     # bundle whose design declares none is this shape byte for byte and its fingerprint stays put.
+    # Unmoved by a declared pass: an arm's `held_every_check` and `unread_pass_checks`, a trial's `outside_checks` and a
+    # late criterion of kind `pass_rule` are written only where the aspect's design declares its pass checks.
+    # Unmoved by unread trials: a comparison's and a floor contrast's `unknown_passes`, an arm's cases' `unknown_passes`
+    # and a frontier point's, a comparison's `unread_left_out`, a compared cell's `n_left_unread` and `n_left_failed`, and
+    # a bar verdict's and a guardrail cell's `n_unread` and `n_unread_left_out` are written only where some trial was not
+    # read on something that applies to it, and are no part of a version 2 pre-image (`_ADDED_SINCE_V2`). So are what
+    # they say of the trials a candidate failed (`n_failed_left_out`, `failed_left_out`, `n_ran`). Where one is,
+    # the figures moved with it, and the fingerprint does too.
+    # Unmoved by cases that wait: a compared cell's `n_left_waiting` is written only on a quick comparison with a case still
+    # to run, whose figures moved with it, and is no part of a version 2 pre-image (`_ADDED_SINCE_V2`).
     schema_version: int = Field(
-        default=66, ge=1, description="Bundle-shape version, for future evolution + fingerprint clarity."
+        default=67, ge=1, description="Bundle-shape version, for future evolution + fingerprint clarity."
     )
 
     # --- Campaign keys ---
@@ -3458,6 +4097,15 @@ class AnalysisContextBundle(EvalDocumentModel):
             "What a page prints for this aspect in place of its label, as the campaign declares it. None = the label is "
             "printed whole. Presentation only: written only when declared and no part of the bundle's fingerprint, so "
             "naming an aspect leaves every analysis of it reproducing."
+        ),
+    )
+    definition: str | None = Field(
+        default=None,
+        exclude_if=lambda said: said is None,
+        description=(
+            "What the aspect's eval says it tests, in its author's words: its template's intent, then its description "
+            "(`EvalTemplate.intent`, `.description`), whatever its kind. A report's writer says from it what the aspect "
+            "tests. None where the template no longer resolves. No part of the bundle's fingerprint."
         ),
     )
     goal_check_names: dict[str, str] = Field(
@@ -3492,6 +4140,27 @@ class AnalysisContextBundle(EvalDocumentModel):
             "production check and a lever-effect row read, when a page is rendered. A lever absent here has no declaration at all "
             "and is printed as its id read as words. Presentation only: written only when a lever is named and no part "
             "of the bundle's fingerprint, so renaming a lever stales no analysis."
+        ),
+    )
+    lever_facts: dict[str, LeverFacts] = Field(
+        default_factory=dict,
+        exclude_if=lambda facts: not facts,
+        description=(
+            "What a page says of a lever's levels that their displays cannot, by lever id: what an unset level leaves in "
+            "place, the knob a resolved surface was written from, and each cut level's whole text. A lever absent here "
+            "has none of the three. Presentation only: the levels themselves are joined on their content hashes, so this "
+            "is written only where it holds something and is no part of the bundle's fingerprint. A bundle assembled "
+            "before the field holds none, and a page then says a cut level's text is not held."
+        ),
+    )
+    unreported_names: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda names: not names,
+        description=(
+            "What a reader calls each measure the results carry and the bundle does not compare "
+            "(`telemetry.measures.unreported_observations`), by its key, as its registry declares it; those measures are "
+            "in no catalogue. A measure absent here is named by its key in words. Presentation only, and no part of the "
+            "bundle's fingerprint."
         ),
     )
     template_id: str | None = Field(default=None, description="Referenced eval_template (the Behavior), or None.")
@@ -3911,12 +4580,28 @@ class AnalysisContextBundle(EvalDocumentModel):
         description=(
             "One row per trial — one case run once on one arm — with how it ended and why: its failed checks, the "
             "judge's scores and reasons, what the case asked, the tail of what the judge was handed and the recorded "
-            "error, each capped. Ordered by case, then arm, then repeat; capped, lost and failed trials kept first, "
-            "and `trials_omitted` counts the rest."
+            "error, each capped. Ordered by case (its place in the runs' case lists), then arm, then repeat; capped, "
+            "lost and failed trials kept first, `trials_omitted` counts the rest, and `case_outcomes` says how every "
+            "one ended."
         ),
     )
     trials_omitted: int = Field(
-        default=0, ge=0, description="Trials beyond the cap, left out of `trials`; the scoreboard counts every one."
+        default=0,
+        ge=0,
+        description=(
+            "Trials beyond the cap, left out of `trials`; the scoreboard and `case_outcomes` count every one."
+        ),
+    )
+    # Left out of the document while empty, so a bundle that holds every trial's row is this shape byte for byte.
+    case_outcomes: list[CaseOutcomes] = Field(
+        default_factory=list,
+        exclude_if=lambda cases: not cases,
+        description=(
+            "How every trial of every case ended, in the trials' order, where `trials` leaves some out: what each "
+            "per-case reading is computed from. Empty where `trials` holds every trial, which then says it, or in a "
+            "bundle assembled before it was carried, whose per-case readings are withheld. No part of the "
+            "fingerprint."
+        ),
     )
     case_lists_differ: bool = Field(
         default=False,
@@ -3930,6 +4615,15 @@ class AnalysisContextBundle(EvalDocumentModel):
     case_sets: list[CaseSetRef] = Field(
         default_factory=list,
         description="The named, versioned case sets the member runs were launched against, distinct and sorted.",
+    )
+    versions_counted: VersionsCounted | None = Field(
+        default=None,
+        # Left out where the results say it all, so such a bundle is written as it was before the field.
+        exclude_if=lambda value: value is None,
+        description=(
+            "Which versions count here, came late, or wait for a run. None where those with a result here are all that "
+            "count, none came late and every run has finished."
+        ),
     )
     design_frozen_at: str | None = Field(
         default=None,
@@ -3958,8 +4652,8 @@ class AnalysisContextBundle(EvalDocumentModel):
         default_factory=ReadingScope,
         description=(
             "Which readings no declared question asked about: exploratory, reportable as leads and never as "
-            "confirmed answers. Where no question is declared, or no design, one sentence says every finding is "
-            "exploratory. Each criterion set after the aspect's readings were visible (`late_criteria`)."
+            "confirmed answers. Where no question is declared, or no design, `disclosure` says what decides the "
+            "aspect. Each criterion set after the aspect's readings were visible (`late_criteria`)."
         ),
     )
     exclusions: list[ArmExclusions] = Field(
@@ -4480,9 +5174,10 @@ class AnalysisContextBundle(EvalDocumentModel):
 
 #: The bundle fields a version 2 fingerprint leaves out: what built the bundle, when its results
 #: were written, and how a page prints its aspect, its checks and its levers (the presentation fields of the aspect and
-#: the template, which the bundle carries under their own names, and ``lever_names``), not what it read.
+#: the template, which the bundle carries under their own names, ``lever_names``, ``lever_facts`` and
+#: ``unreported_names``), not what it read.
 _NOT_EVIDENCE: frozenset[str] = (
-    frozenset({"package_version", "first_result_at", "lever_names"})
+    frozenset({"package_version", "first_result_at", "lever_names", "lever_facts", "unreported_names"})
     | ASPECT_PRESENTATION_FIELDS
     | TEMPLATE_PRESENTATION_FIELDS
 )
@@ -4622,12 +5317,35 @@ _ADDED_SINCE_V2: Final[frozenset[str]] = frozenset(
     }
     # #1209: each trial's case's place in its runs' case lists (`trials[].case_place`), which only names a case.
     | {"case_place"}
+    # What each arm's cost per reply is made of (`scoreboard[].cost_sources`), which says where a cost comes from.
+    | {"cost_sources"}
+    # What a report's luck figure is read from (`FamilyComparison.paired_values`, `case_observations`), and the measures
+    # with no better end (`multiple_comparisons.descriptive`) or of arms with no control to compare them with
+    # (`multiple_comparisons.arm_cases`): held for a reader, and no statistic reads them.
+    | {"paired_values", "case_observations", "descriptive", "arm_cases"}
+    # How many results each run of an aspect with an unfinished one was launched to produce, and how many are missing
+    # (`run_summaries[]`), which a page says of what stopped.
+    | {"n_planned", "n_missing"}
+    # An arm's cells whose claims nothing could check, and the items its claims extraction dropped
+    # (`judged_measures[].arms[]`), and the counts a judge's agreement is said in (`judge_evidence_tiers[]`).
+    | {"n_claim_unchecked", "n_claims_dropped", "agreed", "one_verdict"}
+    # The trials a contrast, a floor, an arm's cases, a bar or a guardrail was not read on (`FamilyComparison`,
+    # `FloorContrast`, `ArmCases`; `ComparedCell`; `BarVerdict`, `GuardrailCell`).
+    | {"unknown_passes", "unread_left_out", "n_left_unread", "n_left_failed", "n_unread", "n_unread_left_out"}
+    # The cases a quick comparison's row holds that wait on an earlier one (`ComparedCell`).
+    | {"n_left_waiting"}
+    # Those a candidate failed on a measure with no range, which keep a claim in its favour from being made
+    # (`ComparedCell`, `ArmCases`, `BarVerdict`, `GuardrailCell`).
+    | {"n_failed_left_out", "failed_left_out", "n_ran"}
 )
 
 
 #: The cell model every version 2 fingerprint was taken under: bundle shape 66 and cell model 14 moved together, and
 #: no build wrote a version 2 fingerprint after cell model 15.
 _V2_CELL_MODEL_VERSION: Final[int] = 14
+
+#: The bundle shape a version 2 fingerprint hashed: the last a build stored one under.
+_V2_SCHEMA_VERSION: Final[int] = 66
 
 
 def _known_fingerprint(fingerprint: str) -> bool:
@@ -4682,6 +5400,9 @@ def evidence_digest(document: Mapping[str, Any], *, like: str | None = None) -> 
     if isinstance(manifest, Mapping) and not (like is not None and like.startswith(_V2_PREFIX)):
         return manifest_fingerprint(manifest)
     evidence = {key: value for key, value in document.items() if key in _V2_FIELDS}
+    if isinstance(shape := evidence.get("schema_version"), int) and shape > _V2_SCHEMA_VERSION:
+        # The shape is the package's too.
+        evidence["schema_version"] = _V2_SCHEMA_VERSION
     if isinstance(stamped := evidence.get("cell_model_version"), int) and stamped > _V2_CELL_MODEL_VERSION:
         # The cell model's version is the package's, not evidence, and version 2 hashed it: put back, as each
         # Hedges' g is, so a version 2 fingerprint is matched by the same evidence assembled under a later model.
@@ -4735,7 +5456,8 @@ def evidence_digest(document: Mapping[str, Any], *, like: str | None = None) -> 
         evidence = _without(evidence, _ADDED_SINCE_V2)
     if isinstance(manifest, Mapping):
         # Assembled since version 3 landed, so with the exact small-sample correction: version 2 read the earlier one.
-        evidence = _with_v2_hedges(evidence)
+        # Its trials are ordered by their cases' places, where version 2 listed them by the cases' ids.
+        evidence = _with_v2_trials(_with_v2_hedges(evidence))
     return fingerprint_digest(evidence)
 
 
@@ -4782,6 +5504,32 @@ def _with_v2_hedges(evidence: dict[str, Any]) -> dict[str, Any]:
             ],
         },
     }
+
+
+#: A case id ending in a number, by which version 2 ordered a bundle's trials.
+_V2_NUMBERED_CASE: Final = re.compile(r"(.*)-(\d+)")
+
+
+def _with_v2_trials(evidence: dict[str, Any]) -> dict[str, Any]:
+    """A version 2 pre-image with its trials in the order version 2 listed them, and so numbered: by the number a case
+    id ends in, else by its text, then by arm and repeat, never by the case's place (#1243).
+
+    Exact where the bundle holds every trial. Where it left some out, version 2 kept the first passed trials in its
+    own order, so a campaign past the trial cap whose cases' ids and places order differently fingerprints anew.
+    """
+    trials, boards = evidence.get("trials"), evidence.get("scoreboard")
+    if not isinstance(trials, list) or not isinstance(boards, list):
+        return evidence
+    position = {board["variant_key"]: index for index, board in enumerate(boards)}
+
+    def order(trial: Mapping[str, Any]) -> tuple[str, int, str, int, int]:
+        case = trial["case_id"]
+        numbered = _V2_NUMBERED_CASE.fullmatch(case)
+        prefix, number = (case, -1) if numbered is None else (numbered.group(1), int(numbered.group(2)))
+        return (prefix, number, case, position.get(trial["arm"], len(position)), trial["repeat"])
+
+    ordered = sorted(trials, key=order)
+    return {**evidence, "trials": [{**trial, "trial_id": f"T{n}"} for n, trial in enumerate(ordered, start=1)]}
 
 
 def _v2_comparison(comparison: Any) -> Any:
@@ -5050,14 +5798,19 @@ def host_declarations_digest(profile: HostProfile) -> str:
 
 
 __all__ = [
+    "LEVEL_TEXT_CHARS",
+    "LeverFacts",
     "ASPECT_BUNDLE_SHAPE",
     "AliasedFactors",
     "AnalysisContextBundle",
     "ArmMechanismReading",
+    "ArmCases",
+    "ArmCostSources",
     "ArmPricing",
     "ArmServedModel",
     "BundleInspection",
     "CANDIDATE_SERVED_MODEL_CONFOUND",
+    "CaseOutcomes",
     "CellCoordinate",
     "ComparedCell",
     "ComparisonFamily",
@@ -5068,6 +5821,7 @@ __all__ = [
     "DeclaredCellCoverage",
     "DeclaredCrossing",
     "DeclaredLevelCoverage",
+    "DescriptiveContrast",
     "DesignArm",
     "FINGERPRINT_PREFIX",
     "FLOOR_COST_MEASURE",
@@ -5086,6 +5840,7 @@ __all__ = [
     "JudgeIdentityLevel",
     "JudgedArm",
     "JudgedMeasure",
+    "CostSourceSpend",
     "LateCriterion",
     "LeverCoverageInput",
     "MeasureMovement",
@@ -5095,9 +5850,6 @@ __all__ = [
     "MovementDirection",
     "MultipleComparisons",
     "NEGATIVE_VALUE_IDS_SHOWN",
-    "NO_AXIS_EXPLORATORY",
-    "NO_DESIGN_EXPLORATORY",
-    "NO_QUESTION_EXPLORATORY",
     "NegativeValues",
     "OBSERVED_MECHANISMS",
     "OBSERVED_MECHANISM_PREFIX",
@@ -5124,7 +5876,6 @@ __all__ = [
     "WholeSwing",
     "asks_a_question",
     "evidence_digest",
-    "exploratory_disclosure",
     "fingerprint_digest",
     "host_declarations_digest",
     "late_criteria",

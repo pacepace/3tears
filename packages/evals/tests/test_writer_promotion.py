@@ -35,13 +35,12 @@ from threetears.evals.ops.report_writer.writer_contract import (
 )
 from threetears.evals.ops.report_writer.writer_promotion import WriterPromotion, writer_promotion
 
-#: A candidate shown more accurate and shown worse on cost and time. Its accuracy rises by about 0.21, by its own
-#: amount on each document, as ``BETTER``'s does; like ``BETTER``'s, some observations lie above field accuracy's
-#: declared 0 to 1, so no bounded reading takes it and the t-test does (#1390).
+#: A candidate shown more accurate and shown worse on cost and time. Its accuracy is ``BETTER``'s: every observation
+#: inside field accuracy's declared 0 to 1, about 0.66 above the control.
 _TRADE: dict[str, Any] = {
     "cost_usd": 0.03,
     "total_ms": 1400.0,
-    "field_accuracy": 0.99,
+    "field_accuracy": 0.96,
     "layout_fidelity": None,
     "accuracy_by_document": SPREAD_IMPROVEMENT,
 }

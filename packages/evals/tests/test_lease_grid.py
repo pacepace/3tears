@@ -14,6 +14,10 @@ to one thread at the higher latency) and must report a lapse, so a green grid is
 
 The grid is kept to about half a minute. It is marked with an xdist group of its own (:data:`pytestmark`); where the
 suite's own grouping puts it among the package's other tests instead, that half minute is what it adds.
+
+**Its slack holds only with that group honoured** (``--dist loadgroup``, as ``scripts/test.sh`` runs the whole suite).
+``-n auto`` with xdist's default ``--dist load`` ignores it, can put the widest cell beside every other worker, and
+lose a healthy lease; that is outside the supported invocations.
 """
 
 from __future__ import annotations

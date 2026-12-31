@@ -6,7 +6,7 @@ field can open a ``<script>``, a ``<link>``, an event-handler attribute or a ``j
 exactly one script, written by this module and never from a field: the kit's ``kit.js``, shipped beside this module
 as package data, inlined verbatim as the last element of the body. It draws each chart from its data, and a chart's
 data reaches the page only as JSON escaped into its ``data-chart`` attribute, every string in it text the kit sets as
-text. The page loads nothing: its faces are a local stack (IBM Plex Sans, Sans Condensed and Mono where the reader
+text. The page loads nothing: its faces are a local stack (IBM Plex Sans and Mono where the reader
 has them, then the system's faces, ending in a generic family), so a sandboxed frame that blocks every host sets it as
 it would anywhere. Every link is a ``#`` link to a place on the page itself. Drill-down is ``<details>``; moving
 between the screens is ``#`` anchors; neither needs the script.
@@ -100,8 +100,9 @@ from threetears.evals.analysis.report.html_parts import (
 from threetears.evals.analysis.report.doc_page.html import doc_page_html
 from threetears.evals.analysis.report.serialize_md import trial_summary, world_count
 from threetears.evals.analysis.style import (
-    CANNOT_TELL_APART,
-    CANNOT_TELL_APART_PHRASE,
+    LUCK_TERM,
+    UNDECIDED_TERM,
+    UNDECIDED_PHRASE,
     EVIDENCE_TERM,
     GLOSSARY,
     check_definition,
@@ -261,9 +262,9 @@ def _first_uses(markup: str, report: Report | CampaignReport, names: Sequence[st
     # A link's title names its term: a check's name carries one title for every check, so it is read off the link.
     by_definition = {GLOSSARY[term]: term for term in terms}
     pending = {
-        # The undecided reading is linked in its sentence form too: ``cannot tell v2 and v1 apart``.
-        term: CANNOT_TELL_APART_PHRASE
-        if term == CANNOT_TELL_APART
+        # The undecided reading is linked in its sentence form too: ``leaves v2 and v1 undecided``.
+        term: UNDECIDED_PHRASE
+        if term == UNDECIDED_TERM
         else re.compile(rf"(?<![\w-]){re.escape(escape(term))}(?![\w-])", re.IGNORECASE)
         for term in terms
     }
@@ -278,14 +279,14 @@ def _first_uses(markup: str, report: Report | CampaignReport, names: Sequence[st
                     held = {
                         term: pattern
                         for term, pattern in pending.items()
-                        if term == CANNOT_TELL_APART or term not in GLOSSARY
+                        if term == UNDECIDED_TERM or term not in GLOSSARY
                     }
                     token = _linked_once(token, held, named)
                     # A term linked here is pending no longer.
                     for term in [
                         term
                         for term in pending
-                        if (term == CANNOT_TELL_APART or term not in GLOSSARY) and term not in held
+                        if (term == UNDECIDED_TERM or term not in GLOSSARY) and term not in held
                     ]:
                         pending.pop(term)
                 else:
@@ -687,46 +688,65 @@ def _disclosure(block: DisclosureBlock) -> str:
 #: The terms a verdict line links where its own words say them, rather than after its words: the undecided reading in
 #: its sentence form, and the graded evidence a line leading on a contrast the bet read states.
 _LINKED_IN_PLACE: dict[str, re.Pattern[str]] = {
-    CANNOT_TELL_APART: CANNOT_TELL_APART_PHRASE,
+    UNDECIDED_TERM: UNDECIDED_PHRASE,
     EVIDENCE_TERM: re.compile(r"\bevidence\b"),
+    LUCK_TERM: re.compile(r"\bluck\b"),
 }
 
 
+#: A rate and the one it moved to in a verdict's text, once escaped: never across a tag.
+_MOVED = re.compile(r"([^\s<>]+ → [^\s<>]+)")
+
+
+def _moves_held(text: str) -> str:
+    """A verdict's raw text escaped, each rate and the one it moved to held on one line by the stylesheet, so the page's text
+    stays the verdict's own."""
+    return _MOVED.sub(r'<span class="iv">\1</span>', code_html(text))
+
+
 def _verdict_markup(block: DisclosureBlock) -> str:
-    """The verdict line's markup: each piece of its raw text escaped on its own (:meth:`DisclosureBlock.emphasis_pieces`),
+    """The verdict line's markup: each piece of its raw text escaped on its own (:meth:`DisclosureBlock.verdict_lines`),
     its decisions set in bold, its figures and guardrails regular, so one weight carries the one emphasis. The
     undecided reading is linked where its sentence form stands whole in one piece; where it does not (a phrase cut by
-    the bold, or longer than the form allows), the line links the term after its words, as every other line does."""
+    the bold, or longer than the form allows), the line links the term after its words, as every other line does. A
+    verdict of several lines, one for each version, has each set on its own, and no line ends between a rate and the one
+    it moved to."""
     phrase = _LINKED_IN_PLACE.get(block.term or "")
     linked = phrase is None
-    out = []
-    for piece, bold in block.emphasis_pieces():
-        said = code_html(piece)
-        # linked only outside a code span, so neither half of the piece cuts one: the first such match, since an
-        # earlier one may cross a span while a whole one follows it
-        found = (
-            None
-            if linked or phrase is None
-            else next(
-                (
-                    match
-                    for match in phrase.finditer(piece)
-                    if "`" not in match.group(0) and not piece.count("`", 0, match.start()) % 2
-                ),
-                None,
+    lines: list[str] = []
+    for line in block.verdict_lines():
+        out = []
+        for piece, bold in line:
+            said = _moves_held(piece)
+            # linked only outside a code span, so neither half of the piece cuts one: the first such match, since an
+            # earlier one may cross a span while a whole one follows it
+            found = (
+                None
+                if linked or phrase is None
+                else next(
+                    (
+                        match
+                        for match in phrase.finditer(piece)
+                        if "`" not in match.group(0) and not piece.count("`", 0, match.start()) % 2
+                    ),
+                    None,
+                )
             )
-        )
-        if found is not None and block.term is not None:
-            said = (
-                code_html(piece[: found.start()])
-                + term_link(block.term, escape(found.group(0)))
-                + code_html(piece[found.end() :])
-            )
-            linked = True
-        out.append(f"<strong>{said}</strong>" if bold else said)
+            if found is not None and block.term is not None:
+                said = (
+                    _moves_held(piece[: found.start()])
+                    + term_link(block.term, escape(found.group(0)))
+                    + _moves_held(piece[found.end() :])
+                )
+                linked = True
+            out.append(f"<strong>{said}</strong>" if bold else said)
+        lines.append("".join(out))
     if block.term is not None and (phrase is None or not linked):
-        out.append(" " + term_link(block.term, f"({escape(block.term)})", css="term"))
-    return "".join(out)
+        lines[-1] += " " + term_link(block.term, f"({escape(block.term)})", css="term")
+    if len(lines) == 1:
+        return lines[0]
+    # A copy of the page's text keeps the lines apart, whatever its style does.
+    return "\n".join(f'<span class="said">{line}</span>' for line in lines)
 
 
 #: Elements HTML never closes, which hold nothing.

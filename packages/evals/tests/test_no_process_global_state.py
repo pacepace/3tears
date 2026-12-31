@@ -130,6 +130,11 @@ ALLOWED: dict[tuple[str, str], str] = {
         "work belongs to, set and reset around one Eval.run, read only to name the eval a replayed call was already "
         "served to. It holds no host data, and a second host in the process never sees the first's value"
     ),
+    ("threetears/evals/analysis/comparison_luck.py", "_FIGURED"): (
+        "a ContextVar, set to a fresh dict around one page's synchronous build and reset when it ends, so two hosts' "
+        "pages never share one. It keeps how often luck gives a gap, keyed by every value the figure is worked out "
+        "from, so a reader can only be handed what it would work out itself; no host, scope or campaign is in it"
+    ),
     ("threetears/evals/testing/recorded_completions.py", "_APPEND_LOCK"): (
         "serialises appends to recording files in the process, so two recording clients on one file never "
         "interleave a line or give two calls one index. It holds no value and nothing a host reads; a file is "
@@ -139,6 +144,11 @@ ALLOWED: dict[tuple[str, str], str] = {
         "serialises appends to turn recording files in the process, as recorded_completions' lock does for "
         "completions: two sessions recording onto one file never interleave a line. It holds no value and "
         "nothing a host reads; a file is process-wide, so a per-host lock would let two hosts corrupt it"
+    ),
+    ("threetears/evals/quick/blind.py", "_FIELD_LIMIT_LOCK"): (
+        "serialises reading a labels file under a raised csv field limit, which the csv module keeps once for the "
+        "whole process. It holds no value and nothing a host reads; a per-host lock would let one host's read put the "
+        "limit back while another's is still reading a long answer"
     ),
     ("threetears/evals/testing/recorded_web_search.py", "_APPEND_LOCK"): (
         "serialises appends to web search recording files in the process, as recorded_completions' lock does for "
@@ -168,7 +178,8 @@ ALLOWED: dict[tuple[str, str], str] = {
     ),
     ("threetears/evals/kernel/runner_spend.py", "_SPEND"): (
         "a ContextVar, so its value is per task, never per process: the callable kind sets it around one runner "
-        "call, in that cell's own task, and resets it on leaving; it holds that call's spend ledger, never a host"
+        "call, in that cell's own task, and resets it on leaving; it holds that call's spend ledger and replay "
+        "misses, never a host"
     ),
     ("threetears/evals/kernel/eval_file.py", "_LOADING_DIR"): (
         "a ContextVar, so its value is per load and per task, never per process: loading_eval_file sets it around "

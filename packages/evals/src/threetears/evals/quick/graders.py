@@ -25,7 +25,7 @@ An :class:`~threetears.evals.quick.contract.Eval`'s ``grader`` is one grader or 
 - **A** :class:`~threetears.evals.quick.claims.Claims`, listing the factual claims in each answer and checking each.
 
 Any function or field may be wrapped by :func:`grader` to declare what the reading needs beside its grade: a margin
-for equivalence (``margin=``), a guardrail no arm may get worse on by more than its margin (``guard=``), or the range
+for equivalence (``margin=``), a guardrail no arm may get worse on by more than its margin (``guard=``; 0 is never), or the range
 a numeric grade lies in (``range=``). Every grade is higher-is-better, so a guardrail's direction is never stated.
 """
 
@@ -38,7 +38,6 @@ import json
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from enum import Enum
 from typing import Any, overload
 
 from pydantic import BaseModel
@@ -48,6 +47,7 @@ from threetears.evals.quick.claims import Claims
 from threetears.evals.quick.guardrails import Guardrail
 from threetears.evals.quick.judged import Judge
 from threetears.evals.quick.measures import Measure
+from threetears.evals.quick.signatures import CannotTell, signature_as_called
 from threetears.evals.quick.world import WorldOutcome
 
 #: A function grader: takes the case and the runner's answer, returns a number (``True``/``False`` as 1 and 0).
@@ -59,12 +59,6 @@ UNUSABLE_ANSWER = "(unusable answer)"
 
 #: What :func:`field_value` returns for an answer that has no such field.
 _MISSING = object()
-
-
-class _CannotTell(Enum):
-    """What reading a grader's signature finds when it has none. Cannot tell means do not refuse: it is called."""
-
-    NO_SIGNATURE = "no signature to read"
 
 
 def _a_number(value: object) -> bool:
@@ -81,7 +75,8 @@ class Grader:
     :ivar margin: The most a difference in it may be and still be too small to act on, so a contrast on it can read
         ``equivalent``; ``None`` declares none.
     :ivar guard: Makes it a guardrail with this margin: decided for each arm against the control apart from every
-        contrast, ``held``, ``breached`` or ``undecided``; ``None`` keeps it a quality reading.
+        contrast, ``held``, ``breached`` or ``undecided``; 0 means it must never get worse, so one case an arm did worse on
+        breaches it; ``None`` keeps it a quality reading.
     :ivar range: The lowest and highest grade a function returning a number can give; ``None`` for a pass/fail.
     """
 
@@ -93,9 +88,9 @@ class Grader:
     def __post_init__(self) -> None:
         """Refuse a declaration no reading could carry.
 
-        :raises ValueError: A target that is neither a function nor a field name; a margin or guard that is not a
-            positive number; both a margin and a guard; or a range on a field, or one that is not two numbers, low
-            first.
+        :raises ValueError: A target that is neither a function nor a field name; a margin that is not a positive number,
+            or a guard that is not one or 0; both a margin and a guard; or a range on a field, or one that is not two
+            numbers, low first.
         """
         if isinstance(self.target, Judge):
             raise ValueError("a Judge declares its guardrails itself (Judge(guard={'dimension': 0.02})); list it bare")
@@ -105,8 +100,11 @@ class Grader:
             raise ValueError(f"grader() wraps a function or a field name, not {self.target!r}")
         for name in ("margin", "guard"):
             value = getattr(self, name)
-            if value is not None and (not _a_number(value) or value <= 0):
-                raise ValueError(f"grader({name}=...) is a positive number in the reading's own units, not {value!r}")
+            if value is not None and (not _a_number(value) or value < 0 or (name == "margin" and value == 0)):
+                never = ", or 0 for never worse on any case" if name == "guard" else ""
+                raise ValueError(
+                    f"grader({name}=...) is a positive number in the reading's own units{never}, not {value!r}"
+                )
         if self.margin is not None and self.guard is not None:
             raise ValueError(
                 "a guardrail is never contrasted, so a margin for equivalence has no use on it: pass margin= or guard="
@@ -158,12 +156,14 @@ def grader(
     guard: float | None = None,
     range: tuple[float, float] | None = None,
 ) -> Grader | Callable[[Callable[[Mapping[str, Any], Any], float | bool]], Grader]:
-    """Declare what a reading needs beside its grade: ``@grader(guard=0.02)``, ``grader("total", margin=0.05)``.
+    """Declare what a reading needs beside its grade: ``@grader(guard=0.02)``, or ``guard=0`` for what must never get worse;
+    ``grader("total", margin=0.05)``.
 
     :param target: The function or field name to wrap; ``None`` returns a decorator that wraps the function it
         decorates.
     :param margin: The equivalence margin, in the reading's own units (0.05 is five points on a pass rate).
-    :param guard: Makes the reading a guardrail with this margin.
+    :param guard: Makes the reading a guardrail with this margin: how much worse than the control an arm may be and still
+        hold. 0 means never: one case an arm did worse on breaches it, with no allowance for luck.
     :param range: The lowest and highest grade a function returning a number gives.
     :return: The :class:`Grader`, or, with no ``target``, the decorator building one.
     :raises ValueError: As :class:`Grader` refuses.
@@ -196,6 +196,24 @@ def field_value(out: Any, name: str) -> Any:
         return out
     # Any other object is read as out.<name> is: a dataclass's field, a named tuple's, an attribute.
     return getattr(out, name, _MISSING)
+
+
+def carries_field(out: Any, name: str) -> bool:
+    """Whether an answer holds field ``name`` for a field grader to read, whatever its value.
+
+    Asked of the answer itself, as it is graded: once stored, one JSON cannot hold is its ``repr``, which hides what
+    fields it has. A plain value is its own field; ``None`` has none, and an object's method is not one.
+
+    :param out: The runner's answer; a world runner's is read through its ``answer``.
+    :param name: The field.
+    :return: Whether it is there. A field that is there and ``None`` or blank is carried.
+    """
+    if isinstance(out, WorldOutcome):
+        out = out.answer
+    value = field_value(out, name)
+    if value is _MISSING or out is None:
+        return False
+    return isinstance(out, BaseModel | Mapping) or not inspect.isroutine(value)
 
 
 def label_text(value: Any) -> str | None:
@@ -414,52 +432,27 @@ class GraderPlan:
         return None if self.classifier_margin is None else {ACCURACY_MEASURE: self.classifier_margin}
 
 
-def _bare(signature: inspect.Signature) -> inspect.Signature:
-    """A signature as its parameters' names and defaults, the annotations left out: what the author wrote to call it."""
-    return signature.replace(
-        parameters=[
-            parameter.replace(annotation=inspect.Parameter.empty) for parameter in signature.parameters.values()
-        ],
-        return_annotation=inspect.Signature.empty,
-    )
-
-
 def _refuse_a_grader_that_cannot_take_its_arguments(target: Callable[..., Any], name: str) -> None:
     """Refuse a function grader that cannot be called as ``name(case, out)``: it would raise on every answer, after the
     runner had answered (and spent on) every case.
 
-    A grader's signature is read for two questions, and both read its annotations as the text they were written as
-    (``annotationlib.Format.STRING``), never evaluated, so a name imported only for type checking is no error. Its
-    arity, here, is read off the outermost signature, what is called (a decorator's wrapper, not the function it wraps:
-    ``follow_wrapped=False``). Its kind, in :func:`declares_a_check`, is read off its declaration, the function a
-    decorator wraps (followed through ``__wrapped__``).
+    A grader's declaration is read for two questions, never its source. Its arity, here, is read off the outermost
+    signature, what is called (:func:`~threetears.evals.quick.signatures.signature_as_called`: a decorator's wrapper,
+    not the function it wraps). Its kind, in :func:`declares_a_check`, is read off the function a decorator wraps
+    (followed through ``__wrapped__``).
 
     :raises ValueError: Its signature cannot bind two positional arguments.
     """
-    signature = _signature_as_called(target)
-    if isinstance(signature, _CannotTell):
+    signature = signature_as_called(target)
+    if isinstance(signature, CannotTell):
         return
     try:
         signature.bind("case", "out")
     except TypeError:
         raise ValueError(
-            f"the grader {name}{_bare(signature)} cannot be called as {name}(case, out), which is how each answer is handed to "
+            f"the grader {name}{signature} cannot be called as {name}(case, out), which is how each answer is handed to "
             f"it; declare it to take exactly that: def {name}(case, out): ..."
         ) from None
-
-
-def _signature_as_called(target: Callable[..., Any]) -> inspect.Signature | _CannotTell:
-    """The outermost signature, what is called (a decorator's wrapper, not the function it wraps), or
-    :attr:`_CannotTell.NO_SIGNATURE` when it has none to read.
-
-    Its annotations are read as the text they were written as, never evaluated: a name imported only for type checking
-    is no error.
-    """
-    try:
-        return inspect.signature(target, follow_wrapped=False, annotation_format=annotationlib.Format.STRING)
-    except TypeError, ValueError:
-        # inspect.signature's own refusal: a builtin or a C wrapper (functools.cache) shows no signature to read.
-        return _CannotTell.NO_SIGNATURE
 
 
 def plan_graders(graders: Any) -> GraderPlan:
@@ -565,6 +558,7 @@ __all__ = [
     "Grader",
     "GraderFunction",
     "GraderPlan",
+    "carries_field",
     "declares_a_check",
     "expected_label",
     "field_scorer",

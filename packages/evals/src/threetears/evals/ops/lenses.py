@@ -48,9 +48,14 @@ from threetears.evals.analysis.report.forms import PageForms
 
 from threetears.evals.analysis.bundle.comparisons import PlanningReading, planning_readings
 from threetears.evals.analysis.bundle.observations import measure_definition_levels
+from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
+from threetears.evals.analysis.bundle.trials import read_trial
+from threetears.evals.analysis.separation import reading_detectable_gap, row_level, shown_gap
+from threetears.evals.kernel.scoring import PassStandard, measure_catalog_of
 
 from threetears.evals.analysis.stats import (
     DETECTABLE_POWER,
+    INTERVAL_LEVEL,
     SIGNIFICANCE_ALPHA,
     equivalence_untested_reason,
     paired_case_variance,
@@ -69,7 +74,7 @@ from threetears.evals.analysis.lenses.cost_estimate import (
     compute_borrowed_cost,
     compute_estimate_cost,
 )
-from threetears.evals.analysis.significance import format_significance
+from threetears.evals.analysis.significance import format_significance, look_parts, looks_confidence, read_share
 from threetears.evals.analysis.completeness import completeness_disclosure
 
 from threetears.evals.analysis.lenses.cost_estimate import CostEstimate, CostEstimateCell, PlannedCost, PredictedValue
@@ -84,10 +89,11 @@ from threetears.evals.kernel.campaign import ReadingKind
 
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 
-from threetears.evals.kernel.host import DEFAULT_PASS_THRESHOLD, EvalHost
+from threetears.evals.kernel.host import DEFAULT_PASS_THRESHOLD, EvalHost, HostProfile
 from threetears.evals.kernel.host.bars import pass_threshold_label
 
 from threetears.evals.kernel.metrics import describe_reported_measure, holds_host_measure, measure_title, reads_as_rate
+from threetears.evals.kernel.text_block import under
 
 from threetears.evals.schema.models import EvalRun, EvalTemplate, RubricScale, SpendMode, first_setup_settings
 from threetears.evals.schema.store_port import GroupMeasure
@@ -544,6 +550,18 @@ class ArmEstimate(EvalBaseModel):
     :ivar call_ceiling_estimate: Whether ``call_ceiling_usd`` is built on rates the host's pricer does not guarantee
         (:attr:`~threetears.evals.run.CallCeiling.estimate`): the arm's cap is checked against an estimate. Left out
         of the JSON while false.
+    :ivar judging_hold_usd: The most one judge phase asked its run's cap to hold, over the runs the arm is priced from
+        (:attr:`~threetears.evals.run.ArmPrice.judging_hold_usd`); ``None`` when none recorded it.
+    :ivar finishing_cap_usd: The smallest cap a run that spends its cap figure finishes under
+        (:attr:`~threetears.evals.run.ArmVerdict.finishing_cap_usd`). A judged arm's cap must hold, beside that spend,
+        the most one trial's judging could be billed, so it is ``predicted_usd`` and ``judging_hold_usd``, to the next
+        cent; an arm with no judge needs its cap figure alone. It is never below ``call_ceiling_usd``, under which the
+        launch refuses the arm. ``None`` with no prediction, and where no cap would launch the arm. The launch does not
+        otherwise hold a cap to it: a smaller one is admitted, and its run may stop before its last trials.
+    :ivar host_ceiling_usd: The largest cap a launch may name, the host's own; ``None`` when the host enforces no cap. An
+        arm whose ``finishing_cap_usd`` is above it is one no launch can name a finishing cap for.
+    :ivar finishing_cap_lower_bound: Whether the arm may need more than ``finishing_cap_usd``, by an amount nothing
+        says: it is judged, and no run it is priced from recorded what its judging was held at.
     :ivar served_check_skipped: Each served-model check of the arm's candidate, judge or simulator model that could
         not be made, and why (its provider's model list could not be read now): the launch would go ahead without
         knowing whether the provider still serves that model. A model the list does not name refuses the arm instead.
@@ -567,17 +585,23 @@ class ArmEstimate(EvalBaseModel):
     call_ceiling_usd: float | None = None
     call_ceiling_lower_bound: bool = False
     call_ceiling_estimate: bool = Field(default=False, exclude_if=lambda value: value is False)
+    judging_hold_usd: float | None = None
+    finishing_cap_usd: float | None = None
+    host_ceiling_usd: float | None = None
+    finishing_cap_lower_bound: bool = False
     served_check_skipped: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
 
 
 class DetectableEffect(EvalBaseModel):
-    """The smallest difference one reading's comparison would find, or why none can be stated.
+    """The smallest difference one reading would be called better or worse on, or why none can be stated.
 
     :ivar reading: Whether ``name`` is a measure or a judged dimension.
     :ivar name: The reading.
-    :ivar delta: The smallest true difference between two arms, in the reading's unit, that the paired
-        comparison finds with :attr:`DetectableEffects.power` at the family's first Holm step; ``None``
-        where ``cannot_estimate`` says why.
+    :ivar delta: The smallest true difference between two arms, in the reading's unit, that a campaign decided on the
+        reading calls with :attr:`DetectableEffects.power`: a yes/no reading by the sign-flip that calls it
+        (:func:`~threetears.evals.analysis.separation.shown_gap`), any other by the paired t test, each at
+        :attr:`DetectableEffects.per_comparison_alpha`, and the pass rate at its own level
+        (:attr:`DetectableEffects.pass_rate`); ``None`` where ``cannot_estimate`` says why.
     :ivar cannot_estimate: Why no difference is stated; ``None`` when one is.
     :ivar basis: ``paired_runs`` when two earlier runs launched differently shared cases, so how far two arms
         disagree about one case was measured; ``unrelated_case_effects`` when no such pair exists and the
@@ -590,11 +614,17 @@ class DetectableEffect(EvalBaseModel):
     :ivar difference_sd: The planned standard deviation of one case's difference of means at the planned ``k``.
     :ivar n_history_cases: The earlier cases the between-case figure rests on.
     :ivar run_ids: The earlier runs whose values were read.
-    :ivar rate: Whether the reading is a rate (:func:`~threetears.evals.kernel.metrics.reads_as_rate`). A family
-        separates a rate only where its bounded interval excludes zero as well as its t-test rejecting, and
-        ``delta`` plans the t-test alone, so a rate's ``delta`` is the least the launch could detect: at it, 20 to
-        80 planned cases separated a pass rate 37–62% of the time in simulation against the 80% stated
-        (``tests/test_power_preflight.py`` holds the 20-case row).
+    :ivar strict_delta: On the trial pass rate alone (:attr:`DetectableEffects.pass_rate`), the smallest difference
+        the stricter test a margin or a floor is read by, its bounded interval, calls with the same power, at the level a
+        margin is read at on a first look with none planned and with nothing corrected beside it
+        (:func:`~threetears.evals.analysis.separation.reading_detectable_gap`). A floor is read at 95% there, so it calls
+        a slightly smaller one. ``None`` where that test calls no difference on so few cases, and on every other reading.
+    :ivar rate: Whether the reading is a rate (:func:`~threetears.evals.kernel.metrics.reads_as_rate`).
+    :ivar yes_no: Whether it is one whose every earlier trial read yes or no, which the sign-flip calls. A rate that is
+        not (a share of an answer's claims) is called only where its bounded interval excludes zero too, and ``delta`` plans
+        the t test alone, so its ``delta`` is the least the launch could detect: at it, 20 to 80 planned cases separated
+        a rate 37–62% of the time in simulation against the 80% stated (``tests/test_power_preflight.py`` holds the
+        20-case row).
     """
 
     reading: ReadingKind
@@ -602,6 +632,8 @@ class DetectableEffect(EvalBaseModel):
     delta: float | None
     cannot_estimate: str | None
     rate: bool = False
+    yes_no: bool = False
+    strict_delta: float | None = None
     basis: Literal["paired_runs", "unrelated_case_effects"] | None = None
     within_case_sd: float | None = None
     between_case_sd: float | None = None
@@ -613,12 +645,15 @@ class DetectableEffect(EvalBaseModel):
 #: What every detectable difference assumes, stated once on the block and rendered with it.
 DETECTABLE_EFFECT_ASSUMPTIONS = (
     "the planned arms run the same cases and are compared paired, as a family compares them; one case's difference "
-    "of means is near normal (the paired t-test's own assumption — on a coarse pass/fail or 1-5 reading over few "
+    "of means is near normal (the paired t-test's own assumption — on a coarse 1-5 reading over few "
     "cases it is only approximate); the earlier runs' variance holds for the planned arms; only the one comparison "
     "differs, so Holm's correction asks it to clear α/m (more real differences make each easier to find); the "
-    "variance is an estimate from the earlier runs, whose own error is not in the figure; and the test planned is "
-    "the paired t-test alone, where a rate is separated only once its bounded interval excludes zero too, which "
-    "takes more cases, so a rate's Δ is the least the launch could detect, not what it will"
+    "variance is an estimate from the earlier runs, whose own error is not in the figure; a campaign calls a reading "
+    "better or worse only where it is decided on it, so each Δ is for a reading named to decide, at a look that may "
+    "spend the whole of α, where the first look of a campaign that plans none may spend half; and a yes/no reading is "
+    "planned on the test that calls it, a paired sign-flip, while on any other the test planned is the paired t-test "
+    "alone, where a share that is no yes or no is separated only once its bounded interval excludes zero too, which "
+    "takes more cases, so such a share's Δ is the least the launch could detect, not what it will"
 )
 
 #: Added to :data:`DETECTABLE_EFFECT_ASSUMPTIONS` only where the earlier runs read were not all read under one
@@ -631,14 +666,14 @@ _DEFINITIONS_POOLED = (
 
 
 class DetectableEffects(EvalBaseModel):
-    """What a launch could detect: per reading, the smallest difference its paired comparison would find.
+    """What a launch could detect: per reading, the smallest difference a campaign decided on it would call.
 
     A power pre-flight beside the price. Each reading's difference is the smallest true difference between two
-    arms that the paired two-sided t-test on per-case means (the test a comparison family runs on cases both
-    arms ran) rejects with probability :attr:`power`, at the per-comparison level the first step of Holm's
-    correction asks of a family of :attr:`family_size` comparisons. **For a rate that is the less demanding of the
-    two tests that decide it** (:attr:`DetectableEffect.rate`): the family also needs the rate's bounded interval to
-    exclude zero, whose power has no closed form and is not planned here, so the figure is optimistic for a rate
+    arms that the test calling it on cases both arms ran calls with probability :attr:`power`, at the per-comparison
+    level the first step of Holm's correction asks of :attr:`family_size` comparisons: the sign-flip on a yes/no reading,
+    the paired two-sided t-test on any other's per-case means. **For a share that is no yes or no the t test is the less
+    demanding of the two that decide it** (:attr:`DetectableEffect.yes_no`): its bounded interval must also
+    exclude zero, whose power has no closed form and is not planned here, so the figure is optimistic for it
     and each such line says so. The variance it plans from is measured,
     never supplied: the within-case (repeat) and between-case components of earlier runs of the same template
     (:func:`~threetears.evals.analysis.stats.variance_components`). With none to measure, it says so.
@@ -653,6 +688,13 @@ class DetectableEffects(EvalBaseModel):
     :ivar run_ids: The earlier runs of the template that were read.
     :ivar cannot_estimate: Why nothing could be estimated for any reading; ``None`` when the readings say.
     :ivar effects: One per reading the earlier runs carried.
+    :ivar pass_rate: The trial pass rate with every check counted, which decides a campaign that names nothing else: a
+        template is read, not a campaign's aspect, so the checks an aspect declares its pass is made of are not known
+        here. One row a candidate, at the level a campaign of this one aspect calls each at on its first look with none
+        planned (:func:`~threetears.evals.analysis.separation.row_level`), with the stricter test's
+        detectable difference beside it (:attr:`DetectableEffect.strict_delta`). A campaign decided on more rows, over
+        several aspects, finds less. ``None`` where the earlier runs graded no trial.
+    :ivar lead: The pass rate's figure as one plain line, which the block's text leads with; ``None`` with none.
     :ivar assumptions: What every difference here assumes.
     """
 
@@ -665,6 +707,8 @@ class DetectableEffects(EvalBaseModel):
     run_ids: list[str] = Field(default_factory=list)
     cannot_estimate: str | None = None
     effects: list[DetectableEffect] = Field(default_factory=list)
+    pass_rate: DetectableEffect | None = None
+    lead: str | None = None
     assumptions: str = DETECTABLE_EFFECT_ASSUMPTIONS
 
 
@@ -772,7 +816,8 @@ async def launch_estimate(
     :param arguments: What the launch would name.
     :param scope_id: The scope the launch would run in.
     :param n_test_cases: A case count to price each planned arm at in place of its plan's, for a hypothetical grid;
-        ``None`` prices each at its plan, as the launch would.
+        what the template's kind discloses and refuses where it prices its largest call is asked at it too. ``None``
+        prices each at its plan, as the launch would.
     :return: The estimate.
     :raises NotFoundError: The template is not in the scope.
     :raises ValidationFailedError: Any refusal the launch makes before pricing an arm (``monitoring`` stated as its
@@ -791,6 +836,7 @@ async def launch_estimate(
         overlays=arguments.overlays,
         apparatus_settings=arguments.apparatus_settings,
         max_cost_usd=arguments.max_cost_usd,
+        max_metered_calls=arguments.max_metered_calls,
         judge_model=arguments.judge_model,
         simulator_model=arguments.simulator_model,
         scope_id=scope_id,
@@ -798,6 +844,8 @@ async def launch_estimate(
         cell_timeout_s=arguments.cell_timeout_s,
         case_set=arguments.case_set,
         spend_mode=arguments.spend_mode,
+        measure_latency=arguments.measure_latency,
+        arm_schedule=arguments.arm_schedule,
     )
     arms = [_arm_estimate(arm, quote.k_runs, quote.n_variations) for arm in quote.arms]
     predicted = [arm.predicted_usd for arm in arms]
@@ -893,8 +941,9 @@ def detectable_effects(
     planned difference of means its spread: ``between + 2·within/k``, where ``between`` is how far two arms disagree
     about one case — measured over two earlier runs launched differently on shared cases where there are any
     (:func:`~threetears.evals.analysis.stats.paired_case_variance`), and otherwise twice one arm's
-    between-case variance, the two arms' case levels taken as unrelated. The smallest difference the paired
-    t-test finds at :data:`~threetears.evals.analysis.stats.DETECTABLE_POWER` at ``α/m`` follows
+    between-case variance, the two arms' case levels taken as unrelated. The smallest difference called
+    at :data:`~threetears.evals.analysis.stats.DETECTABLE_POWER` at ``α/m`` follows, on a yes/no reading by the test that
+    calls it (:func:`~threetears.evals.analysis.separation.shown_gap`) and on any other by the paired t test
     (:func:`~threetears.evals.analysis.stats.paired_detectable_difference`). No variance is ever supplied: with
     no earlier run, or too few repeated cases, the reading says it cannot estimate and why.
 
@@ -923,8 +972,10 @@ def detectable_effects(
     # at a time, on either path; on the engine's path its key read is one call for every run.
     read_counts: dict[str, int] = {}
     holding: dict[str, list[ResultView]] = {}
+    passes: dict[str, dict[str, list[float]]] = {}
     with host.storage.iter_result_readings([run.id for run in runs], scope_id, in_store_order=True) as read:
-        readings = planning_readings(runs, _counted(read, read_counts, holding), profile=host.profile)
+        counted = _counted(read, read_counts, holding)
+        readings = planning_readings(runs, _passing(counted, passes, host.profile), profile=host.profile)
     hold_to_read_budget(
         _PLANNING_LENS,
         scope_id,
@@ -970,11 +1021,115 @@ def detectable_effects(
     }
     effects = [
         _detectable_effect(
-            reading, launched, n_cases=n_cases, k_runs=k_runs, alpha=block.per_comparison_alpha
-        ).model_copy(update={"rate": _planned_as_rate(reading, host)})
+            reading,
+            launched,
+            n_cases=n_cases,
+            k_runs=k_runs,
+            alpha=block.per_comparison_alpha,
+            rate=_planned_as_rate(reading, host),
+        )
         for reading in readings
     ]
-    return block.model_copy(update={"effects": effects})
+    rows = max(1, n_arms - 1)
+    pass_rate = _pass_rate_effect(passes, launched, n_cases=n_cases, k_runs=k_runs, rows=rows)
+    return block.model_copy(
+        update={
+            "effects": effects,
+            "pass_rate": pass_rate,
+            "lead": None
+            if pass_rate is None
+            else _pass_rate_lead(pass_rate, n_cases=n_cases, k_runs=k_runs, rows=rows),
+        }
+    )
+
+
+def _passing(
+    readings: Iterable[ResultView], passes: dict[str, dict[str, list[float]]], profile: HostProfile
+) -> Iterator[ResultView]:
+    """``readings``, each handed on as it is read, its trial's end kept in ``passes`` per run and case: 1 where it
+    passed and 0 where it failed, as the scoreboard reads a trial
+    (:func:`~threetears.evals.analysis.bundle.trials.read_trial`, at the host's pass threshold with no behavior
+    named); a lost trial is in no case's share. A run none of whose trials carried a pass criterion is kept out by
+    :func:`_pass_rate_effect`, which reads only runs that failed or graded something.
+
+    :param readings: The read's readings, walked once.
+    :param passes: Where each run's trials are kept, by run id then case id; ``"__graded__"`` is no case, and holds a
+        value once a trial of the run carried a criterion.
+    :param profile: The host whose checks and threshold a trial is read by.
+    :return: The readings, in their order.
+    """
+    threshold = profile.bars.pass_threshold(None)
+    for reading in readings:
+        catalog = measure_catalog_of([reading], profile.measures)
+        trial = read_trial(reading, PassStandard(threshold=threshold, catalog=catalog))
+        if trial.state != "lost":
+            run = passes.setdefault(reading.eval_run_id, {})
+            run.setdefault(reading.test_case_id, []).append(1.0 if trial.state == "passed" else 0.0)
+            if not trial.no_criterion:
+                run.setdefault(_GRADED, []).append(1.0)
+        yield reading
+
+
+#: The key under which :func:`_passing` records that a run graded a trial: no case id is spelled so.
+_GRADED = "__graded__"
+
+
+def _pass_rate_effect(
+    passes: Mapping[str, Mapping[str, list[float]]],
+    launched: Mapping[str, object],
+    *,
+    n_cases: int,
+    k_runs: int,
+    rows: int,
+) -> DetectableEffect | None:
+    """The trial pass rate's detectable difference, as a campaign decided on its ``rows`` comparisons alone calls one at
+    its first look with none planned, and beside it the stricter test's, which reads a margin or a floor. None where no
+    earlier run graded a trial."""
+    graded = {
+        run_id: {case: values for case, values in by_case.items() if case != _GRADED}
+        for run_id, by_case in passes.items()
+        if _GRADED in by_case
+    }
+    if not graded:
+        return None
+    reading = PlanningReading("measure", TRIAL_PASS_NAME, True, (0.0, 1.0), graded)
+    alpha = 1.0 - row_level(read_share(None, 1), rows)
+    effect = _detectable_effect(reading, launched, n_cases=n_cases, k_runs=k_runs, alpha=alpha, rate=True)
+    if effect.difference_sd is None or effect.difference_sd <= 0.0:
+        return effect
+    level = looks_confidence(INTERVAL_LEVEL, look_parts(None, 1))
+    strict = reading_detectable_gap(100.0 * effect.difference_sd, n_cases, level, power=DETECTABLE_POWER)
+    return effect.model_copy(update={"strict_delta": None if strict is None else strict / 100.0})
+
+
+def _pass_rate_lead(effect: DetectableEffect, *, n_cases: int, k_runs: int, rows: int) -> str | None:
+    """The pass rate's detectable difference as the one plain line an estimate leads with; None with no figure.
+
+    It names what it is the reach of, since every further row a campaign is decided on takes a larger gap, and the
+    stricter test's reach beside it, since a claim against a margin or a floor is that test's. That test's
+    level is not shared among the versions, so with several of them its reach can be the smaller, and it is then left out, as
+    it is where the two print alike: a launch sized for the gap named is sized for it too."""
+    if effect.delta is None:
+        return None
+    forms = PageForms.off_page()
+    gap = forms.whole_points(100 * effect.delta).digits
+    tries = "one try each" if k_runs == 1 else f"{k_runs} tries each"
+    arms = "one new version" if rows == 1 else f"each of {forms.count_alone(rows).text} new versions"
+    line = (
+        f"{n_cases} cases, {tries}: a gap of about {gap} points in the pass rate, every check counted, would be called "
+        f"better or worse about 4 times in 5, and smaller ones could be missed. That is at the first look where no number of "
+        f"looks is declared, in a campaign decided on the pass rate of {arms} alone; anything else it is decided on "
+        "makes the gap it needs larger"
+    )
+    if effect.strict_delta is None:
+        return f"{line}. The stricter test a margin or a floor is read by cannot call a gap of any size on so few cases"
+    strict = forms.whole_points(100 * effect.strict_delta).digits
+    if effect.strict_delta <= effect.delta or strict == gap:
+        return line
+    return (
+        f"{line}. The stricter test a margin or a floor is read by would call a gap of about {strict} points about 4 times "
+        "in 5"
+    )
 
 
 def _planned_as_rate(reading: PlanningReading, host: EvalHost) -> bool:
@@ -1030,11 +1185,16 @@ def _counted(
 
 
 def _detectable_effect(
-    reading: PlanningReading, launched: Mapping[str, object], *, n_cases: int, k_runs: int, alpha: float
+    reading: PlanningReading, launched: Mapping[str, object], *, n_cases: int, k_runs: int, alpha: float, rate: bool
 ) -> DetectableEffect:
     """One reading's detectable difference (see :func:`detectable_effects`)."""
     run_ids = sorted(reading.repeats)
-    unestimated = DetectableEffect(reading=reading.reading, name=reading.name, delta=None, cannot_estimate=None)
+    yes_no = rate and all(
+        value in (0.0, 1.0) for by_case in reading.repeats.values() for values in by_case.values() for value in values
+    )
+    unestimated = DetectableEffect(
+        reading=reading.reading, name=reading.name, delta=None, cannot_estimate=None, rate=rate, yes_no=yes_no
+    )
     components = variance_components([list(by_case.values()) for by_case in reading.repeats.values()])
     if components is None:
         return unestimated.model_copy(
@@ -1081,6 +1241,18 @@ def _detectable_effect(
                 )
             }
         )
+    if yes_no:
+        gap = shown_gap(100.0 * difference_sd, n_cases, 1.0 - alpha, power=DETECTABLE_POWER)
+        if gap is None:
+            return measured.model_copy(
+                update={
+                    "cannot_estimate": (
+                        f"on {n_cases} cases no difference, however large, would be called this often at the level a "
+                        "campaign reads it at"
+                    )
+                }
+            )
+        return measured.model_copy(update={"delta": gap / 100.0})
     delta = paired_detectable_difference(n_cases, difference_sd, alpha=alpha)
     forms = PageForms.off_page()
     if reading.value_range is not None and delta > reading.value_range[1] - reading.value_range[0]:
@@ -1106,6 +1278,7 @@ def _arm_estimate(arm: ArmVerdict, k_runs: int, n_variations: int) -> ArmEstimat
     """
     plan = arm.plan
     price = arm.price
+    held = price.judging_hold_usd if arm.judged else None
     return ArmEstimate(
         described=arm.described,
         candidate_model=arm.candidate_model,
@@ -1124,6 +1297,10 @@ def _arm_estimate(arm: ArmVerdict, k_runs: int, n_variations: int) -> ArmEstimat
         call_ceiling_usd=plan.call_ceiling.usd if plan is not None and plan.call_ceiling is not None else None,
         call_ceiling_lower_bound=plan is not None and plan.call_ceiling is not None and plan.call_ceiling.lower_bound,
         call_ceiling_estimate=plan is not None and plan.call_ceiling is not None and plan.call_ceiling.estimate,
+        judging_hold_usd=held,
+        finishing_cap_usd=arm.finishing_cap_usd,
+        host_ceiling_usd=arm.host_ceiling_usd,
+        finishing_cap_lower_bound=arm.finishing_cap_usd is not None and arm.judged and held is None,
         served_check_skipped=[
             notice for check in (plan.served_checks if plan is not None else ()) if (notice := check.skipped_notice())
         ],
@@ -1141,14 +1318,14 @@ def _band_from_history(forms: PageForms, low: float, centre: float, high: float)
     :return: The words, after "the band from history".
     """
     if low == high:
-        return f"has no width, at {forms.lone(centre, money=True).text}"
+        return f"has no width, at {forms.money_limit(centre).text}"
 
     def share(gap: float) -> str:
         return f"{forms.lone(100 * gap / centre).text}%"
 
     return (
-        f"is {forms.lone(low, money=True).text}-{forms.lone(high, money=True).text} ({share(centre - low)} below to "
-        f"{share(high - centre)} above {forms.lone(centre, money=True).text})"
+        f"is {forms.money_limit(low).text}-{forms.money_limit(high).text} ({share(centre - low)} below to "
+        f"{share(high - centre)} above {forms.money_limit(centre).text})"
     )
 
 
@@ -1212,9 +1389,11 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
     :return: The pricer.
     """
 
-    def priced_history(quote: ArmQuote, template_id: str, scope_runs: Sequence[EvalRun]) -> CostEstimateCell:
-        """What the priced results of the runs of ``template_id`` launched as the arm will be predict for it, among
-        ``scope_runs`` (the scope's runs, archived ones included, listed once for the arm)."""
+    def priced_history(
+        quote: ArmQuote, template_id: str, scope_runs: Sequence[EvalRun]
+    ) -> tuple[CostEstimateCell, list[EvalRun]]:
+        """What the priced results of the runs of ``template_id`` launched as the arm will be predict for it, and those
+        runs, among ``scope_runs`` (the scope's runs, archived ones included, listed once for the arm)."""
         runs = [run for run in scope_runs if run.template_id == template_id and not _launch_differences(run, quote)]
         # Each run read a page at a time, and of each of the arm's model's results only what the estimate reads: a
         # template's history is every result of every run of it, which no launch, nor a take-up's replay, holds whole.
@@ -1236,11 +1415,17 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
             profile=host.profile,
         )
         [cell] = estimate.cells
-        return cell
+        return cell, runs
 
-    def priced(cell: CostEstimateCell, predicted: PredictedValue, condition: str, drawn_on: str = "") -> ArmPrice:
-        """The arm's price from a cell holding priced results (``predicted``, its prediction), or why they bound
-        nothing."""
+    def priced(
+        cell: CostEstimateCell,
+        predicted: PredictedValue,
+        condition: str,
+        runs: Sequence[EvalRun],
+        drawn_on: str = "",
+    ) -> ArmPrice:
+        """The arm's price from a cell holding priced results (``predicted``, its prediction) of ``runs``, or why they
+        bound nothing."""
         forms = PageForms.off_page()
         if predicted.interval_high is None:
             return ArmPrice(
@@ -1248,7 +1433,7 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
                 basis=(
                     f"{drawn_on}{cell.n_historical} priced past result(s) of {condition} are too few to bound the arm "
                     f"(a band needs {COST_ESTIMATE_MIN_BASIS}; their mean alone puts it at "
-                    f"{forms.lone(predicted.value, money=True).text})"
+                    f"{forms.money_limit(predicted.value).text})"
                 ),
             )
         low, centre, high = predicted.interval_low or 0.0, predicted.value, predicted.interval_high
@@ -1256,15 +1441,15 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
         if floor > high:
             held = (
                 f"the band from history {_band_from_history(forms, low, centre, high)}; the cap reads "
-                f"{forms.lone(floor, money=True).text}, the {forms.share(COST_BAND_SAFETY_MARGIN).text} safety "
+                f"{forms.money_limit(floor).text}, the {forms.share(COST_BAND_SAFETY_MARGIN).text} safety "
                 "margin above the "
-                f"estimate, wider than the band by {forms.lone(floor - high, money=True).text}"
+                f"estimate, wider than the band by {forms.money_limit(floor - high).text}"
             )
         else:
             held = (
-                f"the upper end of the band {forms.lone(low, money=True).text}-{forms.lone(high, money=True).text} "
+                f"the upper end of the band {forms.money_limit(low).text}-{forms.money_limit(high).text} "
                 "around "
-                f"{forms.lone(centre, money=True).text}"
+                f"{forms.money_limit(centre).text}"
             )
         return ArmPrice(
             predicted_usd=max(high, floor),
@@ -1276,6 +1461,7 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
                 f"{drawn_on}{held}, method {predicted.method_id}, from {cell.n_historical} priced past result(s) of "
                 f"{condition}" + (f" ({cell.band_basis})" if cell.band_basis else "")
             ),
+            judging_hold_usd=_largest_judging_hold(runs),
         )
 
     def borrowed(
@@ -1300,19 +1486,24 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
             if run.template_id is not None and run.template_id != template.id:
                 runs_by_template.setdefault(run.template_id, []).append(run)
         loaded = {stored.id: stored for stored in host.storage.load_templates(sorted(runs_by_template), quote.scope_id)}
+        # Each sibling, its runs launched otherwise than the arm will be, and those launched as it will.
         siblings: list[tuple[EvalTemplate, list[EvalRun], list[EvalRun]]] = []
         for sibling_id in sorted(runs_by_template):
             sibling = loaded.get(sibling_id)
             if sibling is None or sibling.name == template.name or sibling.candidate_kind != template.candidate_kind:
                 continue
-            runs = runs_by_template[sibling_id]
-            siblings.append((sibling, runs, [run for run in runs if not _sibling_differences(run, quote)]))
+            unmatched: list[EvalRun] = []
+            matching: list[EvalRun] = []
+            for run in runs_by_template[sibling_id]:
+                (unmatched if _sibling_differences(run, quote) else matching).append(run)
+            siblings.append((sibling, unmatched, matching))
         # Each reason keyed by its sibling's place, so the closest priced run's, found only when nothing prices the
         # arm, reads where that sibling stands among the rest.
         reasons: list[tuple[int, str]] = []
         observations: list[CostObservation] = []
         drawn_on: list[str] = []
-        for place, (sibling, _runs, matching) in enumerate(siblings):
+        drawn_from: list[EvalRun] = []
+        for place, (sibling, _unmatched, matching) in enumerate(siblings):
             named = f"template {sibling.name!r} ({sibling.id!r})"
             if not matching:
                 continue
@@ -1335,22 +1526,24 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
             n_priced = sum(1 for observation in its_own if observation.cost_usd is not None)
             if n_priced:
                 observations += its_own
+                drawn_from += matching
                 drawn_on.append(f"{named}, {n_priced} result(s)")
         borrowing: BorrowedCost | None = compute_borrowed_cost(
             observations, n_cases=quote.case_count, k_runs=quote.k_runs
         )
         if borrowing is None:
             # Only an arm nothing prices names the closest priced run, so only it asks which unmatched runs are priced.
+            # No sibling's matching run priced it, so every sibling is a candidate, one with a matching run included.
             closest = _closest_priced(
                 host,
                 quote.scope_id,
-                [run for _sibling, runs, matching in siblings if not matching for run in runs],
+                [run for _sibling, unmatched, _matching in siblings for run in unmatched],
                 lambda run: _sibling_differences(run, quote),
             )
             if closest is not None:
                 [(place, sibling)] = [
                     (place, sibling)
-                    for place, (sibling, _runs, _matching) in enumerate(siblings)
+                    for place, (sibling, _unmatched, _matching) in enumerate(siblings)
                     if sibling.id == closest[0].template_id
                 ]
                 reasons.append(
@@ -1372,7 +1565,7 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
                 f"the {borrowing.n_historical} priced result(s) of sibling templates ({sources}) cover "
                 f"{borrowing.n_cases} case(s), too few to bound an arm whose cases are new (a borrowed band needs "
                 f"{COST_ESTIMATE_MIN_BASIS} cases and {COST_ESTIMATE_MIN_BASIS} results; their mean alone puts it at "
-                f"{forms.lone(predicted.value, money=True).text})"
+                f"{forms.money_limit(predicted.value).text})"
             )
         cell = CostEstimateCell(
             model=quote.candidate_model,
@@ -1388,22 +1581,41 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
             cell,
             predicted,
             f"sibling templates on subject {quote.subject_id!r} {launched}",
+            drawn_from,
             drawn_on=f"borrowed from {sources}: template {template.name!r} has no priced result of its own; the "
             f"same candidate kind, subject, overlays, kind spec, {_PRICING_UNCHANGED}; a budgeting figure only, never "
             "a reading; ",
         )
 
+    def mismatched(quote: ArmQuote, walked: Sequence[EvalTemplate], scope_runs: Sequence[EvalRun]) -> list[str]:
+        """What the closest priced run of each earlier revision in ``walked`` was launched under otherwise than the arm
+        will be; nothing said of a revision holding none."""
+        said: list[str] = []
+        for earlier in walked:
+            runs = [run for run in scope_runs if run.template_id == earlier.id]
+            closest = _closest_priced(host, quote.scope_id, runs, lambda run: _launch_differences(run, quote))
+            if closest is not None and closest[1]:
+                said.append(f"revision {earlier.revision}'s priced runs differ in {', '.join(closest[1])}")
+        return said
+
     def or_borrowed(
-        quote: ArmQuote, template: EvalTemplate | None, launched: str, basis: str, scope_runs: Sequence[EvalRun]
+        quote: ArmQuote,
+        template: EvalTemplate | None,
+        launched: str,
+        basis: str,
+        scope_runs: Sequence[EvalRun],
+        walked: Sequence[EvalTemplate] = (),
     ) -> ArmPrice:
         """The arm's price borrowed from its siblings when its own history and its revisions price nothing
-        (``basis`` says why they do not); unpriced, saying what each lacks, when no sibling prices it either."""
+        (``basis`` says why they do not); unpriced, saying what each lacks, when no sibling prices it either.
+        ``walked`` is each earlier revision read for a price that gave none: how its priced runs differ is found, as
+        the siblings' closest is, only for an arm nothing prices."""
         if template is None:
             return ArmPrice(predicted_usd=None, basis=basis)
         sibling = borrowed(quote, template, launched, scope_runs)
         if isinstance(sibling, ArmPrice):
             return sibling
-        return ArmPrice(predicted_usd=None, basis=f"{basis}; {sibling}")
+        return ArmPrice(predicted_usd=None, basis="; ".join([basis, *mismatched(quote, walked, scope_runs), sibling]))
 
     def price(quote: ArmQuote) -> ArmPrice:
         judges = dict(quote.judge.effective_judges) if quote.judge is not None else None
@@ -1415,9 +1627,9 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
         # Listed once for the arm: every step below reads its runs from this one listing (its own history, each earlier
         # revision's, its siblings'), so no step's read of the scope grows with how many steps the arm takes.
         scope_runs = list_runs(host, quote.scope_id, include_archived=True)
-        cell = priced_history(quote, quote.template_id, scope_runs)
+        cell, runs = priced_history(quote, quote.template_id, scope_runs)
         if cell.predicted is not None:
-            return priced(cell, cell.predicted, condition)
+            return priced(cell, cell.predicted, condition, runs)
         unpriced = (
             f"; {cell.n_unpriced_historical} past result(s) ran unpriced and cannot be drawn on"
             if cell.n_unpriced_historical
@@ -1430,7 +1642,7 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
         # A revision a reset wrote prices from the one before it while the step leaves what an arm spends alone
         # (_PRICING_UNCHANGED). Its results only predict the cost; analysis never pools two revisions.
         later = template
-        mismatched: list[str] = []
+        walked: list[EvalTemplate] = []
         while (earlier := _predecessor(host, later)) is not None:
             if changed := _pricing_changes(earlier, later):
                 return or_borrowed(
@@ -1440,20 +1652,19 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
                     f"{basis}; revision {earlier.revision} of {template.name!r} cannot price it: the step to "
                     f"revision {later.revision} changed {', '.join(changed)}",
                     scope_runs,
+                    walked,
                 )
-            earlier_cell = priced_history(quote, earlier.id, scope_runs)
+            earlier_cell, earlier_runs = priced_history(quote, earlier.id, scope_runs)
             if earlier_cell.predicted is not None:
                 return priced(
                     earlier_cell,
                     earlier_cell.predicted,
                     f"revision {earlier.revision} ({earlier.id!r}) {launched}",
+                    earlier_runs,
                     drawn_on=f"priced from revision {earlier.revision} of {template.name!r}: this revision has no "
                     f"priced result yet; {_PRICING_UNCHANGED}; ",
                 )
-            earlier_runs = [run for run in scope_runs if run.template_id == earlier.id]
-            closest = _closest_priced(host, quote.scope_id, earlier_runs, lambda run: _launch_differences(run, quote))
-            if closest is not None and closest[1]:
-                mismatched.append(f"revision {earlier.revision}'s priced runs differ in {', '.join(closest[1])}")
+            walked.append(earlier)
             later = earlier
         if later is template:
             return or_borrowed(
@@ -1472,12 +1683,27 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
             quote,
             template,
             launched,
-            f"{basis}, nor of {earlier_revisions} of {template.name!r}, which would price it with "
-            f"{_PRICING_UNCHANGED}" + (f"; {'; '.join(mismatched)}" if mismatched else ""),
+            f"{basis}, nor of {earlier_revisions} of {template.name!r}, which would price it with {_PRICING_UNCHANGED}",
             scope_runs,
+            walked,
         )
 
     return price
+
+
+def _largest_judging_hold(runs: Iterable[EvalRun]) -> float | None:
+    """The most one judge phase of any of ``runs`` asked its run's cap to hold: what each recorded, or, for a run stored
+    before runs did, the hold its cap refused; ``None`` where none says."""
+    holds = [
+        hold
+        for run in runs
+        for hold in (
+            run.largest_judging_hold_usd,
+            *(stop.refusal.hold for stop in run.budget_stops or () if stop.refusal is not None),
+        )
+        if hold is not None
+    ]
+    return max(holds, default=None)
 
 
 #: What a revision step must leave equal for an earlier revision's priced results to price a later revision's arm,
@@ -1572,8 +1798,8 @@ _PRICED_COUNTS: Mapping[str, GroupMeasure] = MappingProxyType(
 )
 
 #: The most runs one grouped count of :func:`_closest_priced` names. A host's store may read every result of every run
-#: it names to answer one (a store that reads each path out of each result's whole document does), so a statement costs what
-#: its runs hold. A count over every candidate run of a scope's history passed a host's statement timeout once that
+#: it names to answer one (a store that reads each path out of each result's whole document does), so a statement costs
+#: what its runs hold. A count over every candidate run of a scope's history passed a host's statement timeout once that
 #: history grew. Asked a few runs at a time, closest first, the read stops at the batch holding the closest priced run,
 #: which is most often the first. Eight keeps each statement to a handful of runs' results while a few statements still
 #: cover a long history that holds no priced run.
@@ -1583,19 +1809,20 @@ _PRICED_PROBE_RUNS = 8
 def _priced_runs(host: EvalHost, scope_id: str, runs: Sequence[EvalRun]) -> frozenset[str]:
     """Which of ``runs`` hold a priced result (one whose ``cost_usd`` is set), from one grouped count of their results
     by run: no result is hydrated, and of each only its run and its cost are read. A count costs what its runs hold, so
-    callers name a bounded batch (:data:`_PRICED_PROBE_RUNS`).
+    callers name a bounded batch (:data:`_PRICED_PROBE_RUNS`). A run that recorded whether its results are priced
+    (``EvalRun.results_priced``) is answered from its own document and not counted.
 
     :param host: The host whose store holds the results.
     :param scope_id: The scope the runs live in.
-    :param runs: The runs to ask about. None asks the store nothing.
+    :param runs: The runs to ask about. None to count asks the store nothing.
     :return: The ids of those holding a priced result.
     """
-    if not runs:
-        return frozenset()
-    groups = host.storage.result_groups(
-        [run.id for run in runs], scope_id, by=("eval_run_id",), measures=_PRICED_COUNTS
-    ).groups
-    return frozenset(group["eval_run_id"] for group in groups if group["results"] > group["unpriced"])
+    recorded = frozenset(run.id for run in runs if run.results_priced)
+    unrecorded = [run.id for run in runs if run.results_priced is None]
+    if not unrecorded:
+        return recorded
+    groups = host.storage.result_groups(unrecorded, scope_id, by=("eval_run_id",), measures=_PRICED_COUNTS).groups
+    return recorded | {group["eval_run_id"] for group in groups if group["results"] > group["unpriced"]}
 
 
 def _closest_priced(
@@ -1606,9 +1833,11 @@ def _closest_priced(
 
     **The answer is the one a count over every run gives.** The closest differs in the fewest conditions, and is the
     first in ``runs``' order among as few. **What it reads is bounded by that answer, not by how many runs there
-    are.** Every run's differences come off its own document. The runs are then asked about in that order
-    (:func:`_priced_runs`), :data:`_PRICED_PROBE_RUNS` at a time, and the read stops at the first batch holding a
-    priced run: no run after it can be closer. Only where no run is priced is every run asked about, a batch at a time.
+    are.** Every run's differences come off its own document, and so does whether it is priced, for a run that recorded
+    it (``EvalRun.results_priced``). The runs that did not are counted in that order (:func:`_priced_runs`),
+    :data:`_PRICED_PROBE_RUNS` at a time, and only those standing before the closest run recorded as priced: no run
+    after it can be closer, so a history that records it costs no read. The read stops at the first batch holding
+    a priced run. Only where no run is priced is every unrecorded run asked about, a batch at a time.
 
     :param host: The host whose store holds the results.
     :param scope_id: The scope the runs live in.
@@ -1618,7 +1847,12 @@ def _closest_priced(
     :return: The closest priced run and its differences, or ``None``.
     """
     # A stable sort on the count alone keeps the listing's order among runs differing in as many conditions.
-    ranked = sorted(((differences_of(run), run) for run in runs), key=lambda pair: len(pair[0]))
+    ranked = sorted(
+        ((differences_of(run), run) for run in runs if run.results_priced is not False), key=lambda pair: len(pair[0])
+    )
+    recorded = next((place for place, (_differences, run) in enumerate(ranked) if run.results_priced), None)
+    if recorded is not None:
+        del ranked[recorded + 1 :]
     for start in range(0, len(ranked), _PRICED_PROBE_RUNS):
         batch = ranked[start : start + _PRICED_PROBE_RUNS]
         priced_runs = _priced_runs(host, scope_id, [run for _differences, run in batch])
@@ -1847,7 +2081,7 @@ def estimate_text(estimate: LaunchEstimate) -> str:
         else (f"{estimate.n_variations} generated case(s)" if estimate.n_variations else "its stored cases")
     )
     cap = (
-        f"each arm capped at {forms.lone(estimate.cap_usd, money=True).text} ({estimate.cap_origin})"
+        f"each arm capped at {forms.money_limit(estimate.cap_usd).text} ({estimate.cap_origin})"
         if estimate.cap_usd is not None
         else "no cap in force"
     )
@@ -1860,8 +2094,8 @@ def estimate_text(estimate: LaunchEstimate) -> str:
     lines += [f"note: {notice}" for notice in estimate.notices if notice not in under_arms]
     for arm in estimate.arms:
         figure = (
-            f"cap figure {forms.lone(arm.predicted_usd, money=True).text}"
-            + (f" (central {forms.lone(arm.central_usd, money=True).text})" if arm.central_usd is not None else "")
+            f"cap figure {forms.money_limit(arm.predicted_usd).text}"
+            + (f" (central {forms.money_limit(arm.central_usd).text})" if arm.central_usd is not None else "")
             if arm.predicted_usd is not None
             else "unpriced"
         )
@@ -1875,6 +2109,7 @@ def estimate_text(estimate: LaunchEstimate) -> str:
                 "  its cap is checked against estimated rates: its largest call is bounded on rates the host's "
                 "pricer does not guarantee"
             )
+        lines += _finishing_cap_lines(forms, arm, estimate.cap_usd)
         lines += [f"  {notice}" for notice in arm.served_check_skipped]
         if arm.refusal is not None:
             lines.append(f"  refused: {arm.refusal}")
@@ -1882,23 +2117,56 @@ def estimate_text(estimate: LaunchEstimate) -> str:
     if estimate.total_predicted_usd is None:
         lines.append("total cap figure: none — an arm has no prediction, so no total is the launch's")
     else:
-        lines.append(f"total cap figure: {forms.lone(estimate.total_predicted_usd, money=True).text}")
+        lines.append(f"total cap figure: {forms.money_limit(estimate.total_predicted_usd).text}")
     lines.append("would launch" if estimate.would_launch else "would be refused")
     if estimate.detectable_effect is not None:
         lines += detectable_effect_lines(estimate.detectable_effect)
     return "\n".join(lines)
 
 
+def _finishing_cap_lines(forms: PageForms, arm: ArmEstimate, cap_usd: float | None) -> list[str]:
+    """What cap a judged arm's run finishes under, what sets it, and whether the launch's is below it; nothing for an arm
+    with no judge, with no prediction, or that no cap would launch."""
+    if arm.finishing_cap_usd is None or arm.predicted_usd is None:
+        return []
+    figure = forms.money_limit(arm.finishing_cap_usd).text
+    if arm.finishing_cap_lower_bound:
+        return [
+            "  to finish it needs a cap above its cap figure, by the most one trial's judging could be billed, which no run "
+            "it is priced from recorded"
+        ]
+    if arm.judging_hold_usd is None:
+        return []
+    needs = (
+        f"the cap figure, and {forms.money_limit(arm.judging_hold_usd).text} for the most one trial's judging was "
+        "reserved at in the runs it is priced from"
+    )
+    if arm.call_ceiling_usd is not None and arm.call_ceiling_usd > arm.predicted_usd + arm.judging_hold_usd:
+        needs = f"the most one of its calls is reserved at, which is more than {needs}"
+    line = f"a cap of {figure} lets it finish: {needs}"
+    if arm.host_ceiling_usd is not None and arm.finishing_cap_usd > arm.host_ceiling_usd:
+        line += f"; the host's ceiling is {forms.money_limit(arm.host_ceiling_usd).text}, and a launch cannot name a cap above it"
+    if cap_usd is not None and cap_usd < arm.finishing_cap_usd and arm.outcome != "refused":
+        line += f"; under its {forms.money_limit(cap_usd).text} cap it may stop before its last trials"
+    return under(line, "  ")
+
+
 def detectable_effect_lines(block: DetectableEffects) -> list[str]:
     """A launch's power pre-flight as text: one line per reading, then what every line assumes."""
     forms = PageForms.off_page()
     head = (
-        f"detectable difference ({forms.lone(100 * block.power).text}% power, paired t-test, Holm over {block.family_size} "
-        f"comparison(s) so α/m = {forms.lone(block.per_comparison_alpha).text}):"
+        f"detectable difference on every other reading ({forms.lone(100 * block.power).text}% power, paired t-test, "
+        f"Holm over {block.family_size} comparison(s) so α/m = {forms.lone(block.per_comparison_alpha).text}):"
+        if block.lead is not None
+        else f"detectable difference ({forms.lone(100 * block.power).text}% power, paired t-test, Holm over "
+        f"{block.family_size} comparison(s) so α/m = {forms.lone(block.per_comparison_alpha).text}):"
     )
     if block.cannot_estimate is not None:
         return [head, f"- cannot estimate: {block.cannot_estimate}"]
-    lines = [head]
+    lines = [block.lead] if block.lead is not None else []
+    if block.pass_rate is not None and block.pass_rate.delta is None:
+        lines.append(f"pass rate: cannot estimate what it could detect: {block.pass_rate.cannot_estimate}")
+    lines.append(head)
     for effect in block.effects:
         runs = ", ".join(effect.run_ids)
         if effect.delta is None:
@@ -1915,7 +2183,7 @@ def detectable_effect_lines(block: DetectableEffects) -> list[str]:
             )
             + (
                 "; a rate: its bounded interval must exclude zero too, so a difference this size needs more cases"
-                if effect.rate
+                if effect.rate and not effect.yes_no
                 else ""
             )
         )

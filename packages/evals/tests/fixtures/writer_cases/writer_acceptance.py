@@ -45,8 +45,8 @@ Commands::
 **The stopping rule.** ``--stop-when separated`` declares, before any arm launches, that the pairwise judge stops at
 the first case after which its preference separates, either way, over a bet fixed for the held-out cases as declared.
 The arms launch ``--batch-size`` cases at a time (4 unless told), in the bet's order, and stop launching once the
-preference separates, so the gated readings and guardrails are read once, on the cases launched; an improved stop
-whose guardrails are not shown held goes on to every case and says so. ``never``, the default, launches and reads
+preference separates, so the gated readings and guardrails are read on the cases launched; an improved stop whose
+guardrails are not shown held goes on to every case and says so. ``never``, the default, launches and reads
 every case, as before. The rule is in the pass's record and ``acceptance.json``; the readout says what happened in
 one sentence, and where the run stopped and what the stop saved against running every case in another. Before a live
 launch the script prints the resolution floor: the smallest preference, held on every case, the held-out cases can
@@ -107,7 +107,7 @@ from packages.evals.tests.writer_eval_support import lay_recording
 from threetears.evals.analysis import EvalSummary, RunMeasureSummary
 from threetears.evals.analysis.analyst.skill import AnalystSkill, load_skill
 from threetears.evals.analysis.report.blocks import Verdict
-from threetears.evals.analysis.style import CANNOT_TELL_APART
+from threetears.evals.analysis.style import UNDECIDED_TERM
 from threetears.evals.kernel.numbers import spell_count
 from threetears.evals.harness import Writer, WriterEval, WriterResult
 from threetears.evals.harness.writer_cases import WriterCaseFile
@@ -612,13 +612,13 @@ def _interval(verdict: Verdict | None) -> str:
 
 def _outcome_words(outcome: str) -> str:
     """A verdict's outcome as the readout prints it: the undecided one in the glossary's words."""
-    return CANNOT_TELL_APART if outcome == "not_separated" else outcome.replace("_", " ")
+    return UNDECIDED_TERM if outcome == "not_separated" else outcome.replace("_", " ")
 
 
 #: A verdict's reason, as the criterion's table reads it.
 _REASON_WORDS: Final = {
     "separated": "separated",
-    "no_margin": CANNOT_TELL_APART,
+    "no_margin": UNDECIDED_TERM,
     "too_few_cases": "too few cases",
     "untestable": "untestable",
 }

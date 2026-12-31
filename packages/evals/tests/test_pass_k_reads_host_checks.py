@@ -46,7 +46,7 @@ from threetears.evals.kernel.host.measures import MeasureRegistry
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.metrics import MetricDescriptor
 from threetears.evals.kernel.run_pages import ResultKey
-from threetears.evals.kernel.scoring import compute_pass_hat_k, pass_hat_k_at
+from threetears.evals.kernel.scoring import PassStandard, compute_pass_hat_k, pass_hat_k_at
 from threetears.evals.schema.models import EvalResult, EvalRun, EvalTemplate, RoleUsage
 
 #: The host's check: true on a trial whose candidate never topped the customer up, which fails it.
@@ -110,7 +110,7 @@ def _results(run: EvalRun, *, failing: set[tuple[int, int]], prefix: str, cases:
 
 def _census_rate(results: list[EvalResult]) -> Fraction:
     """The census's pass rate over the trials it could use: passed over passed and failed."""
-    states = [read_trial(result, rubric_threshold=THRESHOLD, catalog=CATALOG).state for result in results]
+    states = [read_trial(result, PassStandard(threshold=THRESHOLD, catalog=CATALOG)).state for result in results]
     assert "lost" not in states, "the fixture loses no trial, so the census and pass^k read every one"
     return Fraction(states.count("passed"), len(states))
 
@@ -148,7 +148,7 @@ def test_a_judge_that_could_not_tell_leaves_a_check_failed_trial_failed() -> Non
             host_measures={CHECK: True},
         ),
     )
-    assert read_trial(result, rubric_threshold=THRESHOLD, catalog=CATALOG).state == "failed"
+    assert read_trial(result, PassStandard(threshold=THRESHOLD, catalog=CATALOG)).state == "failed"
 
     row = compute_pass_hat_k([result], catalog=CATALOG, rubric_threshold=THRESHOLD)[("m", run.id)]
     assert row["pass_hat_k"] == 0.0 and row["n_test_cases"] == 1
@@ -166,7 +166,7 @@ def test_an_arm_held_by_a_check_alone_has_a_measured_pass_k() -> None:
     row = compute_pass_hat_k(results, catalog=CATALOG, rubric_threshold=THRESHOLD)[("m", run.id)]
     assert row["pass_hat_k_unmeasured_reason"] is None and row["n_no_criterion_excluded"] == 0
     assert pass_hat_k_at(row["pass_hat_k_curve"], 1)["pass_hat_k"] == float(census)
-    assert all(not read_trial(r, rubric_threshold=THRESHOLD, catalog=CATALOG).no_criterion for r in results)
+    assert all(not read_trial(r, PassStandard(threshold=THRESHOLD, catalog=CATALOG)).no_criterion for r in results)
 
 
 def _count(value: object) -> float:

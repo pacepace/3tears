@@ -87,7 +87,7 @@ _READS: dict[type, list[Callable[[EvalStorage, Any], Any]]] = {
     ],
     EvalSweep: [lambda storage, sweep: storage.load_sweep(sweep.id, _SCOPE)],
     EvalAnalysisAttempt: [
-        lambda storage, attempt: next(iter(storage.list_analysis_attempts_by_campaign(attempt.campaign_id, _SCOPE)))
+        lambda storage, attempt: next(iter(storage.list_analysis_attempts_by_campaign(attempt.campaign_id, _SCOPE))),
     ],
     EvalLaunch: [],
     EvalSecondJudgePass: [],
@@ -113,6 +113,11 @@ _SETTLED_READERS = {
     "list_analysis_attempts_by_campaign",
 }
 
+#: Readers no record that has not ended can reach, so there is no lost one for them to settle: this one finds an attempt
+#: by the analysis it stored, and an attempt still running names none
+#: (``test_an_attempt_still_running_names_no_analysis``). It reads through the settling read all the same.
+_ENDED_ONLY_READERS = {"load_attempts_storing"}
+
 
 def test_every_leased_kind_on_the_public_roots_is_read_here() -> None:
     assert set(_leased_kinds()) == set(_OPEN) == set(_READS)
@@ -126,7 +131,20 @@ def test_every_store_reader_of_a_leased_record_is_settled_or_named_raw() -> None
         if not name.startswith("_")
         and any(re.search(rf"\b{model}\b", str(inspect.signature(member).return_annotation)) for model in names)
     }
-    assert readers - _RAW_READS == _SETTLED_READERS
+    assert readers - _RAW_READS - _ENDED_ONLY_READERS == _SETTLED_READERS
+    assert _ENDED_ONLY_READERS <= readers
+
+
+def test_an_attempt_still_running_names_no_analysis() -> None:
+    """What makes ``load_attempts_storing`` a reader of ended attempts alone, whose holder can no longer die."""
+    with pytest.raises(ValidationError, match="a running attempt names no analysis"):
+        make_analysis_attempt(scope_id=_SCOPE, outcome="running", analysis_id="analysis-1")
+
+    storage = EvalStorage(InMemoryDocumentStore())
+    for attempt in (_OPEN[EvalAnalysisAttempt](), make_analysis_attempt(scope_id=_SCOPE)):
+        storage.save_job_record(attempt.to_dict(), if_match=None)
+    (found,) = storage.load_attempts_storing(["analysis-1"], _SCOPE).values()
+    assert found.outcome == "stored" and found.lost is None
 
 
 @pytest.mark.parametrize("model", list(_OPEN), ids=lambda model: model.__name__)

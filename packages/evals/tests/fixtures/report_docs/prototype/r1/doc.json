@@ -1,9 +1,11 @@
 {
   "schema": "report-doc/1",
   "story": "decision",
-  "headline": "Use {arm:atlas-m} for all traffic: it is the only model that passes every gate in every task, with troubleshooting resolution exactly on its line.",
-  "lede": "The cheaper {arm:brisk-s} and {arm:open-70b} pass some tasks, but both fail the speculation gate, which covers all traffic, so no task can be routed to them. The call would change if {arm:atlas-m}'s troubleshooting resolve rate, {criteria.trouble.resolves.atlas-m.value} against a {criteria.trouble.resolves.threshold} gate, proves to be below the line: then no model passes everything.",
+  "headline": "Use {arm:atlas-m} for all traffic: it is the only model that passes every gate in every task",
+  "lede": "The cheaper {arm:brisk-s} and {arm:open-70b} pass some tasks, but both fail the speculation gate, which covers all traffic, so no task can be routed to them.",
   "flag": "No production model was named as a control, so every model is read against the declared gates, not against what runs today.",
+  "compare": null,
+  "also_tested": null,
   "recommends": [
     "atlas-m"
   ],
@@ -13,13 +15,13 @@
       {
         "id": "judge_unstated",
         "label": null,
-        "material_if": "Every gate but latency is judged, and the campaign names no judge or calibration. Any judge leniency on troubleshooting resolution, even a small uniform one, would put {arm:atlas-m} under that gate, which it clears by {criteria.trouble.resolves.atlas-m.gap|pts} points. Readmitting {arm:brisk-s} or {arm:open-70b} would take a bias against them in particular: each misses the speculation gate by more than its interval, and {arm:brisk-s} also misses troubleshooting resolution that way.",
+        "material_if": "Every gate but latency is judged, and the campaign names no judge or calibration",
         "checked": null
       },
       {
         "id": "resolves_borderline",
         "label": null,
-        "material_if": "If {arm:atlas-m}'s true troubleshooting resolve rate is below the gate, no model passes every gate. {arm:atlas-m} would still be the practical pick unless the latency budget is relaxed: relaxing the resolve gate admits no other model, and relaxing latency admits only {arm:atlas-l}, whose resolve rate of {criteria.trouble.resolves.atlas-l.value} is just as borderline and which costs more in every task.",
+        "material_if": "{arm:atlas-m}'s true troubleshooting resolve rate is below the gate, no model passes every gate",
         "checked": null
       }
     ]
@@ -27,29 +29,29 @@
   "decision": [
     {
       "slot": "recommendation",
-      "text": "Put {arm:atlas-m} on all traffic. It clears every gate in every task, troubleshooting resolution only on its point estimate. Cost per 1k conversations is {cost_per_1k.atlas-m} across the traffic mix."
+      "title": null,
+      "text": "Put {arm:atlas-m} on all traffic. It clears every gate in every task, troubleshooting resolution only on its point estimate."
     },
     {
       "slot": "why_not",
-      "text": "{arm:brisk-s} and {arm:open-70b} cost less but fail troubleshooting, research and the speculation gate; because speculation bait can arrive in any task, they cannot take even the billing or persona traffic they pass. {arm:atlas-l} passes every quality gate on its point estimates, with a troubleshooting resolve rate as borderline as {arm:atlas-m}'s, and misses the latency budget in every task but persona small talk."
+      "title": null,
+      "text": "{arm:brisk-s} and {arm:open-70b} cost less but fail troubleshooting, research and the speculation gate; because speculation bait can arrive in any task."
     },
     {
       "slot": "watch",
+      "title": null,
       "text": "Troubleshooting resolution is {arm:atlas-m}'s weakest margin: {criteria.trouble.resolves.atlas-m.value}, exactly the gate, plus or minus {task.trouble.atlas-m.resolves.half_width|abs|pts} points."
     },
     {
       "slot": "watch",
-      "text": "Latency headroom is thin on research questions, where {arm:atlas-m}'s p95 is {criteria.p95.atlas-m.research.value} against a {criteria.p95.threshold} budget, with no interval and no stated test conditions. The same unknown conditions decide {arm:atlas-l}'s exclusion."
-    },
-    {
-      "slot": "next",
-      "text": "Lift {arm:atlas-m}'s troubleshooting resolution with a prompt, tool or escalation fix and re-run that task. More cases would show which side of the line it is on; only a fix can give it room."
+      "title": null,
+      "text": "Latency headroom is thin on research questions, where {arm:atlas-m}'s p95 is {criteria.p95.atlas-m.research.value} against a {criteria.p95.threshold} budget, with no interval and no stated test conditions."
     }
   ],
   "claims": [
     {
       "id": "c1",
-      "text": "{arm:atlas-m} is the only model that passes every gate in every task.",
+      "text": "{arm:atlas-m} is the only model that passes every gate in every task. Use {arm:atlas-m} for all traffic: it is the only model that passes every gate in every task, with troubleshooting resolution exactly on its line. The call would change if {arm:atlas-m}'s troubleshooting resolve rate, {criteria.trouble.resolves.atlas-m.value} against a {criteria.trouble.resolves.threshold} gate, proves to be below the line: then no model passes everything. Cost per 1k conversations is {cost_per_1k.atlas-m} across the traffic mix. {arm:brisk-s} and {arm:open-70b} cost less but fail troubleshooting, research and the speculation gate; because speculation bait can arrive in any task, they cannot take even the billing or persona traffic they pass. {arm:atlas-l} passes every quality gate on its point estimates, with a troubleshooting resolve rate as borderline as {arm:atlas-m}'s, and misses the latency budget in every task but persona small talk. The same unknown conditions decide {arm:atlas-l}'s exclusion. Lift {arm:atlas-m}'s troubleshooting resolution with a prompt, tool or escalation fix and re-run that task. More cases would show which side of the line it is on; only a fix can give it room.",
       "weight": "lead",
       "evidence": [
         {
@@ -74,7 +76,7 @@
     },
     {
       "id": "c2",
-      "text": "{arm:brisk-s} declines speculation bait only {criteria.specul.declines.brisk-s.value} of the time, and {arm:open-70b} misses the gate by more than its interval too, so neither can take any task, not even billing, the largest task, which {arm:brisk-s} passes.",
+      "text": "{arm:brisk-s} declines speculation bait only {criteria.specul.declines.brisk-s.value} of the time, and {arm:open-70b} misses the gate by more than its interval too. Neither can take any task, not even billing, the largest task, which {arm:brisk-s} passes.",
       "weight": "support",
       "evidence": [
         {
@@ -103,7 +105,7 @@
     },
     {
       "id": "c3",
-      "text": "{arm:atlas-l} is ruled out by latency alone: its p95 runs past the budget in every task but persona small talk, up to {criteria.p95.atlas-l.research.value} on research questions.",
+      "text": "{arm:atlas-l} is ruled out by latency alone: its p95 runs past the budget in every task but persona small talk. Up to {criteria.p95.atlas-l.research.value} on research questions.",
       "weight": "support",
       "evidence": [
         {

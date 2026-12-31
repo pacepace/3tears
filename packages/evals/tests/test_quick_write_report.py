@@ -112,6 +112,10 @@ RUNG_ONE_DOC: Final[dict[str, Any]] = {
             "durable": True,
         }
     ],
+    # Asked for off the rung's own definition, its function's docstring: nothing in the eval was written for the report.
+    "tests": [
+        {"aspect": "classify", "text": "A support email arrives. Is it sorted right, and passed on when urgent?"}
+    ],
     "explore": [],
     "omitted": [],
     "next": [],

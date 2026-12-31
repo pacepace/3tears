@@ -55,7 +55,8 @@ results of two revisions never pool (:mod:`threetears.evals.analysis.revisions`)
   seed. An entry the store holds is never overwritten, ``updated_at`` is left as it is, and a second reset writes
   nothing. The write is not conditional, so an ``update_template`` landing between the read and the write can be
   lost, the race two ``update_template`` calls share. What was filled is ``DefinitionReset.presentation_named``, a
-  write the store refused ``DefinitionReset.presentation_fill_failed``; a refusal fails nothing else.
+  write the store refused ``DefinitionReset.presentation_fill_failed`` and a declared name that could not be given
+  ``DefinitionReset.presentation_skipped``, with why; neither fails anything else.
 - **Refused, all or nothing, before anything is written**, naming every refusal: a definition reading ``customized``
   or ``unknown`` (unless ``overwrite_customized``, as a prompt reset takes it); a judge template, or a template the
   corpus gives cases, whose current revision holds live cases the corpus does not carry, unless
@@ -87,6 +88,7 @@ from threetears.evals.run.definition_digests import (
     current_revisions,
     judge_config_digest,
     rubric_dim_digest,
+    template_case_content_digest,
     template_digest,
 )
 from threetears.evals.run.definition_seed import (
@@ -236,11 +238,19 @@ class DefinitionReset(EvalBaseModel):
         "(`StorageError`), each with the store's reason, per doc type (`eval_template`). Logged at WARNING; the next "
         "seed or reset tries again.",
     )
+    presentation_skipped: dict[str, dict[str, list[str]]] = Field(
+        default_factory=dict,
+        description="As on SeedOutcome: names of stored templates the reset left current that a presentation name of "
+        "the corpus could not be given, per doc type (`eval_template`), each with one line per name skipped and why: "
+        "its goal check is not held by the stored template, or the name is already on another check or stratum. "
+        "Logged at WARNING, and reported again by every seed and reset until the corpus or the stored template moves. "
+        "Empty when none was skipped.",
+    )
 
     def render(self) -> str:
         """A printable account: each definition and what it became, each live case carried and its copy, each
-        template given presentation names and each whose fill the store refused, each case set left on an archived
-        revision, then the drift after."""
+        template given presentation names, each whose fill the store refused and each with names skipped, each case
+        set left on an archived revision, then the drift after."""
         lines = []
         for entry in self.reset:
             if not entry.written_id:
@@ -260,6 +270,11 @@ class DefinitionReset(EvalBaseModel):
             lines += [
                 f"{_definition_key(doc_type, name)}: PRESENTATION NAMES REFUSED BY STORAGE ({reason})"
                 for name, reason in refused.items()
+            ]
+        for doc_type, skipped in self.presentation_skipped.items():
+            lines += [
+                f"{_definition_key(doc_type, name)}: PRESENTATION NAMES SKIPPED ({', '.join(skips)})"
+                for name, skips in skipped.items()
             ]
         return "\n".join([*lines, *self.stranded_case_sets, self.after.summary()])
 
@@ -711,8 +726,12 @@ class _Survey:
             return self._reading(key, "case_set", seed, None, "", None)
         storage, scope = self.host.storage, self.corpus.scope_id
         template = storage.load_template(stored.template_id, scope)
+        # A template's own case is digested off the row, as the seed digested the corpus's: the host's own seed wrote
+        # some with no `content_hash`. A judge case's `content_hash` is its content's digest.
+        judged = template is not None and template.candidate_kind == JUDGE_KIND
         held = {
-            case.id: case.content_hash or "" for case in storage.load_test_cases_by_ids(stored.test_case_ids, scope)
+            case.id: case.content_hash or "" if judged else template_case_content_digest(case)
+            for case in storage.load_test_cases_by_ids(stored.test_case_ids, scope)
         }
         stored_digest = case_set_digest(
             name=stored.name,
@@ -827,8 +846,8 @@ def reset_definitions(
         source). It answers only those cases: a definition reading ``customized`` or ``unknown`` still needs
         ``overwrite_customized``.
     :param seeded_digests: As :func:`definition_drift` takes it.
-    :return: What was written, the presentation names given to the templates it left current (and any fill the store
-        refused), and the drift read after.
+    :return: What was written, the presentation names given to the templates it left current (with any fill the store
+        refused and any name skipped), and the drift read after.
     :raises ValidationFailedError: A key names no corpus definition, or a template or judge case authoring would refuse;
         nothing was written, every refusal named.
     :raises ConflictError: A definition may be an operator's (customized or unknown) without
@@ -1046,7 +1065,7 @@ def reset_definitions(
         for reading in after.readings
         if reading.definition_type == "eval_template" and reading.state == "current"
     }
-    named, fill_failed = fill_presentation_names(
+    fill = fill_presentation_names(
         host.storage,
         scope,
         [template for template in corpus.templates if template.name in left_current],
@@ -1058,8 +1077,9 @@ def reset_definitions(
         reset=entries,
         carried=carried,
         stranded_case_sets=stranded,
-        presentation_named=named,
-        presentation_fill_failed=fill_failed,
+        presentation_named=fill.named,
+        presentation_fill_failed=fill.failed,
+        presentation_skipped=fill.skipped,
         after=after,
     )
 
@@ -1168,7 +1188,9 @@ def _reset_template(
     storage.save_template(written)
     for record in prior:
         if not record.archived:
-            storage.save_template(record.model_copy(update={"archived": True, "updated_at": now}))
+            # Archived with its stamp left alone: its content is whole, and a run stored before runs froze their
+            # template's digest has only the stamp to say whether it still reads what the run was judged against.
+            storage.save_template(record.model_copy(update={"archived": True}))
     reading = survey.readings[key]
     carrying = f", carrying {len(carry)} live case(s)" if carry else ""
     entries = [_entry(reading, written.id, f"revision {revision}{carrying}")]

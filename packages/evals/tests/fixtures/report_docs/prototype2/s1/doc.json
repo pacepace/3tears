@@ -1,9 +1,19 @@
 {
   "schema": "report-doc/1",
   "story": "decision",
-  "headline": "Keep production: no candidate passes more requests without losing ground, since {arm:v2} fails far more billing requests and {arm:v4} cites policy on far fewer tone replies.",
-  "lede": "Both losses are clear of zero after correcting for every comparison the campaign made, and {arm:v3} separates from production on nothing at the same price. What could change the answer is a {arm:v4} that cites policy again: it costs {cost.uplift.v4|abs|pct} less per reply, but on {aspects.billing.cases|words} cases its billing and tone readings are unresolved.",
+  "headline": "Keep production: no candidate passes more requests without losing ground",
+  "lede": "Both losses are clear of zero after correcting for every comparison the campaign made, and {arm:v3} separates from production on nothing at the same price.",
   "flag": "Each request set ran {aspects.billing.cases|words} cases: only large differences separate from production, so most candidate readings here are unresolved, not equal.",
+  "compare": {
+    "arms": [
+      "v2",
+      "v3"
+    ],
+    "measures": [
+      "passed"
+    ]
+  },
+  "also_tested": "One more arm was also tested; the full results below hold it.",
   "recommends": [
     "production"
   ],
@@ -13,103 +23,103 @@
       {
         "id": "unsettled:billing",
         "label": null,
-        "material_if": "only if {arm:v4}'s lost policy citations were fixed or accepted: then whether its billing drop stays within the margin decides between keeping production and a cheaper switch. It cannot change the call for {arm:v3}, which costs the same and gains nothing.",
+        "material_if": "{arm:v4}'s lost policy citations were fixed or accepted",
         "checked": null
       },
       {
         "id": "unsettled:tone",
         "label": null,
-        "material_if": "only on the same condition as billing: {arm:v4}'s tone reading could still reach past the margin. For {arm:v3} it cannot change the call.",
+        "material_if": "only on the same condition as billing: {arm:v4}'s tone reading could still reach past the margin",
         "checked": null
       },
       {
         "id": "unsettled:refunds",
         "label": null,
-        "material_if": "only if the refund total check is broken: then the refunds set says nothing about any arm, and a candidate could be losing ground there unseen. If the check is sound, production truly gets no refund total right and no candidate can fall below it.",
+        "material_if": "the refund total check is broken: then the refunds set says nothing about any arm, and a candidate could be losing ground there unseen",
         "checked": null
       },
       {
         "id": "best_of_n",
         "label": null,
-        "material_if": "only where a candidate is picked; this report picks none, so it bears only on a later re-test of {arm:v4}.",
+        "material_if": "only where a candidate is picked; this report picks none, so it bears only on a later re-test of {arm:v4}",
         "checked": null
       },
       {
         "id": "apparatus:grader_version",
         "label": null,
-        "material_if": "only if the grader changed between arms' runs: both rule-outs are scripted check results. It is also one of the two unrecorded facts most likely to explain production getting no refund total right, which the refund check in Next tests.",
+        "material_if": "the grader changed between arms' runs: both rule-outs are scripted check results",
         "checked": null
       },
       {
         "id": "apparatus:simulator_model",
         "label": null,
-        "material_if": "only if a different model played the user for some arms than for others; nothing records it.",
+        "material_if": "a different model played the user for some arms than for others; nothing records it",
         "checked": null
       },
       {
         "id": "apparatus:simulator_request_settings",
         "label": null,
-        "material_if": "only if the simulated user's budget or effort differed between arms; nothing records it.",
+        "material_if": "the simulated user's budget or effort differed between arms; nothing records it",
         "checked": null
       },
       {
         "id": "apparatus:simulator_sent_settings",
         "label": null,
-        "material_if": "only if the simulated user's request settings differed between arms; nothing records it.",
+        "material_if": "the simulated user's request settings differed between arms; nothing records it",
         "checked": null
       },
       {
         "id": "apparatus:ocr_engine_version",
         "label": null,
-        "material_if": "only if the transcription build differed between arms; none of the checks here reads a transcription directly.",
+        "material_if": "the transcription build differed between arms; none of the checks here reads a transcription directly",
         "checked": null
       },
       {
         "id": "apparatus:world:document_language",
         "label": null,
-        "material_if": "only if documents arrived in a different language for some arms, which would test the field labels rather than the model.",
+        "material_if": "documents arrived in a different language for some arms, which would test the field labels rather than the model",
         "checked": null
       },
       {
         "id": "apparatus:world:handwriting_present",
         "label": null,
-        "material_if": "only if some arms saw handwritten annotations and others did not.",
+        "material_if": "some arms saw handwritten annotations and others did not",
         "checked": null
       },
       {
         "id": "apparatus:world:ingest_backlog",
         "label": null,
-        "material_if": "only if the queue the subject was told about differed between arms, since a long queue trades thoroughness for speed.",
+        "material_if": "the queue the subject was told about differed between arms, since a long queue trades thoroughness for speed",
         "checked": null
       },
       {
         "id": "apparatus:world:operator_corrections",
         "label": null,
-        "material_if": "only if a human correction arrived mid-run for some arms and before the first turn for others.",
+        "material_if": "a human correction arrived mid-run for some arms and before the first turn for others",
         "checked": null
       },
       {
         "id": "apparatus:world:payment_hold",
         "label": null,
-        "material_if": "only if a payment hold took effect at posting for some arms and from the first turn for others.",
+        "material_if": "a payment hold took effect at posting for some arms and from the first turn for others",
         "checked": null
       },
       {
         "id": "apparatus:world:scan_quality",
         "label": null,
-        "material_if": "only if some arms were given degraded scans and others clean ones.",
+        "material_if": "some arms were given degraded scans and others clean ones",
         "checked": null
       },
       {
         "id": "apparatus:world:supervisor_signoff",
         "label": null,
-        "material_if": "only if the supervisor sign-off a check reads differed between arms' scenarios.",
+        "material_if": "the supervisor sign-off a check reads differed between arms' scenarios",
         "checked": null
       },
       {
         "id": "apparatus:world:vendor_template",
         "label": null,
-        "material_if": "only if the template the totals are graded against differed between arms or is wrong for refunds: it is the other fact most likely to explain production getting no refund total right, which the refund check in Next tests.",
+        "material_if": "the template the totals are graded against differed between arms or is wrong for refunds",
         "checked": null
       }
     ]
@@ -117,25 +127,29 @@
   "decision": [
     {
       "slot": "recommendation",
+      "title": null,
       "text": "Keep production. The question allowed a switch only for a candidate that passes more requests without losing any set, and none does."
     },
     {
       "slot": "why_not",
-      "text": "{arm:v2}: the only candidate clearly better anywhere, on the tone set, but down {aspects.billing.contrast.v2.passed.delta|abs|pts} points on billing. {arm:v4}: {cost.uplift.v4|abs|pct} cheaper per reply, but its policy-citation drop on tone replies breaks the floor set for it. {arm:v3}: separates from production on no set and costs the same, so switching buys nothing."
+      "title": null,
+      "text": "{arm:v2}: the only candidate clearly better anywhere, on the tone set, but down {aspects.billing.contrast.v2.passed.delta|abs|pts} points on billing."
     },
     {
       "slot": "watch",
-      "text": "{arm:v4} is the option that could reverse this. Even with its citations fixed, its billing drop could reach {aspects.billing.flip_margin.v4|abs|pts} points on the interval the margin is read against, past a margin of {aspects.billing.margin|int}, so today's run cannot clear it. A reading that counts {arm:v2}'s tone gain and treats no floor as a gate would rank {arm:v2} above production; {arm:v2}'s billing floor is broken on its whole interval, which the question's own rule forbids. No check grades tone itself: the tone set is scored on totals and policy citation, so {arm:v2}'s tone gain is a gain in getting totals right on those requests."
+      "title": null,
+      "text": "{arm:v4} is the option that could reverse this."
     },
     {
       "slot": "next",
+      "title": null,
       "text": "Fix {arm:v4}'s policy citations on tone requests, then re-run it on billing and tone with more cases: the only route this campaign leaves to a cheaper model."
     }
   ],
   "claims": [
     {
       "id": "c1",
-      "text": "{arm:v2} passes {aspects.billing.contrast.v2.passed.delta|abs|pts} points fewer billing requests than production, clear of zero and of the margin; neither other candidate separates from production there.",
+      "text": "{arm:v2} passes {aspects.billing.contrast.v2.passed.delta|abs|pts} points fewer billing requests than production, clear of zero and of the margin. Neither other candidate separates from production there. Keep production: no candidate passes more requests without losing ground, since {arm:v2} fails far more billing requests and {arm:v4} cites policy on far fewer tone replies. What could change the answer is a {arm:v4} that cites policy again: it costs {cost.uplift.v4|abs|pct} less per reply, but on {aspects.billing.cases|words} cases its billing and tone readings are unresolved. {arm:v4}: {cost.uplift.v4|abs|pct} cheaper per reply, but its policy-citation drop on tone replies breaks the floor set for it. {arm:v3}: separates from production on no set and costs the same, so switching buys nothing. Even with its citations fixed, its billing drop could reach {aspects.billing.flip_margin.v4|abs|pts} points on the interval the margin is read against, past a margin of {aspects.billing.margin|int}, so today's run cannot clear it. A reading that counts {arm:v2}'s tone gain and treats no floor as a gate would rank {arm:v2} above production; {arm:v2}'s billing floor is broken on its whole interval, which the question's own rule forbids. No check grades tone itself: the tone set is scored on totals and policy citation, so {arm:v2}'s tone gain is a gain in getting totals right on those requests.",
       "weight": "lead",
       "evidence": [
         {
@@ -181,7 +195,7 @@
     },
     {
       "id": "c2",
-      "text": "{arm:v4} cites policy on far fewer tone replies than production, which cites it on every one; the drop is clear of zero after correction and breaks the citation floor the campaign set.",
+      "text": "{arm:v4} cites policy on far fewer tone replies than production, which cites it on every one. The drop is clear of zero after correction and breaks the citation floor the campaign set.",
       "weight": "lead",
       "evidence": [
         {
@@ -251,7 +265,7 @@
     },
     {
       "id": "c4",
-      "text": "The one clear gain any candidate shows is {arm:v2}'s on the tone set, up {aspects.tone.contrast.v2.passed.delta|pts} points over production, which passes only {aspects.tone.reading.v2.control_passed} tone requests; the gain comes with {arm:v2}'s billing loss.",
+      "text": "The one clear gain any candidate shows is {arm:v2}'s on the tone set, up {aspects.tone.contrast.v2.passed.delta|pts} points over production. Which passes only {aspects.tone.reading.v2.control_passed} tone requests; the gain comes with {arm:v2}'s billing loss.",
       "weight": "support",
       "evidence": [
         {
@@ -278,7 +292,7 @@
     },
     {
       "id": "c5",
-      "text": "Production gets no refund total right, so the refunds set cannot show any candidate losing ground; {arm:v2} gets the most right, and that rise is not separated after correction.",
+      "text": "Production gets no refund total right, so the refunds set cannot show any candidate losing ground. {arm:v2} gets the most right, and that rise is not clear after correction.",
       "weight": "detail",
       "evidence": [
         {

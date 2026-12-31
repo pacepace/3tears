@@ -51,6 +51,8 @@ CONTRAST = "contrast-model"
 _BASE_MS = {CONTROL: 1000.0, CONTRAST: 400.0}
 _CASES = 12
 _PROFILE = toyhost_profile()
+#: A measure the toy host declares in milliseconds, on the latency axis.
+_HOST_TIME = "p95_extract_ms"
 
 
 def _results(run: EvalRun, model: str, mode: str, *, offset_ms: float = 0.0) -> list[EvalResult]:
@@ -229,6 +231,37 @@ class TestTheScopeLenses:
         assert values[0] is not None and values[1] is None, "a contended run's latency entered the series"
         assert series.points[1].regression is None or series.points[1].regression.delta is None
         assert history.contended_latency_disclosure is not None
+
+    def test_a_series_of_a_host_measure_of_elapsed_time_never_steps_across_a_contended_reading(self) -> None:
+        _campaign_, runs, results = _campaign([(CONTROL, "serial", 0.0), (CONTROL, "concurrent", 0.0)])
+        everything = [
+            result.model_copy(update={"host_measures": {_HOST_TIME: 4000.0 if index else 900.0}})
+            for index, run in enumerate(runs)
+            for result in results[run.id]
+        ]
+
+        history = compute_history(runs, everything, metric=_HOST_TIME, archived_run_ids=None, profile=_PROFILE)
+
+        (series,) = history.series
+        values = [point.value for point in series.points]
+        assert values[0] == 900.0 and values[1] is None, "a contended run's time entered the series"
+        assert series.points[1].regression is None or series.points[1].regression.delta is None
+        assert history.contended_latency_disclosure is not None
+        assert f"the latency of {_CASES} of {2 * _CASES} results" in history.contended_latency_disclosure
+
+    def test_a_series_of_a_host_measure_of_elapsed_time_read_serially_keeps_every_reading(self) -> None:
+        _campaign_, runs, results = _campaign([(CONTROL, "serial", 0.0), (CONTROL, "serial", 0.0)])
+        everything = [
+            result.model_copy(update={"host_measures": {_HOST_TIME: 4000.0 if index else 900.0}})
+            for index, run in enumerate(runs)
+            for result in results[run.id]
+        ]
+
+        history = compute_history(runs, everything, metric=_HOST_TIME, archived_run_ids=None, profile=_PROFILE)
+
+        (series,) = history.series
+        assert [point.value for point in series.points] == [900.0, 4000.0]
+        assert history.contended_latency_disclosure is None
 
     def test_a_series_of_any_other_measure_is_untouched(self) -> None:
         _campaign_, runs, results = _campaign([(CONTROL, "serial", 0.0), (CONTROL, "concurrent", 4000.0)])

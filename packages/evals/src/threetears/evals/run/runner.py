@@ -129,6 +129,7 @@ from threetears.evals.kernel.metrics import (
     undeclarable_host_measures,
 )
 from threetears.evals.kernel.result_condition import ExclusionCause, trial_exclusion
+from threetears.evals.kernel.template_content import template_as_graded
 from threetears.evals.schema.models import (
     OUTCOME_DIM_ID,
     TRANSCRIPT_DIM_ID,
@@ -1206,6 +1207,8 @@ class _JudgingGate:
         # The cap itself, read off the breach any amount past it gives: a gate is built only where one does.
         reading = budget_gate(math.inf)
         self.ceiling = reading.max_cost_usd if reading is not None else math.inf
+        # The largest ceiling any phase asked to hold, refused ones included: what a cap needs beside the run's spend.
+        self.largest_hold_usd: float | None = None
         # Replaced, never cleared, on each release: a waiter holds the event it waits on, so a release wakes every
         # waiter at once and none can miss it.
         self._released = asyncio.Event()
@@ -1231,6 +1234,8 @@ class _JudgingGate:
         :return: The hold to release once the phase ends, or ``None``: the cell is set aside.
         """
         refused = _RefusedHold(ceiling_usd, criterion, counted=ceiling_usd is not None)
+        if ceiling_usd is not None:
+            self.largest_hold_usd = max(self.largest_hold_usd or 0.0, ceiling_usd)
         while True:
             released = self._released
             running = self.running()
@@ -1252,18 +1257,29 @@ class _JudgingGate:
                     return None
             await released.wait()
 
-    def no_room(self) -> tuple[CapBreach, float | None] | None:
-        """Whether the cap has nothing left for another cell's judging: what has landed, what the running cells have
-        spent and the judging the admitted phases hold reach it, reaching it exactly included.
+    async def no_room(self) -> tuple[CapBreach, float | None] | None:
+        """Whether the cap has nothing left for another cell's judging, once no phase holds what would leave it some.
 
-        Asked before a cell of a judged run starts. A cell started then would pay for its candidate and have its
-        judging set aside, so it is not started.
+        Asked before a cell of a judged run starts. What has landed and what the running cells have spent only grow, so
+        once they reach the cap, reaching it exactly included, a cell started would pay for its candidate and have its
+        judging set aside, and is not started. What an admitted phase holds beside them is its price ceiling, most of
+        which it is seldom billed, so while that alone fills the cap the cell waits for a phase to end and reads again.
 
-        :return: The cap's reading of that sum and the amount it counted beside what had landed (``None`` when the
-            running cells' spend could not be priced), or ``None`` while room is left.
+        :return: The cap's reading of what is spent and the amount it counted beside what had landed (``None`` when the
+            running cells' spend could not be priced), or ``None`` once room is left.
         """
-        running = self.running()
-        pending = None if running is None else running + math.fsum(hold.outstanding() for hold in self._holds)
+        while True:
+            released = self._released
+            running = self.running()
+            if (full := self._filled_by(running)) is not None:
+                return full
+            assert running is not None
+            if self._filled_by(running + math.fsum(hold.outstanding() for hold in self._holds)) is None:
+                return None
+            await released.wait()
+
+    def _filled_by(self, pending: float | None) -> tuple[CapBreach, float | None] | None:
+        """The cap's reading when ``pending`` beside what has landed reaches it, exactly included; ``None`` under it."""
         if (breach := self.budget_gate(pending)) is not None:
             return breach, pending
         assert pending is not None
@@ -2819,7 +2835,7 @@ async def _run_claims_phase(
     it (``cost_cap``) with every criterion after it, since spend only grows: the dims' scores stand. Each criterion's
     outcome lands on ``phase`` as it is decided, so a deadline striking inside one keeps the rest.
 
-    A criterion with a web budget checks the claims its judge nominated on ``web``, each search billed to the cell's
+    A criterion with a web budget checks the claims nominated for it on ``web``, each search billed to the cell's
     judge role at :func:`_query_price` and held to the criterion's hold like a call.
 
     **Every way a criterion fails is its own loss, never a judge error**: a step's reply cut short, unreadable or past
@@ -4502,26 +4518,6 @@ def grade_goal_checks(
     return outcomes
 
 
-def template_as_graded(template: EvalTemplate, refused: Mapping[str, str] | None) -> EvalTemplate:
-    """The template a run's cells are graded on: its goal checks less the ones the grammar refused at launch.
-
-    A template stored before a grammar rule can carry a check the rule now refuses, and grading it raises in
-    every cell — each then a rig fault, with the check's reason buried in a generic apparatus error and every
-    other measure of the cell lost with it. The launch freezes the refused checks on the run
-    (:func:`~threetears.evals.schema.models.refused_goal_checks`); the cells grade the rest, and every surface
-    counts the refused check as excluded, with its reason.
-
-    :param template: The template as stored.
-    :param refused: The run's refused checks, or None when it recorded none.
-    :return: ``template`` itself when nothing was refused, else a copy without the refused checks.
-    """
-    if not refused:
-        return template
-    return template.model_copy(
-        update={"goal_state_checks": [check for check in template.goal_state_checks if check not in refused]}
-    )
-
-
 def _unevaluated_goal_checks(template: EvalTemplate, *, waiting_on: str) -> list[GoalStateOutcome]:
     """The template's goal-state checks, as a candidate-charged deadline leaves them: unevaluated, failed.
 
@@ -5468,9 +5464,14 @@ async def execute_run(
         # judging admitted only as the cost cap has room for it (``judging_gate``). Results already saved are
         # preserved; the stop becomes a ``budget_stopped`` run.
         if not (reached := ceilings_reached()) and judge_service is not None and judging_gate is not None:
-            # A judged run also stops once the running cells' spend and the judging already admitted leave the cap
-            # nothing: a cell started then would pay for its candidate and have its judging set aside.
-            if (full := judging_gate.no_room()) is not None:
+            # A judged run also stops once the running cells' spend leaves the cap nothing: a cell started then would
+            # pay for its candidate and have its judging set aside. Where it is the judging already admitted that fills
+            # the cap, the cell waits for it to end instead: it is billed less than it holds.
+            full = await judging_gate.no_room()
+            # It may have waited for a phase to end, and the run been stopped, drained or landed on a ceiling meanwhile.
+            if stop.decided or draining():
+                return
+            if not (reached := ceilings_reached()) and full is not None:
                 breach, pending = full
                 reached = [
                     _CeilingReached(
@@ -5794,7 +5795,12 @@ async def execute_run(
                     model,
                     k,
                 )
-            summaries.append(CellSummary.from_result(result, persisted=persisted))
+            summaries.append(
+                replace(
+                    CellSummary.from_result(result, persisted=persisted),
+                    largest_judging_hold_usd=judging_gate.largest_hold_usd if judging_gate is not None else None,
+                )
+            )
             done += 1
             # Accumulate this cell's spend into the per-run cost cap so the
             # run trips its own cap on the next cell once it's over.
@@ -5822,7 +5828,8 @@ async def execute_run(
                 raise asyncio.CancelledError from failed
         finally:
             if interrupted is not None:
-                # The person's Ctrl+C leaves this cell whatever its accounting met, which it carries as its context.
+                # The person's Ctrl+C leaves this cell whatever its accounting met: a failure there is recorded above, and
+                # the interrupt does not carry it.
                 raise interrupted
         if cancelled_in_cell or cancelled_while_saving:
             raise asyncio.CancelledError
@@ -6006,7 +6013,6 @@ __all__ = [
     "JudgeCallUnserved",
     "NOTHING_MEASURED_FAULT",
     "NothingMeasuredError",
-    "template_as_graded",
     "KindFactory",
     "RunCallbacks",
     "RunnerOptions",

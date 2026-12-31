@@ -28,10 +28,12 @@ editor's own model. ``await WriterEval(...).run()``:
    Under ``separated`` the arms launch ``batch_size`` cases at a time, in the bet's order, each batch a run of every
    arm filed into the one campaign; after each batch the pass judges only the new pairs, carrying the answers it has,
    and the arms stop launching once every candidate's preference has separated, or at the last case. The gated
-   readings and guardrails are fixed-n tests, read once, at the stop, on the cases launched, and the result and the
-   page say how many; a candidate whose preference separated improved while a guardrail is not shown held on them
-   goes on to the last case, and its pass says those readings had a second look. At the last case the side-by-side
-   reading is the one a single batch of every case reads, number for number, and so are the gated readings: a run that
+   readings and guardrails are read on the cases launched, and the result and the page say how many; a candidate whose
+   preference separated improved while a guardrail is not shown held on them goes on to the last case. The campaign
+   shows its readings after each batch, so its design plans a look for each batch it may launch, and a gated reading is
+   called at one look's share of the 5%; launched at once, it plans the one look it takes. At the last case the
+   side-by-side reading is the one a single batch of every case reads, number for number, and the gated readings move
+   by the same amounts, called at that share: a run that
    stored no page sits in its arm's test setup, its unwritten reports failures in Report finished and absent from the
    judged readings, its pairs read side by side, and said once.
    Either way each look is recorded, the result says what happened in one sentence, and the launch's disclosures say
@@ -165,8 +167,7 @@ from threetears.evals.analysis.report.blocks import (
     Verdict,
     table_row,
 )
-from threetears.evals.analysis.bundle.surface import bundle_decision_surface
-from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRuler, report_rulers
+from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRuler, bundle_rulers
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.number_forms.printed import PreferenceShares
 from threetears.evals.analysis.report.number_forms.sets import EVEN_SHARE
@@ -178,7 +179,7 @@ from threetears.evals.analysis.report.charts import (
 )
 from threetears.evals.analysis.report.md_parts import escaped, markdown_table, table_lines
 from threetears.evals.analysis.stats import PROJECTION_CASE_CAP, bet_order
-from threetears.evals.analysis.style import CANNOT_TELL_APART
+from threetears.evals.analysis.style import UNDECIDED_TERM
 from threetears.evals.kernel.capped_completion import PROMPT_FRAMING_TOKENS, prompt_token_bound, refresh_prices
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 from threetears.evals.kernel.eval_file import beside_eval_file
@@ -207,6 +208,7 @@ from threetears.evals.ops.report_writer.writer_contract import (
     WriterArm,
     WriterModelFactory,
     WriterModels,
+    gated_readings,
 )
 from threetears.evals.ops.report_writer.loop import MOST_REVISIONS, TurnModel, WriterLimits
 from threetears.evals.ops.report_writer.writer_pairwise import (
@@ -504,10 +506,16 @@ def _launched_line(
     *,
     capped: str | None = None,
 ) -> str:
-    """Where a batched run stopped launching, in one sentence: the cases the gated readings and guardrails are read on,
-    and how often. ``read_on`` is the cases each candidate's were read on, at its own stop or the last batch."""
+    """Where a batched run stopped launching, and the cases the gated readings and guardrails are read on; and, where
+    it could take more than one batch, what each look may spend. ``read_on`` is the cases each candidate's were read
+    on, at its own stop or the last batch."""
     reports = [report for ran in passes.values() if (report := _report_of(ran)) is not None]
-    again = any(report.stopping is not None and report.stopping.past_the_stop for report in reports)
+    looks = _looks_planned(planned, batch)
+    each_look = (
+        ""
+        if looks == 1
+        else f" The campaign planned {looks} looks, one a batch, so each look may spend 1/{looks} of the 5%."
+    )
     ran = (
         f"The arms ran every {side} case"
         if launched >= planned
@@ -518,11 +526,10 @@ def _launched_line(
         each = ", ".join(f"{count} for {arm}" for arm, count in read_on.items())
         return (
             f"{ran}, and each candidate stopped launching at its own stop, so its gated readings and guardrails were "
-            f"read {'' if again else 'once, '}on the cases launched by then: {each}."
+            f"read on the cases launched by then: {each}.{each_look}"
         )
     if launched >= planned:
-        read = "read on every case" if again else "read once, on every case"
-        return f"{ran}, so the gated readings and guardrails were {read}."
+        return f"{ran}, so the gated readings and guardrails were read on every case.{each_look}"
     separated = len(reports) == len(passes) and all(
         report.stopping is not None and report.stopping.stopped_at is not None for report in reports
     )
@@ -530,10 +537,16 @@ def _launched_line(
     if capped is not None:
         return (
             f"{ran}, until the spend cap stopped it (the pass's line says where), so the gated readings and guardrails "
-            f"were read once, on {those}."
+            f"were read on {those}.{each_look}"
         )
     why = "every candidate's preference had separated" if separated else "no candidate's pass could read further"
-    return f"{ran}, and stopped once {why}, so the gated readings and guardrails were read once, on {those}."
+    return f"{ran}, and stopped once {why}, so the gated readings and guardrails were read on {those}.{each_look}"
+
+
+def _looks_planned(cases: int, batch: int) -> int:
+    """How many batches of ``batch`` launch every one of ``cases``: the looks a batched run's campaign may take, since
+    its readings show after each."""
+    return max(1, -(-cases // batch))
 
 
 @dataclass(frozen=True)
@@ -723,12 +736,12 @@ class WriterResult:
                     read.setdefault(f"{dimension.name} (judged)", (dimension.name, "judged", passes))
         forms = PageForms.off_page()
         # A measure the campaign's aspect page states a contrast of reads as that page prints its arms' levels (one form
-        # per measure, number rule 1): Must-fix findings open reads 0.43 here as on the page, never another form.
+        # per measure, number rule 1): Must-fix findings open reads 0.4 here as on the page, never another form.
         bundles = [fold.report.bundle for fold in self.page.aspects]
         aspects = PageForms.of_aspects(bundles, self.page.readings)
         on_page: dict[str, tuple[PageForms, MeasureRuler, ContrastPlaces]] = {}
         for bundle in bundles:
-            rulers = report_rulers(bundle_decision_surface(bundle), bundle.measure_catalog)
+            rulers = bundle_rulers(bundle)
             for family in bundle.multiple_comparisons.families:
                 for comparison in family.comparisons:
                     places = aspects[bundle.aspect].contrast_places(comparison.name, comparison.reading)
@@ -885,9 +898,9 @@ class WriterEval:
         :param pairwise_share: The part of ``max_cost_usd`` reserved for the pairwise passes, strictly between 0 and 1.
         :param turns: Each report's turn cap, which bounds how long a cell can run (the module docstring's table).
         :param request_s: The ceiling for one request on the writer's client, in seconds.
-        :param margin: How far, in points of a 0-100 rate, a candidate may fall below the control before it is shown
-            worse: the author's own, a non-inferiority question's. ``None`` declares none, and the question is a
-            superiority one, a candidate's drop read against zero.
+        :param margin: The drop below the control you accept, in points of a 0-100 rate: a version shown within it is
+            no worse than the margin. The author's own, a non-inferiority question's; ``None`` declares none, and the
+            question is a superiority one.
         :param writer_provider: The provider every writer (and editor) is built on to record, whose key a recording run
             reads, and which tells a writer's family to the judge's check.
         :param store: Where the cases and runs are kept: ``None`` for ``.evals/evals.sqlite``, ``":memory:"``, a file
@@ -1106,8 +1119,8 @@ class WriterEval:
                 forms = PageForms.off_page()
                 cap_stop = (
                     f"Stopped at the spend cap after {len(launched)} of {len(planned)} cases, "
-                    f"{forms.money_total(total).text} spent: the next batch of {size // self.k} would reserve "
-                    f"{forms.money_total(reserve).text} against the {forms.money_total(max(left, 0.0)).text} left of "
+                    f"{forms.money_limit(total).text} spent: the next batch of {size // self.k} would reserve "
+                    f"{forms.money_limit(reserve).text} against the {forms.money_limit(max(left, 0.0)).text} left of "
                     f"{whose}."
                 )
                 log.warning(
@@ -1156,7 +1169,7 @@ class WriterEval:
                 size // self.k,
                 ",".join(arms),
                 reservation,
-                ",".join(f"{arm}:{PageForms.off_page().money_total(cap).text}" for arm, cap in caps.items()),
+                ",".join(f"{arm}:{PageForms.off_page().money_limit(cap).text}" for arm, cap in caps.items()),
             )
             ran = await self._launch_batch(host, template_id, ref, caps, arms)
             for arm, run_id in ran.items():
@@ -1188,7 +1201,13 @@ class WriterEval:
             # leave it out, and the pass reads its page as any other.
             if campaign_id is None:
                 campaign_id = await run_blocking(
-                    eval_host.blocking_executor, self._file_campaign, eval_host, run_ids, template_id, declared_at
+                    eval_host.blocking_executor,
+                    self._file_campaign,
+                    eval_host,
+                    run_ids,
+                    template_id,
+                    declared_at,
+                    len(batches),
                 )
             else:
                 await run_blocking(
@@ -1198,6 +1217,7 @@ class WriterEval:
                     campaign_id,
                     self.scope_id,
                     list(ran.values()),
+                    profile=eval_host.profile,
                 )
             for arm in arms[1:]:
                 passes[arm] = await self._pairwise(
@@ -1467,7 +1487,7 @@ class WriterEval:
         dearest, model = max(twice)
         if dearest * MIN_TURNS_FOR_A_REPORT <= self.budget.usd:
             return floors, []
-        needed = forms.money_total(dearest * MIN_TURNS_FOR_A_REPORT).text
+        needed = forms.money_limit(dearest * MIN_TURNS_FOR_A_REPORT).text
         return floors, [
             f"the {self.budget.spelled} report budget is under {MIN_TURNS_FOR_A_REPORT} of a first turn's ceiling on "
             f"{model} ({needed}), so the cap may stop a report before its "
@@ -1512,15 +1532,15 @@ class WriterEval:
             costs.arm(cases) * arms / (1 - self.pairwise_share), costs.pairs(cases) * candidates / self.pairwise_share
         )
         forms = PageForms.off_page()
-        admitted = forms.money_total(math.ceil(smallest * 100 - 1e-9) / 100)
+        admitted = forms.money_limit(math.ceil(smallest * 100 - 1e-9) / 100)
         admits = f"a max_cost_usd of {admitted.text} or more admits it"
         which = "the first batch's" if self.stop_when == "separated" else "the"
         if self.budget.usd is not None and cases * self.budget.usd > self._arm_part:
             raise ValueError(
-                f"{which} {cases} report(s) at {forms.money_total(self.budget.usd).text} each could pass an arm's "
-                f"{forms.money_total(self._arm_part).text} part of max_cost_usd "
-                f"{forms.money_total(self.max_cost_usd).text}, after the pairwise pass's "
-                f"{forms.money_total(self.max_cost_usd * self.pairwise_share).text} (pairwise_share "
+                f"{which} {cases} report(s) at {forms.money_limit(self.budget.usd).text} each could pass an arm's "
+                f"{forms.money_limit(self._arm_part).text} part of max_cost_usd "
+                f"{forms.money_limit(self.max_cost_usd).text}, after the pairwise pass's "
+                f"{forms.money_limit(self.max_cost_usd * self.pairwise_share).text} (pairwise_share "
                 f"{self.pairwise_share}); {admits}, or lower budget_usd"
             )
         floor = costs.floor
@@ -1534,20 +1554,20 @@ class WriterEval:
         if pass_calls * floor > self._pass_part:
             raise ValueError(
                 f"a pairwise pass's {pass_calls} judge call(s) ({cases} pair(s) in both orders, {JUDGE_CALL_ATTEMPTS} "
-                f"attempts each) are priced at {each}, {forms.money_total(pass_calls * floor).text} in all, above the "
-                f"pass's {forms.money_total(self._pass_part).text} part of max_cost_usd "
-                f"{forms.money_total(self.max_cost_usd).text} (pairwise_share "
+                f"attempts each) are priced at {each}, {forms.money_limit(pass_calls * floor).text} in all, above the "
+                f"pass's {forms.money_limit(self._pass_part).text} part of max_cost_usd "
+                f"{forms.money_limit(self.max_cost_usd).text} (pairwise_share "
                 f"{self.pairwise_share}); {admits}, or raise pairwise_share or lower the judge's max_tokens"
             )
         judge_calls = cases * costs.dims * JUDGE_CALL_ATTEMPTS
         if costs.arm(cases) > self._arm_part:
             raise ValueError(
-                f"an arm's {cases} report(s) at {forms.money_total(self.budget.usd or 0).text} and its {judge_calls} "
+                f"an arm's {cases} report(s) at {forms.money_limit(self.budget.usd or 0).text} and its {judge_calls} "
                 "judge call(s) "
                 f"({cases} case(s) x {costs.dims} dimension(s) x {JUDGE_CALL_ATTEMPTS} attempts), priced at {each}, "
-                f"come to {forms.money_total(costs.arm(cases)).text}, above the arm's "
-                f"{forms.money_total(self._arm_part).text} part of max_cost_usd "
-                f"{forms.money_total(self.max_cost_usd).text}; {admits}, or lower budget_usd or the judge's max_tokens"
+                f"come to {forms.money_limit(costs.arm(cases)).text}, above the arm's "
+                f"{forms.money_limit(self._arm_part).text} part of max_cost_usd "
+                f"{forms.money_limit(self.max_cost_usd).text}; {admits}, or lower budget_usd or the judge's max_tokens"
             )
 
     async def _pairwise(
@@ -1677,12 +1697,20 @@ class WriterEval:
         }
 
     def _file_campaign(
-        self, host: EvalHost, run_ids: Mapping[str, Sequence[str]], template_id: str, declared_at: str
+        self,
+        host: EvalHost,
+        run_ids: Mapping[str, Sequence[str]],
+        template_id: str,
+        declared_at: str,
+        planned_looks: int,
     ) -> str:
         """File the campaign over every arm's runs (its first batch's, the later batches joining it as they run),
         control first, its design, question, margin and control dated ``declared_at``, when the arms launched; its id.
-        Blocking."""
+        The design plans ``planned_looks``, the batches the eval may launch: its readings show after each. Blocking."""
         control, *candidates = self.arms
+        template = host.storage.load_template(template_id, self.scope_id)
+        if template is None:
+            raise NotFoundError("template", template_id, remedy="restore the template, then run the eval again")
         levels = {arm: _levels(writer) for arm, writer in self.arms.items()}
         axes = []
         for lever in (SKILL_LEVER, _EFFORT_LEVER, _REVISIONS_LEVER, _EDITOR_LEVER, CANDIDATE_MODEL_LEVER):
@@ -1709,6 +1737,9 @@ class WriterEval:
                         "axes": axes,
                         "held_fixed": {"stimulus": "controlled", "apparatus": "commissioned"},
                         "intended_repetitions": self.k,
+                        "planned_looks": planned_looks,
+                        # What a promotion is held back by when it is shown worse.
+                        "primary_readings": gated_readings(template.rubric),
                     },
                 }
             ],
@@ -1817,8 +1848,8 @@ class WriterEval:
 
 def _pairwise_reads(verdict: Verdict) -> str:
     """What a pairwise verdict reads, as its cell prints it: its outcome, too few cases beside it when it was read on
-    fewer cases than a rate needs; the undecided outcome in the glossary's words, ``cannot tell apart``."""
-    outcome = CANNOT_TELL_APART if verdict.outcome == "not_separated" else verdict.outcome.replace("_", " ")
+    fewer cases than a rate needs; the undecided outcome in the glossary's words, ``undecided``."""
+    outcome = UNDECIDED_TERM if verdict.outcome == "not_separated" else verdict.outcome.replace("_", " ")
     if verdict.reason == "too_few_cases":
         return f"{outcome} (too few cases)"
     # An untested reading names why, in the one sentence its row has.
@@ -2315,10 +2346,10 @@ def _over_budget_with_no_page(
             needed = (
                 "that plus one turn's ceiling"
                 if floor is None
-                else f"about {forms.money_total(most + floor).text}, that plus one turn's ceiling of at least "
-                f"{forms.money_total(floor).text}"
+                else f"about {forms.money_limit(most + floor).text}, that plus one turn's ceiling of at least "
+                f"{forms.money_limit(floor).text}"
             )
-            low, high = forms.money_total(spent[0]).text, forms.money_total(most).text
+            low, high = forms.money_limit(spent[0]).text, forms.money_limit(most).text
             span = low if low == high else f"{low} to {high}"
             evidence = (
                 f"the {len(spent)} that stored a page under it spent {span}{' each' if len(spent) > 1 else ''}, so "

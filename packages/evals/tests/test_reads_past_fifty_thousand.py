@@ -15,8 +15,9 @@ per module from cheap rows, read through the reference store as it is and behind
 - **refused before any result is read**, naming its own figure: the pivot, the bundle, and the planning read, whose
   budget is below 60,000.
 
-The scope costs about ten seconds to build. The answered reads run under tracemalloc, which multiplies their time:
-the module took about four minutes on the pool.
+The scope costs about ten seconds to build. The answered reads run under tracemalloc, which multiplies their time
+several fold, so each reader's traced read on each path is a test of its own, and the two paths' answers are compared
+in another, read untraced.
 """
 
 from __future__ import annotations
@@ -200,23 +201,44 @@ def test_the_scope_is_past_fifty_thousand_and_inside_the_readings_budget() -> No
     assert max(reads.PIVOT_READ_BUDGET, reads.BUNDLE_READ_BUDGET, reads.PLANNING_READ_BUDGET) < RESULTS
 
 
+def _answered(
+    reader: str, host: EvalHost, caplog: pytest.LogCaptureFixture, path: str, *, traced: bool
+) -> tuple[Any, int | None]:
+    """``reader``'s answer over ``host``, read with the engine's log captured, and (``traced``) the peak memory the read
+    allocated; for the regression watch, held to have withheld the judged step's alert."""
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="threetears.evals"):
+        if traced:
+            answer, peak = _peak(lambda: ANSWERED[reader](host))
+        else:
+            answer, peak = ANSWERED[reader](host), None
+    if reader == "regression_watch":
+        # The last run's judged step regressed, so its judges were tiered over the scope's readings, and an
+        # uncalibrated judge's alert withheld.
+        assert answer == []
+        assert any(
+            record.getMessage().startswith(f"eval.regression withheld run=run-{RUNS - 1:02d}")
+            for record in caplog.records
+        ), path
+    return answer, peak
+
+
 class TestTheReadingsReadersAndTheSpendLensesAnswerIt:
+    """Each reader is held under its allowance on each path, a test per path, since tracemalloc multiplies a read's
+    time; the two paths' answers are compared in a test of their own, read without it, which changes no answer."""
+
+    @pytest.mark.parametrize("path", ("store", "engine"))
     @pytest.mark.parametrize("reader", sorted(ANSWERED))
-    def test_alike_on_both_paths_under_the_allowance(self, reader: str, caplog: pytest.LogCaptureFixture) -> None:
-        answers = {}
-        for path, (_, host) in _paths().items():
-            caplog.clear()
-            with caplog.at_level(logging.INFO, logger="threetears.evals"):
-                answers[path], peak = _peak(lambda: ANSWERED[reader](host))
-            assert peak < READINGS_ALLOWANCE, (reader, path, peak)
-            if reader == "regression_watch":
-                # The last run's judged step regressed, so its judges were tiered over the scope's readings, and an
-                # uncalibrated judge's alert withheld.
-                assert answers[path] == []
-                assert any(
-                    record.getMessage().startswith(f"eval.regression withheld run=run-{RUNS - 1:02d}")
-                    for record in caplog.records
-                ), path
+    def test_under_the_allowance(self, reader: str, path: str, caplog: pytest.LogCaptureFixture) -> None:
+        _, host = _paths()[path]
+
+        _, peak = _answered(reader, host, caplog, path, traced=True)
+
+        assert peak is not None and peak < READINGS_ALLOWANCE, (reader, path, peak)
+
+    @pytest.mark.parametrize("reader", sorted(ANSWERED))
+    def test_alike_on_both_paths(self, reader: str, caplog: pytest.LogCaptureFixture) -> None:
+        answers = {path: _answered(reader, host, caplog, path, traced=False)[0] for path, (_, host) in _paths().items()}
 
         assert json.dumps(answers["engine"], sort_keys=True) == json.dumps(answers["store"], sort_keys=True)
 

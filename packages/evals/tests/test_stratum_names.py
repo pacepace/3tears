@@ -146,17 +146,18 @@ class TestNamingAStratumMovesNoIdentity:
         assert named.fingerprint() == unnamed.fingerprint() == renamed.fingerprint()
         assert evidence_digest(named.to_dict()) == evidence_digest(unnamed.to_dict())
 
-    def test_a_bundle_naming_nothing_is_shape_66_with_no_key_and_naming_adds_only_that_key(self) -> None:
+    def test_a_bundle_naming_nothing_is_shape_67_with_no_key_and_naming_adds_only_that_key(self) -> None:
         unnamed = self._assembled(self._templates({})).to_dict()
         named = self._assembled(self._templates(dict(NAMES))).to_dict()
-        assert unnamed["schema_version"] == 66 == AnalysisContextBundle.model_fields["schema_version"].default
+        assert unnamed["schema_version"] == 67 == AnalysisContextBundle.model_fields["schema_version"].default
         assert "stratum_names" not in unnamed
         assert named.pop("stratum_names") == NAMES
         assert named == unnamed
 
     def test_the_campaign_bundle_shape_does_not_move(self) -> None:
-        # Naming strata moved it not at all; names leaving the readings did, from 3 to 4 (owner ruling, 2026-11-11).
-        assert CAMPAIGN_BUNDLE_SHAPE == 4
+        # Naming strata moved it not at all; names leaving the readings did, from 3 to 4 (owner ruling, 2026-11-11),
+        # and a row holding one figure and one interval, from 4 to 5 (owner ruling, 2026-12-24).
+        assert CAMPAIGN_BUNDLE_SHAPE == 5
 
     def test_two_templates_naming_a_stratum_alike_name_it_and_apart_print_it_by_id(
         self, caplog: pytest.LogCaptureFixture

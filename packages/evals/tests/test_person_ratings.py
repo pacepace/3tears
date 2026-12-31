@@ -49,7 +49,7 @@ from threetears.evals.kernel import ConflictError, ValidationFailedError
 from threetears.evals.run import rate_result
 from threetears.evals.run.judge_kind import judge_case_labels
 from threetears.evals.schema import CalibrationRating, EvalResult, JudgeEvidence, RubricDim, RubricScore, label_key_of
-from packages.evals.tests.factories import make_calibration_rating, make_eval_result, memory_storage
+from packages.evals.tests.factories import make_calibration_rating, make_eval_result, make_unit_rating, memory_storage
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_JUDGED_DIMENSION
 from packages.evals.tests.ops_support import CALLER, TOYHOST_SCOPE, OpsFixture, ops_fixture
@@ -600,6 +600,46 @@ def test_a_relay_record_is_whole_and_on_a_persons_rating_only(fields: dict[str, 
 
     with pytest.raises(ValidationError, match=says):
         CalibrationRating.model_validate({**document, **fields})
+
+
+@pytest.mark.parametrize(
+    ("fields", "says"),
+    [
+        ({"rater_kind": "person", "served_model": "vendor/a-1"}, "this one is a person's and names no source"),
+        ({"rater_kind": "agent", "served_model": "vendor/a-1"}, "this one is an agent's and names no source"),
+        ({"rater_kind": "agent", "source": "a review session"}, "an agent's rating given anywhere else names none"),
+    ],
+    ids=["on-a-person", "with-no-read", "a-source-that-is-no-read"],
+)
+def test_a_served_model_stands_only_beside_the_read_a_model_answered(fields: dict[str, Any], says: str) -> None:
+    with pytest.raises(ValidationError, match=says):
+        make_calibration_rating(**fields)
+
+
+@pytest.mark.parametrize("make", [make_calibration_rating, make_unit_rating], ids=["result", "unit"])
+def test_a_model_s_rating_is_one_per_read_and_served_model_and_every_other_rating_keeps_its_id(make: Any) -> None:
+    def on(read: str, served: str | None) -> str:
+        rating = make(rater="vendor/model", rater_kind="agent", source=f"blind_read:{read}", served_model=served)
+        assert type(rating).from_dict(rating.to_dict()) == rating
+        return str(rating.id)
+
+    direct = make(rater="vendor/model", rater_kind="agent")
+    ids = [direct.id, on("one", "vendor/a-1"), on("one", "vendor/b-2"), on("two", "vendor/a-1"), on("one", None)]
+
+    assert len(set(ids)) == len(ids)
+    assert on("one", "vendor/a-1") == ids[1], "the same model's answer on the same read is one rating"
+    assert "served_model" not in direct.to_dict(), "a rating that names none is stored as it always was"
+    person = make(source="blind_read:one", collected_by="agent:test")
+    assert person.id == make().id, "a person's newer rating replaces the older, wherever each was given"
+
+
+def test_a_rating_s_id_is_the_one_every_stored_rating_was_given() -> None:
+    fields = {"rubric_dim": "answer.tone", "rater": "vendor/model", "score": 1, "scale": "pass_fail"}
+    assert make_calibration_rating(rater_kind="agent", **fields).id == (
+        "rating:56e73b83c1ff381d7fc1ccc078ab5d2722e41e5ffe3807dc1dcbc07a647aaaaa"
+    )
+    relayed = make_calibration_rating(rater_kind="person", source="blind_read:b-1", collected_by="relay", **fields)
+    assert relayed.id == "rating:c610c9c6342b6702d1334cb5a082790530903bfdc53002ff3e214641926e1eb3"
 
 
 def test_a_relayed_rating_round_trips_and_one_stored_before_the_field_reads_with_none() -> None:

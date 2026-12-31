@@ -34,9 +34,10 @@ from __future__ import annotations
 import functools
 import math
 import sys
-from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
 from fractions import Fraction
 from functools import lru_cache
+from itertools import accumulate
 from statistics import NormalDist
 from types import MappingProxyType
 from typing import Final, Literal, NamedTuple
@@ -140,7 +141,7 @@ def _sample_std(values: list[float]) -> float:
         return 0.0
     mean = sum(values) / n
     try:
-        std = math.sqrt(sum((v - mean) ** 2 for v in values) / (n - 1))
+        std = math.sqrt(sum([(v - mean) ** 2 for v in values]) / (n - 1))
     except OverflowError:
         std = math.inf
     if std == math.inf and all(map(math.isfinite, values)):
@@ -432,6 +433,9 @@ def exact_rate_interval(n_true: int, n: int) -> tuple[float, float] | None:
     which Wilson's does on a few trials near 0 or 1), at the price of some width: 0 of 2 reads ``[0, 0.84]`` where
     Wilson reads ``[0, 0.66]``. A judge's catch rate on a blind read is a count of a few failures, which is where
     that matters; ``tests/test_simulated_blind_read.py`` checks the coverage by seeded simulation.
+
+    That coverage holds for independent trials alone. Several answers on one case (a pair's two outputs, several
+    readers) are not, so over them the interval is narrower than its level says: a caller stating one says so.
 
     :param n_true: Trials that held.
     :param n: Trials.
@@ -763,7 +767,8 @@ def _log_scale_mean_bounds(positives: Sequence[float], level: float) -> tuple[fl
 
 
 #: Why a spend or a time with a standard error states no interval, and what would give one: the sentence every
-#: surface that meets one says (a bar proposal's refusal, a reading's cell, an evidence row's dispersion).
+#: surface that meets one says (a bar proposal's refusal, a reading's cell, an evidence row's dispersion), through
+#: :func:`interval_withheld`.
 SKEWED_INTERVAL_WITHHELD: Final = (
     f"no interval: a spend or a time states one from {SMALL_N_BAND_FLOOR} cases above zero, and this has fewer"
 )
@@ -862,6 +867,193 @@ def _floored_mean_interval(
     return low, high
 
 
+#: Why a measure whose every case read zero states no interval: the sentence every surface that meets one says.
+_ALL_ZERO_INTERVAL_WITHHELD: Final = (
+    "no interval: every case read zero, so nothing shows how far above it a case can be"
+)
+
+
+def interval_withheld(sem: float) -> str:
+    """Why a mean that has a standard error states no interval, in the one sentence every surface prints.
+
+    Two readings withhold one, and the standard error says which. It is exactly zero only where every case read zero
+    (:data:`_ALL_ZERO_INTERVAL_WITHHELD`): equal values above zero keep an interval of no width, so no spread and no
+    interval together mean every case sat at the floor. Any other is a spend or a time with under five cases above
+    zero (:data:`SKEWED_INTERVAL_WITHHELD`), the only reading with a spread that states none.
+
+    :param sem: The mean's standard error over its cases (:func:`clustered_standard_error`).
+    :return: The reason, with no closing stop.
+    """
+    return _ALL_ZERO_INTERVAL_WITHHELD if sem == 0.0 else SKEWED_INTERVAL_WITHHELD
+
+
+def _count_mean_interval(mean: float, sem: float, n_cases: int, *, floor: float) -> tuple[float, float] | None:
+    """The interval at :data:`INTERVAL_LEVEL` on the mean of a count: bounded below only, its spread growing with its
+    mean (#1183).
+
+    A count (turns, calls, findings, tokens) is right-skewed, and the smaller its mean the more so. The symmetric t
+    interval clipped at the floor, which a count stated until now, puts its error on the upper side: a sample that
+    happens to hold few events has a small mean and a small standard error together. On Poisson counts at mean 0.1
+    over 50 cases it covered 87% of the time; on over-dispersed counts (negative binomial, size 0.5) 82% to 90% from
+    5 to 20 cases; and every sample of zeros stated ``[0, 0]``, which never holds a mean above zero (22% of 5-case
+    samples at mean 0.3).
+
+    **The lower end is the t interval's. The upper end is the score bound for a spread that grows with the mean**,
+    which is to a count what :func:`wilson_interval` is to a rate: the values of the mean ``m`` at which the observed
+    mean is within ``t`` standard errors, the standard error read at ``m`` and not at the sample's own mean,
+
+        ``(mean − m)² ≤ t² · sem² · (m / mean)``,
+
+    whose larger root is ``mean + k/2 + √(t²·sem² + k²/4)`` with ``k = t²·sem² / mean`` (both measured from the
+    floor). The variance is taken in proportion to the mean, as a Poisson count's is and an over-dispersed one's
+    about is, and its size is the sample's own (:func:`clustered_standard_error`, over the cases), so a count that
+    varies little keeps an interval near the t interval's and repeats of a case are not counted as draws. The upper
+    end is never below the t interval's.
+
+    **Every case at the floor states no interval** (:data:`_ALL_ZERO_INTERVAL_WITHHELD`), as a spend's does. A run of
+    zeros bounds how often a case is above zero and says nothing of how far above: an upper end would need to know
+    that the measure counts whole events one at a time, which a measure does not declare.
+
+    **What it holds, by seeded simulation** (``tests/test_simulated_count_mean.py``), counting an interval of no
+    width as a miss: at least 95%, less the simulation's error, wherever it states one, from 5 to 50 cases, on
+    Poisson counts from mean 0.1 to 10; on negative-binomial counts whose variance is up to six times their mean; on
+    counts that are zero in seven cases of ten; on turns that are never zero; and on cases repeated three times that
+    share their case's rate. Its median width was 1.02 to 1.5 times the t interval's at means of 1 and above, and
+    up to 2.5 times at 5 cases of mean 0.3, where the t interval's narrowness was the error.
+
+    **What it does not.** Counts whose variance is far above their mean (negative binomial at size 1 or 0.5, token
+    counts as skewed as a spend at log-SD 1.0) are covered 88% to 96% from 5 to 50 cases, where the t interval
+    covered 82% to 94%; a variance in proportion to the mean understates theirs. Where one case in ten holds thirty
+    times the events of the rest it covers little better than the t interval does (about 55%, 65% and 88% at 5, 10
+    and 20 cases): no interval on an unbounded mean holds its level against rare large cases a sample may not
+    contain. Equal counts above zero keep an interval of no width, as any equal values do
+    (``docs/open-problems.md``).
+
+    A value below the floor is a host's defect (the bundle names it), and the clipped t interval stands alone there
+    (:func:`observed_mean_interval`).
+
+    :param mean: The point estimate.
+    :param sem: Its standard error over the cases (:func:`clustered_standard_error`).
+    :param n_cases: The independent cases behind it.
+    :param floor: The lowest value the measure can take (``MetricDescriptor.interval_floor``).
+    :return: ``(low, high)`` containing ``mean``; ``None`` below two cases, and where the mean is at the floor, which
+        every observation then is.
+    """
+    symmetric = mean_interval(mean, sem, n_cases, floor=floor)
+    if symmetric is None:
+        return None
+    above = mean - floor
+    if above <= 0.0:
+        return None
+    half = _t_multiplier(n_cases - 1) * sem
+    reach = half * (half / above)
+    return symmetric[0], max(symmetric[1], mean + 0.5 * reach + math.hypot(half, 0.5 * reach))
+
+
+def _ranged_mean_interval(
+    mean: float, sem: float, n_cases: int, *, value_range: tuple[float, float], n_observations: int | None = None
+) -> tuple[float, float] | None:
+    """The interval at :data:`INTERVAL_LEVEL` on a mean on a declared range that is no yes/no rate: a 1-to-5 score,
+    a share of a reply.
+
+    Such a mean is lopsided wherever it sits near an end of its range, which is where a good arm's score sits. The
+    symmetric t interval, clipped to the range, puts its error on the flattering side: a sample that happens to hold
+    no bad case has a high mean and a small standard error together. On a score that is 5 unless a trial slips (8%
+    of trials, to 1 to 4) it covered 71% at 5 cases of 6 tries, 86% at 20 and 92% at 50, where it states 95%, the
+    truth below its lower end every time it missed; and an arm that scored 5 on every trial stated ``[5, 5]``.
+
+    **It is Wilson's interval on the mean's place in its range, at the sample size its own spread implies**, united
+    with the clipped t interval. With the mean at share ``m`` of the way up the range and the standard error ``s``
+    in the same units, a yes/no rate at ``m`` would have that standard error over ``m (1 − m) / s²`` trials; the
+    interval is :func:`wilson_interval`'s shape at that many, on the t multiplier at the cases less one. Its
+    variance falls toward either end as a bounded mean's must, so the end away from the nearer bound reaches
+    further, and a mean in the middle of its range reads as the t interval does.
+
+    **Near an end the size is capped.** A mean near an end of its range is made of rare departures from the bound,
+    and a sample that holds few of them shows less spread than there is. There the size is held to
+    ``observations / (2m − 1)²``: the observations themselves at an end, where no observation says more than one
+    yes/no trial does, rising to no cap at the middle of the range, where tight values are simply tight. With the
+    cap the truth lay past the flattering end at most 3.6% of the time in the simulation below (stated 2.5%);
+    without it, up to 5.3%.
+
+    **Values with no spread read as a rate over the cases.** Cases that all scored alike say how often a case
+    differs, at most, and nothing of how far: the size is then the cases themselves, so twenty cases at 5 of 5 read
+    ``[4.3, 5]`` and five read ``[2.6, 5]``, never ``[5, 5]``. One case that differs brings the spread back; near an end
+    the cap below keeps the two readings close (nineteen cases at 5 and one at 4 read ``[4.2, 5]``).
+
+    **What it holds, by seeded simulation** (``tests/test_simulated_ranged_mean.py``), at 5 to 50 cases of 1 and 6
+    tries: at least 95%, less the simulation's error, on scores near their ceiling (slipping on 8% or 20% of
+    trials, fours among fives, one case in twenty scoring 1 to 3 among perfect ones), mid-scale, two-humped half
+    and half, and on shares that are zero on most trials. Its width is the t interval's mid-scale; near the ceiling
+    it is 1.1 to 1.4 times the t interval's at 20 cases of 6 tries, up to 2.5 times at 20 cases of one try, and
+    several times at 5 cases, where the t interval's narrowness was the error.
+    Between the two the cap still binds on tight values: field accuracies close together around 0.78 read 17 points wide
+    where the t interval read 5, which errs toward saying less than the cases show.
+
+    **What it does not.** Where a fifth of the cases are of another kind (a low hump) and each case ran several
+    tries, it covers about 89% at 10 cases and 94% at 20: a tenth of 10-case samples hold no such case, and nothing
+    in them says one exists. No interval read off a sample's own spread covers a kind of case the sample does not
+    contain (``docs/open-problems.md``).
+
+    :param mean: The point estimate, inside ``value_range``.
+    :param sem: Its standard error over the cases (:func:`clustered_standard_error`).
+    :param n_cases: The independent cases behind it.
+    :param value_range: The measure's declared inclusive bounds.
+    :param n_observations: The observations behind the mean, which cap the size near an end; None where a caller
+        holds none, and no cap is applied.
+    :return: ``(low, high)`` inside the range and containing ``mean``; ``None`` below two cases.
+    """
+    symmetric = mean_interval(mean, sem, n_cases, value_range=value_range)
+    bottom, top = value_range
+    span = top - bottom
+    if symmetric is None or span <= 0.0 or not bottom <= mean <= top:
+        return symmetric
+    share = (mean - bottom) / span
+    spread = sem / span
+    if spread <= 0.0 or share <= 0.0 or share >= 1.0:
+        size = float(n_cases)
+    else:
+        size = share * (1.0 - share) / (spread * spread)
+        if n_observations is not None and share != 0.5:
+            size = min(size, n_observations / (2.0 * share - 1.0) ** 2)
+    low, high = _wilson_bounds(share, size, _t_multiplier(n_cases - 1))
+    return min(symmetric[0], max(bottom, bottom + low * span)), max(symmetric[1], min(top, bottom + high * span))
+
+
+def reading_mean_interval(
+    mean: float,
+    sem: float,
+    n_cases: int,
+    *,
+    n_observations: int | None = None,
+    value_range: tuple[float, float] | None = None,
+    floor: float | None = None,
+) -> tuple[float, float] | None:
+    """The interval a reading states from its mean and its standard error, by what bounds the measure: the rule
+    :func:`observed_mean_interval` applies to observations, for a surface that holds only the summary (a judged
+    reading's mean, standard error and cases).
+
+    A measure on a declared range takes :func:`_ranged_mean_interval`; one bounded below only, a count, takes
+    :func:`_count_mean_interval`; one with no bound takes the t interval (:func:`mean_interval`). A spend or a time
+    is not read here: its interval needs the cases' values (:func:`observed_mean_interval`, ``skewed``).
+
+    :param mean: The point estimate.
+    :param sem: Its standard error over the cases (:func:`clustered_standard_error`).
+    :param n_cases: The independent cases behind it.
+    :param n_observations: The observations behind it, read only on a declared range, where they cap the size near
+        an end (:func:`_ranged_mean_interval`); None where a caller holds none.
+    :param value_range: The measure's declared inclusive bounds, or None.
+    :param floor: The measure's lower bound where it declares no range, or None.
+    :return: ``(low, high)``; ``None`` below two cases, and for a count whose mean is at its floor
+        (:func:`interval_withheld` is the reason a surface gives).
+    """
+    if value_range is not None:
+        return _ranged_mean_interval(mean, sem, n_cases, value_range=value_range, n_observations=n_observations)
+    if floor is not None:
+        return _count_mean_interval(mean, sem, n_cases, floor=floor)
+    return mean_interval(mean, sem, n_cases)
+
+
 def observed_mean_interval(
     values: Sequence[float],
     *,
@@ -878,10 +1070,12 @@ def observed_mean_interval(
     and ``match`` over the same observations state one interval rather than two different ones — and
     a perfect score keeps a width instead of the t interval's zero-width point. A spend or a time
     (``skewed``) is bounded below only and right-skewed, and takes :func:`_floored_mean_interval`, which holds
-    its level there. Every other numeric measure takes :func:`mean_interval` on the
-    :func:`clustered_standard_error` over its cases, clipped to its declared scale, or at its floor where it is
-    bounded below only. **A count is one of those**: its clipped t interval is not checked on skewed counts
-    (``docs/open-problems.md``).
+    its level there. Every other measure is read from its mean and its :func:`clustered_standard_error` over its
+    cases by :func:`reading_mean_interval`: any other measure bounded below only is a count (turns, calls, findings,
+    tokens), whose upper end allows for a spread that grows with the mean (:func:`_count_mean_interval`); any other
+    on a declared range (a 1-to-5 score, a share) takes Wilson's shape at the size its spread implies
+    (:func:`_ranged_mean_interval`), so an arm at the top of its scale keeps a width; a measure with no bound
+    takes the t interval (:func:`mean_interval`).
 
     :param values: The observations.
     :param cases: Each observation's case, aligned with ``values`` — required, because whether fifteen
@@ -896,7 +1090,9 @@ def observed_mean_interval(
         position :func:`standard_error_of_mean` takes, held for a proportion too, so a numeric
         measure's interval appears and disappears at one n whatever its values — and ``None`` when the
         observations all repeat one case, which has no between-case spread to estimate. A ``skewed`` measure has
-        none under five differing cases above its floor (:func:`_floored_mean_interval`).
+        none under five differing cases above its floor (:func:`_floored_mean_interval`), and no measure bounded
+        below only has one where every observation is at its floor (:func:`interval_withheld` is the reason a
+        surface gives for either).
     :raises ValueError: ``values`` and ``cases`` differ in length.
     """
     _require_aligned(values, cases)
@@ -910,7 +1106,84 @@ def observed_mean_interval(
     sem = clustered_standard_error(values, cases)
     if sem is None:
         return None
-    return mean_interval(sum(values) / n, sem, len(set(cases)), value_range=value_range, floor=floor)
+    mean, groups = sum(values) / n, len(set(cases))
+    lowest = value_range[0] if value_range is not None else floor
+    highest = value_range[1] if value_range is not None else None
+    if any((lowest is not None and value < lowest) or (highest is not None and value > highest) for value in values):
+        # A value outside what the measure declares is a host's defect (the bundle names it): no rule that reads the
+        # bound applies, and the clipped t interval stands alone.
+        return mean_interval(mean, sem, groups, value_range=value_range, floor=floor)
+    return reading_mean_interval(mean, sem, groups, n_observations=n, value_range=value_range, floor=floor)
+
+
+#: The share of an arm's trials whose loss is taken to be able to change a claim that no count bounds (a mean
+#: cost, a score, a pass^k): more than one trial in twenty. A stand-in, and only for those claims: nothing says how
+#: far a lost trial's cost or score could have sat, so no outcome can be given it. A claim about a rate is never
+#: read by it. Its lost trials are counted as all failed and then all passed (:func:`lost_trials_could_flip`),
+#: and a rate near its line turns on far fewer than one in twenty.
+_LOST_SHARE_THAT_COULD_FLIP: Final = 0.05
+
+
+def lost_trials_could_flip(
+    lost: int,
+    ran: int,
+    *,
+    passed: int | None = None,
+    against: tuple[int, int, int] | None = None,
+    line: float | None = None,
+) -> bool:
+    """Whether the trials an arm lost to the test setup could change the side a claim about it is on (#1180): the
+    one rule every surface that weighs lost trials asks.
+
+    **Where the claim is about a pass rate, the lost trials are given both outcomes.** Every lost trial is counted
+    as failed, then every one as passed, and the claim's side is read at each end, as a floor reads its drop
+    (:meth:`~threetears.evals.analysis.floors.RateReading.drop_bounds`):
+
+    - against another arm (``against``: what it passed, ran and lost), the difference between the two rates, each
+      arm's lost trials taken the way that hurts the claim and then the way that helps it. The side can change
+      where the difference is not on one side of zero at both ends;
+    - against a line (``line``: a bar's threshold as a share), the arm's rate at both ends. The side can change
+      where the line lies between them.
+
+    **Where no count bounds it** (``passed`` is None: the claim is about a mean cost, a score, a pass^k), a stated
+    share stands in: the side could change where the arm lost more than :data:`_LOST_SHARE_THAT_COULD_FLIP` of the
+    trials it ran. The same holds for the other arm of a contrast, which a caller asks about apart.
+
+    A claim on an interval can also fail to hold for want of cases; that is the interval's to say. This rule is
+    about the side of the point estimate alone, so one lost trial in nine hundred does not lead a page and a third
+    of an arm's trials does.
+
+    :param lost: The trials the arm lost.
+    :param ran: The trials it ran, the lost ones among them.
+    :param passed: The usable trials it passed, where the claim is about its pass rate; None otherwise.
+    :param against: For a contrast of pass rates, the other arm's ``(passed, ran, lost)``.
+    :param line: For a bar on a pass rate, the line as a share from 0 to 1.
+    :return: True where the claim's side could change; False where neither arm lost a trial.
+    :raises ValueError: A count is negative, an arm lost or passed more than it ran, or both ``against`` and ``line``
+        are given.
+    """
+    theirs = against if against is not None else (0, 0, 0)
+    for held_passed, held_ran, held_lost in ((passed or 0, ran, lost), theirs):
+        if min(held_passed, held_ran, held_lost) < 0 or held_passed + held_lost > held_ran:
+            raise ValueError(f"an arm passed {held_passed} and lost {held_lost} of the {held_ran} trials it ran")
+    if against is not None and line is not None:
+        raise ValueError("a claim is read against another arm or against a line, not both")
+    if lost + theirs[2] == 0:
+        return False
+    if passed is None or (against is None and line is None):
+        return ran == 0 or lost / ran > _LOST_SHARE_THAT_COULD_FLIP
+    if ran == 0 or lost == ran:
+        return True
+    low, high = passed / ran, (passed + lost) / ran
+    if against is None:
+        assert line is not None, "a pass rate's claim names what it is read against"
+        return (low >= line) != (high >= line)
+    their_passed, their_ran, their_lost = against
+    if their_ran == 0 or their_lost == their_ran:
+        return True
+    worst = low - (their_passed + their_lost) / their_ran
+    best = high - their_passed / their_ran
+    return not (worst > 0.0 and best > 0.0) and not (worst < 0.0 and best < 0.0)
 
 
 #: The fewest human-labelled results a prediction-powered estimate is stated from (#598); below it the estimate
@@ -1271,6 +1544,7 @@ def holm_adjust(p_values: Sequence[float], *, max_true: int | None = None) -> li
     return adjusted
 
 
+@functools.lru_cache(maxsize=1024, typed=True)
 def hedges_j(df: int) -> float | None:
     """Hedges' small-sample factor ``J(df) = Γ(df/2) / (√(df/2) · Γ((df − 1)/2))`` (Hedges 1981).
 
@@ -1532,6 +1806,24 @@ def difference_interval(
     return low, high
 
 
+#: How far a change may sit past an interval's end and be taken for the end itself: past what the search for one resolves.
+INTERVAL_ROUNDING = 1e-6
+
+
+def interval_holds(interval: tuple[float, float] | None, change: float | None) -> bool:
+    """Whether the change over all of a comparison's cases lies inside an interval drawn from every read of them. Where it
+    does not, or no gap was left in the interval, the earlier cases and the later ones show different changes, and neither
+    speaks for them all.
+
+    :param interval: The interval; None where nothing was left in it.
+    :param change: The change over all the cases; None where there is none.
+    :return: True where the interval holds the change.
+    """
+    if interval is None or change is None:
+        return False
+    return interval[0] - INTERVAL_ROUNDING <= change <= interval[1] + INTERVAL_ROUNDING
+
+
 def interval_permits_separation(interval: tuple[float, float] | None) -> bool:
     """Whether a separation may stand beside this interval on the difference: it excludes zero, or there is none.
 
@@ -1547,6 +1839,19 @@ def interval_permits_separation(interval: tuple[float, float] | None) -> bool:
     return interval is None or interval[0] > 0.0 or interval[1] < 0.0
 
 
+def covering_interval(readings: Sequence[tuple[float, float] | None]) -> tuple[float, float] | None:
+    """The one interval that covers every reading of a difference, so what it shows holds in each: with trials whose pass
+    is unknown, the difference read with every one failed and with every one passed.
+
+    :param readings: The intervals, one per reading, each at the same level.
+    :return: From the least low end to the greatest high end; None where any reading has none.
+    """
+    ends = [one for one in readings if one is not None]
+    if not ends or len(ends) < len(readings):
+        return None
+    return min(low for low, _ in ends), max(high for _, high in ends)
+
+
 def _constant_split_p(n_a: int, n_b: int) -> float:
     """The exact two-sided permutation p of two unpaired samples, each constant and the two different.
 
@@ -1555,7 +1860,7 @@ def _constant_split_p(n_a: int, n_b: int) -> float:
     n_a)``. The unpaired counterpart of :func:`_sign_flip_p`, and the one p both :func:`separation_p` and
     :func:`level_difference` state for that pattern.
     """
-    return min(1.0, 2.0 / math.comb(n_a + n_b, n_a))
+    return min(1.0, 2 / math.comb(n_a + n_b, n_a))
 
 
 def exact_decimal(value: float | Fraction) -> Fraction:
@@ -1570,6 +1875,9 @@ def exact_decimal(value: float | Fraction) -> Fraction:
     :param value: A float, or an exact value already.
     :return: The exact rational.
     """
+    # A float is the common case and is never a Fraction: asked first, it skips the abstract-class check.
+    if type(value) is float:
+        return _decimal_of(value)
     return value if isinstance(value, Fraction) else _decimal_of(float(value))
 
 
@@ -1613,12 +1921,13 @@ def no_spread_p(a: Sequence[Fraction], b: Sequence[Fraction], *, paired: bool) -
 
 def _no_spread_p_exact(a: Sequence[Fraction], b: Sequence[Fraction], *, paired: bool) -> float | None:
     """:func:`no_spread_p` decided on exact values alone, with no float screen: what the screen must agree with."""
-    tolerance = _rounding_tolerance(a, b)
     if paired:
-        diffs = [y - x for x, y in zip(a, b)]
-        if not _all_equal(diffs, tolerance=tolerance):
+        if _differences_vary(a, b):
             return None
+        tolerance = _rounding_tolerance(a, b)
+        diffs = [y - x for x, y in zip(a, b)]
         return 1.0 if _all_equal([Fraction(0), *diffs], tolerance=tolerance) else _sign_flip_p(len(diffs))
+    tolerance = _rounding_tolerance(a, b)
     if not (_all_equal(a, tolerance=tolerance) and _all_equal(b, tolerance=tolerance)):
         return None
     return 1.0 if abs(a[0] - b[0]) <= tolerance else _constant_split_p(len(a), len(b))
@@ -1700,6 +2009,60 @@ def contrast_cases(control: Collection[str], contrast: Collection[str]) -> tuple
     shared = sorted(set(control) & set(contrast))
     # Unpaired, each side in its cases' sorted order too: a bounded test bets in an order fixed before the values.
     return (shared, shared, True) if len(shared) >= 2 else (sorted(control), sorted(contrast), False)
+
+
+class ReadingCounts(NamedTuple):
+    """One cell's trials per case on one reading, as counts: what the reading's per-case values are with its unread trials
+    left out, and with each of them at an end of its scale.
+
+    An unread trial is one the setup did not lose, that the reading applies to and that holds none of it: on the pass, one
+    whose pass is unknown (:class:`~threetears.evals.analysis.bundle.schema.UnknownPasses`); on any other reading,
+    :func:`~threetears.evals.analysis.bundle.cell_reads.unread_by_case`'s, a trial the arm failed among them.
+
+    :ivar graded: What each case's read trials add up to (on a pass or a check, how many held it), and how many they are.
+    :ivar unknown: Each case's unread trials, for the cases with one.
+    :ivar ran: Every trial the cell ran.
+    :ivar ends: What an unread trial counts as at the reading's worst and at its best
+        (:func:`~threetears.evals.analysis.bundle.comparisons.unread_ends`).
+    """
+
+    graded: dict[str, tuple[float, int]]
+    unknown: dict[str, int]
+    ran: int
+    ends: tuple[float, float] = (0.0, 1.0)
+
+    def shares(self, *, unknown: bool | None = None) -> dict[str, float]:
+        """Each case's value: over its read trials, or with every unread trial counted at the reading's best (True) or
+        at its worst (False), when a case holding only those has a value too."""
+        if unknown is None:
+            return {case: total / read for case, (total, read) in self.graded.items()}
+        end = self.ends[1] if unknown else self.ends[0]
+        found = {}
+        for case in sorted({*self.graded, *self.unknown}):
+            total, read = self.graded.get(case, (0, 0))
+            unread = self.unknown.get(case, 0)
+            found[case] = (total + unread * end if unread else total) / (read + unread)
+        return found
+
+    def trials(self, case: str) -> int:
+        """A case's trials the reading applies to, read and unread."""
+        return self.graded.get(case, (0, 0))[1] + self.unknown.get(case, 0)
+
+
+def unread_samples(
+    control: ReadingCounts, contrast: ReadingCounts
+) -> tuple[tuple[list[float], list[float], bool], tuple[list[float], list[float], bool]] | None:
+    """The two samples a contrast's unread trials leave open, each the control's values, the arm's and whether they are
+    paired (:func:`contrast_samples`): with every one of the arm's at the reading's worst and of the control's at its
+    best, then the reverse.
+
+    :param control: The control's trials on the reading.
+    :param contrast: The arm's.
+    :return: The two, or None where neither side holds an unread trial among those the samples read.
+    """
+    worst = contrast_samples(control.shares(unknown=True), contrast.shares(unknown=False))
+    best = contrast_samples(control.shares(unknown=False), contrast.shares(unknown=True))
+    return None if worst[:2] == best[:2] else (worst, best)
 
 
 #: The fewest paired cases a between-arm correlation is reported over. Two points always lie on a line, so a
@@ -1875,7 +2238,6 @@ def bounded_difference_interval(
     confidence: float = INTERVAL_LEVEL,
     planned_n: int | None = None,
     mixture: bool = False,
-    current: bool = False,
 ) -> tuple[float, float] | None:
     """The interval on ``mean(b) − mean(a)`` from the bounded test by betting, valid at every n on a declared range.
 
@@ -1908,8 +2270,6 @@ def bounded_difference_interval(
     :param planned_n: The cases the bet was fixed for before the first pair, the pairs given in the order bet on;
         None for a bet over these pairs alone, in :func:`bet_order` of their count.
     :param mixture: Read the mixture bet's interval, over the pairs in the order given.
-    :param current: With ``mixture``, read every difference on the hedged capital now rather than on the most it
-        ever reached: still a confidence sequence, always holding the observed difference.
     :return: ``(low, high)``, or None with fewer than two values a side, or a value outside the declared range.
     :raises ValueError: ``planned_n`` on an unpaired reading, or below the pairs given; ``mixture`` unpaired or with
         ``planned_n``.
@@ -1921,16 +2281,14 @@ def bounded_difference_interval(
     low, high = exact_decimal(value_range[0]), exact_decimal(value_range[1])
     a = [exact_decimal(v) for v in sample_a]
     b = [exact_decimal(v) for v in sample_b]
-    if any(not low <= v <= high for v in (*a, *b)):
+    if _floats_inside((*sample_a, *sample_b), low, high) is None and any(not low <= v <= high for v in (*a, *b)):
         return None
     tail = (1.0 - confidence) / 2.0
     if paired:
         width = float(high - low)
         diffs = [y - x for x, y in zip(a, b)]
         if mixture:
-            kept = _hedged_interval(
-                _scaled_to_unit(diffs, (-width, width), ordered=True), 1.0 - confidence, current=current
-            )
+            kept = _hedged_interval(_scaled_to_unit(diffs, (-width, width), ordered=True), 1.0 - confidence)
             return None if kept is None else (-width + 2.0 * width * kept[0], -width + 2.0 * width * kept[1])
         return _bounded_mean_interval(diffs, (-width, width), alpha=tail, planned_n=planned_n)
     bounds = (float(low), float(high))
@@ -1992,6 +2350,116 @@ def guardrail_decision(
     if cleared is False:
         return GuardrailVerdict("breached", t_interval, "t")
     return GuardrailVerdict("undecided", t_interval, "t", GUARDRAIL_HELD_NEEDS_RANGE)
+
+
+def guardrail_whichever_way(
+    decide: Callable[[tuple[list[float], list[float], bool]], GuardrailVerdict],
+    samples: tuple[list[float], list[float], bool],
+    counts: tuple[ReadingCounts | None, ReadingCounts | None],
+) -> tuple[GuardrailVerdict, bool]:
+    """A guardrail decided so that no trial it was not read on could undo it: over the trials read, and with the unread
+    ones at each end of the reading (:func:`unread_samples`). It is held, or breached, only where all three say so, and
+    its interval covers all three: an arm whose judge could not tell on its unsafe answers holds nothing by the safe
+    ones alone. A bundle's guardrails and the frontier's boundary pillar are both decided here.
+
+    :param decide: The guardrail, decided on the control's sample, the arm's and whether they are paired.
+    :param samples: The samples over the trials read, and whether they are paired.
+    :param counts: The control's trials on the reading and the arm's; None on a side with none to count.
+    :return: The verdict, and whether the unread trials alone keep it undecided.
+    """
+    graded = decide(samples)
+    ours, theirs = counts
+    ends = None if ours is None or theirs is None else unread_samples(ours, theirs)
+    if ends is None or graded.interval is None:
+        return graded, False
+    each = [decide(end) for end in ends]
+    verdict = graded._replace(interval=covering_interval([graded.interval, *(one.interval for one in each)]))
+    if all(one.decision == graded.decision for one in each):
+        return verdict, False
+    return verdict._replace(decision="undecided"), graded.decision != "undecided"
+
+
+def unseen_share(cases: int) -> float:
+    """Of cases like those read, the most that could be of a kind none of them was: the one-sided 95% bound on a count of
+    none, exact (``1 - 0.05 ** (1 / cases)``, about 3 in ``cases``).
+
+    Reading it again as cases are added costs nothing: the bound is wrong only where every case up to the first count it
+    would be wrong at came out clear, and that happens at most 5% of the time however many later counts are read.
+
+    :param cases: The cases read, at least one, none of which was of the kind.
+    :return: The share, over 0 and under 1.
+    """
+    return 1.0 - math.pow(SIGNIFICANCE_ALPHA, 1.0 / cases)
+
+
+class CasesRead(NamedTuple):
+    """One arm's cases on a reading that must never get worse, each case's value a mean over its trials.
+
+    :ivar values: Each case's value over the trials read on it.
+    :ivar worst: The same with each trial that gave no reading at the reading's worst; a case with one is left out where
+        nothing bounds what it would have read.
+    :ivar best: The same at its best.
+    """
+
+    values: Mapping[str, float]
+    worst: Mapping[str, float]
+    best: Mapping[str, float]
+
+
+def _falls_short(value: float, against: float, *, higher_is_better: bool) -> bool:
+    """Whether a case's value is on the worse side of another, past what rounding a mean of the same trials leaves."""
+    if math.isclose(value, against, rel_tol=1e-9, abs_tol=1e-12):
+        return False
+    return value < against if higher_is_better else value > against
+
+
+class CasesWorse(NamedTuple):
+    """The cases an arm did worse on than the control, read on both, by id, the one it fell furthest on first and ties in
+    the cases' order.
+
+    :ivar shown: Those it did worse on whatever the trials with no reading would have read.
+    :ivar in_doubt: Those it did worse on as read, where such a trial could undo it.
+    """
+
+    shown: list[str]
+    in_doubt: list[str]
+
+
+def cases_worse(control: CasesRead, contrast: CasesRead, *, higher_is_better: bool) -> CasesWorse:
+    """The cases an arm did worse on than the control: what a guardrail that must never get worse counts, with no allowance
+    for luck.
+
+    :param control: The control's cases.
+    :param contrast: The arm's.
+    :param higher_is_better: Which way is better on the reading.
+    :return: The cases it is shown worse on, and those in doubt.
+    """
+    worse = [
+        case
+        for case in sorted(control.values.keys() & contrast.values.keys())
+        if _falls_short(contrast.values[case], control.values[case], higher_is_better=higher_is_better)
+    ]
+    worse.sort(key=lambda case: -abs(contrast.values[case] - control.values[case]))
+    shown = [
+        case
+        for case in worse
+        if case in control.worst
+        and case in contrast.best
+        and _falls_short(contrast.best[case], control.worst[case], higher_is_better=higher_is_better)
+    ]
+    settled = set(shown)
+    return CasesWorse(shown, [case for case in worse if case not in settled])
+
+
+def cases_short(values: Iterable[float], best: float, *, higher_is_better: bool) -> int:
+    """How many cases fell short of a reading's best: on a check, those it failed at least once.
+
+    :param values: Each case's value.
+    :param best: The end of the reading's range that is better.
+    :param higher_is_better: Which way is better on the reading.
+    :return: The count.
+    """
+    return sum(1 for value in values if _falls_short(value, best, higher_is_better=higher_is_better))
 
 
 class SeparationTest(NamedTuple):
@@ -2091,10 +2559,16 @@ def _separation_test_exact(
     _check_mixture(mixture, paired=paired)
     if mixture and value_range is None:
         raise ValueError("a mixture bet reads a declared range: give value_range with mixture")
+    _require_exact(sample_a)
+    _require_exact(sample_b)
+    if len(sample_a) < 2 or len(sample_b) < 2 or (paired and len(sample_a) != len(sample_b)):
+        return SeparationTest(None, None)
+    if paired and not mixture and _differences_vary(sample_a, sample_b):
+        # Spread, so the t-test reads it: on the floats themselves, which are their exact decimals read back.
+        t_p = composite_significance([float(x) for x in sample_a], [float(y) for y in sample_b], paired=True).p_value
+        return SeparationTest(t_p, None if t_p is None else "t")
     a = [exact_decimal(x) for x in sample_a]
     b = [exact_decimal(y) for y in sample_b]
-    if len(a) < 2 or len(b) < 2 or (paired and len(a) != len(b)):
-        return SeparationTest(None, None)
     exact = no_spread_p(a, b, paired=paired)
     if exact == 1.0:
         return SeparationTest(1.0, "identical")
@@ -2111,6 +2585,36 @@ def _separation_test_exact(
     # The spread is exactly nonzero, so the t statistic exists unless its float residue vanishes.
     t_p = composite_significance([float(x) for x in a], [float(y) for y in b], paired=paired).p_value
     return SeparationTest(t_p, None if t_p is None else "t")
+
+
+def _require_exact(sample: Sequence[float | Fraction]) -> None:
+    """Raise wherever reading a value exactly (:func:`exact_decimal`) would: every finite float has an exact decimal, so
+    only the rest are read here.
+
+    :raises ValueError: A value that is not a number (``nan``, an infinity).
+    """
+    if _finite_floats(sample):
+        return
+    for value in sample:
+        if type(value) is not float or not math.isfinite(value):
+            exact_decimal(value)
+
+
+def _differences_vary(sample_a: Sequence[float | Fraction], sample_b: Sequence[float | Fraction]) -> bool:
+    """Whether two aligned samples' paired differences, each value read exactly (:func:`exact_decimal`), are not one
+    amount: some difference lies further from the first than the rounding their operands carry
+    (:func:`_rounding_tolerance`). The one rule of a paired spread: :func:`no_spread_p` paired is None exactly where
+    this is True, and :func:`separation_test` asks it first, over the values as given.
+
+    Read one pair at a time, so values with spread are told apart at the second pair rather than after reading every
+    value exactly. Floats or their exact decimals give the same answer: the tolerance over the floats is the one over
+    their exact values read back (a float's shortest decimal round-trips to it), and an exact value reads as itself.
+    """
+    tolerance = _rounding_tolerance(sample_a, sample_b)
+    first = exact_decimal(sample_b[0]) - exact_decimal(sample_a[0])
+    return any(
+        abs((exact_decimal(y) - exact_decimal(x)) - first) > tolerance for x, y in zip(sample_a, sample_b, strict=False)
+    )
 
 
 def separation_p(
@@ -2323,18 +2827,8 @@ def bet_evidence(
     :return: ``(upward, downward)``, each at least 0; None with fewer than two pairs, samples of different lengths, or
         a value outside the declared range.
     """
-    a = [exact_decimal(v) for v in sample_a]
-    b = [exact_decimal(v) for v in sample_b]
-    if len(a) < 2 or len(a) != len(b):
-        return None
-    low, high = exact_decimal(value_range[0]), exact_decimal(value_range[1])
-    if high <= low or any(not low <= v <= high for v in (*a, *b)):
-        return None
-    width = float(high - low)
-    scaled = _scaled_to_unit([y - x for x, y in zip(a, b)], (-width, width), ordered=True)
-    up = _mixture_log_path(scaled, 0.5)[-1]
-    down = _mixture_log_path([1.0 - z for z in scaled], 0.5)[-1]
-    return math.exp(up), math.exp(down)
+    paths = _mixture_paths(sample_a, sample_b, value_range=value_range)
+    return None if paths is None else (math.exp(paths[0][-1]), math.exp(paths[1][-1]))
 
 
 def advice_path(
@@ -2366,7 +2860,7 @@ def advice_path(
     :param sample_a: The control's per-case values, in the order bet on.
     :param sample_b: The arm's, aligned with ``sample_a``, the side whose rising mean the advice switches to.
     :param value_range: The reading's declared inclusive bounds.
-    :param bar: The evidence the advice switches at (:data:`ADVICE_BARS`, times the arms read).
+    :param bar: The evidence the advice switches at (:data:`ADVICE_BARS`, once for each comparison read together).
     :param margin: How far below ``a`` the declared question lets ``b`` fall, in the reading's units; 0 for a question
         that asks whether ``b`` does better.
     :return: The advice after each pair (True for switch), in order; None with fewer than two pairs, samples of
@@ -2427,6 +2921,53 @@ def bet_decided_at(
         read (as :func:`bet_evidence`).
     """
     _check_toward(toward, mixture=True)
+    paths = _mixture_paths(sample_a, sample_b, value_range=value_range)
+    if paths is None:
+        return None
+    up, down = paths
+    threshold = math.log(1.0 / alpha)
+    log_up, log_down = math.log(toward), math.log1p(-toward)
+    for index, hedged in enumerate(_log_add_exps([u + log_up for u in up], down, log_down)):
+        if hedged >= threshold:
+            upward = up[index] + log_up >= down[index] + log_down
+            return index + 1, upward, math.exp(up[index] if upward else down[index])
+    return None
+
+
+def bet_reached(
+    sample_a: Sequence[float | Fraction],
+    sample_b: Sequence[float | Fraction],
+    *,
+    value_range: tuple[float, float],
+    upward: bool,
+) -> float | None:
+    """The most the even hedge of the mixture bet ever held over paired samples read in the order given, at a read where one
+    side carried it: that ``mean(b) > mean(a)`` (``upward``), or that it is below. It reaches ``1/alpha`` exactly where
+    :func:`bet_decided_at` first decides for a side, or later, at a read that side led; and it is never more than the most the
+    hedge held at all, so versions alike in the mean ever bring it to ``c`` at most ``1/c`` of the time.
+
+    :param sample_a: The control's per-case values, in the order bet on.
+    :param sample_b: The arm's, aligned with ``sample_a``.
+    :param value_range: The reading's declared inclusive bounds.
+    :param upward: The side.
+    :return: The capital, 1 where that side never led; None where the samples cannot be read (as :func:`bet_evidence`).
+    """
+    paths = _mixture_paths(sample_a, sample_b, value_range=value_range)
+    if paths is None:
+        return None
+    up, down = paths
+    log_half = math.log(0.5)
+    hedged = _log_add_exps([u + log_half for u in up], down, log_half)
+    led = [held for held, above, below in zip(hedged, up, down, strict=True) if (above >= below) == upward]
+    return math.exp(min(max(led, default=0.0), _MOST_LOG_EVIDENCE))
+
+
+def _mixture_paths(
+    sample_a: Sequence[float | Fraction], sample_b: Sequence[float | Fraction], *, value_range: tuple[float, float]
+) -> tuple[list[float], list[float]] | None:
+    """The log capital of the mixture bet's two sides after each pair, against no difference in the means: that ``b`` is
+    above, and that it is below. None with fewer than two pairs, samples of different lengths, or a value outside the
+    declared range."""
     a = [exact_decimal(v) for v in sample_a]
     b = [exact_decimal(v) for v in sample_b]
     if len(a) < 2 or len(a) != len(b):
@@ -2436,15 +2977,180 @@ def bet_decided_at(
         return None
     width = float(high - low)
     scaled = _scaled_to_unit([y - x for x, y in zip(a, b)], (-width, width), ordered=True)
-    up = _mixture_log_path(scaled, 0.5)
-    down = _mixture_log_path([1.0 - z for z in scaled], 0.5)
-    threshold = math.log(1.0 / alpha)
-    log_up, log_down = math.log(toward), math.log1p(-toward)
-    for index, (u, d) in enumerate(zip(up, down)):
-        if _log_add_exp(u + log_up, d + log_down) >= threshold:
-            upward = u + log_up >= d + log_down
-            return index + 1, upward, math.exp(u if upward else d)
-    return None
+    return _mixture_log_path(scaled, 0.5), _mixture_log_path([1.0 - z for z in scaled], 0.5)
+
+
+#: How hard the direction bet stakes on a case, as the multiples of its gap :func:`direction_bet` averages over: the least
+#: pay where many cases each move a little, ``16`` where a few move a lot. Any fixed set is valid. On cases run once every
+#: gap is a whole case, and a stake too big for the difference loses more on the cases that fall the other way than it wins,
+#: so its evidence shrinks as cases are added: from 60%, ``1/4`` gains on a drop of 5.5 points or more, ``1`` only from 21.
+_DIRECTION_SIZES = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0)
+
+#: The most two cases' gaps, or a sum of them, sit apart and still count as the same: a third off by a float's last digits
+#: is a third.
+_SAME_GAP = 1e-9
+
+#: The most evidence stored, as a log: a thousand agreeing cases would otherwise run past what a float holds.
+_MOST_LOG_EVIDENCE = 700.0
+
+#: How many times the direction bet's interval halves the bracket each of its ends is searched for in: to a millionth of a
+#: point, past any digit printed.
+_DIRECTION_HALVINGS = 28
+
+
+class DirectionBet(NamedTuple):
+    """What the bet on which way each case falls holds, over a yes/no reading's cases in the order they were added
+    (:func:`direction_bet`): one figure per side after every case, which the decision, the advice, the evidence shown and
+    the interval all read, so none of them can part.
+
+    **What it promises.** Versions that behave alike on each case are as likely to differ one way there as the other, whatever
+    the size of the difference, so neither side's evidence grows on average at any case. Each side starts at a half, so it
+    ever reaches ``c`` at most ``1 / 2c`` of the time and the two together at most ``1 / c`` (Ville's inequality), however
+    often it is read. It says nothing of versions that differ case by case and are alike on average: a claim about the mean
+    ("no worse than a margin") reads :func:`bounded_mean_p`, never this.
+
+    **What it does not.** Reading often is safe; it does not make every difference show. On cases run once a drop under about
+    5 points may never be decided however many are added (:data:`_DIRECTION_SIZES`). A planned campaign is the place for a
+    difference that small.
+
+    :ivar lows: Each case's gap, the arm's share less the control's, its unread trials counted against the arm.
+    :ivar highs: The same with them counted for it; ``lows`` where every trial was read.
+    :ivar up: The evidence that the arm is above the control, after each case.
+    :ivar down: The evidence that it is below.
+    """
+
+    lows: tuple[float, ...]
+    highs: tuple[float, ...]
+    up: tuple[float, ...]
+    down: tuple[float, ...]
+
+    @property
+    def evidence(self) -> tuple[float, float]:
+        """The evidence held now that the arm is above the control, and that it is below."""
+        return self.up[-1], self.down[-1]
+
+    @property
+    def p(self) -> float:
+        """One over the most either side's evidence ever reached, a two-sided p valid however often it is read."""
+        return min(1.0, 1.0 / max(*self.up, *self.down))
+
+    def reached(self, *, upward: bool) -> float:
+        """The most one side's evidence ever was, after any case: that the arm is above (``upward``), or that it is below."""
+        return max(self.up if upward else self.down)
+
+    def decided_at(self, bar: float) -> tuple[int, bool, float] | None:
+        """When a side's evidence first reached ``bar``: after how many cases, whether it was the arm's being above, and
+        the evidence then. It stands once made, however the evidence moves after. None where neither ever did."""
+        for count, (up, down) in enumerate(zip(self.up, self.down), start=1):
+            if max(up, down) >= bar:
+                return count, up >= down, max(up, down)
+        return None
+
+    def advises(self, bar: float, *, upward: bool = True) -> bool:
+        """Whether to switch to the arm now: its evidence on its better side (``upward`` where higher is better) reached
+        ``bar`` after some case, and it is still ahead there."""
+        ahead = math.fsum(self.lows) > _SAME_GAP if upward else math.fsum(self.highs) < -_SAME_GAP
+        return ahead and self.reached(upward=upward) >= bar
+
+    def interval(self, bar: float) -> tuple[float, float] | None:
+        """How big the gap could be: every gap that no read so far has ruled out, one read after each case.
+
+        **What one read rules out.** This bet turned around rules out a gap which, taken off each case, leaves a side's
+        evidence at ``bar``. That alone takes every case to shift alike, up to noise as likely either way, and a version that
+        passes nearly everything can only fall: read after every case, the turned bet leaves a true drop from 95% to 85%
+        out of its 95% in 16% of comparisons, nearly always by understating it. So a gap is ruled out only where the
+        mixture bet (:func:`bounded_difference_interval`), which holds for any cases, rules it out at the same level too.
+        The one exception is a read at which this bet leaves zero out and the mixture bet does not yet: this bet's end
+        stands there, or the call it makes would stand beside an interval that reaches zero.
+
+        **What reading them together gives.** The interval leaves zero out exactly where a side's evidence ever reached
+        ``bar`` (:meth:`decided_at`), so a call and its interval cannot part, and it only narrows as cases are added. Read
+        after every case to 100, at gaps from 3 to 97 points, it leaves the true gap out at some read in at most 2.5% of
+        comparisons (``test_shown_rule_delivers.py``).
+
+        :param bar: The evidence a decision takes, one over the share of comparisons the interval may miss in.
+        :return: ``(low, high)``; None where the reads have ruled out every gap between them, as they do once both sides'
+            evidence has reached ``bar``.
+        """
+        low, high = _least_open(self.lows, self.up, bar), -_least_open([-gap for gap in self.highs], self.down, bar)
+        return (low, high) if low <= high else None
+
+
+def direction_bet(
+    control: Sequence[float],
+    arm: Sequence[float],
+    *,
+    highest: tuple[Sequence[float], Sequence[float]] | None = None,
+) -> DirectionBet:
+    """Bet on which way each case of a yes/no reading falls, staking more where its gap is bigger (:class:`DirectionBet`).
+
+    On a case whose gap is ``d`` the bet that the arm is above multiplies its capital by ``1 + tanh(size * d)`` and the
+    other side's by ``1 - tanh(size * d)``, for each of :data:`_DIRECTION_SIZES`; a side's evidence is the average over
+    them, times the half it starts with.
+
+    :param control: The control's share of trials passed on each case, in the order the cases were added. A trial nobody
+        could read is counted so the gap is lowest: held here, and not on the arm's side.
+    :param arm: The arm's, aligned with it.
+    :param highest: Both sides again with those trials counted the other way; None where every trial was read. Each side's
+        evidence is then the one that holds whichever way they went.
+    :return: The bet, read after every case.
+    :raises ValueError: No case, or sides of different lengths.
+    """
+    lows, highs = (
+        tuple(float(b) - float(a) for a, b in zip(*sides, strict=True))
+        for sides in ((control, arm), highest or (control, arm))
+    )
+    if not lows or len(lows) != len(highs):
+        raise ValueError(f"a bet reads the same cases both ways, at least one: {len(lows)} and {len(highs)}")
+    return DirectionBet(
+        lows, highs, tuple(_direction_evidence(lows)), tuple(_direction_evidence([-gap for gap in highs]))
+    )
+
+
+def _direction_evidence(gaps: Sequence[float]) -> list[float]:
+    """The evidence after each case that its gaps lie above zero."""
+    # log(1 + tanh x), written so that no gap, however far from the centre tried, rounds to a stake that loses everything.
+    log1p, exp, log2 = math.log1p, math.exp, math.log(2.0)
+    paths = [list(accumulate([log2 - log1p(exp(-2.0 * size * gap)) for gap in gaps])) for size in _DIRECTION_SIZES]
+    return [
+        math.fsum(exp(min(held, _MOST_LOG_EVIDENCE)) for held in each) / (2.0 * len(_DIRECTION_SIZES))
+        for each in zip(*paths, strict=True)
+    ]
+
+
+def _least_open(gaps: Sequence[float], evidence: Sequence[float], bar: float) -> float:
+    """The least gap that no read of the cases in order has ruled out as too small (:meth:`DirectionBet.interval`).
+
+    :param gaps: Each case's gap, in the order the cases were added.
+    :param evidence: The direction bet's evidence that they lie above zero, after each.
+    :param bar: The evidence a gap is ruled out at.
+    :return: The gap; zero or less exactly where ``evidence`` never reached ``bar``.
+    """
+    scaled = [(gap + 1.0) / 2.0 for gap in gaps]
+    means = [total / count for count, total in enumerate(accumulate(gaps), start=1)]
+    threshold = math.log(bar)
+
+    def by_the_mixture(centre: float) -> list[bool]:
+        held = _hedged_log_path(scaled, (centre + 1.0) / 2.0)
+        return [capital >= threshold and mean > centre for capital, mean in zip(held, means, strict=True)]
+
+    at_zero = by_the_mixture(0.0)
+    # Where this bet leaves zero out and the mixture bet does not, its own end stands.
+    alone = [held >= bar and not other for held, other in zip(evidence, at_zero, strict=True)]
+
+    def ruled_out(centre: float) -> bool:
+        reached = [held >= bar for held in _direction_evidence([gap - centre for gap in gaps])]
+        if any(own and hit for own, hit in zip(alone, reached, strict=True)):
+            return True
+        return any(reached) and any(a and b for a, b in zip(reached, by_the_mixture(centre), strict=True))
+
+    # Zero is asked first, so that the end lies off it exactly where the evidence ever reached the bar.
+    decided = any(held >= bar for held in evidence)
+    refused, held = (0.0, 1.0) if decided else (-1.0, 0.0)
+    for _ in range(_DIRECTION_HALVINGS):
+        centre = (refused + held) / 2.0
+        refused, held = (centre, held) if ruled_out(centre) else (refused, centre)
+    return held if decided or refused > -1.0 else -1.0
 
 
 def _check_planned(planned_n: int | None, *, paired: bool, given: int) -> None:
@@ -2481,13 +3187,67 @@ def _scaled_to_unit(
     low, high = exact_decimal(value_range[0]), exact_decimal(value_range[1])
     if high <= low:
         raise ValueError(f"value_range {value_range} is empty")
-    exact = [exact_decimal(v) for v in values]
-    if any(not low <= v <= high for v in exact):
-        raise ValueError(f"a value lies outside value_range {value_range}")
+    floats = _floats_inside(values, low, high)
+    if floats is None:
+        exact = [exact_decimal(v) for v in values]
+        if any(not low <= v <= high for v in exact):
+            raise ValueError(f"a value lies outside value_range {value_range}")
+        floats = [float(v) for v in exact]
     # Checked exactly above; the betting itself is float arithmetic, clamped so a rounding cannot leave the range.
     low_f, width = float(low), float(high - low)
-    scaled = [min(1.0, max(0.0, (float(v) - low_f) / width)) for v in exact]
+    # min(1.0, max(0.0, x)) spelled as comparisons, which pick the same floats, without two builtin calls per value.
+    scaled = [
+        floored if (floored := x if (x := (value - low_f) / width) > 0.0 else 0.0) < 1.0 else 1.0 for value in floats
+    ]
     return scaled if planned_n is not None or ordered else [scaled[i] for i in bet_order(len(scaled))]
+
+
+def _floats_inside(values: Sequence[float | Fraction], low: Fraction, high: Fraction) -> list[float] | None:
+    """Each value as the float the betting reads (its exact value's float), where every one is a float or an exact
+    value lying inside ``[low, high]`` exactly; None otherwise, and the caller reads the values exactly, which raises
+    where they must.
+
+    A float is compared as a float where ``low`` and ``high`` are exact decimals of floats (a range declared in floats):
+    the exact decimals of finite floats are ordered as the floats are (a float's shortest decimal rounds back to it,
+    and rounding never reverses an order), so the float comparison is the exact one, at a fraction of its cost. An
+    exact value strictly inside the floats of the bounds is strictly inside the bounds (rounding never reverses an
+    order); only one that rounds onto a bound is compared exactly.
+    """
+    low_f, high_f = float(low), float(high)
+    floats_compare = _decimal_of(low_f) == low and _decimal_of(high_f) == high
+    if floats_compare and values and set(map(type, values)) == {float}:
+        # Every value a float, compared as one: the least and the most against the bounds, and a nan, which no
+        # comparison catches, by the sum it poisons.
+        if min(values) >= low_f and max(values) <= high_f and not math.isnan(sum(values)):
+            return list(map(float, values))
+        return None
+    floats = []
+    for value in values:
+        if type(value) is float and floats_compare:
+            # A nan compares false, so it falls to the exact read, which refuses it.
+            if not low_f <= value <= high_f:
+                return None
+            floats.append(value)
+        elif type(value) is Fraction:
+            numerator, denominator = value.numerator, value.denominator
+            if abs(numerator).bit_length() - denominator.bit_length() >= 1000:
+                # Too large for a float to hold, or nearly: read exactly.
+                return None
+            # float(value), spelled as the division it is: one correctly rounded quotient of two integers.
+            as_float = numerator / denominator
+            # Fraction's own comparison, cross-multiplied (its denominators are positive), at a bound the float meets.
+            if not (
+                low_f < as_float < high_f
+                or (
+                    low.numerator * denominator <= numerator * low.denominator
+                    and numerator * high.denominator <= high.numerator * denominator
+                )
+            ):
+                return None
+            floats.append(as_float)
+        else:
+            return None
+    return floats
 
 
 @lru_cache(maxsize=256)
@@ -2522,12 +3282,17 @@ def _plug_in_stakes(scaled: Sequence[float], alpha: float, horizon: int) -> list
     """Each value's predictable plug-in stake before its cap, ``sqrt(2 ln(1/α) / (N σ̂²))``, with N the cases the bet
     was fixed for (``horizon``): it does not depend on the null, nor on how many values have been read."""
     n = horizon
-    stakes = []
+    stakes: list[float] = []
+    append, sqrt = stakes.append, math.sqrt
     total = squares = 0.0
-    for t, z in enumerate(scaled):
-        stakes.append(math.sqrt(2.0 * math.log(1.0 / alpha) / (n * ((0.25 + squares) / (t + 1)))))
+    numerator = 2.0 * math.log(1.0 / alpha)
+    # The values read so far, plus one, counted as a float: the same divisor as the integer, which converts exactly.
+    count = 1.0
+    for z in scaled:
+        append(sqrt(numerator / (n * ((0.25 + squares) / count))))
         total += z
-        squares += (z - (0.5 + total) / (t + 2)) ** 2
+        count += 1.0
+        squares += (z - (0.5 + total) / count) ** 2
     return stakes
 
 
@@ -2538,29 +3303,35 @@ def _betting_p_staked(scaled: Sequence[float], stakes: Sequence[float], m: float
         return 0.0 if any(z > 0.0 for z in scaled) else 1.0
     if m >= 1.0:
         return 1.0
-    return _capital_p(_log_capital_path(scaled, stakes, m))
+    # _capital_p of the bet's path: the most its log capital reaches, its start (0.0) among the capitals compared, so
+    # a capital that never rises above its start reads p = 1.
+    return min(1.0, math.exp(-max(_log_capitals(scaled, stakes, m))))
 
 
-def _log_capital_path(scaled: Sequence[float], stakes: Sequence[float], m: float) -> list[float]:
-    """The one bet every test by betting here makes: its log capital after each value, against the rescaled null ``m``
-    in ``(0, 1)``, each value multiplying the capital by ``1 + λ (z − m)`` with ``λ`` its stake capped at
-    :data:`_BET_CAP` ``/ m``, so no value at the bottom of the range can ruin it.
+def _log_capitals(scaled: Sequence[float], stakes: Sequence[float] | float, m: float) -> Iterator[float]:
+    """The one bet every test by betting here makes: its log capital against the rescaled null ``m`` in ``(0, 1)``,
+    first the 0.0 it starts at (a capital of 1), then after each value, each value multiplying the capital by
+    ``1 + λ (z − m)`` with ``λ`` its stake capped at :data:`_BET_CAP` ``/ m``, so no value at the bottom of the range can
+    ruin it.
+
+    Every reading of a bet reads it here: :func:`_betting_p_staked` its peak, :func:`_mixture_log_path` each of its
+    stakes' paths (dropping the start).
 
     :param scaled: The values on ``[0, 1]``, in the order bet on.
-    :param stakes: Each value's stake before its cap.
+    :param stakes: Each value's stake before its cap, or one stake staked on every value.
     :param m: The rescaled null mean, strictly inside ``(0, 1)``.
-    :return: The log capital after each value, in order.
+    :return: The log capital at the start and after each value, in order, as it is read.
     """
     cap = _BET_CAP / m
-    log1p = math.log1p
-    log_capital = 0.0
-    path = []
-    # min() spelled as a comparison, which picks the same float, without a builtin call per value: a bisection runs
-    # this loop over every value 33 times a bound.
-    for z, stake in zip(scaled, stakes):
-        log_capital += log1p((cap if cap < stake else stake) * (z - m))
-        path.append(log_capital)
-    return path
+    # min() spelled as a comparison, which picks the same float, without a builtin call per value: a bisection reads
+    # this over every value 33 times a bound, and a mixture ten times a reading. One stake on every value is capped once,
+    # and multiplies each value's distance from the null without a stake read beside it.
+    if isinstance(stakes, float):
+        bet = cap if cap < stakes else stakes
+        moves = [bet * (z - m) for z in scaled]
+    else:
+        moves = [(cap if cap < stake else stake) * (z - m) for z, stake in zip(scaled, stakes)]
+    return accumulate(map(math.log1p, moves), initial=0.0)
 
 
 def _capital_p(log_path: Sequence[float]) -> float:
@@ -2581,6 +3352,8 @@ _MIXTURE_STAKES = 10
 #: lost nothing measured to n = 100; where only the smallest stake grows (a tiny effect over very many cases) it can
 #: need more cases, since that stake's weight falls from 1/10 to 1/55. Any fixed weighting is valid.
 _MIXTURE_WEIGHTS = tuple(j / (_MIXTURE_STAKES * (_MIXTURE_STAKES + 1) / 2) for j in range(1, _MIXTURE_STAKES + 1))
+#: Each weight's log, which every mixed capital adds to its bet's.
+_LOG_MIXTURE_WEIGHTS = tuple(math.log(weight) for weight in _MIXTURE_WEIGHTS)
 
 #: The share of a declared direction's capital on that direction (:func:`_hedged_log_path`'s ``toward``): the rest
 #: is staked the other way, so a gross move against the question is still shown, at ten times the evidence. A one-sided
@@ -2597,24 +3370,30 @@ EVIDENCE_STEPS = (3.0, 10.0)
 #: The evidence the advice switches at (:func:`advice_path`), by how easy the switch is to undo: the evidence words' own
 #: steps, so the bars never drift from the grades a reader sees. ``easy`` (the default) switches at moderate evidence and
 #: says switch to an arm that is not better at most one time in three, however often it is read; ``hard`` at strong, at
-#: most one time in ten. With several arms read against one control the bar is this times their count, so the chance any
-#: arm that is not better is advised stays the same (the mean of their e-values is an e-value).
+#: most one time in ten. With several comparisons read together the bar is this times their count
+#: (``comparisons.tested_together``), so the chance any arm that is not better is advised stays the same (the mean of their
+#: e-values is an e-value).
 ADVICE_BARS: Mapping[Literal["easy", "hard"], float] = MappingProxyType(
     {"easy": EVIDENCE_STEPS[0], "hard": EVIDENCE_STEPS[1]}
 )
 
 
-def _log_add_exp(a: float, b: float) -> float:
-    """``log(e^a + e^b)``, without overflow."""
-    if a == -math.inf:
-        return b
-    high, low = (a, b) if a >= b else (b, a)
-    return high + math.log1p(math.exp(low - high))
+def _log_add_exps(a: Iterable[float], b: Iterable[float], weight: float) -> list[float]:
+    """``log(e^x + e^(weight + y))`` for each pair ``x``, ``y`` of ``a`` and ``b`` taken together, without overflow:
+    ``weight + y`` where ``x`` is ``-inf`` (nothing yet), else the larger plus ``log1p`` of ``e`` to their difference.
+    The one sum of capitals held as logs, ``b``'s each scaled by ``e^weight`` (a log weight); a list at a time, so a
+    path's values cost no call each."""
+    log1p, exp, nothing = math.log1p, math.exp, -math.inf
+    return [
+        y if x == nothing else (x + log1p(exp(y - x)) if x >= y else y + log1p(exp(x - y)))
+        for x, log_capital in zip(a, b, strict=True)
+        for y in (weight + log_capital,)
+    ]
 
 
 def _mixture_log_path(scaled: Sequence[float], m: float) -> list[float]:
     """The mixture stake's log capital after each value against the rescaled null ``m``: the weighted mean of
-    :data:`_MIXTURE_STAKES` bets (:func:`_log_capital_path`), the j-th staking ``j / D`` of the cap :data:`_BET_CAP`
+    :data:`_MIXTURE_STAKES` bets (:func:`_log_capitals`), the j-th staking ``j / D`` of the cap :data:`_BET_CAP`
     ``/ m`` on every value with weight :data:`_MIXTURE_WEIGHTS` (in proportion to ``j``). No stake or weight depends on
     a declared count, on α or on the values, so the mixture is one capital however many values follow (Waudby-Smith and
     Ramdas 2024, §5.6).
@@ -2635,17 +3414,13 @@ def _mixture_log_path(scaled: Sequence[float], m: float) -> list[float]:
         return path
     if m >= 1.0:
         return [0.0] * len(scaled)
-    n = len(scaled)
-    paths = [
-        _log_capital_path(scaled, [j / _MIXTURE_STAKES * _BET_CAP / m] * n, m) for j in range(1, _MIXTURE_STAKES + 1)
-    ]
-    log_weights = [math.log(weight) for weight in _MIXTURE_WEIGHTS]
-    mixed = []
-    for column in zip(*paths):
-        total = -math.inf
-        for log_weight, log_capital in zip(log_weights, column):
-            total = _log_add_exp(total, log_weight + log_capital)
-        mixed.append(total)
+    # Each value's mix adds the bets in order of j, a bet at a time across every value rather than a value at a time,
+    # from nothing (-inf), so each value's sum is the same float a value-at-a-time loop makes.
+    mixed = [-math.inf] * len(scaled)
+    for j, log_weight in enumerate(_LOG_MIXTURE_WEIGHTS, start=1):
+        bet = _log_capitals(scaled, j / _MIXTURE_STAKES * _BET_CAP / m, m)
+        next(bet)  # the start, which no value has moved
+        mixed = _log_add_exps(mixed, bet, log_weight)
     return mixed
 
 
@@ -2663,7 +3438,7 @@ def _hedged_log_path(scaled: Sequence[float], m: float, toward: float = 0.5) -> 
     up = _mixture_log_path(scaled, m)
     down = _mixture_log_path([1.0 - z for z in scaled], 1.0 - m)
     log_up, log_down = math.log(toward), math.log1p(-toward)
-    return [_log_add_exp(u + log_up, d + log_down) for u, d in zip(up, down)]
+    return _log_add_exps([u + log_up for u in up], down, log_down)
 
 
 def _hedged_p(scaled: Sequence[float], m: float, toward: float = 0.5) -> float:
@@ -2671,15 +3446,9 @@ def _hedged_p(scaled: Sequence[float], m: float, toward: float = 0.5) -> float:
     return _capital_p(_hedged_log_path(scaled, m, toward))
 
 
-def _hedged_interval(scaled: Sequence[float], alpha: float, *, current: bool = False) -> tuple[float, float] | None:
+def _hedged_interval(scaled: Sequence[float], alpha: float) -> tuple[float, float] | None:
     """Every rescaled mean the even hedge has never rejected at ``alpha`` over the values read so far, as an interval
     on ``[0, 1]``: the confidence sequence's reading at this many values, covering at every count at once.
-
-    ``current`` reads each mean on the capital now, not on the most it ever reached: every mean whose hedged capital
-    at this count is below ``1/alpha``. That too is a confidence sequence (the true mean is outside it at some count only
-    where its capital reached ``1/alpha`` at that count, which Ville's inequality bounds at ``alpha`` over every count
-    together), wider than the running intersection, and it always holds the values' mean, whose capital never exceeds
-    1 (each bet's log capital there is at most the sum of its stakes times ``z − mean``, which is zero).
 
     Found from a mean it keeps (the values' mean, else the first of 63 evenly spaced points it keeps) by bisection
     toward each end, as :func:`bounded_mean_lower_bound` finds its bound; each end is the farthest mean found
@@ -2689,10 +3458,7 @@ def _hedged_interval(scaled: Sequence[float], alpha: float, *, current: bool = F
     threshold = math.log(1.0 / alpha)
 
     def kept(m: float) -> bool:
-        path = _hedged_log_path(scaled, m)
-        if current:
-            return (path[-1] if path else 0.0) < threshold
-        return max(path, default=0.0) < threshold
+        return max(_hedged_log_path(scaled, m), default=0.0) < threshold
 
     centre = sum(scaled) / len(scaled)
     start = next((m for m in (centre, *(j / 64 for j in range(1, 64))) if kept(m)), None)
@@ -2837,7 +3603,9 @@ def bounded_separation_p(
     if len(a) < 2 or len(b) < 2 or (paired and len(a) != len(b)):
         return None
     low, high = exact_decimal(value_range[0]), exact_decimal(value_range[1])
-    if high <= low or any(not low <= v <= high for v in (*a, *b)):
+    if high <= low or (
+        _floats_inside((*sample_a, *sample_b), low, high) is None and any(not low <= v <= high for v in (*a, *b))
+    ):
         return None
     if paired:
         width = float(high - low)
@@ -3053,15 +3821,26 @@ def _all_equal(values: Sequence[float | Fraction], *, tolerance: Fraction = Frac
     return all(abs(Fraction(value) - first) <= tolerance for value in values)
 
 
-def _rounding_tolerance(*samples: Sequence[Fraction]) -> Fraction:
+def _rounding_tolerance(*samples: Sequence[float | Fraction]) -> Fraction:
     """How far apart two exact values of these samples, or two differences of them, may be and still be one amount.
 
     Each operand came out of float arithmetic and carries up to half a unit in its last place, and a difference of two
     carries both, so :data:`_ROUNDING_ULPS` units in the last place of the largest operand bounds what rounding alone
     can put between them, with room for the arithmetic that made the operands.
     """
-    largest = max((abs(float(value)) for sample in samples for value in sample), default=0.0)
+    if all(_finite_floats(sample) for sample in samples):
+        # The same largest magnitude, found at C speed where every value is a finite float already.
+        largest = max((max(map(abs, map(float, sample))) for sample in samples if sample), default=0.0)
+    else:
+        largest = max((abs(float(value)) for sample in samples for value in sample), default=0.0)
     return Fraction(_ROUNDING_ULPS * math.ulp(largest))
+
+
+def _finite_floats(sample: Sequence[float | Fraction]) -> bool:
+    """Whether every value is a finite float (an empty sample is): asked at C speed, the types by a set and the
+    finiteness by the sum, which an infinity or a nan makes not finite (as an overflowing sum does, a false no that only
+    sends the caller the slow way)."""
+    return not sample or (set(map(type, sample)) == {float} and math.isfinite(sum(sample)))
 
 
 def level_difference[Case: Hashable](
@@ -3405,7 +4184,12 @@ def paired_detectable_difference(
     return high
 
 
-def cases_to_clear(half_width: float, n_cases: int, room: float) -> int | None:
+#: The most cases a projection names (:func:`cases_to_clear`, :func:`bounded_cases_to_clear`): past it a projection
+#: says "more than" this many.
+PROJECTION_CASE_CAP: Final = 10_000
+
+
+def cases_to_clear(half_width: float, n_cases: int, room: float, *, cap: int = PROJECTION_CASE_CAP) -> int | None:
     """The independent cases a t interval needs for its half-width on ``n_cases`` to shrink within ``room``.
 
     A t interval's half-width falls close to ``1/√n`` over independent cases once its critical value has settled, so
@@ -3417,25 +4201,34 @@ def cases_to_clear(half_width: float, n_cases: int, room: float) -> int | None:
     a few cases it overstates the cases it needs, by about twice from a dozen. Project that one with
     :func:`bounded_cases_to_clear`, which computes it again at each count.
 
+    **Past the cap it names no count.** A room that is a sliver of the half-width asks for more cases than any run
+    holds, and where the half-width is about ``1e154`` times the room the count is past the largest float (#1671:
+    the square raised ``OverflowError``). No count past ``cap`` is a plan, so every one reads ``cap + 1``, as
+    :func:`bounded_cases_to_clear` answers where its search passes the cap, and a page says "more than" the cap.
+
     :param half_width: The interval's half-width on the side that must clear, in the reading's units, at least 0.
     :param n_cases: The independent cases it was read over, at least 1.
     :param room: How far that side may reach from the true difference and still clear: the margin less the true
         difference, in the same units.
-    :return: The cases, at least 1; None where ``room`` is not above zero, so no number of cases clears it.
-    :raises ValueError: ``n_cases`` below 1 or ``half_width`` negative.
+    :param cap: The most cases a plan names.
+    :return: The cases, at least 1; ``cap + 1`` where more than ``cap`` are needed, so no realistic number of cases
+        clears it; None where ``room`` is not above zero, so no number of cases does.
+    :raises ValueError: ``n_cases`` below 1, ``half_width`` negative, or either figure not a number.
     """
     if n_cases < 1:
         raise ValueError(f"an interval is read over at least one case, got {n_cases}")
+    if math.isnan(half_width) or math.isnan(room):
+        raise ValueError(f"a half-width and its room are numbers, got {half_width} and {room}")
     if half_width < 0:
         raise ValueError(f"a half-width is never negative, got {half_width}")
     if room <= 0:
         return None
+    # Compared before it is squared: a ratio of two floats is at worst infinite, and its square past a float raises.
+    if half_width / room > math.sqrt((cap + 1) / n_cases):
+        return cap + 1
     # A hair under a whole count is that count: 12 · (29.8 / 10)² is 106.5648, and 12 · (10 / 10)² must stay 12.
-    return max(1, math.ceil(n_cases * (half_width / room) ** 2 - 1e-9))
+    return min(cap + 1, max(1, math.ceil(n_cases * (half_width / room) ** 2 - 1e-9)))
 
-
-#: The most cases :func:`bounded_cases_to_clear` searches: past it a projection says "more than" this many.
-PROJECTION_CASE_CAP: Final = 10_000
 
 #: The most cases a projection of an unpaired rate searches, and the share of its count it bisects to. Each arm's
 #: interval is a betting bound read over every case, so reads over thousands of unpaired cases took over a second a
@@ -3751,6 +4544,7 @@ def paired_case_variance(
 
 __all__ = [
     "BAR_SEED_HALF_WIDTH_FRACTION",
+    "CasesRead",
     "DECLARED_DIRECTION_SHARE",
     "DETECTABLE_POWER",
     "ADVICE_BARS",
@@ -3771,10 +4565,12 @@ __all__ = [
     "PPI_MIN_LABELLED_RESULTS",
     "SIGNIFICANCE_ALPHA",
     "SKEWED_INTERVAL_WITHHELD",
+    "interval_withheld",
     "SMALL_N_BAND_FLOOR",
     "UNPAIRED_TEST_NAME",
     "ChangeLabel",
     "ChangeVerdict",
+    "DirectionBet",
     "KappaMoments",
     "LevelDifference",
     "SignificanceResult",
@@ -3783,16 +4579,22 @@ __all__ = [
     "advice_path",
     "bet_decided_at",
     "bet_evidence",
+    "bet_reached",
     "bounded_mean_p",
     "case_means",
     "case_rate_interval",
+    "cases_short",
     "cases_to_clear",
+    "cases_worse",
     "ci_half_width",
     "clustered_standard_error",
     "cohen_kappa",
     "composite_significance",
     "contrast_cases",
     "contrast_samples",
+    "direction_bet",
+    "ReadingCounts",
+    "unread_samples",
     "difference_interval",
     "equivalence_untested_reason",
     "exact_decimal",
@@ -3800,14 +4602,19 @@ __all__ = [
     "bounded_cases_to_clear",
     "bounded_difference_interval",
     "bounded_mean_interval",
+    "covering_interval",
+    "INTERVAL_ROUNDING",
+    "interval_holds",
     "interval_permits_separation",
     "bounded_mean_lower_bound",
     "guardrail_decision",
+    "guardrail_whichever_way",
     "hedges_j",
     "holm_adjust",
     "interval_clears",
     "kappa_moments",
     "level_difference",
+    "lost_trials_could_flip",
     "lognormal_sum_prediction_band",
     "mean_interval",
     "no_spread_p",
@@ -3821,6 +4628,7 @@ __all__ = [
     "PredictionPoweredMean",
     "prediction_powered_mean",
     "pooled_rate_interval",
+    "reading_mean_interval",
     "proportion_interval",
     "separation_p",
     "separation_test",
@@ -3829,6 +4637,7 @@ __all__ = [
     "bounded_separation_p",
     "UNIFORM_MOVE_NEEDS_RANGE",
     "UNIFORM_MOVE_OUTSIDE_RANGE",
+    "unseen_share",
     "small_sample_case_means",
     "standard_error_of_mean",
     "t_critical_two_sided",

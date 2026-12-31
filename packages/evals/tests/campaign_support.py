@@ -1,11 +1,10 @@
 """Campaigns of several aspects, for the tests of a campaign's readings and its page.
 
-Two kinds. :func:`measured_aspect` runs a real eval (the quick path, twenty cases × 3 repeats, production against a
-candidate) and reads it as one declared aspect with the label asked for, its bundle assembled as a host's would be:
-what a campaign's page folds. :func:`varied` takes such a bundle and replaces the per-case pass shares its readings
-read (the overall pass rate's ``floor_contrasts`` values and the scoreboard's counts), so a test sets each aspect's
-evidence exactly, many times over, from one run; :func:`campaign_of` holds such aspects together as one campaign. The
-two arms are named the same in every run, so their variant keys are the same in every aspect.
+:func:`measured_aspect` runs a real eval (the quick path, twenty cases × 3 repeats, production against a candidate) and
+reads it as one declared aspect with the label asked for, its bundle assembled as a host's would be: what a campaign's
+page folds. :func:`called_as_one` assembles several of them, measured into one store, as one campaign, whose rows are
+called together. The two arms are named the same in every run, so their variant keys are the same in every aspect. A
+test that sets each case's passes exactly stores them itself (``report_shapes_support``).
 """
 
 from __future__ import annotations
@@ -18,11 +17,14 @@ from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals import Answer, Eval
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle, build_code_only_report
 from threetears.evals.analysis.aspects import aspect_view
+from threetears.evals.analysis.bundle.assemble import assemble_aspects
 from threetears.evals.analysis.campaigns import get_campaign
-from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.report import Report
 from threetears.evals.kernel.campaign import EvalCampaign
-from threetears.evals.kernel.declaration import BarOverride, CampaignArm, DecisionClause, Floor
+from threetears.evals.kernel.declaration import BarOverride, CampaignArm, DecisionClause
+from threetears.evals.kernel.host import HostProfile
+from threetears.evals.kernel.storage import EvalStorage
+from threetears.evals.storage import InMemoryDocumentStore
 
 from packages.evals.tests.factories import make_aspect_campaign
 from packages.evals.tests.off_loop import off_loop
@@ -56,6 +58,9 @@ CONTROL_LABEL = "production"
 #: What a reader calls the second candidate, where one runs: its arm's name in the run too.
 THIRD_LABEL = "v3"
 
+#: The scope every aspect is stored in, so one campaign can hold several.
+SCOPE = "support"
+
 #: When every aspect's own page was assembled.
 ASSEMBLED_AT = "2026-10-18T00:00:00+00:00"
 
@@ -82,6 +87,8 @@ class MeasuredAspect:
     report: Report
     control: str
     candidate: str
+    storage: EvalStorage
+    profile: HostProfile
     third: str | None = None
 
 
@@ -94,6 +101,7 @@ async def measured_aspect(
     floors: Sequence[DecisionClause] = (),
     asked_at: str | None = ASKED_AT,
     third: int | None = None,
+    store: InMemoryDocumentStore | None = None,
 ) -> MeasuredAspect:
     """A real run read as one declared aspect labelled ``label``: production passing its first ``production`` cases
     and the candidate its first ``candidate``, every trial of each, the question asked at ``asked_at``.
@@ -112,6 +120,9 @@ async def measured_aspect(
     :ptype asked_at: str | None
     :param third: The cases a second candidate (:data:`THIRD_LABEL`) passes; None runs none.
     :ptype third: int | None
+    :param store: Where it is stored, one for every aspect of a campaign (:func:`called_as_one`), each under a label of
+        its own; None stores it alone.
+    :ptype store: InMemoryDocumentStore | None
     :return: The aspect.
     :rtype: MeasuredAspect
     """
@@ -119,7 +130,8 @@ async def measured_aspect(
     arms = {"production": _first_cases(production), "candidate": _first_cases(candidate)}
     if third is not None:
         arms[THIRD_LABEL] = _first_cases(third)
-    comparison = await Eval(cases, arms, ["label"], k=REPEATS, name=label).run(store=":memory:")
+    held = Eval(cases, arms, ["label"], k=REPEATS, name=label)
+    comparison = await held.run(store=InMemoryDocumentStore() if store is None else store, scope=SCOPE)
     storage = comparison.host.storage
     stored = off_loop(get_campaign, storage, comparison.campaign_id, comparison.scope_id)
     view = aspect_view(stored)
@@ -154,6 +166,8 @@ async def measured_aspect(
         report=report,
         control=control,
         candidate=keys["candidate"],
+        storage=storage,
+        profile=comparison.host.profile,
         third=keys.get(THIRD_LABEL),
     )
 
@@ -167,6 +181,8 @@ class MeasuredKind:
     bundle: AnalysisContextBundle
     report: Report
     keys: dict[str, str]
+    storage: EvalStorage
+    profile: HostProfile
 
     def arms(self) -> list[CampaignArm]:
         """The campaign's arms: its control where it names one, then every other arm as a candidate, by its name."""
@@ -187,6 +203,7 @@ async def measured_kind(
     bars: Sequence[BarOverride] = (),
     costs: Mapping[str, float] | None = None,
     asked_at: str | None = ASKED_AT,
+    store: InMemoryDocumentStore | None = None,
 ) -> MeasuredKind:
     """A real run read as one declared aspect labelled ``label``: each arm passing its first so many cases, the first
     arm the control where ``control``, else no control at all (a choice, or with one arm a measurement), the aspect
@@ -204,12 +221,15 @@ async def measured_kind(
     :ptype costs: Mapping[str, float] | None
     :param asked_at: When the question was asked.
     :ptype asked_at: str | None
+    :param store: Where it is stored, as :func:`measured_aspect`'s.
+    :ptype store: InMemoryDocumentStore | None
     :return: The aspect.
     :rtype: MeasuredKind
     """
     cases = [{"text": f"support request {index}", "label": "queued"} for index in range(CASES)]
     runners = {name: _first_cases(passes, (costs or {}).get(name, 0.002)) for name, passes in arms.items()}
-    comparison = await Eval(cases, runners, ["label"], k=REPEATS, name=label).run(store=":memory:")
+    held = Eval(cases, runners, ["label"], k=REPEATS, name=label)
+    comparison = await held.run(store=InMemoryDocumentStore() if store is None else store, scope=SCOPE)
     storage = comparison.host.storage
     stored = off_loop(get_campaign, storage, comparison.campaign_id, comparison.scope_id)
     view = aspect_view(stored)
@@ -243,7 +263,14 @@ async def measured_kind(
         else {next(iter(arms)): bundle.variant_index[0].variant_key}
     )
     report = build_code_only_report(bundle, assembled_at=ASSEMBLED_AT, campaign_name="support")
-    return MeasuredKind(campaign=campaign, bundle=bundle, report=report, keys={name: keys[name] for name in arms})
+    return MeasuredKind(
+        campaign=campaign,
+        bundle=bundle,
+        report=report,
+        keys={name: keys[name] for name in arms},
+        storage=storage,
+        profile=comparison.host.profile,
+    )
 
 
 def joined(measured: Sequence[MeasuredKind], *, name: str = "support queue") -> EvalCampaign:
@@ -254,108 +281,22 @@ def joined(measured: Sequence[MeasuredKind], *, name: str = "support queue") -> 
     return first.model_copy(update={"aspects": aspects, "name": name})
 
 
-def varied(
-    bundle: AnalysisContextBundle,
-    *,
-    aspect: str,
-    control: Sequence[float],
-    candidate: Sequence[float],
-    lost: int = 0,
-    also: Mapping[str, Sequence[float]] | None = None,
-    paired: bool = True,
-) -> AnalysisContextBundle:
-    """``bundle`` read as aspect ``aspect`` with the overall pass rate's per-case shares set: ``control`` and
-    ``candidate`` paired case by case, each a share of :data:`REPEATS` trials, and ``lost`` of the candidate's trials
-    lost to the test setup. The scoreboard's counts follow the shares; nothing else in the bundle moves.
+def called_as_one(
+    campaign: EvalCampaign, measured: Sequence[MeasuredAspect] | Sequence[MeasuredKind]
+) -> dict[str, AnalysisContextBundle]:
+    """``campaign``'s evidence by aspect, assembled as a host's is: every row it is decided on called together over every
+    aspect. The aspects were measured into one store.
 
-    :param bundle: A measured aspect's bundle.
-    :ptype bundle: AnalysisContextBundle
-    :param aspect: The aspect it reads as.
-    :ptype aspect: str
-    :param control: The control's per-case pass shares.
-    :ptype control: Sequence[float]
-    :param candidate: The candidate's, aligned with ``control``.
-    :ptype candidate: Sequence[float]
-    :param lost: Trials of the candidate's lost.
-    :ptype lost: int
-    :param also: Every other candidate's shares, by its variant key; one not named keeps the candidate's.
-    :ptype also: Mapping[str, Sequence[float]] | None
-    :param paired: Whether the shares are read paired; unpaired, a candidate's may be of another length.
-    :ptype paired: bool
-    :return: The bundle.
-    :rtype: AnalysisContextBundle
+    :param campaign: The campaign holding every measured aspect.
+    :ptype campaign: EvalCampaign
+    :param measured: Its aspects as measured, in its order.
+    :ptype measured: Sequence[MeasuredAspect] | Sequence[MeasuredKind]
+    :return: Each aspect's bundle, by its label.
+    :rtype: dict[str, AnalysisContextBundle]
     """
-    others = dict(also or {})
-    assert not paired or all(len(values) == len(control) for values in (candidate, *others.values()))
-    control_key = bundle.design.control_arm.variant_key if bundle.design.control_arm is not None else None
-
-    def shares_of(key: str) -> list[float]:
-        return list(control) if key == control_key else list(others.get(key, candidate))
-
-    def board_of(board: Any) -> Any:
-        shares = shares_of(board.variant_key)
-        trials = len(shares) * REPEATS
-        lose = 0 if board.variant_key == control_key else lost
-        usable = trials - lose
-        passed = min(usable, round(sum(shares) * REPEATS))
-        return board.model_copy(
-            update={
-                "ran": trials,
-                "usable": usable,
-                "passed": passed,
-                "lost": {"judge_truncated": lose} if lose else {},
-                "failed": {"check": usable - passed} if usable > passed else {},
-                "cases": len(shares),
-                "usable_cases": len(shares),
-            }
-        )
-
-    contrasts = [
-        contrast.model_copy(
-            update={
-                "case_values": (list(control), shares_of(contrast.contrast.variant_key)),
-                "test": "paired" if paired else "unpaired",
-            }
-        )
-        if contrast.reading == "trial" and contrast.name == TRIAL_PASS_NAME
-        else contrast
-        for contrast in bundle.floor_contrasts
-    ]
-    return bundle.model_copy(
-        update={
-            "aspect": aspect,
-            "scoreboard": [board_of(board) for board in bundle.scoreboard],
-            "floor_contrasts": contrasts,
-        }
-    )
-
-
-def campaign_of(
-    measured: MeasuredAspect,
-    aspects: Sequence[tuple[str, float | None]],
-    *,
-    floors: Sequence[tuple[str, DecisionClause]] = (),
-) -> EvalCampaign:
-    """``measured``'s campaign holding ``aspects`` (each a label and its margin) and ``floors`` (each an aspect's
-    label and a clause), every aspect a copy of its one aspect; written past the authoring gate.
-
-    :param measured: A measured aspect.
-    :ptype measured: MeasuredAspect
-    :param aspects: Each aspect's label and margin, in order.
-    :ptype aspects: Sequence[tuple[str, float | None]]
-    :param floors: Each floor's aspect and clause.
-    :ptype floors: Sequence[tuple[str, DecisionClause]]
-    :return: The campaign.
-    :rtype: EvalCampaign
-    """
-    (only,) = measured.campaign.aspects
-    held = [
-        only.model_copy(update={"label": label, "margin": margin, "run_ids": only.run_ids if index == 0 else []})
-        for index, (label, margin) in enumerate(aspects)
-    ]
-    return measured.campaign.model_copy(
-        update={"aspects": held, "floors": [Floor(aspect=aspect, clause=clause) for aspect, clause in floors]}
-    )
+    first = measured[0]
+    bundles = off_loop(assemble_aspects, campaign, storage=first.storage, profile=first.profile)
+    return {bundle.aspect: bundle for bundle in bundles}
 
 
 def arms_of(measured: MeasuredAspect) -> list[CampaignArm]:
@@ -391,9 +332,8 @@ __all__ = [
     "MeasuredAspect",
     "MeasuredKind",
     "arms_of",
-    "campaign_of",
+    "called_as_one",
     "measured_aspect",
     "measured_kind",
     "joined",
-    "varied",
 ]

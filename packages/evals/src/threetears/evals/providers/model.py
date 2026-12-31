@@ -23,6 +23,7 @@ from datetime import datetime
 from functools import cache
 from types import MappingProxyType
 from typing import Any, Final, Self, get_args
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel
@@ -83,6 +84,7 @@ from threetears.evals.schema import (
 )
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.testing import RecordedCompletions, RecordedTurns, RecordingRefused
+from threetears.evals.kernel import recording_missing
 from threetears.evals.kernel import rerecording as rerecording_asked
 
 __all__ = ["DEFAULT_MAX_TOKENS", "Clients", "Completion", "Model"]
@@ -313,6 +315,15 @@ def _provider_of(model_id: str, provider: Provider | None, base_url: str | None)
         f"{model_id!r} names no provider: pass provider='anthropic' or provider='openai' (or base_url= for an "
         "OpenAI-compatible endpoint), or a vendor/model id, which goes to OpenRouter"
     )
+
+
+def _address(base_url: str) -> str:
+    """An endpoint's address as a record may keep it: its scheme, host and port, and a digest of its path, so another path
+    is another address, never the path, user, password or query a URL can carry a credential in."""
+    parts = urlsplit(base_url)
+    host = f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
+    path = parts.path.rstrip("/")
+    return f"{host} (path {hashlib.sha256(path.encode()).hexdigest()[:16]})" if path else host
 
 
 def _asked(
@@ -1043,8 +1054,10 @@ class Model:
     WARNING naming the two variables, never a key. When every key is spent, the account failure is raised naming every
     variable tried. No other failure fails over. A fallback the environment does not set is refused at construction.
 
-    **Recording.** Given ``recording=``, a file that exists is replayed, offline and free, and ``THREETEARS_EVALS_RECORD=1`` in the
-    environment records it again live (started afresh by the first model built on it in the run). A file that does
+    **Recording.** Given ``recording=``, a file that exists is replayed, offline and free, and
+    ``THREETEARS_EVALS_RECORD=1`` in the environment records it again live (started afresh by the first model built on it in the
+    run). ``THREETEARS_EVALS_RECORD=missing`` replays every call the file holds and records only those it lacks, rewriting none
+    (what completes a recording after a release, or your code, asks something more). A file that does
     not exist yet is recorded live. A replay serves only calls recorded under the same model and request settings,
     and refuses any other by name (:class:`~threetears.evals.testing.RecordingRefused`). **A replay serves each
     recorded call once per model, so build a model per eval:** one model shared by two evals in a process, or by one
@@ -1199,13 +1212,25 @@ class Model:
         #: The client handed in that :meth:`aclose` closes, live or replaying: ``http`` when the model owns it.
         self._owned_http = http if own_http else None
         asked = _asked(self.provider, max_tokens, effort, temperature)
+        #: What every request asks beside its text, for whoever records what a call was made with.
+        self.asked: Final[dict[str, Any]] = {  # Any: a JSON object
+            "model": [self.provider, id, None if base_url is None else _address(base_url)],
+            "settings": {
+                "max_tokens": asked.max_tokens,
+                "effort": effort,
+                "temperature": temperature,
+            },
+        }
         self._settings = ClientRequestSettings(
             max_tokens=asked.max_tokens or DEFAULT_MAX_TOKENS,
             reasoning_effort=asked.reasoning_effort,
             reasoning_max_tokens=asked.reasoning_max_tokens,
         )
         rerecording = rerecording_asked()
-        replaying = self.recording is not None and self.recording.exists() and not rerecording
+        held = self.recording is not None and self.recording.exists() and not rerecording
+        #: Over a file that is there: its calls replayed, and only those it lacks sent and appended.
+        completing = held and recording_missing()
+        replaying = held and not completing
         self._client: _Live | RecordedCompletions
         self._live: _Live | None = None
         self._last_price_refresh: PriceRefresh | None = None
@@ -1228,7 +1253,7 @@ class Model:
                 )
         if replaying:
             assert self.recording is not None
-            replay = RecordedCompletions.replay(self.recording, settings=self._settings)
+            replay = RecordedCompletions.replay(self.recording, settings=self._settings, temperature=asked.temperature)
             # A recording holds one model's calls, so one of another model's is no answer for this one.
             if replay.model_name != id:
                 raise RecordingRefused(
@@ -1270,12 +1295,19 @@ class Model:
         if self.recording is None:
             self._client = live
             return
+        if completing:
+            self._client = RecordedCompletions.record_missing(
+                live, self.recording, settings=self._settings, temperature=asked.temperature
+            )
+            return
 
         # The run's start is read whenever this run records, before the file is looked at: a file this run goes on to
         # write is then never older than it, however much later another model is built on the same file.
         started = _run_started_at() if rerecording else None
         stale = started is not None and self.recording.exists() and self.recording.stat().st_mtime < started
-        self._client = RecordedCompletions.record(live, self.recording, settings=self._settings, replace=stale)
+        self._client = RecordedCompletions.record(
+            live, self.recording, settings=self._settings, replace=stale, temperature=asked.temperature
+        )
 
     def derive(self, id: str | None = None, *, temperature: float | None, catalogue: Catalogue | None = None) -> Model:
         """This model's settings for another model id or temperature: how :class:`Clients` builds a role's client.
@@ -1311,7 +1343,13 @@ class Model:
         :raises ValueError: ``response_format`` is not a directive the client sends.
         :raises RecordingRefused: The recording holds no answer for the call.
         """
-        completion = await self._client.generate(system=system, user=user, response_format=response_format)
+        try:
+            completion = await self._client.generate(system=system, user=user, response_format=response_format)
+        except RecordingRefused as refused:
+            # Sent, paid for, and then refused by the recording: still what the runner's call spent.
+            if refused.paid is not None:
+                note_spend(refused.paid)
+            raise
         # Inside an eval's runner call, what the call spent is the runner's, reported with no Answer.
         note_spend(completion)
         return completion
@@ -1351,7 +1389,10 @@ class Model:
         :param template: The user message, with ``{field}`` placeholders.
         :param schema: The pydantic model each answer must be, or ``None`` for text.
         :param system: A system message, or ``None``.
-        :return: ``async (case) -> answer``, whose docstring is the template's first line.
+        :return: ``async (case) -> answer``, whose docstring is the template's first line, and whose ``asked`` is
+            everything it sends beside the case, as JSON: the template, the system message, the schema, and the
+            model's own ``asked``. An eval records it with each run, so an edit to any of it is never read as the
+            version that ran before.
         :raises ValueError: A placeholder that is not a plain name (``{0}``, ``{a.b}``, ``{a!r}``), or an unbalanced
             brace.
         """
@@ -1373,6 +1414,12 @@ class Model:
             return await self.json(user, schema, system=system)
 
         run.__doc__ = next((line.strip() for line in template.splitlines() if line.strip()), None)
+        run.__dict__["asked"] = {
+            "template": template,
+            "system": system or "",
+            "schema": None if schema is None else [schema.__name__, schema.model_json_schema()],
+            **self.asked,
+        }
         return run
 
     async def turn(

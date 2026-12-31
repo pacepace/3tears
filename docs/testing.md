@@ -72,6 +72,8 @@ each package runs in one worker in its usual order, and packages run side by sid
 single-package run (`./scripts/test.sh core`) stays serial. On the local route (`TESTAMENT=off`, or
 no testament) pass `-n 0` to run the whole suite serially, for a debugger or to rule out the
 parallel run; on the pool route `test.sh` refuses `-n` on anything wider than named test files.
+`packages/evals/tests/test_lease_grid.py` needs `--dist loadgroup` to honour its xdist group:
+under `-n auto` alone (`--dist load`) its widest cell can lose a healthy lease.
 
 On GitHub's runners CI runs the same thing as parallel shards, through
 `./scripts/ci-unit-tests.sh --shard <name>`: `evals-1` to `evals-8`, `core` (with datasources),
@@ -519,87 +521,94 @@ the root's per-test reset of process-wide state.
 
 ## Statistical simulations
 
-A statistical claim (a comparison continued to five reads separates at most α; an interval covers what it states; an
-engine comparison its operator interrupts does not lean) needs tens of thousands of simulated newcomers to bound. They
-are not run on every build. Instead:
+The pages and guides promise a reader things no quick test can show: that at most 1 campaign in 20 calls a gap where there
+is none, that a quick comparison may be read as often as you like, that a fall from 60% to 36% is found 95% of the time.
+Showing one takes tens of thousands of simulated comparisons, some ten minutes of the pool for all of them. So the formulas
+are checked on every build, and the simulations are run by choice:
 
-- **Fast guards** run in the unit suite, each in seconds, and fail for a wrong formula: the bet's reading of every
-  sequence of up to twelve pass/fail signs, enumerated and pinned, with the exact single-read error rate it gives;
-  golden p values, e-values and intervals for fixed samples, through the statistics functions and through `Eval.run`'s
-  primary; the first shard of each claim, restated, pinned at the count the product gave it; the engine's exact
-  uninterrupted rates; and smoke runs holding a few newcomers, through the product, read for read to the restatement
-  (`packages/evals/tests/test_stats_guards.py`, `test_small_n_read.py`, `test_rereadable_bet.py`,
+- **Fast guards** check the statistics on every build. They run in the unit suite, each in seconds, and fail for a
+  wrong formula: each bet's reading of every sequence of up to twelve pass/fail signs, enumerated and pinned; golden p
+  values, evidence and intervals for fixed samples; the first draws of every design the simulations count, pinned; the
+  engine's exact uninterrupted rates; and smoke runs holding a few comparisons, through the product, read for read to the
+  bet alone (`packages/evals/tests/test_stats_guards.py`, `test_small_n_read.py`, `test_rereadable_bet.py`,
   `test_engine_take_up_null.py`).
-- **Certified claims** are counted by the certification and written to
-  `packages/evals/tests/fixtures/stats_certificate.json`: each claim, its count, its Clopper-Pearson 95% bounds and
-  its seeds, and the digest of every file that decides them. That digest is no list anyone keeps: it is the import
-  closure of the certification's entry points (`stats_certificate.closure()`), every repository file they import, at
-  module level, inside a function, under `TYPE_CHECKING` or by name for a lazy export, computed from the code at
-  certify time; `test_stats_certificate.py` also runs a few simulations in a fresh interpreter and
-  checks every repository file they load is in it. Most claims are counted on the reading restated over the bet alone
-  (`null_newcomers.py`: the package's own statistics functions over the same seeded answers, no `Eval.run`), which
-  the `restated-as-product` claims hold read for read to several hundred newcomers through `Eval.run`. The claims
-  that depend on time (which cells an interrupt finds in flight) run through the product: a drained stop draws
-  nothing afresh, so each drained engine comparison is held exactly to the uninterrupted reading of its first draws
-  and each drained quick-path watcher to the bet over its whole committed path, whose rate the `horizon` claims
-  bound; a stop that cuts is counted. Every one runs at the simulation's full size (engine 800 or 500 a cell,
-  watchers 300 or 1,000). The trade against the simulations they replace: each comparison is held to equality, not
-  to a rate that cannot reject, so one drain race in a checked comparison fails the claim; and as many comparisons
-  run as before, so a race once in a thousand would be seen with chance 26% at 300 newcomers, 63% at 1,000, and
-  above 99.9% over the engine's 7,800 drained comparisons together. Each end of the primary's interval is certified
-  on 4,000 newcomers: a count passes at most 172 misses, so an end that missed 6% of the time (one point past the 5%
-  it states) would pass with chance about one in a million.
-- **`test_stats_certificate.py`**, in the unit suite, fails when a file that computes a reading or states a claim
-  (`stats_certificate.DECIDES`: the statistics, what a family is made of, and the simulations themselves) has changed
-  since the certificate was written, naming the files, each stale claim and the command; and fails on any claim whose
-  count does not clear its target. A change anywhere else in the closure needs no certification of its own. Every
-  package module a deciding file imports is in `DECIDES` or has its reason to be held at a tag in that test, so a
-  module split out of one, or newly imported by one, has to be placed.
-- **A tag is held to the whole closure.** `scripts/check-stats-certificate.py <commit>` refuses a commit where any file
-  the certification imported is not the one it counted, or a claim does not hold. The release workflow runs it on the
-  commit it publishes, and the pre-push hook (`./scripts/install-hooks.sh`, once per clone) on every commit a tag is
-  pushed for, a consumer's pin among them; a tag under `archive/` is not checked. **So certify once before tagging**,
-  on the code being tagged, whatever changed. A runner or engine change that skewed a comparison is found there (owner
-  ruling, 2026-12-01: the closure is some 500 files, and most of what made it stale could move no count).
+- **The simulations** count the certified claims (`packages/evals/tests/stats_certificate.py`), and
+  `packages/evals/scripts/certify_stats.py` runs them and says, for each claim, its count, its Clopper-Pearson 95%
+  bounds and whether it holds.
 
-**Re-certify** from the repository's root when that test says the certificate is stale, and before every tag, and commit the certificate it
-writes:
+**A claim is there because a sentence is.** Each names the words it holds, in a guide or on a type a host reads, and
+`test_stats_certificate.py` fails when those words are gone or give another figure. So a claim whose sentence goes is
+dropped, and a figure cannot move in the text alone. There are three kinds:
+
+- **A promise** (`at_most`): the count's upper bound is within it.
+- **A figure the text states** (`states`): the count agrees with it to the digits printed. What the method cannot do is held
+  this way, as the figures `packages/evals/docs/open-problems.md` gives: a rare kind of case, a setup that drifts, trials
+  lost because of what they said, a floor read again and again. They are not promises, and when one moves the text is what
+  to change.
+- **Something true of every one** (`every`): an interval leaves out zero exactly where its row is called; a comparison an
+  operator stopped once reads as one nobody stopped.
+
+**What counts them.** Everything a claim turns on is the package's own function, never a copy of its arithmetic. Cases are
+drawn in no order, since a bet reads them in the order they come, and something false counts if any read shows it, not the
+last alone. Whether a gap is shown is counted in `shown_nulls.py`, the advice in `advice_nulls.py`, and the luck beside a
+lead in `luck_nulls.py`. The claims that depend on time, or on a whole campaign, run through the product. A stop that
+drains draws nothing afresh, so each such comparison is held exactly to the uninterrupted reading of its first draws, 400 a
+kind on the engine and 300 or 500 on the quick path; a race met once in a thousand comparisons would be seen with chance 80%
+over the engine's 1,600. A stop that cuts is counted, and its count differs a little from run to run, since the clock says
+which cells it strikes.
+
+**Run the simulations** when a statistical method changes (a bet, its stakes, an interval, a stopping rule, what a
+family is made of) or a claim is added. Nothing asks for a run: no build, tag, release or consumer pin waits on one, and
+the draws' seeds are fixed, so a run over unchanged statistics counts the same restated claims again. From the
+repository's root:
 
 ```bash
 uv run python packages/evals/scripts/certify_stats.py
 ```
 
+**Count only some claims** with `--jobs`, which names the jobs whose shards run (`Shard.job` in `stats_certificate.py`).
+A name no shard runs is refused with the list of jobs. When a gap is shown, and what that does not cover, is
+`campaign,quick-bet,limit`. After a change to the runner, the engine or the stores that could drop, repeat or reorder
+cells, count the runs that are interrupted and continued, of which every build holds only the smoke runs above:
+
+```bash
+uv run python packages/evals/scripts/certify_stats.py --jobs engine-drained,engine-counted,equivalence,quick-watched
+```
+
 Every shard runs on the testament pool, in one request of the `simulation` suite: the restated shards (pure
 arithmetic over seeded answers) and the product shards (through `Eval.run` or the engine's operator path) alike, each
 an xdist group of its own so the pool spreads them. Nothing runs on this machine but the request, so the certification
-does not load it. Each shard records the counts its claims read as metrics named by the run's key, which the command
-reads back, asking again for up to ten minutes while the pool's metrics catch up with a request that has passed, and
-naming any shard still missing a count at that limit. A shard that fails fails the command. It exits 1 if a claim
-fails its target, and the certificate it wrote then fails `test_stats_certificate.py` too: a claim that fails is
-reported with its evidence, never re-run until it passes. With the pool down, `--local` runs every shard here, each in a
-process of its own (an hour or more, and it loads this machine).
+does not load it, and an edit made once the pool has accepted the request changes nothing it counts. Each shard records
+the counts its claims read as metrics named by the run's key, which the command reads back, asking again for up to ten minutes while the pool's metrics catch up with a request that has passed, and
+naming any shard still missing a count at that limit. testament tries once more, alone, each shard that did not pass:
+one that errored or ran out of time counts if it then passes, and is named in the log; one that failed has broken what
+it holds, so the command fails even where the second try passes, and judges no claim. It exits 0 where every claim
+holds, 1 if one does not clear its target, and 2 where it could not judge them all: a claim that fails is reported with
+its evidence, never re-run until it passes. With the pool down, `--local` runs every shard here, each in a process of
+its own (an hour or more, and it loads this machine); each reads the files as they stand when it starts, so edit nothing
+until it ends.
 
 The command never hangs silently. It prints, flushed as it goes: a start line with its pid; the pool request's id once
 testament accepts it; where the request stands every minute (its state, and how many shards are done, passed and
-failed); each round of the metrics read-back; and each phase's start and end. A `testament run` past an hour, a
+failed); each round of the metrics read-back; and each phase's start and end. A `testament run` past an hour (`--run-hours` sets another limit), a
 `testament metrics` past two minutes, or under `--local` a shard past 25 minutes, is stopped and fails the run, naming
-which and how long it ran. A request the coordinator lists counts as alive, queued or running, up to the run's one-hour
-limit, which stops a queued request too. The run stalls when the coordinator stops answering for ten minutes
-(`--stall-minutes`), when the request is gone from the coordinator with no verdict for as long, when the request has
+which and how long it ran. A request the coordinator lists counts as alive, queued or running, up to that
+limit, which stops a queued request too: on a busy pool, give it more hours before you start. The run stalls when the
+coordinator stops answering for ten minutes (`--stall-minutes`), when the request is gone from the coordinator with no verdict for as long, when the request has
 batches running and none finishes for thirty minutes, or, before the request is accepted, under `--local` and while its
 modules load, when nothing moves for ten minutes. A stall writes every thread's stack to its log, names the phase
-(`loading`, `pool request`, `metrics read-back` or `local shards`) and which of those it was (the coordinator's own
-error, when it stopped answering), stops its subprocesses, removes its key file and exits 3. A signal (`timeout`'s
-SIGTERM, a hang-up) stops it with its last line written and its key file removed. A key file left by a killed run is
-replaced at the next run's start, and said so.
+(`loading`, `pool request`, `metrics read-back` or `local shards`) and which of those it was
+(the coordinator's own error, when it stopped answering), stops its subprocesses, removes its key file and exits 3. A
+signal (`timeout`'s SIGTERM, a hang-up) stops it with its last line written and its key file removed. A key file left by
+a killed run is replaced at the next run's start, and said so.
 
 **On a stall**, before stopping the run, take its stacks and attach them to the report: `kill -USR1 <pid>` (the pid is
 on its first line, and the signal is caught from then on) writes every thread's stack into its log, and `py-spy dump --pid <pid>` shows the same from
 outside; under `--local`, also `py-spy dump --pid <worker>` on each worker (`pgrep -f 'certify_stats.py --shard'`).
 Then look at the pool's side: `testament status` shows whether its request reached the coordinator.
 
-A claim added to the certification is a `Claim` and its shards in `stats_certificate.py`, with a fast guard beside it
-that fails for a wrong formula.
+A claim added to the certification is a `Claim`, the sentence it holds and its shards in `stats_certificate.py`, with a
+fast guard beside it that fails for a wrong formula. If no page, print or guide would miss it, do not add it.
 
 ## testament's instructions for agents
 

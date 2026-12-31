@@ -6,6 +6,973 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a judge campaign asks your prompts, and an estimate names a cap that finishes the run
+
+**Changed.** An arm of a judge campaign that names no judge config for a criterion asks it with your scope's active config, as
+every other judged run does. It was asked with the engine's built-in prompt, and nothing said so, so an agreement read as your
+prompt's was the engine's. The run records the config it was asked with, and the launch, `launch_estimate` and `run_get` name the
+prompt of each criterion; a sweep's notices say which arm each is of. `"builtin"` in place of a config's id asks the engine's prompt. An active config that pins another model
+than the arm's refuses the launch before anything is spent. Runs already stored mean what they did, and one taken up again asks
+what it recorded.
+
+**Changed.** `EvalStorage.split_stored_documents` returns its counts and each document it left whole because another writer
+changed it every time it was read (`DocumentsSplit`, whose `left_whole` holds a `DocumentLeftWhole` for each). It returned the
+counts and named those documents only in a log.
+
+**Added.** An estimate names the cap a judged run finishes under (`finishing_cap_usd`): its cap must hold, beside what it spends,
+the most one trial's judging could be billed, so a cap set just over the estimate could stop a run with most of it unspent. A run
+records that figure, and the estimate reads it off the runs it prices from; where none has it, it says the arm needs more.
+
+**Fixed.** A run no longer stops short of its cost cap because the judging its running cells hold fills it. A new cell waits for a
+phase to end, since a phase is seldom billed all it holds; the run stops once money spent reaches the cap.
+
+**Upgrading.** A judge campaign's arm that left its prompts out to ask the engine's must now name `"builtin"`, in schedules and
+sweeps too. A caller of `split_stored_documents` reads `.counts`.
+
+### search: reading a page asks the host nothing
+
+**Fixed.** Reading a page asked the machine for its host name each time, which a test runner that keeps results counts as a
+dependence on the machine, so no test that read a page could be kept. The name is asked only of a read that met a failure it
+must report, to say where it happened.
+
+### evals: a report's scoreboard table and examples read in words
+
+**Fixed.** A report's scoreboard table named its rows by the fields they are held in and printed its cost per reply ("Reply
+cost usd 0.003693", "Unread pass checks 0"). Its rows are named in words, and its cost reads per 1,000 replies, or per
+1,000,000 where cents say too little even there, as in the page's other tables. A cost read off part of an arm's calls says so.
+Bars and scatters over the scoreboard use the same names, and count the priced calls of the aspect they draw, where they
+counted the lead aspect's.
+
+**Fixed.** An example opened on the world state its host had written into the case, as raw JSON, and left out what the case
+asked. A bundle keeps the first 500 characters of a case, and the state came first. The case's own words are now kept before the
+state, and the example prints them and names the state's parts ("World state: music"). State is only what reads as JSON under a
+heading, or near to it (a Python dict's text, a list shortened with `...`): a question after it, or a line that opens on a
+bracket (`[User] …`), is the case's words, on a trial's record too. An
+input that is JSON cut short inside a nested value reads in words, a number the cut may have shortened is left out, and a string
+it cut short is marked.
+
+**Fixed.** `EvalStorage.split_stored_documents` counted a document that another writer changed meanwhile as one with nothing to
+split, and left it whole. It is read again and split; one written each time it is read is named in a warning. A split that loses
+a race deletes only the parts it wrote and no stored document names, where it could delete those another writer had stored and
+not yet named. Every write of a document in parts looks for them once more after its head is stored, two small reads. Splits
+may run at once, with each other and with a save of the document. Two saves of different content, or a save and a delete, of one
+document at the same moment may still leave it unreadable, as before; nothing in the engine does either.
+
+**Fixed.** An `EvalStorage.drop_derived` that failed part-way did not say which judge profiles it had deleted, and nothing makes
+one again but the runs it was recorded from. Profiles are deleted last, and each one's runs are logged first.
+
+**Upgrading.** A stored report keeps the page it was written with, and a snapshot frozen before this holds only the world state:
+generate the analysis again for an example's own words. A host that matches the scoreboard table's old row names must update.
+
+### evals: one stored analysis that does not read stops no listing
+
+**Fixed.** A stored analysis this build cannot read (a field or a version it does not know, or parts that do not join)
+failed `campaigns_list`, `analyses_list` and `analyses_undescribable` whole, though `campaigns_list` said it "fails nothing
+else". It is now listed as needing regeneration, with why, beside every other. Nothing is written to it, since another build
+may read it. `analyses_undescribable` names such analyses in a new field, `unreadable`, and no longer counts them in
+`analyses_read`. A listing does not look for such faults in evidence it has no need to read: an analysis whose words were
+kept when it was stored is listed by them, and a fault in what its row does not hold (in its parts, for a large one) is met
+by `report_read`.
+
+**Fixed.** A report whose frozen snapshot had lost a part failed `report_read`, and the same three listings where its
+headline holds a figure. `report_read` now gives the code-only page and says to regenerate, as for any report that no longer
+reads. A listing says so of its campaign only where it had to read the snapshot; one whose words were kept lists by them.
+
+**Fixed.** The first listing after the upgrade, which reads each older analysis whole, read four in one statement. Where that
+passed a host's statement limit it kept none of them, and every later listing began at the same four. Each is read alone and
+kept before the next, so a listing the store stops part-way is gone on with by the next.
+
+**Fixed.** The `aspects` of `campaign_create` and `campaign_update` say what `planned_looks` is.
+
+**Upgrading.** The migration notes said that rolling back does not mend a store this build has listed. Rolling back alone does
+not. Archiving on this build every analysis it generated, and then removing the field `listed` from every `eval_analysis` row,
+does: one analysis of this build's that holds `planned_arms`, `pass_checks` or a guardrail's counts fails an earlier build's
+whole campaign listing until it is archived (`packages/evals/MIGRATIONS.toml`, the upgrade order).
+`EvalStorage.iter_analyses`, never released, is removed: read by id with `load_analysis`.
+
+### evals: a campaign page of several versions or aspects opens on a line for each version
+
+**Changed.** A campaign page that compares several versions, or one on several aspects, opened on one bold paragraph of
+every reading in turn. It now opens on a line for each version that something is shown of: what it is shown to be and on
+which aspects, in bold, then its rates with the control's first, and the luck. A likely gap has its line too, said to be not
+shown. "Nothing else is shown; see the table." closes the lines where a reading is neither, and where nothing is shown one
+line says that. Where an aspect leads on a reading the table does not hold, that line names the aspect's contrasts instead.
+Beside either, or beside an aspect's own sentence that leaves it out, a reading the page does not lead on, such as cost, has
+a line where it is shown or likely. A version that is not judged, or not tested, is named with the reason, and an aspect
+that leads on its graders' scores says where its test setup failed. With no control, a version's rates are over the cases
+both versions ran, as the gap between them is. How many comparisons the luck covers is said once. A page of one version on
+one aspect keeps its sentence, and no verdict, gate or stored value changes.
+
+**Changed for a host.** The verdict block of such a page holds several lines: its `text` has a newline between them, and its
+`emphasis` a decision a line. The HTML sets each in a `<span class="said">` inside the one `<p class="verdict">`, and the
+Markdown gives each its own paragraph with only the decision in bold; a lead of one line is bold throughout there, as
+before. A host that shows the page as served needs no change. One that matches the first line's words does.
+
+**Fixed.** A grader's error whose message runs over several lines is said on one, on every page and in the print. The page of
+a campaign that names no control is laid out where one aspect's plan is spent and another's is not; it raised a `KeyError`.
+The page of one version on one aspect that leads on its graders' scores gives no advice where its test setup failed: it says
+that alone, as the print does. Where a version ran under several test setups, each setup's own figures stand beside its
+verdict, in the page's first lines, on an aspect's page and in the print; the last setup's stood beside them all. The first
+line of a quick comparison of two versions whose bet has called the gap no longer ends on a stray `(luck)` link: its sentence
+says the evidence, and never luck.
+
+### evals: a broken guardrail is said before "switch", and a guardrail of 0 means never
+
+**Added.** Owner ruling, 2026-12-26. `grader(guard=0)`, which was refused, means the version must never do worse, and is a
+count of cases with no allowance for luck. One case it did worse on than the control breaches it, and the page says how many
+and names one. It is held where every trial the runs planned was read, on every case of both sides, and none was worse; beside
+that stands how many cases like these could still be worse, at 95% confidence: up to 5% after 60 clear cases. A trial that
+was lost, failed or never run leaves it undecided, which fails the default gate, and a case that read worse is named even
+where such a trial could undo it. Where the control fell short itself, a breach says that luck alone could make one, and
+where the two were tried a different number of times the decision says how often. The print, every page, the gate and
+`Result.guardrails()` (`count`) all carry it. A judged dimension keeps a margin above 0, and the refusal says why.
+
+**Changed for a host.** A guardrail measure that declares `materiality_threshold` as 0 now reads the same way. It was read at
+zero change, by its interval, as one that declares none still is.
+
+**Changed.** Owner ruling, 2026-12-26. Where the version an advice line says to switch to has breached a guardrail, the
+line opens on the breach and says what the advice rests on: "v2 breaches the Safe score guardrail. Advice on Right score
+alone: switch to v2. At worst it is 47 points ahead of v1." It said "Advice: switch to v2." and named the breach after the
+figures of the next line. The print, the aspect's page and the campaign page all say it, once in their opening. An advice
+to keep the control, every verdict, the gate and every stored value are as they were. Under five cases, where no difference is
+called, a breach of any guardrail comes first there too.
+
+**Fixed.** A guardrail with an allowance that was left undecided for another reason than its interval (a run still going, a
+version that came late, a score with no declared range) was said to have an interval that "reaches both sides" of its margin,
+where it did not. The page now gives the reason itself, and the campaign page no longer asks for more cases there.
+
+**Upgrading.** An earlier build refuses an analysis that holds a guardrail's `count`, and one such row fails its campaign
+listing until it is archived (`packages/evals/MIGRATIONS.toml`, the upgrade order).
+
+### evals: better or worse means more than luck, over the whole campaign
+
+**Changed.** Owner rulings, 2026-12-24 and 2026-12-25. What a host does first:
+
+- **Expect verdicts to move on stored evidence, with no new run.** The default gate reads the verdict, so a build may
+  exit 4 on a drop it used to miss.
+- **Declare `primary_readings` and `planned_looks` before the first run:** each reading a gate must fail on, and how
+  often you will read the results.
+- **Generate stored analyses and freeze reports again.** An older one is refused by name (evidence bundle shape 67,
+  campaign bundle shape 5, report input schema `report-input/2`). A build before this one refuses the new shapes in
+  turn, so after a rollback it cannot read what this one stored.
+- **Change the text you match or pin.** Pages, prints, `Verdict.words` and the `verdict` of a row of
+  `Result.contrasts()` say "shown better" and "likely better, not shown", and the range of a change is headed "Likely
+  range". A host serving its own `kit.js` and `kit.css` takes the new ones. Match the typed outcome, never the words:
+  gate tokens and verdict names are as they were.
+
+`packages/evals/MIGRATIONS.toml` names each field that moved and what to do about it.
+
+**What calls a gap**
+
+- One rule, on every page: of campaigns whose versions behave alike, at most 1 in 20 calls anything at all, over every
+  aspect, candidate and look. A comparison's luck is how often luck alone would give a gap that big somewhere among the
+  comparisons the campaign is decided on, and the gap is called at 5% or less. The word, the range drawn (which leaves
+  out zero exactly where the gap is called) and what a gate reads all follow that one figure. Each page states the
+  promise once, with how rare a kind of case so few cases may have missed. Where the aspect, its control or what a pass
+  is made of was chosen after the results, it says that the rate is not known (`called_unknown` is `chosen`), question
+  or none.
+- What decides is what the campaign named. Primary readings declared before the first result decide alone; declared
+  after, every reading they could have been picked from is counted. With none declared, or no question asked, each
+  aspect's pass rate decides, and cost, speed or reliability where a question asks about it. Every other reading is a
+  lead: it keeps its own figure and range, is called neither better nor worse, and trips no gate. With no control, the
+  pairs of pass rates decide, `contrasts_list` lists them as `corrected`, and a page says them as any change: "alpha
+  shown better than gamma (luck 1%)".
+- Every look is paid for. Under a plan each look may spend an equal part of the 5%, and a look past the plan calls
+  nothing. With no plan the first may spend half, the second a sixth, the third a twelfth. A new launch, a re-judge, a
+  re-measure and taking a run out are looks, and so is archiving or deleting one that held results. A launch that
+  stopped and was taken up again is one look, where it was two.
+- The comparisons counted are fixed from the start. Every aspect and version the campaign has named or launched counts
+  from the first read, with or without results, and still counts once its run is archived or taken out. So declare only
+  what you mean to run. Under a plan, one nobody named before the first comparison could be read is called nothing, is
+  within no margin and holds no floor or guardrail, though one it breaks still warns. Name it before the first result,
+  or put its runs and the control's in a campaign of their own; nothing has to run again.
+- Two things raise the 1 in 20, and the page then states the rate and why. With no plan, versions or aspects that join
+  after the first results: 5.8% once five have come one at a time, 7.1% once nine have. Under a plan too, an aspect run
+  later that is read on more costs, times or failure rates than were counted for it: 6% where two were counted on each
+  of two aspects and the second brings three. Name what you mean to compare before the first result, and launch the
+  aspects together.
+- A yes/no reading over the same cases is read by the paired sign-flip, which counts luck exactly. A cost, a time and a
+  score keep the t test, and two arms with no case in common the bounded one. At twenty cases run six times, a 24-point
+  drop among nine comparisons is found in about 7 campaigns of 10 with one look planned, where it was fewer than 1 in
+  100.
+- A control run twice to check the setup is read against itself by the same rule, on the readings that decide. It raises
+  an alarm by luck at most 1 time in 20 for each arm set up again, each time it is read.
+
+**What holds a call back**
+
+The row shows its numbers, says why nothing is claimed ("not judged: added after the first results", "not judged yet: a
+run has not finished"), and still counts against the others:
+
+- a run that feeds it has not finished. Until then nothing is within a margin and no floor or guardrail is held
+  (`FloorDecision.case` reads `unfinished`), though a broken one still warns. A run that stopped is taken up again,
+  replaced by another run of its version, archived or taken out. Another version whose runs are done is judged all the
+  same;
+- lost trials could close the gap, or one version lost clearly more of them, on campaign and quick rows alike. An answer
+  the grader could not read counts as lost, so have a grader return a fail for one and never raise. A few lost trials
+  can still get past both checks (`packages/evals/docs/open-problems.md`), so a call that favours the version that lost
+  more says what they could hide;
+- the two sides ran too different numbers of repeats on a case, or every case changed by the same amount and no test
+  here can read that;
+- its aspect is one of several and was assembled alone.
+
+**Margins and gates**
+
+- Worse is read against zero, whatever margin was declared, and the margin beside it by its own test. So a version can
+  be shown worse and shown within the margin, on a campaign or a quick comparison, and the words say both: `v2 shown
+  worse than v1, within the margin`. A page's first line gives the margin its size: "within the 15-point margin you
+  accept". Its typed verdict is then `equivalent` and it fails no build, so a smaller drop never gates harder than a
+  larger one. A drop not shown to be inside the margin still fails, and has a row in To settle.
+- A gate that passes a drop inside its margin says where the margin was set after the results, and names a floor the
+  drop breaks. Past the last look planned, nothing is stored as `equivalent`.
+- Being within a margin pays for its looks too. With no plan, a version that truly loses exactly the margin was shown
+  inside it in 1.5% of campaigns read once and 10.5% read eight times; now in 0.6%. So it takes more cases: for a
+  version exactly as good to be shown inside in 8 campaigns of 10,
+
+  | | one look planned | no plan: first look | second | fifth |
+  |---|---|---|---|---|
+  | a pass rate (both 90%, margin 25 points) | 44 cases | 50 | 62 | 80 |
+  | a 0 to 1 score (both mean 0.9, margin 0.25) | 48 cases | 54 | 66 | 86 |
+
+  A declared floor is read as it was, at 95% at every look with no plan, so one on the same points may hold where the
+  row is still unclear. What a launch could detect allows for the margin's stricter test too.
+- A plan of looks that is spent never passes a gate: it reads undecided and says to ask the question again in a new
+  campaign. The report writer's promotion read then neither promotes nor keeps. Where not every look could be counted,
+  the gate says how many there were at least.
+- `strong-evidence-worse` asks for evidence of 10 for each comparison tested together, 20 on a score with no question or
+  one set after the results, as the page's "strong" does. So a build may now pass where the evidence prints
+  "moderate", and over several candidates it fails at most one build in ten together, where it was one in ten for each.
+  On a quick question it is raised only for a score, or an arm with too different numbers of trials: the verdict itself
+  catches such a drop on a yes/no one.
+
+**A quick comparison**
+
+- Its yes/no question is decided by a new bet, on which way each case falls. It leans no way, and calls a version at
+  evidence of 20 for each candidate, where a question that leaned to "better" needed 22 to say better and 200 to say
+  worse. Read after every case, it calls versions that behave alike apart in 1.7% to 3.7% of comparisons. On 20 cases
+  run six times it finds a 24-point drop from 60% in 73%, where the bet before it found almost none on a question
+  leaning to "better". A small difference on cases run once may never be called: a 5-point drop from 60% is called in
+  22% of comparisons by 1,000 cases and in 35% by 6,000, a 3-point one in 7% by 6,000. A score, a margin's test, and an
+  arm whose cases ran too different numbers of trials keep the bet they had.
+- With no question asked, every reading is decided, a cost too, all corrected together. With one, the question's own is,
+  and a pass rate that parts from it on any trial is a lead.
+- Each row has one luck and one range. Its luck is a ceiling over every read: 1 over the strongest evidence it has
+  reached for the side its change points to, times the comparisons tested together. A ceiling of 95% or more prints no
+  figure. A question about a score keeps the luck of one read, and its page says so. The range is at 95%, where a
+  question's was at 90%, and holds every gap no read so far has ruled out, so it is wider; it is drawn where every case
+  moved alike too.
+- Where the earlier cases and the later ones disagree, it calls nothing, draws no range and keeps the control. Run it
+  again as a new comparison: more cases cannot settle it. With one true gap throughout, at most 1.5% of comparisons came
+  to this.
+- A switch advised before the gap is called says so: "Advice: switch to v2, though the gap could still be luck." The
+  advice takes evidence of 3, a call 20.
+- With no question asked, the advice counts every comparison tested together, as the word beside it does: a switch takes
+  moderate evidence, or strong with `undo="hard"`, and never weak. It counted the candidates alone, so over two graders
+  it could advise a switch on evidence the page called weak. A stored comparison keeps the bar it holds.
+- A question with a margin is advised by its margin, unless the version is called better. A drop shown worse and not
+  shown inside it keeps the control, as its build fails; and so does one that waits for lost trials that could take it
+  past.
+- An open comparison says which way it runs and how sure that is, the same on the print and all over the page: "v3 ahead
+  of v1, but that could be chance", or over 5% to 10% "v3 likely better than v1, not shown", with "; proof pending"
+  where a question is asked. Two that read alike have "no clear difference". It said "v3 ahead of v1, proof pending".
+- **A question asked of a check of the world's state is decided.** An eval whose first check was an expression such as
+  `state.lit == "yes"` never called its question, never advised and never failed the gate. It is now read as any first
+  check is, a stored comparison too, and running it again plays only its new cases. `Result.contrasts()`,
+  `Result.verdicts()` and `Result.gate(readings=...)` take the check as the eval lists it.
+- Read while a case is still to run, a row reads every figure over the same cases, and says how many wait.
+
+**Words, pages and sizes**
+
+- **One word for a gap that is called:** "shown better" or "shown worse" on every page, chart, table, print and exit
+  line, the columns headed "Called" among them. Over 5% to 10% a gap reads "likely worse, not shown", and over 10% "no
+  clear difference". "Clearly", and "likely" at 1% to 5%, are gone. The word follows the call, never the rounded figure;
+  the luck stays beside it, and only a gap that is shown is coloured. A finding's tag reads "(shown)", "(likely, not
+  shown)", "(could be chance)" or "(a lead)". A report stored before is read by the same words.
+- **One head for the range of a change:** "Likely range (adjusted for 16 comparisons)", or "Likely range" where nothing
+  was adjusted, where it gave a percentage. A chart that draws a margin is headed "Range the margin is read on". The
+  Methods state each level, once. What one version did by itself keeps "95% intervals".
+- In a cell a figure follows its word after a comma, "85% · +45 pts (shown better, luck 1%)", and no bracket holds
+  another.
+- "How sure" counts the tests that are shown and says how the rest lean, "Quality: shown worse on 1 of 3 tests, no clear
+  difference on 2", where it said "partly shown" and "partly clear". It opens each line on what it is of where there are
+  several versions, and says which figure the call stands on, among how many comparisons, and at which read.
+- Over a list of comparisons nothing corrects, the page says how many luck alone would make look rare: "If nothing
+  differed, we would expect fewer than 1 of these 18 to reach a luck of 5% or less. 3 did."
+- A comparison whose cases mostly came out the same says how few differed. One on which none did says "No call".
+- A rerun's size is for the test that will read the rerun, at the level of the look that will: 1.1 times the paired t
+  test's, two cases more under 20, given as cases in all. A row held for lost trials, or whose cases disagree, gets no
+  size and says what to do. Two arms apart get no even-chance size (`cases_needed`) under 30 cases. The launch estimate
+  says about how big a gap in the pass rate would be called 4 times in 5.
+- A report writer's eval files the looks it takes: one where every case is launched at once, one a batch under
+  `stop_when="separated"`.
+- Fixed: on a yes/no reading where lower is better, trials nobody read were counted at the wrong end. A margin's label
+  no longer runs into a chart's head.
+
+A person's recorded call made against a campaign's `v3:` fingerprint reads as made on other evidence, though none moved:
+that fingerprint covers what the readings called. Record it again where it matters.
+
+### evals: the statistics certification holds only what a page or a guide tells a reader
+
+**Changed, for maintainers only.** The certification counts 163 claims in 555 shards, where it counted 260 in about 2,300,
+and takes some ten minutes of the pool, where it took 25.
+
+- **Every claim names the sentence it holds,** and `test_stats_certificate.py` fails when those words are gone or give
+  another figure. A claim that held nothing a reader sees is dropped.
+- **A new kind of claim, `states`:** the count must agree with a printed figure to its digits. What the method cannot do is
+  held this way. `above` and `share_below` are gone.
+- **Added.** `shown.*`: at most 1 campaign in 20 calls a gap where versions behave alike, with a control or without; how often a 24-point drop is found
+  on one, five and nine comparisons; the interval; aspects added late, or read on more than was counted for them. `quick.*`: the same for the running score read after
+  every case, with its interval, what it finds and how often it fails a build. `limit.*`: a rare kind of case, a setup that
+  drifts, lost trials, a floor read again and again, a control picked for its result.
+- **Merged into `quick.alike.*`,** which reads the bet after every case: `small-n.once.binary`, `small-n.once.onramp`,
+  `small-n.continued.binary.*`, `small-n.continued.onramp.*`, `small-n.gate.once`, `small-n.gate.separates`,
+  `small-n.late.once`, `small-n.late.separates`, `rereadable.continued`, `watched.drained.horizon-k1` and
+  `watched.drained.horizon-k3`. Merged into `quick.interval.*` and `quick.score-interval.*`: `small-n.interval.misses`,
+  `.misses-low` and `.misses-high`. Merged into `advice.arms.*`, which counts arms already called too:
+  `advice.decided-arms.*`.
+- **Retired:** `small-n.once.skewed` and `small-n.continued.skewed.*`, whose versions are alike only on average, which
+  "better" never promised to cover (`limit.rare.*` counts that, and `open-problems.md` states it); `rereadable.rerun` and
+  `engine.null.3.60.0.25.baseline`, which no sentence states any more.
+- **Dropped, since a claim that is kept answers for them:** `advice.no-better.*.once-8`, `.once-24` and `.once-100` (every look
+  is counted); `luck.*.40.*` but for costs, `luck.range.passfail.40`, `.shares.40`, `.scores.40` and `.costs.12.agrees`;
+  `restated-as-product.small-once`, `.small-gate-once`, `.small-late-once`, `.small-cover`, `.rereadable-continued` and
+  `.rereadable-rerun`; `watched.drained.alike-apart`, `watched.drained.b-slower-4x` and `watched.cut.*`; `engine.null.*` at 20 and
+  60 cases, `engine.null.unpaired.*` at 90% and at 12, 48 and three looks of 30; `engine.drain.*` where the slower version is
+  4 times slower, four of the other eight and every `.separates`; `engine.cut.*`; `engine.second.*` on a grade;
+  `claim-loss.equal-10.*`, `.lopsided-0-30`, `.equal-3` at three and four arms, `.one-repeat` and `.clustered` at two and three,
+  `.sparse-clustered` at three; `claim-read.equal` at three and four arms, `claim-read.mixed` at two and
+  three, `claim-read.mixed-grounded` at every number of arms, `claim-read.lopsided-80-45.lean`. Groundedness at two arms and
+  the last are still tested on every build.
+- **Reworded:** `luck.range.*.agrees` holds the 90% range too. `luck.*.clear`, luck of 1% or less, is now `luck.*.shown`,
+  luck of 5% or less, the edge a page names.
+
+### evals: a report says what is true, and a reader can act on it
+
+What a page counts, how wide its ranges are and what it leaves out were wrong in ways a reader could not see. This wave
+fixes each, and rebuilds a written report's first screen around the decision.
+
+**Upgrade every process that shares a store together.** Once this build has listed or edited a campaign or written a
+report, an earlier build can no longer list campaigns or read reports there until what this build generated is archived and the
+field `listed` is removed from every `eval_analysis` row (`packages/evals/MIGRATIONS.toml`, the upgrade order).
+
+**Added.**
+
+- **A pass is made of the checks that decide it.** An aspect can declare them (`pass_checks`, set with its question or
+  when it is adopted). Every other check a trial was graded on is still reported, once, under "Also graded", and fails no
+  trial. The pass rate, contrasts, advice, floors, A/A checks and rerun sizes all count the same trials. Set on results
+  already stored, it re-reads them with no rerun, and the page says the pass was chosen after the results. The report
+  names the checks and gives each arm's count with every check held.
+  The page counts, by arm, the trials that lack a check their case has.
+- **"Better" and "worse" hold whatever went unread.** A trial that failed a check of its pass has failed. One that failed
+  none and lacks one (a check never recorded, or judging that could not tell or was stopped by the cost cap) is unknown. A
+  claim that one arm passes more often stands only if it holds with those trials all passed and all failed; otherwise the
+  page reads undecided and says how many there were. In simulation two equal arms, one with 30% of its judging lost, read
+  "likely better" up to 40% of the time before, and no more often than with none lost now.
+  Every check, judged dimension and score is read the same way: the trials it was not read on are counted at both ends of
+  its scale, and a direction, a guardrail held or breached, and a bar met or missed stand only where both ends agree.
+  Where only those trials hold a floor or a margin open, the page says to record the checks and gives no number of cases.
+- **A campaign can declare its arms and margins before any run** (`coordinates` on an arm). Each run joins the arm at its
+  levels, a planned comparison no longer reads as set late (#1517), and a declared arm that never ran is named.
+- **A written report opens on the decision**: what to do, how sure, what switching costs, what would change it. One table
+  below draws how big each change could be, with one unit and one word for each result wherever it is said, and says how
+  big a real gap might not show on this many cases. Each candidate has its own line.
+- **What a choice costs a month.** `campaign_create` and `campaign_update` take `volume_per_month`, and a report then says
+  about what the choice costs at that volume, naming what it multiplied. Over several tests it is a range, never a sum
+  (#1126).
+- A claims cell nothing could check for truth (no key fact, case document or web search) carries no false-claims figure and
+  raises `claims_unchecked`; dropped claims raise `claims_dropped` (#1303, #1510).
+- `trials_lost`: a caveat for lost trials. It leads a page only where they could change what it claims (#1180, in part).
+- A comparison run again says what changed since the last one (`Result.changed_since`).
+
+**Changed.**
+
+- **The evals onboarding is rewritten around the reader's own app.** The README starts from your own function. The ladder
+  teaches one habit a rung, and rung 3 asks about the whole invoice. A table says how many cases a comparison takes.
+  `examples/3-invoices/ci.py` now fails a build whose run did not finish: if you copied it, exit by `result.exit_code()`.
+  Rung 2's stronger judge moved to `2-replies/stronger.py`.
+- **A difference luck would give over 10% of the time reads "no clear difference"** (owner ruling, 2026-12-24). One phrase,
+  with no direction and its luck figure beside it, replaces "maybe better", "maybe worse" and "no sign of a difference" on
+  every page, chart, key, listing and cost row. It never says the two are the same. A page-one row luck gives at least half
+  the time prints its figure too, and a long table's last line says which rows it left out and why. Where trials that were
+  not read could turn a difference round, it reads "undecided" with how many. Outcomes, gates, advice and stored values
+  are unchanged. The analyst's skill says the same (a new ledger entry, unmeasured).
+- **Ranges hold their level near the end of a scale.** A mean on a declared range (a 1 to 5 score, a share) and a count
+  reach further on the side a small sample flatters. In simulation a score near its ceiling, stated at 95%, held 86% of
+  the time at 20 cases of 6 tries and now holds 97%. An arm at the top of its scale states a range, and a count that was
+  zero on every case states none (#1183, #1185).
+- **A rerun has one size and a price.** The size is for the strict test that will read the rerun, so about four runs in
+  five of that many cases settle the reading, and the report, its settle figures and a planned step state the same one.
+  Two versions that ran different cases, and a floor on one check, need more cases than was said before; where every case
+  read alike, the report says "at least". The launch estimate and page one each say how big a gap in the pass rate they
+  could miss, and name the test.
+- **A gate's next step asks for enough cases.** A bar on a pass rate is sized for the interval a pass rate is read on. An
+  arm that passed 20 of 20 is told 65 cases against 90%; it was told 27, which could never settle it. A bar above the
+  arm's rate asks for somewhat fewer than before.
+- Money prints one way: cents under $100, whole dollars from $100, `under $0.01` below a cent. One cost gap reads one size
+  everywhere.
+- "Costs less" adds, once a page, that a rare, very dear reply could be missed at this many cases.
+- Judge agreement is stated as counts of verdicts, never a kappa, and a page says "We have no record of a person checking
+  the judge's scoring" where that is all that is known (#1254, #1208, #1231).
+- Advice reads a question's margin on the first grader's own scale, and an undecided claim share says about how many cases
+  would decide it in four runs of five. The default gate of a build also fails on strong evidence that a candidate is
+  worse where the advice is to keep the control.
+- Every pass count over graded trials says how many were not graded (#1211). Trials are listed by their case's place in
+  the run's list, so a host campaign's T numbers may change (#1243).
+- The instructions a report's writer and editor follow say all of this; their digests move, unmeasured.
+
+**Fixed.**
+
+- **A version that crashes no longer looks better for it.** A trial the arm failed (it raised, its model refused, it ran out
+  of time) is counted at both ends of every check, score and judged dimension it was not read on. It vanished from them
+  before, and a version that crashed on 24 of 80 cases was told "switch", passed its gate and held its guardrail. Pages say
+  the other side failed on a case, where they said it never ran it. No average changes.
+  A bar counts them on a case every arm failed every time, too. A model that refused the same 6 of 10 cases in every slot
+  of a schedule cleared its bar on the other 4, and the host was told nothing.
+  A measure with no declared range has no ends to count them at, so it now makes no claim in favour of a version that
+  failed: the comparison and the bar read undecided, say how many failed, and ask for a range. A claim against that
+  version stands.
+- A floor on a lower-is-better check gets the status its opposite would: its unread trials were counted from the wrong end.
+- A measure with no declared range says how many trials it was read without, on its comparison, its bar and in a gate.
+- A page whose comparisons the stricter test all leaves undecided opened with "no clear difference on any reading" over a
+  cost gap luck was unlikely to give. The line names that cost. Under 8 cases it says they are too few to tell.
+- Past 500 trials an aspect, the Cases table left cases out, called cases that had run "no usable trial", and could hide
+  every regression. Every per-case reading counts all trials, and the page says how many it lists. A larger campaign frozen
+  before this build does not hold what each case came to, so its page says so: analyze it again to see its cases (#1226).
+- A comparison read more than once states no confidence level that repeated reading has spent. A look is a decision to
+  collect evidence: runs launched together are one, and so are runs removed and put back (#1218, #1244 to #1247).
+- Listing analyses and campaigns no longer reads their evidence, and `analyses_list`, `insights_list` and
+  `claim_reads_list` page (#1385, #1171 item 1, #1654, #1660 in part).
+- A comparison run again after a `Model.prompt` arm, a `Log`'s outputs or a judge's settings were edited starts a new
+  comparison naming what changed, where it repeated the old version's advice.
+- A report goes on when one read tool breaks: the model is told, and the log, a gap and the page's foot name the tool. The
+  same tool breaking twice ends it (#1635). An id only code printed is logged and noted for the operator, and no longer
+  refuses a paid report (#1632).
+- A stored report naming an arm its input no longer holds draws its first screen, where it raised a `KeyError`.
+- Over several aspects, `cost.gap.….per_1k` and `.multiple` read from the least to the most, and a price names the aspect
+  it is read on (#1126).
+- **A build gate never passes on results about code that has changed since.** Where a runner's or a grader's code is
+  known to have changed after cases the result reads ran, every gate fails (exit 4) and says to run it under a new name.
+  Where that is only not known, the verdicts decide and the gate says so under its outcome, naming the file that was
+  edited.
+- A tool or grader added or removed is said as a change; editing, adding or removing a judge's `case_material` starts a new
+  comparison, as editing its rubric does.
+- Whether a runner's or a grader's code changed is read from its files as written. It changed where its definition, or a
+  statement of its own file that it reaches by name, was edited. Where another file of yours that it may depend on was
+  edited, or a setting the eval's own file makes as it starts, or what an arm was built with (a factory's or an object's
+  argument), the print, the page and the gate say it
+  is not known, naming the file, and the gate is decided by its verdicts. A case added beside a plain function says
+  nothing.
+- A report its last review cleared is stored when the package's own code breaks in the optional revision after it.
+- A second control (`against`) keeps the table of what each version was sent. `gate --help` breaks no outcome at a hyphen.
+- An arm with no graded trial prints no pass rate and no change, where it printed 100%.
+- A pass-rate bar that lost trials could turn leads the page with that, and a caveat on lost trials says what to do by what
+  lost them. A proposed bar on a score or a share is set from the narrower t interval, so it catches a real fall.
+- **A cost reads per 1,000,000 where cents cannot tell its family apart:** where, per 1,000, any of its amounts is under a
+  cent, all are under ten cents, or, all under a dollar, a change or a range's end beside them is under a cent. An arm at
+  $0.03 beside one at $3.48 stays per 1,000. Where a report's prose types the count itself, the amount is written on that
+  count. An axis never prints one label at two ticks. Where a comparison holds no level of its own, its change is the
+  difference of the two figures printed.
+- A comparison of 1,024 cases or more no longer ends in a traceback once every call is paid for, and one stored by a run that
+  crashed there can be read. Two arms on different cases that each cost one flat amount no longer crash at 520 a side.
+- Two arms over the same cases read one rerun size with a control or without. With none, the size ignored that the cases
+  were shared and asked for far more (1,173 where 376 would do). Two candidates beside a control are still counted as if
+  they ran different cases, and the row says so.
+- A campaign with no control: page one says how big a gap its cases could miss and how far an arm run twice read apart, as
+  a control's does; the setting compared is no longer printed as a caveat on its own comparison, and one that moved with
+  another names the arms it moved on. "The pick is the best of several candidates" prints only where a report recommends
+  one or leans to one, and only there must a report list it.
+- "What would change this" takes a stored condition only where it finishes an "if". One that says what its caveat bears on
+  ("Only for the low-reasoning alternative") stays beside the caveat as a sentence of its own, the next is read, and the
+  editor is told of one in a new report.
+- "What switching costs" names the tests whose cost gap is not shown. It no longer says "depending on the test" of gaps
+  that are alike, or "about under $0.01".
+- **A report's arm colours stay apart for a colour-blind reader** (owner ruling, 2026-12-24). The first two candidates' blue
+  and magenta read as two like blues to a reader without red cones, and past two candidates several pairs read as one
+  colour. The slots keep their names (blue, magenta, teal, indigo, violet) and take new values in both themes; any two,
+  and any one and the control's gray, are measured apart by a test. On the dark theme a tag's letter is dark where that
+  reads better. A host that copied the values takes the new ones from `kit.css`.
+- On a phone, a judged measure's figure is named where several candidates are compared.
+- A check an aspect graded on an arm whose results are kept apart there says so, where it said "not graded".
+
+### evals: a report is not made a draft by its editor's change of mind (#1675)
+
+**Changed.**
+
+- Every review after the first is now also sent the findings its earlier reviews resolved, with their words. A review
+  was sent the previous review's findings only, so by the third it could not see what the first had asked the analyst
+  to write, and raised a `must_fix` against its own prescribed wording as a new finding.
+- A finding may name the resolved finding it reverses (`reverses` in the editor's answer, `ReportFinding.reverses` in
+  the stored record and in each review of the generation record). Such a finding blocks nothing, at either severity:
+  it is sent back while a revision remains, the analyst told which finding it reverses, and after the last revision
+  the report is stored finished with the finding listed open. A report was stored as a draft
+  (`stored_with_findings`) on it. Any other `must_fix` still makes a draft. Code checks only that the id names one of
+  the editor's own findings, first raised in an earlier round and no longer open; an answer that names any other is
+  asked for again. Only the review that first raises a finding says what it reverses: a finding already open cannot
+  become a reversal, and one that continues a reversal keeps it.
+- The writer eval's "Must-fix findings open" leaves out a `must_fix` that names what it reverses, so a writer is not
+  marked down for doing what its editor asked.
+- A finished report (`ending` `stored`) may therefore carry a `must_fix` finding, where it names what it reverses.
+  A host that reads `EvalReportDoc.findings` to decide what to show keeps reading `draft`.
+- The editor's instructions hold wording the editor proposes to the rules it reviews by, and its lists hold a headline
+  to both sides of the trade its call rests on. The writer's instructions for the headline say the same: what happened
+  on what the question is decided on, over every measure of it, as well as the cost; with several candidates, of the
+  one the call picks or of all; with no control, a call its gates or targets decide stated as they read, and a
+  reading against the reference arm as a lead, never that one came out on top. The worked example of that campaign (`exemplars/kairo-round-b.md`) taught the headline and the
+  "cost about the same" wording the editor then refused; both are corrected. The skill's digest moves; its
+  ledger entry is unmeasured.
+
+**Hosts.** A report stored by this build may carry `reverses` on a finding, at report document schema 15 still. A build
+before this one refuses that record on read, since a finding is a closed object: upgrade every reader before a writer.
+
+**Fixed, in the page one that reads at a glance (below).**
+
+- A draft whose `compare.arms` names an arm the snapshot does not hold, beside an entry on what is gained or lost, is
+  sent back with the `compare.arms` fault. The heading over page one's entries raised a `KeyError` on it, so
+  `report_check` and the writer's check raised.
+- The facts the editor is sent name one of page one's entries by its printed title (and, where two share a title,
+  by how each begins). They named it by its index in the document, which the page no longer prints in that order,
+  so a finding could send the analyst to another entry.
+
+### evals: a written report says what each aspect tests
+
+**Added.**
+
+- `ReportDoc.tests`: a line for each aspect saying what it tests, for a reader who has never seen the eval, printed between
+  the headline and the table with how many checks a trial has to meet (code's count, off the aspect's pass rule). The report
+  writer writes it from the eval's own intent and description, so an eval of any kind gets one with nothing filled in for it.
+- A new report that leaves out the line of an aspect whose eval states a definition is refused by the page's check, naming the
+  aspect. A snapshot frozen before this build holds no definition, and asks for none.
+- `AnalysisContextBundle.definition`, `ReportInput`'s `Aspect.definition` and `campaign_overview`'s aspect row carry the
+  definition. It is in no bundle fingerprint. It is part of a report input's digest, so a campaign frozen before this build,
+  or before its eval's words were corrected, freezes as a new snapshot, and a report written again says what was tested.
+
+**Upgrade order.** `REPORT_DOC_SCHEMA_VERSION` stays 15: a report stored before this build reads and draws as it did, without
+the lines, where a bump would have dropped every one. The report document has no minor version, so a build before this one
+refuses a report that carries the lines, and a snapshot that carries a definition, as an extra field, without naming a
+version. Upgrade every process that reads reports or snapshots before the first snapshot is frozen on this build; after one
+is, a rollback past this build cannot read it.
+
+### evals: page one of a written report reads at a glance
+
+**Changed.**
+
+- Page one's entries are a label column and a text column with a rule between two, in place of same-size paragraphs, and the
+  caveat to weigh first stands in a box of its own. On a phone a label stands over its text.
+- The entries sit under a heading that says what they are read about: `What switching to <candidate> would change` for one
+  candidate against the control, `What switching from <control> would change` for more, `How the options differ` with no control. It
+  is code's, read off the comparison, not a line the writer fills (`DocPage.decision_title`, empty where no entry says a
+  gain or a loss).
+- The `in_its_favour` and `against_it` entries are titled `What gets better` and `What gets worse` (`In favour` and `Against` with
+  no control), and come first. The slot keys are unchanged, and so is a title the writer gave.
+- Headings use the body's faces. The stack named IBM Plex Sans Condensed, which no page ships, then Arial Narrow, so most
+  readers saw squeezed headings.
+- On the script-free page, one of two panels is drawn for the half row it fills, where it was a quarter-row drawing enlarged.
+- A row of chart panels fills its width: three panels no longer leave room for a fourth. A panel per aspect is titled with a
+  capital, as the tables name it.
+
+### evals: a recording refuses a client asking for another temperature (#1659)
+
+**Changed.**
+
+- A recording holds one model at one temperature, and a client that asks for another is now refused as a
+  `RecordingRefused` on a plain replay too. A call recorded at 0.7 was served to `Model(..., temperature=0.2,
+  recording=...)` and scored as the 0.2 model's. The refusal comes as each call is asked, before a held call is served
+  and before anything is sent, and a runner that catches it still fails its cell and the run.
+- `THREETEARS_EVALS_RECORD=missing` and `THREETEARS_EVALS_RECORD=1` refuse the same client before it sends. It was sent, billed, and only then refused,
+  so a rerun paid again. The check reads what the client holds of the file (what it read when it was built, and what
+  it has written): of two `Model`s at two temperatures built on one file that holds nothing yet, the second is still
+  refused only once its first answer is appended, paid for. Give each its own file. A recording client is refused
+  on the calls it holds, so one built over a file that another client then removes or replaces is refused on the old
+  file's temperature (#1672).
+- A client that names no temperature still replays a recording whatever its calls were sent at. Recording, it is
+  refused the call the file lacks where the file's calls were sent at one, before sending: the answer would report none
+  and could not be kept.
+- A `Model` given to `Clients` as a role's settings is never refused for the temperature it states or lacks: it sends
+  nothing, and the models built from it are checked at the engine's temperature.
+- `RecordedCompletions.record`, `record_missing` and `replay` take `temperature=`, the temperature the client's
+  requests carry (`None`: it names none; leave it unsaid where the client or its provider may send another than it
+  was set to). A string other than `"unstated"` that is no number is refused with a `ValueError`. A recorder told nothing holds its client to the file by what its answers report, as
+  before; an attribute of the client's is never read. A `Model` built with `recording=` tells its own recorder; a
+  `Model` you wrap in a recorder yourself is told nothing unless you pass it.
+- `RecordingRefused.paid` is the completion a call returned before the recording refused to keep it, or `None`.
+
+**Fixed.** A candidate's call sent through a `Model`, paid for and then refused by its recording (a client asking for
+a temperature over a file sent none, where only sending shows whether the model takes one) was missing from the run's
+spend. It is on the failed cell's record and in the run's total. A judge's call refused the same way is still not
+counted.
+
+**Hosts.** An offline run that replayed a recording through a client stating another temperature than the recording's
+now fails, naming both. Build the client at the recording's temperature, or record it into a file of its own.
+
+### evals: a run launched in a world its host filled in can be judged again
+
+**Fixed.** A host may hand a launch its template with the world's defaults filled in, which the stored template never
+states. The run froze that world and digested the filled-in template, so every later reader took the stored template
+for edited: `rejudge_result`, a second judge, a judge repeat, the judge drift and temperature checks were refused
+("was edited in what run ... measured"), and a run summary dropped its intent. Whether a template was edited since a
+run is now asked with the world read off the run's own frozen copy (`resolved_world_seed`,
+`resolved_ambient_perturbation_turns`), never off the template.
+
+**Changed.** An edit to a stored template's world seed alone no longer refuses a re-judge of a run launched before
+it: no re-judge seeds a candidate, and the run holds the world it ran in. A take-up of an unfinished run still refuses
+it, since it compares the run with a fresh launch.
+
+The jobs conformance kit's happy paths for `result_regrade_claims`, `claim_read_repeat` and `claim_recheck` copy the
+sample run onto a copy of its template, and stamped the copy with a digest of the stored template alone, so on such
+a host they were refused the same way. A run's digest now has one definition,
+`threetears.evals.kernel.template_content.run_template_digest`, which the launch, the kit and the reader share.
+
+### evals: a written report says how likely luck is, on a short page one
+
+**Changed.**
+
+- A report's evidence holds, for every comparison on each aspect, how often luck alone would give the gap between two
+  identical arms and the range the difference could have by the same reading. A page says what each comes to in one of three
+  words, explained once ("One word for a gap that is called", above).
+- Page one is drawn by code from what the document names: one comparison table against the control, at most four
+  entries, the caveats code ranks, and a line for what stopped or is missing. It is refused past its caps, and a
+  headline past 90 characters is refused where it is written.
+- The appendix is a list of closed folds to look things up in: each comparison with its luck, what a cost is made of,
+  what favours each arm, what a pass is, and settings in words.
+- A campaign with no control compares its arms case by case, against the reference or in pairs, and gets a page one.
+- An arm is named by what it was set to: a setting a run left alone reads as not changed (a host says what that means
+  with `UnsetMeans`), an arm nobody labelled is named by what it changed, and the one setting an arm moved is the change
+  under test, never its confound.
+- The evidence says what each arm's cost is made of and which aspects a criterion was set late on; a cost gap reads as
+  a multiple of the control's, with a set rate said up front.
+- The analyst's and the editor's instructions ask first what the campaign was run to learn, say how sure a finding is
+  once, and sort a finding from a lead. No check or fact reads a document's words: the editor is given the luck of what
+  each field says, by the keys it cites.
+- Report documents move to `REPORT_DOC_SCHEMA_VERSION` 15 (`MIGRATIONS.toml`): a document stored at 14 is refused on
+  read and its campaign is served the code-only page until the report is generated again.
+- `threetears.evals.kernel.host.UnsetMeans` and `threetears.evals.schema.EvalBaseModel` are host contract.
+- The statistics certification holds the luck figure's rates between identical arms, and its range. Costs are certified at
+  11% and 5.5%, the levels plus a stated tolerance. Not certified: the rule that withholds the figure on uneven trials.
+- The luck figure is withheld where one arm's values are one and a half times as noisy as the other's for being
+  averaged over fewer trials (six a case against four, three against two), as it was only past that: there it read 10%
+  or less about 10.3% to 10.7% of the time on skewed costs. The luck beside a control run twice is withheld by the same
+  rule.
+- Three exemplar notes of the analyst skill say why their page one has no table (the call compares no two arms), where
+  they said the campaign has no control. The skill's digest changes, so a recording keyed by the old one does not
+  replay against it.
+
+**Fixed.** `levers_effects` raised on a setting only a candidate states; it reads it as unstated on the control (#1634).
+
+The luck beside each part of a cost, and each part's share of the gap, are withheld wherever the luck of the whole cost is:
+where the two arms ran too different numbers of repeats. A page printed them while it withheld the cost's own.
+
+### evals: a page with no written report says how likely luck is
+
+**Changed.** Code's own campaign and aspect pages, the quick print and the exit line say a change by how often luck alone
+would do it, in the words and by the reader a written report uses, where they said the evidence could not tell two arms
+apart. One line near the top explains the figure. A row draws its likely range; where a margin is declared it draws the
+stricter interval, which the margin is read on. The stricter test's interval, adjusted p and call sit together in the fold
+under the table. No verdict, gate, floor, margin or stored value moves. `CampaignLine.outcome_short` reads `Undecided`
+where it read `Cannot tell apart`.
+
+**Fixed.** The likely range of a cost under a billionth of a dollar ran backwards: its step was matched by a fixed amount,
+which took every such cost for none.
+
+An aspect's own page says why a change holds no luck figure where its arms ran different numbers of repeats, in a line
+under the contrasts table. It printed "no luck figure" and gave no reason.
+
+### evals: the statistics certification can check the claims some jobs count
+
+**Added.** `packages/evals/scripts/certify_stats.py --jobs <job>,<job>` runs only the shards of the jobs named
+(`Shard.job`), judges the claims they count as a whole run would, and exits 1 if one does not hold. It is for a change
+to the runner, the engine or the store, which can move a count: `--jobs engine-drained,engine-counted,equivalence,quick-watched,claim-loss,claim-read` checks every claim counted
+through the product.
+
+### evals: an estimate says what its launch will do (#1620, #1621, #1622, #1615, #1617, #1413, #1411)
+
+**Changed:**
+
+- `launch_estimate` refuses a metered-call ceiling its launch would refuse, in the same words, and the kind reads the
+  launch's cell deadline, latency declaration and arm schedule while it is estimated (#1620).
+- An estimate given a case count reads the kind's notices and prices its largest call at that count, not at the plan's
+  own (#1621).
+- A resumed run's kind reads the spend mode and the schedule the run was launched under. It read `apparatus` before,
+  whatever the run's mode. A run stored before runs recorded a mode is still taken up as `apparatus`. A launch whose
+  runs record different modes or schedules is refused, naming each; take those runs up one at a time (#1615).
+- `spend_by_mode(since=...)` reads the runs in the window, not the scope's whole history. The figures are the same. A
+  run before the window that this build cannot read no longer fails the call; one inside it still does (#1622).
+- An unpriced estimate names every reason it found, and the closest priced run of any revision or sibling (#1413). No
+  price and no refusal moves.
+
+**Added:**
+
+- `threetears.evals.schema.QUERY_UNIT` (host contract), the unit a web search port's searches are billed in. A host
+  that counts its searches selects spend rows by this name in place of its own copy of the word (#1617).
+- `EvalRun.results_priced` (core minor 15.42, optional), whether any result the run stored carries a cost. An estimate
+  reads it to find the closest priced run without reading results. A run stored before it is counted as before, so
+  nothing needs a backfill (#1411).
+
+### evals: definitions, seeds and declarations refuse the right things (#1627, #1223, #1299, #1358, #1359, #1176, #1302, #1551, #1298, #1290, #1316)
+
+**Fixed:**
+
+- A run can still be re-judged, second-judged and judge-repeated after its template is reset. A reset stamped the
+  revision it archived as edited, and every earlier run was then refused. Revisions an earlier reset stamped read as
+  unedited again, for every run that froze its template's digest (#1627).
+- A run whose template holds a goal check the current grammar refuses can be re-judged, second-judged and have its
+  claims re-graded. It read as edited, since the launch froze the template without that check.
+- A case set over template cases the host's own older seed stored reads `current`, not `customized` (#1359).
+- The seed mints no case set over a case an operator archived. It names the set under `archived` on every boot, and
+  leaves a set already stored as it is (#1358).
+- A claims-only eval can lead with a claim or unit reading in `measure_order`, and the refusal of an unknown name lists
+  them (#1302).
+- A reference key keeps two facts that differ in any field (#1290).
+
+**Changed, for hosts:**
+
+- `update_template` refuses, with a `ConflictError`, an edit of what a template measures once a run was launched from it.
+  Change the corpus and reset the template, or create a new one. Its name, description, archive flag, presentation
+  names and each dimension's `judge` are still edited in place, and so is anything on a template no run used (#1223).
+- A rubric or unit dimension may not take the name of a measure the host or the engine describes. The clash is refused,
+  by name, where the template is written and again where it launches: rename one of the two (#1299).
+- Every host measure must declare a `family`. A registry holding one that does not is refused at startup, by name.
+  Declare `family="mechanical"` for a number code computes. The engine's own answer for a name nobody describes is
+  not a declaration and still registers (#1298).
+- `primary_readings` refuses a claim, unit or derived reading with no better end, since no contrast on it could decide.
+  Campaigns already stored still read (#1551).
+
+**Added:**
+
+- `SeedOutcome.presentation_skipped` and `DefinitionReset.presentation_skipped`: each presentation name of the corpus a
+  stored template could not be given, with why (#1176).
+- `EntityExtractor(mark_declined=True)` has the model say which names a text only declines. The grade lists them in
+  `SetGrade.declined_names` and credits nothing for them. It is off by default; on, the extractor's identity differs, so
+  its sets never pool with sets listed without it (#1316).
+
+### evals: a quick eval refuses what it cannot grade, and files an interrupted comparison once (#1216, #1215, #1230, #1266, #1281)
+
+**Added:** `Eval` takes `cell_timeout_s=`, how many seconds one cell may take, 600 unless stated (#1230).
+
+**Fixed:**
+
+- A graded field no answer carried is refused even when the answers are stored as their `repr`, and the first line says
+  when every answer was `None` (#1215).
+- A runner with no name is refused when the eval is built (#1216).
+- A grader's repeated error is printed once, with its count (#1216).
+- `contrasts()` gives no advice where the print gives none (#1281).
+- An interrupted comparison is filed once, or stderr says it was not. One interrupted while its judge's examples were
+  being graded was left unfiled without a word (#1266).
+- A comparison that cannot continue its earlier runs, and so runs every case afresh, keeps its `Claims` grader. The fresh
+  launch had dropped it.
+
+### evals: a recording takes only the calls it lacks, and a replay miss always fails the run (#1227, #1222)
+
+**Added:** `THREETEARS_EVALS_RECORD=missing`, and `RecordedCompletions.record_missing` for a client a host wires itself, replay every call
+a recording holds and record only the ones it lacks. No recorded answer changes (#1227).
+
+**Changed:**
+
+- A replay miss fails its cell and the run even when the runner catches it, for recorded completions, tool turns and web
+  searches. Before, the runner's fallback was scored as the model's answer (#1227).
+- A miss names `THREETEARS_EVALS_RECORD=missing`, and says so when the missed call is one the package makes itself, such as a judge's
+  grading. Outside a run it exits 2, not 3 with a traceback (#1227).
+
+**For hosts:** a judged eval with `examples` whose recording was made before 0.95.0 lacks the calls that grade the
+examples. Run it once with `THREETEARS_EVALS_RECORD=missing` (#1227).
+
+**Maintainers only:** a stale list of what a host imports is caught before a release, given a checkout of the host;
+`docs/releasing.md` says how (#1222).
+
+### evals: two processes changing one campaign keep both changes (#1485)
+
+**Fixed:** a campaign is saved only if nothing wrote it since it was read. Otherwise it is read again and the change is
+made to what is there now. A write that keeps losing raises `ConflictError`, naming the campaign, and nothing was
+written. Before, two processes sharing a store could each save a whole campaign, and one change was lost silently.
+
+**For hosts:** a host's own `CampaignStore` or `CurationStore` adds `load_campaign_with_etag` and takes `if_match` on
+`save_campaign`. A host on `EvalStorage` changes nothing.
+
+### evals: blind reads keep what was paid for (#1590, #1573, #1484, #1234, #1233, #1235)
+
+**Upgrade order, for hosts:** upgrade every process before running another model review of a blind read, and do not
+roll back past this build once one has run. A model reviewer's rating written by this build is refused by an older
+one, and there a query that loads one fails (durable minor 17.23). People's ratings, and every rating already stored,
+are untouched (#1235).
+
+**Fixed:**
+
+- A model reviewer's rating names its blind read (`source`, `blind_read:<id>`) and the model that served it
+  (`served_model`), and a later read's rating no longer replaces an earlier one's (#1235).
+- A cancelled or timed-out `blind_read_review` keeps every answer it paid for: each is stored as it arrives (#1590).
+- A blind read or a claim read whose job record is gone, as after a core reset, can be reviewed or repeated again
+  (#1590).
+- Two `blind_read_review` or `claim_read_repeat` calls made at once on one read start one paid job. The other is
+  refused, having spent nothing, and leaves a failed job record.
+- Recorded web searches replay the pages they were graded on: two cells that search one query at once are both judged on
+  the pages recorded first, and a page holding a Unicode line separator can be read back (#1590).
+- A labels file Excel saved as "CSV UTF-8" keeps its place in the draw. A file with no `item` column is refused, naming
+  it, and a very long answer is read (#1573, #1590).
+- No cell of a blind-read sheet runs as a formula: an answer or case material that starts like one is written behind an
+  apostrophe, which `read_labels` takes off again (#1573).
+
+**Changed, for hosts:** `blind_reads_list` returns one page, 100 reads unless `limit` says otherwise, and `next`, the
+`cursor` of the page after. A caller that wants every read follows `next` until it is None. The storage call
+`query_blind_reads` still returns every read (#1233).
+
+**Added:** `blind_read_get` says, of a closed read, how many of its ratings are stored (`ratings_stored`) and names each
+missing one (`ratings_missing`). Closing the read again writes those that can be written (#1234).
+
+### evals: jobs, re-grades and schedules say what happened (#1516, #1636, #1267, #1274, #1272, #1633, #1613, #1392)
+
+**Added:** `job_poll` says why a report was refused (`refusals`) and when a cancel was asked (`cancel_requested_at`). Both
+are left out when there is nothing to say (#1633, #1274).
+
+**Fixed:**
+
+- A re-grade whose store stops answering gives up within its guard's lease (#1516).
+- A schedule stored with a bar window under 2 or a blank behaviour still reads, and a window under 2 pools 2. Before, one
+  such schedule left its whole scope unticked (#1392).
+
+**For hosts:** `schedule_create` and `schedule_update` now refuse a behaviour that is only whitespace, beside an empty one
+and a window under 2 (#1392).
+
+### evals: bars, history and watches read the right readings (#1184, #1367, #1389, #1390, #1255, #1256, #1574, #1273, #932, #1200)
+
+**Fixed:**
+
+- A proposed bar on a cost or a latency is seeded from the clustered t interval, not the wider skewed one, which on a
+  few skewed cases put the bar at many times the mean. Bars already registered do not move (#1184).
+- History and watches on a host's elapsed-time measures leave out readings taken while other cells ran, and say so
+  (#1367).
+- A watch on a rubric dimension or a dual axis skips the runs never judged on it when it reads its judges' tiers
+  (part of #1389).
+- A writer cell the package's own code broke is excluded, not scored against the candidate (#1255).
+- The published action schema shows that `control_from_run_id` accepts null (#1256).
+
+### evals: the report kit's render check draws only the pages that fail (#1541, #1532, #1531, #1494, #1535)
+
+**Changed:** `docs/eval-report-kit/scripts/check.py` writes a page picture only for a render that fails, so a passing
+check needs far less memory. `--out DIR` still writes every render's, and `--failures DIR` names where the failing ones
+go. A render that raises names its page and width.
+
+### evals: a web budget says when a wide page can stop the check (#1500)
+
+**Documentation:** `WebBudget.page_chars` says that, under a cost cap, a page in text wider than four bytes a character
+can stop the web check at the criterion's hold: the claims left are skipped, never lost.
+
+### evals: what six names a host builds or calls now do
+
+No signature moves. Each is a change a host may see where it uses the name.
+
+- **`WriterEval`** files its campaign with the readings a promotion is held back by (the pass rate, the writer's own
+  measures, and each dimension the page is judged on) and with the number of batches it may launch. A candidate shown
+  worse on any of those readings is now held back, and a verdict allows for being read after each batch. The run fails
+  with `NotFoundError` when its template was removed meanwhile. Refusals print a cap or a budget as it was set.
+- **`WriterResult`** prints a measure as the campaign page does, so a figure may show fewer decimals (0.4 for 0.43). A
+  test that matches the printed text takes the new form.
+- **`SetGrader`** never matches or credits an entity marked `declined`: the grade lists it in `declined_names`. Nothing
+  changes for a host whose extractor does not mark them (`mark_declined`, off by default).
+- **`RecordedWebSearch`**: when two cells search one query at once, both get the pages the recording holds. A search the
+  recording lacks fails its cell even when the runner catches the refusal.
+- **`ScheduleTicker`** prints the day cap in its refusal as it was set.
+- **`ScheduleBars`** no longer refuses a blank `behavior` or a `window` under 2 when it is built: `schedule_create` and
+  `schedule_update` refuse them. A stored schedule that holds one now reads, and its window counts as 2, where one such
+  schedule stopped its whole scope. A host that built `ScheduleBars` to validate input calls the operation instead.
+
+### evals tooling: the statistics simulations are run by choice, and no tag waits on them
+
+**Removed, for maintainers only:** the committed statistics certificate, its staleness rule,
+`scripts/check-stats-certificate.py`, its release step and its pre-push hook. The fast guards check the formulas on
+every build. `certify_stats.py` prints each claim's count, bounds and whether it holds, and exits 1 if one does not. Run
+it when a statistical method changes or a claim is added. Run `./scripts/install-hooks.sh` once per clone to remove the
+old hook. Hosts need do nothing.
+
+### evals: a web step cut short says so, and the statistics certificate can be trusted (#1604, #1576, #1561)
+
+**Fixed:** under `nominate = "uncited"`, the `claims_web_skipped` caveat ("resume or rerun") now also counts a claim the
+cost cap, the criterion's hold or the deadline cut. Claims past `max_checked_per_cell` still raise no caveat, since a
+rerun would skip them again. A claim says so in a new optional field, `GradedClaim.web_cut` (core minor 15.41); grades
+stored before it read as they did. No fingerprint moves and no host action is needed.
+
+**Fixed, maintainers only:** `certify_stats.py` refuses a certificate when a shard fails an assertion and then passes on a
+retry, records the files as they were sent, and takes `--run-hours` for a busy pool. The engine take-up simulations draw
+each coin from its own seed, so a drained comparison gives the same counts on every run.
+
+### evals: a host's claim reader sees each claim's web check (#1603)
+
+**Added:** `ViewedClaim.web` (`threetears.evals.kernel.host`, provisional), the claim's stored web check: `checked`,
+`skipped_cap` (nominated and not checked: past the cell's web budget, the cost cap or the deadline, or no stored check
+in a re-grade), `lost` (left by a failed web step, which a re-judge finishes) or `none`. A restatement reads its
+original's. It defaults to `none`, so a view a host builds itself still constructs.
+
+A host's share of confirmed claims can now leave out the claims the web never got to check, so an arm that states
+more specific claims, and so runs past `max_checked_per_cell` more often, stops reading worse for that alone. Such a
+reading is the host's own, over the host's own population. The engine's claim counts (`<c>_undetermined`, `<c>_true`)
+are over every asserted world claim, specific or not, so they share no denominator with a host share over the
+specific ones, and a count derived by dividing one by the other comes out too large.
+
+**Changed:** launch's synthetic world claim now reads `skipped_cap`, so a reader whose share over the claims checked
+has nothing to divide by fails at launch, by name, before any spend.
+
+**Consumer note:** declare the new reading as a derived measure and re-measure finished runs
+(`threetears.evals.run.remeasure_run`): a measure a run never recorded is read from each cell's stored grade, with no
+model call. A host whose existing reader comes to read `web` raises that measure's `definition_revision`.
+
+### evals: a claim criterion can send undoubted claims no case evidence cites to the web check (#1587)
+
+**Added**, opt-in. A world claim that no case evidence cites and that the judge did not doubt read `unverifiable`
+and was never searched, so a no-key arm stayed undecided on most of its true claims. A criterion's web budget can now
+opt in with `WebBudget.nominate = "uncited"` (the default, `"doubted"`, keeps today's behaviour):
+
+- The claims the judge doubts still take the budget first, spread across the cell's units as before. What is left of
+  `max_checked_per_cell` then goes to every other claim no case evidence cites, spread the same way. A claim that case
+  evidence cites, for or against, is never searched.
+- Before the web decides it, such a claim gets the second look a doubted one gets: if it names a key entity, it joins
+  the cell's re-ask, shown that entity's key facts. A key fact the re-ask cites decides it from the case before any
+  web page can, and the web never checks it. One the re-ask cites nothing for goes on to the web, as a doubted claim
+  does. In an arm with no key facts nothing changes.
+- Such a claim is graded by the web as a doubted one is (`true_ungrounded`, `contradicted` or `unverifiable`) and
+  stored with `GradedClaim.nominated_by = "criterion"` (`"judge"` still means the judge doubted it). Readings are
+  unchanged in formula and count it as any nominated claim: `web_checked`, `web_skipped` and `web_units` include it.
+  Their descriptions now say a claim is nominated by the judge's doubt or by the criterion's opt-in.
+- **Cost:** more searches and web calls per cell, up to the cap you already set. The cell's reserved worst case is the
+  same either way, since it was always `max_checked_per_cell` checks. In a keyed arm, the re-ask's one call per cell
+  is made in more cells, within the ceiling already reserved for it. Its items share the truth step's repair budget
+  (`max_items_per_cell`), so a cell with many failing re-ask items can lose the criterion where it did not before.
+- **Fingerprint:** an opted-in criterion grades under a new fingerprint, so its cells never pool with runs graded
+  before the switch. A criterion that does not opt in keeps its fingerprint, and its documents are byte for byte as
+  before. Re-grades over stored checks, repeats and a finished lost web step nominate as the first grade did.
+
+**For hosts:** schema core 15.39 and durable 17.22. A build before them keeps the new template field and refuses to
+launch the criterion by name. It also refuses, by name (`nominated_by`), a trace graded under `"uncited"`, so deploy
+this build everywhere before you opt in, and do not roll back past it once you have. Traces from criteria that do not
+opt in read under older builds as before. If you match `nominated_by` exhaustively, add `"criterion"`.
+
+### evals: a claim criterion says why its undetermined claims are undetermined (#1587)
+
+**Added:** five diagnostic readings that split `<c>_undetermined` by cause and add up to it, so a reader can tell how
+much of it more search would reach. Each asserted claim that reads `unverifiable` counts under the first cause that
+holds for it:
+
+- `<c>_undetermined_conflict`: case evidence both supports and contradicts it. No web check reaches it.
+- `<c>_undetermined_unsettled`: checked on the web, which did not settle it. More budget does not reach it.
+- `<c>_undetermined_skipped`: nominated and not checked (past the cell's budget, the cost cap or the deadline, or a
+  re-grade with no stored check to read). More budget, or a new live run, reaches it.
+- `<c>_undetermined_lost`: left undecided by a failed web step. A re-judge, which finishes the step, reaches it.
+- `<c>_undetermined_unsearched`: never sent to the web. Opting in with `WebBudget.nominate = "uncited"` reaches it.
+
+They are counts, as `<c>_undetermined` is, so they sum over cells. No call is made and nothing in a grade, a
+criterion's definition or its fingerprint moves. They read one new stored record, `ClaimTally.undetermined_causes`
+(core minor 15.40, optional), so a tally stored before it reads none of the five, never 0, until its cell's claims are
+counted again: a re-judge, a re-grade, or a re-measure that re-cuts the cell. A plain re-measure does not count them
+again. A host claim reader that answered one of the five names renames it.
+
+**Changed:** the `claims_web_skipped` caveat ("resume or rerun") counts a claim the judge doubted that the budget, the
+cost cap or the deadline skipped, and a claim the criterion nominated only where the cost cap, the criterion's hold or
+the deadline cut it (#1604, below). Under `nominate = "uncited"`, skipping the criterion's own nominations past the
+budget is the opt-in's designed reach, which a rerun skips again, so `<c>_undetermined_skipped` reports it and no
+caveat does. The tally counts those claims apart (`ClaimJudgeCounts.web_skipped_criterion`, same minor, in no
+reading).
+
+**Fixed:** a web step that failed stored every nominated claim it had not decided as `lost`, those past
+`max_checked_per_cell` included, which the budget would never have reached. Only the claims within the budget read
+`lost` now, and the rest `skipped_cap`, as a re-grade over stored checks already read them. A grade stored before this
+build may hold such claims as `lost`, and a re-judge that finishes its web step reads them `skipped_cap`.
+
 ## v0.102.0 -- 2026-12-24
 
 ### models: an image in a subscription model's round reaches the model as an image
@@ -1309,7 +2276,7 @@ itself, raises the `asyncpg` exceptions Postgres raises, runs a caller's transac
 rewrites raw statements written for Postgres. Every statement is a job of seconds and a table has one writer at a
 time (docs/adoption/core-bigquery.md).
 
-**Consumers:** nothing to change. A host whose durable data is in BigQuery installs `3tears-core[bigquery]` and
+**Consumers:** nothing to change. A host whose durable data is in BigQuery installs `3tears[bigquery]` and
 names the dataset in its L3 URL.
 
 ### core: a store reads and deletes the rows a filter names, and reads the rows nearest a vector
@@ -14486,6 +15453,8 @@ failed at its browser install in about 30 seconds. The `unit` job in `ci.yml` an
 `ubuntu-24.04`. Every other job stays on `ubuntu-latest`. Hosts need do nothing.
 
 ## v0.95.0 -- 2026-11-29
+
+- evals, for hosts: a quick-path eval judged by a `Judge` with `examples` grades each example in its run, calls a recording made before this release lacks. On this release record the file again (`RECORD=1`); a later one with `RECORD=missing` records only the missing calls (#1227).
 
 - epoch: `RowFollower(key_reads=...)` hands a composite-key table's row read its WHOLE primary key (`tuple(message.ids)`, in the key's declared order), so a cache keyed by `(customer_id, id)` applies one row by its full key instead of re-reading its tenant; `reads` keep getting the key's first column, and a table takes one of the two.
 

@@ -20,6 +20,7 @@ from threetears.evals.ops import JobsStarted, OpsHost, await_job, job_poll, star
 from pydantic import Field
 
 from threetears.evals.kernel import ValidationFailedError
+from threetears.evals.kernel.template_content import template_edited_since
 from threetears.evals.schema import WebSearchResult
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.storage import DocTypeRoute, InMemoryDocumentStore, RoutedDocumentStore
@@ -119,6 +120,69 @@ def _cases(handler: Any, *, call_return_timeout_s: float = 10.0) -> dict[str, Jo
 async def test_every_engine_action_keeps_the_job_rule(case: JobsConformanceCase) -> None:
     if (not_applicable := await case.check(conformance_host)) is not None:
         pytest.skip(not_applicable)
+
+
+@pytest.mark.parametrize("name", ["result_regrade_claims", "claim_read_repeat", "claim_recheck"])
+async def test_a_happy_path_s_copy_of_a_run_that_refused_a_goal_check_reads_as_unedited(name: str) -> None:
+    """The copy's template keeps the check the sample's launch refused, as the sample's own does."""
+    refused = 'intersects(["eu"], variation.p)'
+    built: list[JobsConformanceHost] = []
+
+    def build(guard: CompletionGuard) -> JobsConformanceHost:
+        host = conformance_host(guard)
+        storage = host.host.eval_host.storage
+        template = off_loop(storage.load_template, host.sample.template_id, CONFORMANCE_SCOPE)
+        assert template is not None
+        off_loop(storage.save_template, template.model_copy(update={"goal_state_checks": [refused]}))
+        built.append(host)
+        return host
+
+    (case,) = [
+        case
+        for case in jobs_conformance_cases(eval_catalogue(), job_timeout_s=30.0)
+        if case.name == f"{name}.happy_path"
+    ]
+    assert await case.check(build) is None
+
+    (host,) = built
+    storage = host.host.eval_host.storage
+    runs = off_loop(storage.query_eval_runs, CONFORMANCE_SCOPE)
+    assert len(runs) == 2 and all(list(run.refused_goal_checks or {}) == [refused] for run in runs)
+    for run in runs:
+        assert run.template_id is not None
+        template = off_loop(storage.load_template, run.template_id, CONFORMANCE_SCOPE)
+        assert template is not None and not template_edited_since(template, run)
+
+
+@pytest.mark.parametrize("name", ["result_regrade_claims", "claim_read_repeat", "claim_recheck"])
+async def test_a_happy_path_s_copy_of_a_run_launched_in_a_filled_in_world_reads_as_unedited(name: str) -> None:
+    """A host may fill its world's defaults in as it launches, so its run froze a world, and a digest, its stored
+    template never states. Flips if a happy path's copy of such a run is stamped with a digest of the stored template
+    alone: the copy then reads as edited and the action under test is refused."""
+    filled = {"session": {"turn_number": 1}}
+    built: list[JobsConformanceHost] = []
+
+    def build(guard: CompletionGuard) -> JobsConformanceHost:
+        host = conformance_host(guard, fills_world=filled)
+        built.append(host)
+        return host
+
+    (case,) = [
+        case
+        for case in jobs_conformance_cases(eval_catalogue(), job_timeout_s=30.0)
+        if case.name == f"{name}.happy_path"
+    ]
+    assert await case.check(build) is None
+
+    (host,) = built
+    storage = host.host.eval_host.storage
+    runs = off_loop(storage.query_eval_runs, CONFORMANCE_SCOPE)
+    assert len(runs) == 2 and all(run.resolved_world_seed.get("session") == filled["session"] for run in runs)
+    for run in runs:
+        assert run.template_id is not None
+        template = off_loop(storage.load_template, run.template_id, CONFORMANCE_SCOPE)
+        assert template is not None and template.world_seed.namespaces.get("session") is None
+        assert not template_edited_since(template, run)
 
 
 def _recheck_happy_path() -> JobsConformanceCase:

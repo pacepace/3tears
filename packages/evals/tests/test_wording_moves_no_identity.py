@@ -329,12 +329,11 @@ def test_rung_five_replays_every_judge_call_with_the_same_answers_over_reworded_
     # Every call replayed, with the answers it was recorded with.
     assert plain.exit_code == moved.exit_code == 0, moved.printed
     assert "7 result(s): 7 scored, 0 excluded" in moved.printed and "| lead-first | every pair |" in moved.printed
-    # It says so: every judge call was served over a page rendered otherwise since it was recorded, and the
-    # replay as shipped served none.
+    # It says so: every judge call was served over a page rendered otherwise since it was recorded. The replay as
+    # shipped says it too, since the documents were cut to a short page one after the judge read them.
     rerendered = f"judge: {_JUDGE_CALLS} call(s) replayed over a page rendered otherwise since it was recorded"
-    assert "replayed over a page rendered otherwise" not in plain.printed
-    assert rerendered in moved.printed, moved.printed
-    assert [line for line in moved.printed.splitlines() if rerendered not in line] == plain.printed.splitlines()
+    assert rerendered in plain.printed, plain.printed
+    assert moved.printed == plain.printed
     assert len(plain.scores) == 98 and moved.scores == plain.scores
     # Every stored fingerprint and digest, but the judged output's, is where it was.
     kept = {path: held for path, held in plain.identities.items() if not path.endswith(_OVER_TEXT)}

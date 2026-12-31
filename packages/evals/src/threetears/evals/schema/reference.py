@@ -5,6 +5,7 @@ import unicodedata
 from typing import Literal, Self
 from pydantic import Field, ValidationInfo, field_validator, model_validator
 from threetears.evals.schema.base import CoreShapeModel, EvalDocumentModel
+from threetears.evals.schema.hashing import canonical_json
 
 __all__ = ["ReferenceEntity", "ReferenceFact", "ReferenceKey", "fold_name"]
 
@@ -42,11 +43,15 @@ class ReferenceEntity(EvalDocumentModel, CoreShapeModel):
     @field_validator("facts", mode="after")
     @classmethod
     def _facts_in_one_order(cls, facts: tuple[ReferenceFact, ...]) -> tuple[ReferenceFact, ...]:
-        """Facts are a set: kept in one order and once each, so another order or a repeat is the same key."""
-        kept: dict[tuple[str, str], ReferenceFact] = {}
-        for fact in sorted(facts, key=lambda fact: (fact.claim, fact.source_url)):
-            kept.setdefault((fact.claim, fact.source_url), fact)
-        return tuple(kept.values())
+        """Facts are a set: kept in one order and once each, so another order or a repeat is the same key.
+
+        Two are a repeat only when their whole content is equal, so a field a fact gains later keeps them apart. They
+        are ordered by claim, then source, then the rest of the content, which is the order stored keys were digested
+        in while a fact holds those two fields alone.
+        """
+        whole = {canonical_json(fact.model_dump(mode="json")): fact for fact in facts}
+        ordered = sorted(whole.items(), key=lambda item: (item[1].claim, item[1].source_url, item[0]))
+        return tuple(fact for _content, fact in ordered)
 
 
 class ReferenceKey(EvalDocumentModel, CoreShapeModel):

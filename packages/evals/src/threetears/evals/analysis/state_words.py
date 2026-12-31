@@ -135,7 +135,9 @@ STATE_WORDS: Final[tuple[StateWord, ...]] = (
     StateWord("VerdictRule", "declared", "counted"),
     StateWord("VerdictRule", "exploratory", "counted"),
     # A trial, and why one was lost.
-    *_all("ExclusionCause", _LOST, "infra", "model_unserved", "cost_cap", "truncated", "judge_cannot_tell"),
+    *_all(
+        "ExclusionCause", _LOST, "infra", "model_unserved", "cost_cap", "truncated", "judge_cannot_tell", "pass_unread"
+    ),
     *_all("TrialState", _TRIAL, "passed", "failed", "lost"),
     *_all("CaseOutcome", _TRIAL, "scored", "not_judged", "failed", "excluded"),
     # Whether a remainder is a number.
@@ -164,6 +166,7 @@ STATE_WORDS: Final[tuple[StateWord, ...]] = (
             "interval_straddles",
             "within_margin",
             "beyond_margin",
+            "failed_left_out",
         )
     ),
     StateWord("VerdictReason", "untestable", "not_available", note=_BY_CAUSE),

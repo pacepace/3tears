@@ -24,6 +24,10 @@ _VERDICT_WORDS: Final = {0: "fail", 1: "pass"}
 _ORDINAL: Final = "a 1-5 criterion has no fixed pass, so no catch rate: the table counts every pair"
 
 
+#: Said beside a check's intervals where one case gave several of its answers: a pair's two outputs, several readers.
+SAME_CASE: Final = "the intervals count each answer as independent, which answers on one case are not"
+
+
 @dataclass(frozen=True)
 class StatedRate:
     """A rate read off a check's counts: of ``of`` answers, ``count``, with its exact 95% interval and its words."""
@@ -112,4 +116,4 @@ def blind_rates(table: BlindVerdictTable, *, reader: str, judge: str) -> BlindRa
     )
 
 
-__all__ = ["BlindRates", "StatedRate", "blind_rates"]
+__all__ = ["SAME_CASE", "BlindRates", "StatedRate", "blind_rates"]

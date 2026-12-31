@@ -424,16 +424,47 @@ def test_a_stored_template_is_given_the_presentation_names_it_lacks_and_keeps_ev
     assert again.presentation_named == {} and "presentation" not in again.summary()
 
 
-def test_a_name_the_stored_template_gives_another_entry_or_a_check_it_lacks_is_not_given() -> None:
-    storage, _ = memory_storage()
+def test_a_name_the_stored_template_gives_another_entry_or_a_check_it_lacks_is_not_given_and_is_reported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    storage, store = memory_storage()
     _stored_with(storage, stratum_names={"other": "Plain invoices"}, goal_state_checks=[], goal_check_controls=None)
     held = _named_in_the_corpus(plain="Plain invoices")
+    before = copy.deepcopy(store.documents)
 
-    outcome = _seed(storage, templates=[held])
+    with caplog.at_level(logging.WARNING, logger="threetears.evals.run.definition_seed"):
+        outcome = _seed(storage, templates=[held])
 
     (after,) = storage.query_templates(SCOPE)
     assert (after.goal_check_names, after.stratum_names) == ({}, {"other": "Plain invoices"})
-    assert outcome.presentation_named == {}
+    assert outcome.presentation_named == {} and store.documents == before
+    skips = [
+        f"goal check {EVERY_FIELD_EMITTED}: not held by the stored template",
+        "stratum plain: name 'Plain invoices' already on stratum other",
+    ]
+    assert outcome.presentation_skipped == {"eval_template": {after.name: skips}}
+    assert f"1 PRESENTATION NAMES SKIPPED ({after.name}: {', '.join(skips)})" in outcome.summary()
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and "eval.seed" in r.getMessage()]
+    assert [skip for skip in skips if any(skip in line for line in warned)] == skips, warned
+    assert _seed(storage, templates=[held]).presentation_skipped == outcome.presentation_skipped, "on every boot"
+
+
+def test_a_skip_is_reported_beside_the_names_given_and_an_entry_already_named_is_no_skip() -> None:
+    storage, _ = memory_storage()
+    stored = _stored_with(
+        storage,
+        goal_check_names={EVERY_FIELD_EMITTED: "Operator's name"},
+        stratum_names={"lookalike": "Plain invoices"},
+    )
+
+    outcome = _seed(
+        storage, templates=[_named_in_the_corpus(lookalike="Lookalikes", plain="Plain invoices", rush="Rush")]
+    )
+
+    assert outcome.presentation_named == {"eval_template": {stored.name: ["stratum rush"]}}
+    assert outcome.presentation_skipped == {
+        "eval_template": {stored.name: ["stratum plain: name 'Plain invoices' already on stratum lookalike"]}
+    }, "the check and the stratum that hold a name keep it, unreported"
 
 
 def test_a_template_the_pass_creates_carries_the_corpus_names_and_is_not_filled_again() -> None:

@@ -1,7 +1,8 @@
 """The web search port: what claims grading's web check asks a host's search for, and what it reads back.
 
 A claim criterion with a web budget (:class:`~threetears.evals.schema.models.WebBudget`) checks, on the web, the claims
-its judge nominated by its own suspicion: claims no case evidence bears on that the judge doubts. The engine writes
+it nominated: claims no case evidence bears on that the judge doubts and, where the budget nominates ``uncited``
+claims, those no case evidence bears on that it does not. The engine writes
 the searches, cuts windows from the pages a search returns, and asks its judge whether a window states the claim; a
 host's port does only the search. The engine never calls a search provider itself and never names one.
 
@@ -13,9 +14,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Final, Protocol
 
-__all__ = ["WebPage", "WebSearch", "WebSearchResult"]
+__all__ = ["QUERY_UNIT", "WebPage", "WebSearch", "WebSearchResult"]
+
+#: The unit a web search port's searches are billed in: the ``provider_unit`` of the ``judge`` rows of a run's spend
+#: that count them, and the unit a declared rate for them is keyed by (``ExternalRateTable``, ``(identity, unit)``). A
+#: host counting its searches selects those rows by this name, never by a copy of the word.
+QUERY_UNIT: Final = "query"
 
 
 @dataclass(frozen=True)

@@ -142,6 +142,33 @@ async def test_the_continued_reading_has_a_fresh_read_of_every_app_as_its_cases_
     assert again.contrasts(PRIMARY)[0]["p_adjusted"] == one["p_adjusted"], "one committed order, read the same twice"
 
 
+async def test_an_earlier_trial_with_no_stored_primary_grade_is_read_as_its_run_ended_it_never_graded_today(
+    tmp_path: Path,
+) -> None:
+    """A stored trial can hold its checks' facts and no primary grade. Today's rule would pass every one of these; the
+    continuation reads the one the run lost as lost, and the one whose runner failed as failed, and grades neither."""
+    later_dir, later = _runs(tmp_path)
+    earlier_file = tmp_path / "runs" / "R1" / "trials.jsonl"
+    rows = [json.loads(line) for line in earlier_file.read_text(encoding="utf-8").splitlines()]
+    for app, state in (("a", "lost"), ("b", "failed")):
+        row = next(row for row in rows if row["arm"] == "docs@control" and row["app"] == app and row["repeat"] == 3)
+        del row["scores"][PRIMARY]
+        row["state"] = state
+    earlier_file.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    meta = json.loads((later_dir / "run.json").read_text(encoding="utf-8"))
+
+    (stage,) = earlier_stages(meta, tmp_path / "runs", later)
+
+    ungraded = [row for row in stage.rows if PRIMARY not in row["scores"]]
+    assert [(row["app"], row["state"]) for row in ungraded] == [("a", "lost"), ("b", "failed")]
+    assert all(row["scores"]["read_right"] == 1.0 for row in ungraded), "its secondary checks are graded by today's"
+    result = await read_continued([stage], PRIMARY, question=QUESTION)
+    read_as = {(trial.input["app"], trial.repeat): trial for trial in result.results("docs@control")}  # type: ignore[index,call-overload]
+    ended = [[read_as[(app, repeat)].outcome for repeat in (1, 2, 3)] for app in ("a", "b")]
+    assert ended == [["scored", "scored", "excluded"], ["scored", "scored", "failed"]]
+    assert "no stored primary grade" in EARLIER_REGRADED and "never graded" in EARLIER_REGRADED
+
+
 def test_a_continuation_is_refused_by_name_on_any_term_of_the_comparison(tmp_path: Path) -> None:
     later_dir, later = _runs(tmp_path)
     meta = json.loads((later_dir / "run.json").read_text(encoding="utf-8"))
@@ -196,13 +223,15 @@ def test_a_run_of_two_arms_reports_the_continued_primary_as_its_headline_and_sta
 def test_a_continuations_power_is_counted_through_the_continued_reading() -> None:
     """Pinned at what this code counts on its seed: a draw that read only the new apps, or never the earlier run, or
     resampled the wrong arm's share, reads otherwise."""
-    apps = [f"app-{index}" for index in range(16)]
-    # Every app's control passes 1 of 3; every third app's candidate passes 3: alone it reads not separated (p 0.12).
-    tallies = {"docs@control": {app: (1, 3) for app in apps},
-               "docs@candidate": {app: (3 if index % 3 == 0 else 1, 3) for index, app in enumerate(apps)}}  # fmt: skip
+    apps = [f"app-{index}" for index in range(8)]
+    # The control fails every app and the candidate passes every other one: alone it reads not separated, on evidence of
+    # 5.7 where a call needs 20. Counted 800 times on the bet itself, the continuation separates in 96% where the effect
+    # holds and in none where it is gone; the new apps read alone separate in 14%, and with the shares swapped, in none.
+    tallies = {"docs@control": {app: (0, 3) for app in apps},
+               "docs@candidate": {app: (3 if index % 2 == 0 else 0, 3) for index, app in enumerate(apps)}}  # fmt: skip
     earlier = Stage(tuple(_rows(tallies)), tuple(ARMS), tuple(apps))
     alone = asyncio.run(read(list(earlier.rows), PRIMARY, question=QUESTION, arms=list(ARMS), apps=apps))
     assert alone.contrasts(PRIMARY)[0]["outcome"] == "not_separated"
     full = continued_power(earlier, add=8, scale=1.0, reps=6, seed=3, question=QUESTION)
     none = continued_power(earlier, add=8, scale=0.0, reps=6, seed=3, question=QUESTION)
-    assert (full, none) == ((2, 6), (0, 6))
+    assert (full, none) == ((6, 6), (0, 6))

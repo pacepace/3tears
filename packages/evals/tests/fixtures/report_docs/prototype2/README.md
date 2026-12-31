@@ -34,3 +34,5 @@ This prototype's conversion also:
 ## Mended for the invariants (`tests/test_report_doc_checks.py`)
 
 Each converted document of this prototype passes `check_report_doc` with no verdict. One needed a mend, a fault the invariants rightly find, made in `doc.json` alone: s1's Method item "Source" called the campaign "s1", the fixture's name and not the campaign's, a typed digit; it now reads "this campaign".
+
+**Shortened to page one's caps, 2026-12-22.** Report documents are held to a short page one (a headline of 90 characters as printed, at most four entries, one-clause conditions, `compare`). These documents were written before it, so each `doc.json` was cut by rule at its own sentence and clause ends, its cut sentences moved into the first claim's text, and `compare` and `also_tested` filled from the snapshot. The retired undecided phrases were replaced one for one. No figure, block, caveat, ending or cost moved, and a draft that was sent back for a fault still holds it. The words are no longer verbatim what a model wrote: read them for shape, not for style.

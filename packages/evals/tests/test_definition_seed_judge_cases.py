@@ -293,6 +293,65 @@ def test_a_second_boot_mints_nothing_and_a_stored_version_stands_whatever_the_co
     assert stored.version == 1 and len(stored.test_case_ids) == 1, "the store is master: case_set_mint mints v2"
 
 
+def _archived(storage: EvalStorage, seed_name: str) -> EvalTestCase:
+    """Archive the stored case seeded as ``seed_name``, as an operator retiring it does."""
+    (case,) = [case for case in storage.query_test_cases(TOYHOST_SCOPE) if case.seed_name == seed_name]
+    retired = case.model_copy(update={"archived": True})
+    storage.save_test_case(retired)
+    return retired
+
+
+def test_a_set_listing_a_judge_case_an_operator_archived_is_withheld_on_every_boot_and_one_that_does_not_is_minted() -> (
+    None
+):
+    storage, _ = memory_storage()
+    _stored_templates(storage)
+    _seed(storage, _corpus())
+    _archived(storage, "hn-2")
+    corpus = _corpus(_set("hn-1", "hn-2"), _set("hn-1", name="live_negatives"))
+
+    first, again = _seed(storage, corpus), _seed(storage, corpus)
+
+    for outcome in (first, again):
+        assert outcome.archived == {"case_set": ["hard_negatives"]} and outcome.failed["case_set"] == 0
+        assert "1 not written, its template or a case it lists is archived (hard_negatives)" in outcome.summary()
+    assert first.created_keys["case_set"] == ["live_negatives v1"]
+    assert not storage.query_case_sets(TOYHOST_SCOPE, name="hard_negatives")
+
+
+def test_a_set_minted_before_its_case_was_archived_is_left_as_it_was() -> None:
+    storage, _ = memory_storage()
+    _stored_templates(storage)
+    _seed(storage, _corpus(_set("hn-1", "hn-2")))
+    before = storage.query_case_sets(TOYHOST_SCOPE, name="hard_negatives")
+    _archived(storage, "hn-2")
+
+    outcome = _seed(storage, _corpus(_set("hn-1", "hn-2")))
+
+    assert outcome.skipped["case_set"] == 1 and not outcome.archived
+    assert storage.query_case_sets(TOYHOST_SCOPE, name="hard_negatives") == before
+
+
+def test_a_set_lists_the_live_copy_of_a_case_whose_other_copy_is_archived() -> None:
+    storage, store = memory_storage()
+    _stored_templates(storage)
+    _seed(storage, _corpus())
+    retired = _archived(storage, "hn-2")
+    # The live copy is stored first, so a read in the store's order meets the archived one last.
+    documents = [case.to_dict() for case in storage.query_test_cases(TOYHOST_SCOPE)]
+    live = retired.model_copy(update={"id": "0-live-copy", "archived": False})
+    for document in documents:
+        storage.delete_test_case(document["id"], TOYHOST_SCOPE)
+    for document in [live.to_dict(), *documents]:
+        store.upsert(document)
+
+    outcome = _seed(storage, _corpus(_set("hn-2")))
+
+    assert outcome.created_keys["case_set"] == ["hard_negatives v1"] and not outcome.archived
+    (minted,) = storage.query_case_sets(TOYHOST_SCOPE, name="hard_negatives")
+    assert minted.test_case_ids == ["0-live-copy"]
+
+
 @pytest.mark.parametrize(
     ("corpus", "refusal"),
     [

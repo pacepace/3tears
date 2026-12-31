@@ -355,8 +355,7 @@ class TestTheReportCarriesStrata:
         assert _row(table, "sonnet", "conversation tone (judged)")[_column(table, "lookalike")] == "2.0 ± 0 (n=3)"
 
     def test_a_money_measure_s_spread_reads_in_its_mean_s_form(self) -> None:
-        """A cost per turn is a rate, so its standard error reads as one beside its mean: two figures, whole dollars
-        from $10 (``$55 ± $11``), never a total's cents (``± $10.55``)."""
+        """A cost per turn's standard error reads by the rule its mean does: whole dollars from $100."""
         cost = MetricDescriptor(
             name="turn_cost_usd",
             reader_name="Turn cost",
@@ -381,7 +380,7 @@ class TestTheReportCarriesStrata:
         storage, campaign = _store([_case(case, "plain") for case in _PLAIN], arms)
         table = _strata_table(_code_only(assemble_context_bundle(campaign, storage=storage, profile=profile)))
         # On the one ruler money per reply reads on across the campaign, per 1,000 replies, which its heading names.
-        assert _row(table, "sonnet", "Turn cost, per 1,000 replies")["all"] == "$55,000 ± $11,000 (n=12)"
+        assert _row(table, "sonnet", "Turn cost, per 1,000 replies")["all"] == "$55,000 ± $10,553 (n=12)"
 
     def test_a_stratum_below_the_floor_is_disclosed_by_name_and_count(self) -> None:
         report = _code_only(_bundle(*_mixed()))

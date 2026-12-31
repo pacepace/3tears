@@ -46,10 +46,10 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from threetears.evals.analysis.quantities import MONEY
-from threetears.evals.analysis.report.cost_unit import priced_in_part
+from threetears.evals.analysis.report.keys.names import arms_shown
 from threetears.evals.analysis.report.blocks import ChartBlock
 from threetears.evals.analysis.report.charts import (
     BarsChart,
@@ -57,6 +57,7 @@ from threetears.evals.analysis.report.charts import (
     DotIntervalChart,
     DotIntervalPanel,
     DotIntervalRow,
+    LuckRead,
     RangeBarsChart,
     RangeGroup,
     RangeRow,
@@ -64,6 +65,7 @@ from threetears.evals.analysis.report.charts import (
     ScatterPanel,
     ScatterPoint,
 )
+from threetears.evals.analysis.report.luck_words import RangeRead
 from threetears.evals.analysis.report.parts import resolve_changes
 from threetears.evals.analysis.report.parts.charting import (
     STORED_SPAN_REFUSAL,
@@ -82,6 +84,8 @@ from threetears.evals.analysis.report.parts.charting import (
     figure_kind,
     floor_rate,
     money_words,
+    priced_share,
+    scoreboard_words,
     misses_line,
     missing_note,
     point_labels,
@@ -98,6 +102,7 @@ from threetears.evals.analysis.report.keys.resolve import figure_unit
 from threetears.evals.analysis.report.parts.look import (
     Quantity,
     band_domain,
+    level_domain,
     centred_domain,
     log_domain,
     log_spread,
@@ -116,6 +121,7 @@ from threetears.evals.analysis.report.parts.words import (
 )
 from threetears.evals.analysis.report.gates import gate_check
 from threetears.evals.analysis.report_input import BarRead, FloorRead, ScoreboardRow, Stat, Stratum, Task
+from threetears.evals.analysis.report_margins import higher_is_better
 from threetears.evals.analysis.style import humanize
 
 __all__ = ["RESOLVERS"]
@@ -131,7 +137,7 @@ _SCOREBOARD_LOWER = frozenset({"reply_cost_usd", "test_cost_usd", "lost", "faile
 
 
 def _arm_label(context: ChartContext, arm: str) -> str:
-    return context.look.arm(arm).label if arm in context.look.arms else arm
+    return context.look.arm(arm).name if arm in context.look.arms else arm
 
 
 def _arm_name(context: ChartContext, arm: str) -> str:
@@ -157,8 +163,10 @@ class _Dot:
     tip: list[str]
     strong: bool | None = None
     hollow: bool = False
-    short_label: str | None = None
     note: str | None = None
+    short_note: str | None = None
+    texts: tuple[str | None, str | None, str | None] = (None, None, None)
+    read: LuckRead | None = None
 
 
 @dataclass(frozen=True)
@@ -191,7 +199,7 @@ def _declared_level(context: ChartContext, keys: Iterable[str]) -> str:
 def _priced_part(context: ChartContext, arm: str, drawn: Quantity) -> str:
     """What a money figure of an arm whose cost counts only part of its calls says beside it: `` (850 of 897 calls
     priced)``; empty for any other figure."""
-    share = priced_in_part(context.report_input, arm) if drawn.unit == MONEY and arm else None
+    share = priced_share(context, arm) if drawn.unit == MONEY and arm else None
     return f" ({share})" if share is not None else ""
 
 
@@ -210,16 +218,34 @@ def _dot(
         # A rate's interval stated as plus or minus a half-width can run past 0 or 100; a rate never does.
         interval = (max(interval[0], 0.0), min(interval[1], 100.0))
     forms, kind = context.forms, figure_kind(context, measure)
-    tip = [label, forms.chart_note(value, drawn, measure=measure, kind=kind).text]
+    said = forms.chart_note(value, drawn, measure=measure, kind=kind)
+    tip = [label, said.text]
     if interval is not None:
         tip[1] += f", {forms.chart_interval(*interval, drawn, measure=measure, kind=kind).beside}"
-    if drawn.unit == MONEY and arm and (share := priced_in_part(context.report_input, arm)) is not None:
+    share = priced_share(context, arm) if drawn.unit == MONEY and arm else None
+    if share is not None:
         # A cost over part of the arm's calls is a smaller total, never stated bare.
         tip[1] += f" ({share})"
-    return _Dot(id=row_id, label=label, arm=arm, value=value, interval=interval, tip=tip)
+    # A level prints its value at its row's end, as a bar's does, so it is read without the axis or a pointer.
+    note = said.text + (f" ({share})" if share is not None else "")
+    return _Dot(id=row_id, label=label, arm=arm, value=value, interval=interval, tip=tip, note=note)
 
 
-def _change_strips(context: ChartContext) -> tuple[list[_Strip], str, tuple[str, ...], bool]:
+class _Strips(NamedTuple):
+    """What a dot strip draws and its head says: the strips, the level, code's captions and whether its axis is centred
+    on no change; and, where it draws changes, what heads their ranges, how those are read and whether the axis is
+    fitted to them in place of the one the chart asks for."""
+
+    strips: list[_Strip]
+    level: str
+    notes: tuple[str, ...]
+    centred: bool
+    range_name: str | None = None
+    read: tuple[RangeRead, ...] = ()
+    fitted: bool = False
+
+
+def _change_strips(context: ChartContext) -> _Strips:
     """readings, contrasts, two arms compared or lever effects: the diverging chart's rows as dots, a strip per group (a
     measure, where several, and the aspect too where a measure's contrasts sit on several; a setting), each naming its
     zero and which way is better as the diverging chart does, a row with no interval an open mark, its note (the level
@@ -251,8 +277,12 @@ def _change_strips(context: ChartContext) -> tuple[list[_Strip], str, tuple[str,
                 strong=row.strong,
                 # A change with no interval reads as an open mark, never surer than one whose interval holds zero.
                 hollow=interval is None and bool(data.dots),
-                short_label=row.short_label,
-                note=row.note if data.dots else None,
+                # A change's luck is said at its row's end wherever it is held; its value alone only where it is a dot's.
+                note=row.note if data.dots or row.read is not None else None,
+                short_note=row.short_note,
+                # The page's own texts of its value and ends, so the strip's table reads as its notes do.
+                texts=(row.value_text, row.lo_text, row.hi_text),
+                read=row.read,
             )
         )
     fmt_unit = Quantity(1.0, data.fmt or unit.fmt, unit.unit, change=True)
@@ -264,7 +294,16 @@ def _change_strips(context: ChartContext) -> tuple[list[_Strip], str, tuple[str,
         for title, dots in grouped.items()
     ]
     # The level as the diverging chart states it: a family's corrected level in its plain form, as the head prints it.
-    return strips, data.level or context.level, drawn.notes, True
+    asked = context.spec.domain
+    return _Strips(
+        strips=strips,
+        level=data.level or "",
+        notes=drawn.notes,
+        centred=True,
+        range_name=data.range_name,
+        read=drawn.read,
+        fitted=bool(asked) and list(data.domain or ()) != list(asked),
+    )
 
 
 def _figure_strips(context: ChartContext) -> tuple[list[_Strip], str, tuple[str, ...], bool]:
@@ -501,7 +540,7 @@ def _bar_read_strips(context: ChartContext) -> tuple[list[_Strip], str, tuple[st
                 drawn=drawn,
                 measure=measure,
             )
-            words = [read.status, *([read.why] if read.why else [])]
+            words = [read.status, *([arms_shown(read.why, context.report_input)] if read.why else [])]
             dots.append(dataclasses.replace(dot, tip=[*dot.tip, *words], hollow=read.status == "missed"))
         name = money_words(report_input, measure, drawn)
         title = f"{context.look.reader('aspect', aspect)} · {name}" if several_aspects else name
@@ -522,20 +561,27 @@ def _dot_row(context: ChartContext, dot: _Dot, line: ChartReference | None) -> D
         shape=look.shape if look is not None else None,
         hollow=True if hollow else None,
         strong=dot.strong,
-        short_label=dot.short_label,
         note=dot.note,
+        short_note=dot.short_note,
+        value_text=dot.texts[0],
+        lo_text=dot.texts[1],
+        hi_text=dot.texts[2],
+        read=dot.read,
         tip=dot.tip,
     )
 
 
-def _strip_spans(context: ChartContext, strips: Sequence[_Strip], centred: bool) -> dict[Quantity, tuple[float, float]]:
-    """Each quantity's span: the stored one, else one fitted to every dot, interval and line its strips draw."""
+def _strip_spans(
+    context: ChartContext, strips: Sequence[_Strip], centred: bool, *, fitted: bool
+) -> dict[Quantity, tuple[float, float]]:
+    """Each quantity's span: the stored one, else one fitted to every dot, interval and line its strips draw; always
+    ``fitted`` for likely ranges, since the stored one was fitted to the strict intervals."""
     spans: dict[Quantity, tuple[float, float]] = {}
     for drawn in dict.fromkeys(strip.drawn for strip in strips):
         mine = [strip for strip in strips if strip.drawn == drawn]
         ends = [end for strip in mine for dot in strip.dots for end in (dot.value, *(dot.interval or ()))]
         ends += [strip.line.value for strip in mine if strip.line is not None]
-        domain = context.spec.domain or (centred_domain(ends, drawn) if centred else band_domain(ends, drawn))
+        domain = (None if fitted else context.spec.domain) or (centred_domain(ends, drawn) if centred else level_domain(ends, drawn))
         spans[drawn] = (domain[0], domain[1])
     return spans
 
@@ -546,24 +592,28 @@ def _dot_interval(context: ChartContext) -> Drawn:
     if refusal:
         raise context.refuse(refusal)
     if source in ("readings", "contrasts", "compare", "levers"):
-        strips, level, notes, centred = _change_strips(context)
+        found = _change_strips(context)
     elif source == "bar_reads":
-        strips, level, notes, centred = _bar_read_strips(context)
+        found = _Strips(*_bar_read_strips(context))
     elif source in ("measures", "judged"):
-        strips, level, notes, centred = _figure_strips(context)
+        found = _Strips(*_figure_strips(context))
     elif source in ("tasks", "strata"):
-        strips, level, notes, centred = _slice_strips(context)
+        found = _Strips(*_slice_strips(context))
     elif source == "floors":
-        strips, level, notes, centred = _floor_strips(context)
+        found = _Strips(*_floor_strips(context))
     else:
         raise context.refuse(
             "a dot strip draws readings, contrasts, measures, judged, floors, tasks, strata, bar reads, two arms "
             "compared or lever effects"
         )
-    strips = [strip for strip in strips if strip.dots]
+    strips = [strip for strip in found.strips if strip.dots]
+    level, notes, range_name, read = found.level, found.notes, found.range_name, found.read
     if not strips:
         raise context.refuse("it selects no figure to draw")
-    spans = _strip_spans(context, strips, centred)
+    if not any(dot.interval is not None for strip in strips for dot in strip.dots):
+        # A level nothing on the chart is drawn at heads nothing.
+        level = ""
+    spans = _strip_spans(context, strips, found.centred, fitted=found.fitted)
     several = len(spans) > 1
     if several and context.spec.domain:
         raise context.refuse(STORED_SPAN_REFUSAL)
@@ -578,20 +628,21 @@ def _dot_interval(context: ChartContext) -> Drawn:
             rows=[_dot_row(context, dot, strip.line) for dot in strip.dots],
             domain=spans[first],
             fmt=first.fmt,
-            level=level,
+            level=level or None,
+            range_name=range_name,
             reference=strip.line,
             zero_label=strip.zero_label,
             better=strip.better,
             emphasis=context.emphasis,
         )
-        return money_drawn(context, data, notes, money=_strip_money(strips), read_at=read_at, table_unit=table_unit)
+        made = money_drawn(context, data, notes, money=_strip_money(strips), read_at=read_at, table_unit=table_unit)
+        return dataclasses.replace(made, read=read)
     panels = []
     for strip in strips:
         look = context.look.arm(strip.arm) if strip.arm in context.look.arms else None
         panels.append(
             DotIntervalPanel(
                 title=strip.title,
-                tag=look.tag if look is not None else None,
                 color=look.token if look is not None else None,
                 rows=[_dot_row(context, dot, strip.line) for dot in strip.dots],
                 reference=strip.line,
@@ -604,13 +655,15 @@ def _dot_interval(context: ChartContext) -> Drawn:
     data = DotIntervalChart(
         domain=spans[first],
         fmt=first.fmt,
-        level=level,
+        level=level or None,
+        range_name=range_name,
         zero_label=strips[0].zero_label,
         better=strips[0].better,
         emphasis=context.emphasis,
         panels=panels,
     )
-    return money_drawn(context, data, notes, money=_strip_money(strips), read_at=read_at, table_unit=table_unit)
+    made = money_drawn(context, data, notes, money=_strip_money(strips), read_at=read_at, table_unit=table_unit)
+    return dataclasses.replace(made, read=read)
 
 
 def _strip_money(strips: Sequence[_Strip]) -> list[tuple[str, Quantity]]:
@@ -739,7 +792,7 @@ def _higher_is_better(context: ChartContext, key: str) -> bool | None:
     figure's by what it counts, else the criteria on it; None where nothing says."""
     if context.query.source == "scoreboard":
         return key not in _SCOREBOARD_LOWER
-    return resolve_changes.higher_is_better(context.report_input, key)
+    return higher_is_better(context.report_input, key)
 
 
 def _axes(context: ChartContext, keys: Sequence[str]) -> tuple[str, str]:
@@ -827,6 +880,7 @@ def _scatter(context: ChartContext) -> Drawn:
     ys = [point.y * y_drawn.factor for point in points]
     tasks = list(dict.fromkeys(point.task for point in points))
     scoreboard = context.query.source == "scoreboard"
+    named = scoreboard_words if scoreboard else money_words
 
     def lines(task: str | None) -> tuple[ChartReference | None, ChartReference | None]:
         if scoreboard:
@@ -873,9 +927,9 @@ def _scatter(context: ChartContext) -> Drawn:
                     tag=look.tag if look is not None else None,
                     tip=[
                         _arm_name(context, point.arm),
-                        f"{money_words(context.report_input, x_key, x_drawn)} {x_said}"
+                        f"{named(context.report_input, x_key, x_drawn)} {x_said}"
                         + _priced_part(context, point.arm, x_drawn),
-                        f"{money_words(context.report_input, y_key, y_drawn)} {y_said}"
+                        f"{named(context.report_input, y_key, y_drawn)} {y_said}"
                         + _priced_part(context, point.arm, y_drawn),
                     ],
                 )
@@ -897,12 +951,8 @@ def _scatter(context: ChartContext) -> Drawn:
                 "x_fmt": x_drawn.fmt,
                 "y_fmt": y_drawn.fmt,
                 "x_log": True if x_log else None,
-                "x_title": money_words(
-                    context.report_input, x_key, x_drawn, name=humanize("dimension", x_key) if scoreboard else ""
-                ),
-                "y_title": money_words(
-                    context.report_input, y_key, y_drawn, name=humanize("dimension", y_key) if scoreboard else ""
-                ),
+                "x_title": named(context.report_input, x_key, x_drawn),
+                "y_title": named(context.report_input, y_key, y_drawn),
                 "frontier": True,
                 "emphasis": context.emphasis,
                 **part,

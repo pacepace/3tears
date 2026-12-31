@@ -32,6 +32,7 @@ import math
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from threetears.evals.kernel.claims.extraction import ExtractedClaim
 from threetears.evals.kernel.errors import ValidationFailedError
@@ -42,7 +43,7 @@ from threetears.evals.kernel.claims.grading import (
     criterion_steps,
     web_checker,
 )
-from threetears.evals.kernel.claims.verification import WebGraded, graded_claims, text_sha256, truth_verdict
+from threetears.evals.kernel.claims.verification import WebGraded, graded_claims, nominations, text_sha256
 from threetears.evals.kernel.claims.web import WebCheck
 from threetears.evals.kernel.usage_capture import RoleUsageLedger
 from threetears.evals.schema.completion import CompletionClient
@@ -185,14 +186,9 @@ async def repeat_grade(
     verification = await verifier.verify(claims, key=key, documents=evidence.documents, ledger=ledger)
     checker = web_checker(criterion, client)
     # With no web budget nothing is nominated for the web, as in the first grade: a doubted claim reads unverifiable.
-    nominated = [
-        position
-        for position, (claim, finding) in enumerate(zip(claims, verification.findings, strict=True))
-        if checker is not None
-        and finding is not None
-        and claim.restates is None
-        and truth_verdict(finding.truth_citations, suspect=finding.suspect).nominated_by is not None
-    ]
+    # With one, the claims are nominated under its rule, as the first grade nominated them.
+    nominate: Literal["doubted", "uncited"] = "doubted" if checker is None else checker.budget.nominate
+    nominated = [] if checker is None else list(nominations(claims, verification, nominate=nominate))
     stored = {record.claim: record for record in grade.web}
     reread = tuple(position for position in nominated if position in stored)
     unsearched = tuple(position for position in nominated if position not in stored)
@@ -211,7 +207,7 @@ async def repeat_grade(
         documents=verification.documents,
         segment_sha256=tuple(text_sha256(segment.text) for segment in evidence.segments),
         documents_truncated=verification.documents_truncated,
-        claims=graded_claims(claims, verification, calls_before=0, web=outcomes),
+        claims=graded_claims(claims, verification, calls_before=0, web=outcomes, nominate=nominate),
         # The extraction is the first grade's, so what it dropped is too.
         dropped=grade.dropped,
         web=web.records,

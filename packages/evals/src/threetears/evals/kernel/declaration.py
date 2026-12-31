@@ -52,6 +52,7 @@ from threetears.evals.schema.values import Scale, SweepableValue
 from threetears.evals.kernel.metrics import (
     ACCURACY_MEASURE,
     FRONTIER_RANKING_MEASURE,
+    MATCH_MEASURE,
     METRIC_DESCRIPTORS,
     MeritAxis,
     MetricDescriptor,
@@ -268,6 +269,13 @@ class BarOverride(EvalDocumentModel, CoreShapeModel):
     )
 
 
+#: Why a judged guardrail takes no margin of 0, which on a check of code's own means never worse on any case.
+JUDGED_NEVER_REFUSED = (
+    "0 would mean never worse on any case, and a judge's scores move between two readings of the same answer, so luck alone "
+    "would break it. Give the dimension an allowance above 0, or hold a check that code makes to never"
+)
+
+
 class GuardrailMargin(EvalDocumentModel, CoreShapeModel):
     """How much worse than the control an arm may be on one judged guardrail, and still hold it.
 
@@ -293,6 +301,14 @@ class GuardrailMargin(EvalDocumentModel, CoreShapeModel):
             "of a pass/fail one): positive, and narrower than the scale."
         ),
     )
+
+    @field_validator("margin", mode="before")
+    @classmethod
+    def _no_judge_is_held_to_never(cls, margin: object) -> object:
+        """Say why 0 is refused, where the bound alone would say only that it is."""
+        if isinstance(margin, int | float) and not isinstance(margin, bool) and margin == 0:
+            raise ValueError(JUDGED_NEVER_REFUSED)
+        return margin
 
 
 class RateDrop(EvalDocumentModel, CoreShapeModel):
@@ -701,8 +717,8 @@ class AspectDesign(EvalDocumentModel, CoreShapeModel):
         default=None,
         description=(
             "Which axes the campaign's question would move on this aspect. The bundle lists the bars on these axes "
-            "(`verdict_order`). None = the campaign asks no question, so every reading here is exploratory and none "
-            "confirms anything. Empty = an unscoped question, which asks about every axis."
+            "(`verdict_order`). None = the campaign asks no question of this aspect, so its pass rate decides it "
+            "and every other reading is a lead. Empty = an unscoped question, which asks about every axis."
         ),
     )
     merit_priority: list[MeritAxis] = Field(
@@ -744,8 +760,9 @@ class AspectDesign(EvalDocumentModel, CoreShapeModel):
         exclude_if=lambda looks: looks is None,
         description=(
             "How many times this aspect's contrasts are planned to be read, declared before the first: each read "
-            "after more runs join is one more look, and a test looked at more often than planned is read at a "
-            "looser level than it states. None = no plan stated."
+            "after more runs join is one more look. Calling anything better or worse is paid for by the look: each look "
+            "planned may spend an even share of the 5% chance of a false call, and one past the plan calls nothing. None "
+            "= no plan stated: the first look may spend half of it, the second a sixth, the third a twelfth, and on."
         ),
     )
     measure_order: list[str] = Field(
@@ -753,10 +770,11 @@ class AspectDesign(EvalDocumentModel, CoreShapeModel):
         # Written only when stated, so a design stating none is stored as it was before the field.
         exclude_if=lambda order: not order,
         description=(
-            "The measures this aspect's graders read, by key, in the order the host listed its graders: where a "
-            "guardrail warns, the campaign page's lead reads the first of them a contrast tested that is no cost. "
-            "Empty = no order stated, and the lead reads the classifier's accuracy where the aspect has one, else the "
-            "pass rate. It changes no reading."
+            "The measures this aspect's graders read, by key (a goal-state check by its verbatim text), in the order "
+            "the host listed its graders: where a guardrail warns, the campaign page's lead reads the first of them a "
+            "contrast tested that is no cost. Empty = no order stated, and the lead reads the classifier's accuracy "
+            "where the aspect has one, else the pass rate. A quick comparison's question is decided on the first; in "
+            "any other campaign the order changes no reading."
         ),
     )
     primary_readings: list[str] = Field(
@@ -767,10 +785,26 @@ class AspectDesign(EvalDocumentModel, CoreShapeModel):
             "The readings the campaign's question is decided on, declared before the results: each a measure by its "
             f"key, a goal-state check by its verbatim text, a judged dimension by its name, or `{PASS_RATE_READING}` "
             "for the overall pass rate, each on an axis the question asks about. The aspect's decision family is then "
-            "these readings alone, corrected together; every other reading on those axes is exploratory, read in a "
-            "family of its own with its own correction, and decides nothing. Set with the aspect's question "
-            "(`Aspect.asked_at`), as its bars are, and named as set late where that is after its first result. Empty "
-            "= none declared: every reading on the asked axes, and the pass rate, is in the decision family."
+            "these readings alone, corrected together; every other reading on those axes is a lead, shown with its own "
+            "figures and called nothing. Set with the aspect's question (`Aspect.asked_at`), as its bars are. Not "
+            "declared before the aspect's first result, they are named as set late and the question is decided on every "
+            "reading they could have been picked from, corrected together. Empty = none declared: the pass rate decides, "
+            "with the readings on cost, latency and reliability where `merit_axes` names those axes; an aspect nothing "
+            "can fail a trial on has no pass rate, and every reading on the asked axes decides it."
+        ),
+    )
+    pass_checks: list[str] = Field(
+        default_factory=list,
+        # Written only when stated, so a design stating none is stored as it was before the field.
+        exclude_if=lambda checks: not checks,
+        description=(
+            "The checks a trial must hold to pass on this aspect, declared before the results: each a goal-state check "
+            "by its verbatim text, a pass/fail measure by its key, or a judged dimension by its name. A trial passes "
+            "when its candidate answered and every one of them that graded it held; every other check it was graded on "
+            "keeps its own reading and never fails it. Name the checks that say whether this aspect's job was done, "
+            "and leave out those every aspect shares. Never a guardrail, which is held on its own, nor a number. It "
+            f"says what a pass is; `primary_readings` says what decides, where `{PASS_RATE_READING}` is this pass. "
+            "Empty = none declared, and a pass holds every check a trial was graded on."
         ),
     )
 
@@ -799,6 +833,16 @@ class AspectDesign(EvalDocumentModel, CoreShapeModel):
         if duplicates := sorted({reading for reading in readings if readings.count(reading) > 1}):
             raise ValueError(f"primary_readings names {', '.join(duplicates)} more than once; name each reading once")
         return readings
+
+    @field_validator("pass_checks")
+    @classmethod
+    def _each_pass_check_once(cls, checks: list[str]) -> list[str]:
+        """Refuse a blank check, or one named twice: the list is the set of checks a pass is made of."""
+        if any(not check.strip() for check in checks):
+            raise ValueError("pass_checks names a blank check; name a goal check by its text, any other by its key")
+        if duplicates := sorted({check for check in checks if checks.count(check) > 1}):
+            raise ValueError(f"pass_checks names {', '.join(duplicates)} more than once; name each check once")
+        return checks
 
     @model_validator(mode="after")
     def _axes_and_bars_are_keyed_too(self) -> AspectDesign:
@@ -1087,8 +1131,16 @@ class MembershipChange(EvalDocumentModel, CoreShapeModel):
         default=None,
         exclude_if=lambda stamp: stamp is None,
         description=(
-            "On a departure, when the run's first result was scored (ISO-8601). None on a join, and for a run that "
-            "held no result when it left."
+            "On a departure, when the run's first result was scored (ISO-8601). None on a join, and where the run held "
+            "no result (`empty`) or which came first is not known."
+        ),
+    )
+    empty: bool = Field(
+        default=False,
+        exclude_if=lambda empty: not empty,
+        description=(
+            "On a departure, whether the run was read when it left and held no result: it brought no evidence, so "
+            "neither its joining nor its leaving is a look. False where that is not known."
         ),
     )
     launch: str | None = Field(
@@ -1097,6 +1149,36 @@ class MembershipChange(EvalDocumentModel, CoreShapeModel):
         description=(
             "On a departure, the launch group the run was launched in. None on a join, and for a run launched alone."
         ),
+    )
+
+
+def run_departure(
+    run_id: str, scored_at: Iterable[str], *, at: str, launch: str | None, held_none: bool
+) -> MembershipChange:
+    """A run leaving an aspect, holding what its look is counted by once the run is gone: when its first result was scored,
+    or that it held none. Taken out of a campaign or deleted, a run that was read was read.
+
+    :param run_id: The run leaving.
+    :param scored_at: When each of its stored results was scored.
+    :param at: When it leaves.
+    :param launch: The launch group it was launched in; None for a run launched alone, or where that is not known.
+    :param held_none: Whether a run with no stored result is known never to have held one.
+    :return: The departure. Where neither fact is known, or a result's time cannot be ordered, it records neither, and the
+        aspect's looks read as a lower bound.
+    """
+    stamps = list(scored_at)
+    try:
+        ordered = sorted((aware_instant(stamp, "a result's scored_at"), stamp) for stamp in stamps)
+    except ValueError:
+        # NOSILENT: a time that cannot be ordered leaves the first unknown, which is what the departure then records.
+        ordered = []
+    return MembershipChange(
+        run_id=run_id,
+        change="left",
+        at=at,
+        first_result_at=ordered[0][1] if ordered else None,
+        launch=launch,
+        empty=held_none and not stamps,
     )
 
 
@@ -1163,11 +1245,9 @@ class Aspect(EvalDocumentModel, CoreShapeModel):
         lt=100.0,
         allow_inf_nan=False,
         description=(
-            "How far, in points of a 0-100 pass rate, a candidate may fall below the control here before it is "
-            "shown worse: the author's own, which a non-inferiority question declares. None = no margin declared: "
-            "under a question a superiority one, its drop read against zero (shown better, shown worse or not "
-            "separated); asked nothing, its readings are shown better or unclear, never shown worse, and the page "
-            "says no margin was declared."
+            "The drop below the control you accept here, in points of a 0-100 pass rate: a version shown within it is "
+            "no worse than the margin. The author's own, which a non-inferiority question declares. None = no margin "
+            "declared: a question is then a superiority one, and the page says no margin was declared."
         ),
     )
     design: AspectDesign | None = Field(
@@ -1222,6 +1302,17 @@ class Aspect(EvalDocumentModel, CoreShapeModel):
             "None = declared with the aspect (`asked_at`)."
         ),
     )
+    pass_checks_declared_at: str | None = Field(
+        default=None,
+        # Written only when set, so an aspect whose pass checks were declared with it is stored as it was.
+        exclude_if=lambda value: value is None,
+        description=(
+            "When the design's `pass_checks` were declared (ISO-8601), where that was after `asked_at`: pass checks "
+            "set on an aspect when it was adopted (a create's `pass_checks`) are dated then, and named as set after "
+            "the results were in where that is later than the aspect's first stored result. None = declared with the "
+            "aspect (`asked_at`)."
+        ),
+    )
     undo: Literal["hard"] | None = Field(
         default=None,
         # Written only when declared, so an aspect declaring none is stored as it was before the field.
@@ -1273,7 +1364,7 @@ class Aspect(EvalDocumentModel, CoreShapeModel):
 class Floor(EvalDocumentModel, CoreShapeModel):
     """A line a candidate is warned for crossing on one aspect: a typed clause, read on that aspect's readings.
 
-    A floor WARNS, and loudly: a broken floor is the first thing on the campaign's page, the writer must address it,
+    A floor WARNS, and loudly: a broken floor is on the first screen of the campaign's page, the writer must address it,
     and a recorded call that adopts the arm anyway names it as overridden (:attr:`CampaignCall.floors_overridden`).
     It never blocks or removes an option. Read broken on an asked aspect, it caps the candidate's standing in code's
     dominance read (:mod:`~threetears.evals.analysis.report.call`). A stored decision rule reads back as floors on
@@ -1775,8 +1866,10 @@ def _refuse_unreadable_guardrail_margins(design: AspectDesign, template: EvalTem
 
 def _refuse_unread_measure_order(design: AspectDesign, template: EvalTemplate | None, profile: HostProfile) -> None:
     """Refuse a ``measure_order`` entry naming no measure the aspect's results can carry: the host's measures and the
-    engine's, the template's judged dimensions and its goal-state checks. A page's lead reads the first entry a
-    contrast tested, so an entry naming nothing would pass the lead to the next, or to the pass rate, without a word.
+    engine's, the template's judged dimensions, its goal-state checks, and the readings of its claim criteria and unit
+    dimensions (:func:`~threetears.evals.kernel.claims.readings.template_claim_readings`). A page's lead reads the
+    first entry a contrast tested, so an entry naming nothing would pass the lead to the next, or to the pass rate,
+    without a word.
 
     :raises DesignRefused: An entry names no such measure, naming it and every name the aspect declares.
     """
@@ -1784,13 +1877,14 @@ def _refuse_unread_measure_order(design: AspectDesign, template: EvalTemplate | 
         return
     rubric = [dim.name for dim in template.rubric] if template is not None else []
     checks = list(template.goal_state_checks) if template is not None else []
-    known = {*rubric, *checks}
+    claimed = list(template_claim_readings(template, profile.measures)) if template is not None else []
+    known = {*rubric, *checks, *claimed}
     if stray := [
         name
         for name in design.measure_order
         if name not in known and profile.measures.get(name) is None and name not in METRIC_DESCRIPTORS
     ]:
-        declared = sorted({*profile.measures.names, *rubric, *checks})
+        declared = sorted({*profile.measures.names, *rubric, *checks, *claimed})
         raise DesignRefused(
             f"measure_order names {', '.join(map(repr, stray))}, which no grader of this aspect reads, so the page's "
             "lead could not read it",
@@ -1813,6 +1907,9 @@ def _primary_reading_names(design: AspectDesign, template: EvalTemplate | None, 
     text, whose rate is on the quality axis; and, where the question asks about quality, a capability rubric dimension
     of the template, a reserved judged axis every run scores, and a claim reading of the template's claim criteria. A
     boundary dimension is a guardrail, held on its own and in no family.
+
+    A claim or unit reading with no better end (a diagnostic, a unit dimension's count of units, a derived reading
+    declaring no direction) is offered to no question: no family holds it, so deciding on it would decide nothing.
 
     :param design: The aspect's design; its ``merit_axes`` say which axes are asked about (None asks none, and offers
         nothing).
@@ -1845,8 +1942,9 @@ def _primary_reading_names(design: AspectDesign, template: EvalTemplate | None, 
     judged: list[str] = []
     if axis_in_question_scope(JUDGED_MERIT_AXIS, axes):
         rubric = [dim.name for dim in template.rubric if dim.axis == "capability"] if template is not None else []
-        claimed = list(template_claim_readings(template, profile.measures)) if template is not None else []
-        judged = sorted({*rubric, *RESERVED_DIM_IDS, *claimed})
+        claimed = template_claim_readings(template, profile.measures) if template is not None else {}
+        ranked = [name for name, descriptor in claimed.items() if descriptor.higher_is_better is not None]
+        judged = sorted({*rubric, *RESERVED_DIM_IDS, *ranked})
     return [PASS_RATE_READING, *measures, *checks, *judged]
 
 
@@ -1868,16 +1966,79 @@ def _refuse_unread_primary_readings(design: AspectDesign, template: EvalTemplate
     if stray := [name for name in design.primary_readings if name not in offered]:
         axes = design.merit_axes or []
         asked = f"on the axes the question asks about ({', '.join(axes)})" if axes else "on any merit axis"
+        claimed = template_claim_readings(template, profile.measures) if template is not None else {}
+        undirected = [
+            name
+            for name in stray
+            if (described := claimed.get(name) or profile.measures.get(name) or METRIC_DESCRIPTORS.get(name))
+            is not None
+            and described.higher_is_better is None
+        ]
+        why = (
+            f". {', '.join(map(repr, undirected))} declare{'s' if len(undirected) == 1 else ''} no better end, so no "
+            f"contrast on {'it' if len(undirected) == 1 else 'them'} could read improved or regressed"
+            if undirected
+            else ""
+        )
         raise DesignRefused(
             f"primary_readings names {', '.join(map(repr, stray))}, which is no reading this aspect's question could "
             f"decide on: a primary reading is the pass rate, or a reading with a better end {asked} that a result of "
-            "this aspect carries, never a guardrail",
+            f"this aspect carries, never a guardrail{why}",
             remedy=(
                 f"name readings this aspect offers: {', '.join(repr(name) for name in offered)}"
                 + (
                     ""
                     if template is not None
                     else f"; a check or rubric dimension needs a template: {NO_TEMPLATE_REMEDY}"
+                )
+            ),
+        )
+
+
+def _refuse_unread_pass_checks(design: AspectDesign, template: EvalTemplate | None, profile: HostProfile) -> None:
+    """Refuse a ``pass_checks`` entry that is nothing a trial of the aspect passes or fails.
+
+    What may be named is what a trial's pass reads (:func:`~threetears.evals.kernel.scoring.trial_verdict`): a
+    goal-state check of the template, by its verbatim text; a capability rubric dimension of the template; a check
+    measure the host declares (:attr:`~threetears.evals.kernel.metrics.MetricDescriptor.is_check`) and does not call a
+    guardrail; and a classifier's label match. A name outside them would hold no trial to anything, so a pass would be
+    looser than the campaign says without a word. A host measure is taken on the host's declaration, as a bar on one
+    is: nothing says before a run whether the aspect's kind lands it.
+
+    :raises DesignRefused: An entry is none of them, naming it, why, and every check offered.
+    """
+    if not design.pass_checks:
+        return
+    dims = {dim.name: dim for dim in template.rubric} if template is not None else {}
+    goals = sorted(template.goal_state_checks) if template is not None else []
+    judged = sorted(name for name, dim in dims.items() if dim.axis == "capability")
+    declared = [profile.measures.get(name) for name in profile.measures.names]
+    measures = sorted({MATCH_MEASURE, *(d.name for d in declared if d is not None and d.is_check and not d.guardrail)})
+    offered = [*goals, *judged, *measures]
+    claimed = template_claim_readings(template, profile.measures) if template is not None else {}
+
+    def why(name: str) -> str:
+        """Why ``name`` is no check of a pass."""
+        described = claimed.get(name) or profile.measures.get(name) or METRIC_DESCRIPTORS.get(name)
+        if (name in dims and dims[name].axis == "boundary") or (described is not None and described.guardrail):
+            return "is a guardrail, which is held on its own and never part of a pass"
+        if described is None or described.is_check:
+            return "is no check this aspect grades a trial on"
+        if described.data_type == "boolean" and described.higher_is_better is None:
+            return "declares no better end, so neither value fails a trial"
+        return "is not graded pass or fail"
+
+    if stray := [name for name in design.pass_checks if name not in offered]:
+        example = [kind[0] for kind in (goals, judged, measures) if kind][:2]
+        raise DesignRefused(
+            f"pass_checks must name checks a trial passes or fails: {'; '.join(f'{name!r} {why(name)}' for name in stray)}",
+            remedy=(
+                f"name checks this aspect offers, as in pass_checks={example!r}: "
+                f"{', '.join(repr(name) for name in offered)}"
+                + (
+                    ""
+                    if template is not None
+                    else f"; a goal check or a judged dimension needs a template: {NO_TEMPLATE_REMEDY}"
                 )
             ),
         )
@@ -2065,7 +2226,8 @@ def refuse_an_undeclarable_design(
         not offer.
     :raises DesignRefused: A ``measure_order`` entry names no measure the host, the engine or the template declares,
         naming it and every name the aspect declares; or a ``primary_readings`` entry names no reading the aspect's
-        question could be decided on (:func:`_primary_reading_names`), or the campaign asks no question.
+        question could be decided on (:func:`_primary_reading_names`), or the campaign asks no question; or a
+        ``pass_checks`` entry is nothing a trial passes or fails, naming it, why, and every check offered.
     """
     _refuse_unreadable_floor_readings(floors, template, profile)
     # ASK the profile rather than re-deriving from its registry. `HostProfile.controllable` is
@@ -2103,6 +2265,7 @@ def refuse_an_undeclarable_design(
     _refuse_unreadable_guardrail_margins(design, template)
     _refuse_unread_measure_order(design, template, profile)
     _refuse_unread_primary_readings(design, template, profile)
+    _refuse_unread_pass_checks(design, template, profile)
     resolved = {
         override.measure_id: resolve_bar_name(
             override.measure_id,
@@ -2300,6 +2463,7 @@ __all__ = [
     "Aspect",
     "MembershipChange",
     "membership_changed",
+    "run_departure",
     "AspectDesign",
     "BarName",
     "BarNameKind",
@@ -2313,6 +2477,7 @@ __all__ = [
     "DecisionClause",
     "Floor",
     "GuardrailMargin",
+    "JUDGED_NEVER_REFUSED",
     "OverriddenBar",
     "RateDrop",
     "ResolvedControl",

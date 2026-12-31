@@ -20,8 +20,8 @@ records draw them, on the code pages of the shape campaigns, and on charts resol
 - a dot strip's ticks share the precision their step needs ("$0.00, $0.05, $0.10"; "0%, 50%, 100%"), never the
   decimals a value is stated to;
 - a line chart's end labels and a static matrix's headings and row labels wrap, never cut;
-- a family-corrected level reads in every chart head of contrasts as the joint guarantee, "95% intervals (adjusted for
-  16 comparisons)".
+- a family-corrected level reads in every chart head of contrasts with what it was adjusted for, "99.69% intervals
+  (adjusted for 16 comparisons)".
 
 Mutations that turn this file red: linear ticks on a log axis (``kFmtTicks`` in ``kScatter``'s log branch); bars drawn
 on a log axis; a label too long for its column drawn as its tag; points labelled only where they carry a label; the
@@ -44,7 +44,7 @@ from typing import Any
 import pytest
 
 from packages.evals.tests.fixtures.report_inputs import dataset
-from packages.evals.tests.report_doc_support import REPORT_DOCS, snapshot_of
+from packages.evals.tests.report_doc_support import REPORT_DOCS, snapshot_of, strict_only
 from packages.evals.tests.report_shapes_support import s1_change, s2_choice
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.report import ChartBlock
@@ -106,7 +106,8 @@ def _record(name: str) -> dict[str, Any]:
 
 @cache
 def _input(name: str) -> ReportInput:
-    return ReportInput.model_validate(snapshot_of(name).report_input)
+    # The strict intervals are this module's subject, which a chart draws where no likely range is held.
+    return strict_only(ReportInput.model_validate(snapshot_of(name).report_input))
 
 
 @cache
@@ -573,19 +574,17 @@ def _decimals(label: str) -> int:
     [
         # A near-even share stated to three decimals: the ticks step by tens of points, so they read whole.
         ("pct:3", (0, 100), DotIntervalRow(label="lead-first", value=49.998, lo=26.5, hi=73.5), "49.998%"),
-        # A money strip under $0.20: its ticks step by cents, so every one reads to two decimals ($0.00, $0.05 …).
-        ("usd", (0, 0.2), DotIntervalRow(label="Nano-XS", value=0.0731, lo=0.051, hi=0.094), "$0.0731"),
         # A fractional percent step (0.5%): every tick reads to one decimal, 0.0% beside 0.5% and 1.0%.
         ("pct:2", (0, 2), DotIntervalRow(label="flaky", value=1.23, lo=0.81, hi=1.65), "1.23%"),
     ],
-    ids=["near-even-share", "money-under-20-cents", "fractional-percent-step"],
+    ids=["near-even-share", "fractional-percent-step"],
 )
 def test_a_dot_strips_ticks_share_the_precision_their_step_needs(
     fmt: str, domain: tuple[float, float], row: DotIntervalRow, stated: str
 ) -> None:
     """A dot strip's ticks are written to the decimals its axis's step needs, every tick alike, never to the decimals a
-    value is stated to ("50.000%") nor to a format's own rounding ("$0", "$0.0500", "$0.10"); the value keeps its
-    decimals."""
+    value is stated to ("50.000%") nor to a format's own rounding; the value keeps its decimals. Money is the exception: its ticks read by
+    money's one rule (:func:`test_a_money_strips_ticks_read_as_money`)."""
     data = DotIntervalChart(rows=[row], domain=domain, fmt=fmt, level="95%")
     block = ChartBlock(section="memo", chart="dot_interval", title="Strip", data=data)
     for width, svg in _svgs(block):
@@ -598,14 +597,40 @@ def test_a_dot_strips_ticks_share_the_precision_their_step_needs(
         assert f"<title>{row.label}\n{stated}" in svg, (width, stated)
 
 
+def test_a_money_strips_ticks_read_as_money() -> None:
+    """A money axis reads by the rule its amounts do: ``$0`` at the origin, then cents, every label its own."""
+    row = DotIntervalRow(label="Nano-XS", value=0.0731, lo=0.051, hi=0.094)
+    data = DotIntervalChart(rows=[row], domain=(0, 0.2), fmt="usd", level="95%")
+    for width, svg in _svgs(ChartBlock(section="memo", chart="dot_interval", title="Strip", data=data)):
+        ticks = [label for _, label in _TICK.findall(svg)]
+        assert ticks[0] == "$0" and len(set(ticks)) == len(ticks) >= 2, (width, ticks)
+        assert all(re.fullmatch(r"\$0\.\d\d", tick) for tick in ticks[1:]), (width, ticks)
+        assert "<title>Nano-XS\n$0.07" in svg, width
+
+
+@pytest.mark.parametrize("domain", [(0, 0.012), (0, 0.004), (4.81, 4.823)])
+def test_an_axis_never_prints_one_label_at_two_places(domain: tuple[float, float]) -> None:
+    """Over a cent or so, every step a tick can take prints an amount twice ("under $0.01", "$0.01", "$0.01"): the later
+    tick is left out rather than drawn beside its double."""
+    middle = sum(domain) / 2
+    row = DotIntervalRow(label="Nano-XS", value=middle, lo=domain[0], hi=domain[1])
+    data = DotIntervalChart(rows=[row], domain=domain, fmt="usd", level="95%")
+    for width, svg in _svgs(ChartBlock(section="memo", chart="dot_interval", title="Strip", data=data)):
+        ticks = [label for _, label in _TICK.findall(svg)]
+        assert ticks and len(set(ticks)) == len(ticks), (width, ticks)
+
+
 # --- the interval level -----------------------------------------------------------------------------------------------
+
+
+#: What heads the intervals of a chart whose rows hold their luck and no likely range, on Kairo's 16 comparisons.
+_CALLED_ON = "Interval it is called on (adjusted for 16 comparisons)"
 
 
 @pytest.mark.parametrize("kind", ["diverging_bars", "dot_interval"])
 def test_a_family_corrected_level_reads_plainly_on_every_chart_of_contrasts(kind: str) -> None:
-    """Kairo's corrected contrasts drawn as diverging bars or a dot strip printed "99.69% intervals" in the head, as
-    the forest did. Every chart of them reads the guarantee the family holds at, "95% intervals (adjusted for 16
-    comparisons)", now."""
+    """Kairo's contrasts drawn as diverging bars or a dot strip are headed by what their ranges are and what they were
+    adjusted for, as a forest of them is, and by no level, which the page's method states (owner ruling, 2026-12-25)."""
     report_input = _input("prototype5/kairo")
     spec = ChartSpec.model_validate(
         {
@@ -633,26 +658,25 @@ def test_a_family_corrected_level_reads_plainly_on_every_chart_of_contrasts(kind
     )
     block = drawn.chart
     assert isinstance(block, ChartBlock) and block.data is not None
-    assert block.data.level == "95% (adjusted for 16 comparisons)"  # type: ignore[union-attr]
+    assert block.data.level == "99.69% (adjusted for 16 comparisons)"  # type: ignore[union-attr]
     for width, svg in _svgs(block):
         texts = _texts(svg)
-        assert "95% intervals (adjusted for 16 comparisons)" in texts, (width, texts)
-        assert not [text for text in texts if "99.69" in text], width
+        assert len([text for text in texts if text == _CALLED_ON]) == 1, (width, texts)
+        assert not [text for text in texts if "99.69" in text], "the method's to say"
 
 
 def test_a_family_corrected_level_reads_plainly_in_the_chart_head() -> None:
-    """Kairo's corrected forest printed "99.69% intervals" in its head, a level a reader cannot read. Its head reads
-    "95% intervals (adjusted for 16 comparisons)" now, on the chart and in its values table, and 99.69% is printed
-    nowhere on it."""
+    """Kairo's forest is headed by what its ranges are and what they were adjusted for, on the chart and in its values table,
+    once, and by no level, which the page's method states (owner ruling, 2026-12-25)."""
     for name in ("prototype5/kairo",):
         forests = [block for asked, source, block, _ in _charts(name) if (asked, source) == ("forest", "contrasts")]
         assert forests
         for block in forests:
             assert isinstance(block.data, ForestChart)
-            assert block.data.level == "95% (adjusted for 16 comparisons)"
+            assert block.data.level == "99.69% (adjusted for 16 comparisons)"
             headers, _ = block.values_table()
-            assert "95% interval (adjusted for 16 comparisons)" in headers
+            assert _CALLED_ON in headers
             for width, svg in _svgs(block):
                 texts = _texts(svg)
-                assert "95% intervals (adjusted for 16 comparisons)" in texts, width
-                assert not [text for text in texts if "99.69" in text], width
+                assert len([text for text in texts if text.endswith(_CALLED_ON)]) == 1, (width, texts)
+                assert not [text for text in texts if "99.69" in text], "the method's to say"

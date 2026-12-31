@@ -1,9 +1,11 @@
 {
   "schema": "report-doc/1",
   "story": "decision",
-  "headline": "Route turns with Brisk-S and the few-shot prompt: it is the only one of the {n_candidates} configurations inside all three gates, at {cost_per_month.brisk-s.few} a month.",
-  "lede": "It reaches {measure.balanced_accuracy.brisk-s.few.mean} balanced accuracy, its whole interval above the gate, and holds every cell floor. What could change the call is latency: its p95 of {measure.latency_ms.brisk-s.few.p95} has no interval, so a production measurement above {criteria.p95.threshold} would leave no configuration standing.",
+  "headline": "Route turns with Brisk-S and the few-shot prompt",
+  "lede": "It reaches {measure.balanced_accuracy.brisk-s.few.mean} balanced accuracy, its whole interval above the gate, and holds every cell floor.",
   "flag": null,
+  "compare": null,
+  "also_tested": null,
   "recommends": [
     "brisk-s.few"
   ],
@@ -13,19 +15,19 @@
       {
         "id": "point_estimate:p95",
         "label": null,
-        "material_if": "only if Brisk-S few-shot's true p95 is more than {criteria.p95.brisk-s.few.gap} slower than measured: then it misses the budget and no configuration passes every gate.",
+        "material_if": "Brisk-S few-shot's true p95 is more than {criteria.p95.brisk-s.few.gap} slower than measured: then it misses the budget and no configuration passes every gate",
         "checked": null
       },
       {
         "id": "best_of_n",
         "label": null,
-        "material_if": "only if a fresh run reads Brisk-S few-shot's balanced accuracy more than {criteria.overall.brisk-s.few.gap} points lower, or its Complex × News cell more than {criteria.cell_floor.brisk-s.few.complex.news.gap} points lower; as the one passer of {n_candidates}, its figures read somewhat high.",
+        "material_if": "a fresh run reads Brisk-S few-shot's balanced accuracy more than {criteria.overall.brisk-s.few.gap} points lower, or its Complex × News cell more than {criteria.cell_floor.brisk-s.few.complex.news.gap} points lower",
         "checked": null
       },
       {
         "id": "no_control",
         "label": null,
-        "material_if": "only for claims that one configuration beats another; the call reads each configuration against fixed gates, not against a control.",
+        "material_if": "only for claims that one configuration beats another; the call reads each configuration against fixed gates, not against a control",
         "checked": null
       }
     ]
@@ -33,25 +35,29 @@
   "decision": [
     {
       "slot": "recommendation",
+      "title": null,
       "text": "Ship Brisk-S with the few-shot prompt on all turns. It clears overall balanced accuracy at {overall_interval.balanced_accuracy.brisk-s.few.interval}, every one of the nine cell floors, and the latency budget at {measure.latency_ms.brisk-s.few.p95}."
     },
     {
       "slot": "why_not",
-      "text": "Every Atlas-M prompt and Brisk-S with the rubric prompt miss the latency budget (Brisk-S rubric at {measure.latency_ms.brisk-s.rubric.p95}). Nano-XS few-shot clears latency and, on its point estimate, overall accuracy, but misses the Complex × News cell at {cells.complex.news.nano-xs.few.accuracy.mean}, clear below the floor. The zero-shot prompts and Nano-XS rubric miss accuracy."
+      "title": null,
+      "text": "Every Atlas-M prompt and Brisk-S with the rubric prompt miss the latency budget (Brisk-S rubric at {measure.latency_ms.brisk-s.rubric.p95})."
     },
     {
       "slot": "watch",
-      "text": "The thinnest margin is overall accuracy: {criteria.overall.brisk-s.few.gap} points above the gate, interval {overall_interval.balanced_accuracy.brisk-s.few.interval}, and above {criteria.overall.brisk-s.few.value} nothing passes. Complex × News is {criteria.cell_floor.brisk-s.few.complex.news.gap} points above its floor; in noise the two are about equally safe, each more than twice its half-width. Latency headroom of {criteria.p95.brisk-s.few.gap} rests on a point estimate."
+      "title": null,
+      "text": "The thinnest margin is overall accuracy: {criteria.overall.brisk-s.few.gap} points above the gate, interval {overall_interval.balanced_accuracy.brisk-s.few.interval}, and above {criteria.overall.brisk-s.few.value} nothing passes."
     },
     {
       "slot": "next",
+      "title": null,
       "text": "Measure Brisk-S few-shot's p95 latency with an interval under production load; it is the one gate the call cannot yet show it clears beyond noise."
     }
   ],
   "claims": [
     {
       "id": "c1",
-      "text": "Two configurations clear both the latency budget and the overall accuracy gate, Brisk-S and Nano-XS with the few-shot prompt; every Atlas-M prompt and the Brisk-S rubric fall out on latency, the rest on accuracy.",
+      "text": "Two configurations clear both the latency budget and the overall accuracy gate. Brisk-S and Nano-XS with the few-shot prompt; every Atlas-M prompt and the Brisk-S rubric fall out on latency, the rest on accuracy. Route turns with Brisk-S and the few-shot prompt: it is the only one of the {n_candidates} configurations inside all three gates, at {cost_per_month.brisk-s.few} a month. What could change the call is latency: its p95 of {measure.latency_ms.brisk-s.few.p95} has no interval, so a production measurement above {criteria.p95.threshold} would leave no configuration standing. Nano-XS few-shot clears latency and, on its point estimate, overall accuracy, but misses the Complex × News cell at {cells.complex.news.nano-xs.few.accuracy.mean}, clear below the floor. The zero-shot prompts and Nano-XS rubric miss accuracy. Complex × News is {criteria.cell_floor.brisk-s.few.complex.news.gap} points above its floor; in noise the two are about equally safe, each more than twice its half-width. Latency headroom of {criteria.p95.brisk-s.few.gap} rests on a point estimate.",
       "weight": "lead",
       "evidence": [
         {
@@ -79,7 +85,7 @@
     },
     {
       "id": "c2",
-      "text": "The cell floor separates the two: at Complex × News, the weakest cell for both, Brisk-S few-shot clears the floor by {criteria.cell_floor.brisk-s.few.complex.news.gap} points, while Nano-XS few-shot fails there and nowhere else.",
+      "text": "The cell floor separates the two: at Complex × News, the weakest cell for both. Brisk-S few-shot clears the floor by {criteria.cell_floor.brisk-s.few.complex.news.gap} points, while Nano-XS few-shot fails there and nowhere else.",
       "weight": "support",
       "evidence": [
         {
@@ -109,7 +115,7 @@
     },
     {
       "id": "c3",
-      "text": "On Brisk-S, few-shot examples lift balanced accuracy by {lever.prompt.brisk-s.zero.brisk-s.few.balanced_accuracy.effect} points and the rubric prompt adds only {lever.prompt.brisk-s.few.brisk-s.rubric.balanced_accuracy.effect} more while breaking the latency budget; the prompt's effect depends on the model, and the rubric costs Nano-XS accuracy against few-shot.",
+      "text": "On Brisk-S, few-shot examples lift balanced accuracy by {lever.prompt.brisk-s.zero.brisk-s.few.balanced_accuracy.effect} points and the rubric prompt adds only {lever.prompt.brisk-s.few.brisk-s.rubric.balanced_accuracy.effect} more. Breaking the latency budget; the prompt's effect depends on the model, and the rubric costs Nano-XS accuracy against few-shot.",
       "weight": "support",
       "evidence": [
         {

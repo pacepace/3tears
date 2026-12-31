@@ -5,8 +5,8 @@ Code reports, the writer recommends, a person decides, and the page keeps the th
 writer's report is a report document, which its own page draws (:mod:`threetears.evals.analysis.report.doc_page`).
 The first screen is the decision, and says what the page is, never what it lacks. Under the title, for every kind:
 **the question**, or with none asked of a page comparing arms that it is an exploratory comparison
-(:mod:`.provenance`); then, on every page, **the lead**: one sentence per candidate on the first measure the aspect's
-design lists in its graders' order, the one an eval's question asks and its printed line leads on; with no order
+(:mod:`.provenance`); then, on every page, **the lead**: one sentence, or a line for each version where the page
+compares more than one reading (:mod:`.lead`), on the first measure the aspect's design lists in its graders' order, the one an eval's question asks and its printed line leads on; with no order
 listed, on the question's measure, the aspect's pass rate, or with no question asked on the classifier's accuracy; never
 on a reading every arm ties on, which is not named there either: the lead is the campaign's most important conclusion,
 and where nothing separates the arms it says so plainly; for one arm measured, its pass rate with the count it is
@@ -29,14 +29,17 @@ Every arm is named by its label, never by its role; every line code writes is he
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from functools import partial
 
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
-from threetears.evals.analysis.bundle.trials import holds_a_check, pass_count
-from threetears.evals.analysis.campaign_readings import CampaignReadings
+from threetears.evals.analysis.bundle.trials import pass_count
+from threetears.evals.analysis.campaign_readings import AspectReading, CampaignReadings
 from threetears.evals.analysis.campaign_title import arms_line, title_arm_names
 from threetears.evals.analysis.depth_reading import PAIRING_METHOD
+from threetears.evals.analysis.planned_arms import awaited_arms_words
 from threetears.evals.analysis.report.campaign.aggregate import aggregate_blocks
+from threetears.evals.analysis.report.campaign.also_graded import also_graded_blocks
 from threetears.evals.analysis.report.campaign.depth_blocks import depth_blocks, depth_provenance_blocks
 from threetears.evals.analysis.report.campaign.answer_blocks import (
     NO_LONGER_READS,
@@ -45,23 +48,42 @@ from threetears.evals.analysis.report.campaign.answer_blocks import (
     unread_analysis_blocks,
 )
 from threetears.evals.analysis.report.campaign.common import ANSWERED_WORDS, rate_words
+from threetears.evals.analysis.report.campaign.lead import (
+    aspect_line,
+    compares_several,
+    leads_on,
+    linked_term,
+    not_graded,
+    version_lead,
+)
 from threetears.evals.analysis.report.campaign.names import AspectNames
 from threetears.evals.analysis.report.campaign.provenance import (
     caveat_blocks,
     for_the_campaign,
+    luck_blocks,
     provenance_blocks,
     question_blocks,
 )
 from threetears.evals.analysis.report.campaign.scorecard import (
+    ASK_AGAIN,
+    MARGIN_UNCLEAR,
     aspect_shows,
     bar_blocks,
+    change_size,
     frontier_blocks,
     measure_blocks,
+    marked_lead,
     measured_figure,
+    next_steps,
     pair_blocks,
+    pair_lucks,
     pairs_words,
     reads_undecided,
+    row_held,
+    row_luck,
     row_figures,
+    read_past_plan,
+    row_past_plan,
     row_sentence,
     settle_blocks,
     table_blocks,
@@ -73,34 +95,37 @@ from threetears.evals.analysis.report.campaign.warnings import (
     guardrail_warnings,
 )
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.keys.luck import ChangeLuck
 from threetears.evals.analysis.report.model import (
     CampaignAspectFold,
     CampaignReport,
     DisclosureBlock,
     Report,
     ReportBlock,
-    Verdict,
 )
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import Aspect, CampaignArm, CampaignCall
 from threetears.evals.kernel.errors import RefusedInput
 from threetears.evals.analysis.report.blocks import TableBlock, bare_columns
-from threetears.evals.analysis.report.aspect.contrasts import aspect_verdict, contrast_advice, contrast_evidence
+from threetears.evals.analysis.report.aspect.contrasts import (
+    contrast_advice,
+    contrast_evidence,
+    contrast_lead,
+)
 from threetears.evals.analysis.report.aspect.common import case_namer
 from threetears.evals.analysis.report.verdict import (
     answered_sentences,
-    graded_contrast,
+    led_said_by,
     led_sentences,
-    VerdictLine,
+    led_verdicts,
     advised_verdicts,
     arms_tie_on_pass_rate,
     unfinished_line,
     ungraded_sentence,
-    ungraded_sentences,
 )
 from threetears.evals.analysis.report.words import heading_case
-from threetears.evals.analysis.style import CANNOT_TELL_APART, EVIDENCE_TERM, as_sentence
-from threetears.evals.analysis.completeness import bundle_stopped_short
+from threetears.evals.analysis.style import as_sentence
+from threetears.evals.analysis.completeness import bundle_has_no_verdict, unplaced_runs_said
 from threetears.evals.analysis.report_input import DispositionRead
 
 __all__ = ["build_campaign_report"]
@@ -220,6 +245,11 @@ def build_campaign_report_in_aspect_forms(
     names = AspectNames.of(bundles, campaign=campaign.name or None)
     # Every figure the page states is decided once, by its measure, before any part is laid out.
     forms = PageForms.of_campaign(readings, reports)
+    leading = (
+        _lead_blocks(campaign, readings, reports, names=names, forms=forms, aspect_forms=aspect_forms)
+        if lead is None
+        else lead
+    )
     # The first screen is the decision: the question, what the page compares, the lead, then where the campaign's
     # report is where it has one, then what warns, one line per arm, and each report-wide caveat once.
     blocks: list[ReportBlock] = [
@@ -228,16 +258,25 @@ def build_campaign_report_in_aspect_forms(
         # An aspect with a run that did not finish has no verdict to lead with: what stopped it opens the page, before
         # code's lead on the aspects that finished and before a caller's own lead.
         *_stopped_blocks(campaign, readings, reports, names=names),
-        *(
-            _lead_blocks(campaign, readings, reports, names=names, forms=forms, aspect_forms=aspect_forms)
-            if lead is None
-            else lead
+        *leading,
+        *_unplaced_blocks(campaign, reports, names=names),
+        *luck_blocks(
+            bundles,
+            names=names,
+            section="answer",
+            pairs=pair_lucks(readings, reports),
+            rowed=any(
+                row_luck(row, reports[row.aspect].bundle, readings.control) is not None for row in readings.readings
+            ),
+            led=" ".join(block.text for block in leading if isinstance(block, DisclosureBlock)),
+            in_parts={split.aspect for split in readings.answer_splits},
         ),
         *unread_analysis_blocks(unread_analysis_id, unread_report_doc_id, line=unread_line),
         *bar_warnings(readings, names=names),
         *floor_warnings(readings, names=names, forms=forms),
         *guardrail_warnings(campaign, readings, reports, names=names, forms=forms),
         *answer_split_warnings(readings, names=names),
+        *_awaited_arm_warnings(campaign, readings),
         *caveat_blocks(bundles, section="warnings", names=names),
     ]
     if kind == "change":
@@ -249,6 +288,7 @@ def build_campaign_report_in_aspect_forms(
     else:
         blocks += measure_blocks(campaign, readings, reports, names=names, forms=forms)
     blocks += aggregate_blocks(campaign, readings, reports, forms=forms)
+    blocks += also_graded_blocks(bundles, readings.arm_labels(), names=names, forms=forms)
     blocks += depth_blocks(campaign, readings, reports, names=names, forms=forms)
     blocks += bar_blocks(readings, reports, names=names, forms=forms)
     blocks += call_blocks(campaign, readings, call, names=names, reports=reports, forms=forms)
@@ -265,9 +305,9 @@ def build_campaign_report_in_aspect_forms(
                 readings,
                 aspect.label,
                 bundle=reports[aspect.label].bundle,
-                # A change whose arms tie on the pass rate shows what its verdict line decides, as the lead does.
+                # A change whose arms tie on the pass rate shows what its verdict line decides.
                 line=(
-                    _aspect_line(aspect, readings, reports[aspect.label], aspect_forms)
+                    aspect_line(aspect, readings, reports[aspect.label], aspect_forms)
                     if arms_tie_on_pass_rate(reports[aspect.label].bundle)
                     else None
                 ),
@@ -304,17 +344,17 @@ def build_campaign_report_in_aspect_forms(
 def _stopped_blocks(
     campaign: EvalCampaign, readings: CampaignReadings, reports: Mapping[str, Report], *, names: AspectNames
 ) -> list[ReportBlock]:
-    """What opens the page in place of a verdict where an aspect's runs did not all finish: for each such aspect, the
+    """What opens the page in place of a verdict where an unfinished run leaves an aspect with none: for each such aspect, the
     line its own page opens with (:func:`~threetears.evals.analysis.report.verdict.unfinished_line`, or the failed
     setup's), named by its aspect where the campaign reads several. Whether an aspect has a verdict to lead with is the
-    one decision every surface asks (:func:`~threetears.evals.analysis.completeness.bundle_stopped_short`). Empty
-    where every run of every aspect completed."""
+    one decision every surface asks (:func:`~threetears.evals.analysis.completeness.bundle_has_no_verdict`). Empty
+    where every run of every aspect completed, or the campaign judges some version on each."""
     several = len(campaign.aspects) > 1
     labels = readings.arm_labels()
     said: list[str] = []
     for aspect in campaign.aspects:
         report = reports[aspect.label]
-        if bundle_stopped_short(report.bundle) is None:
+        if not bundle_has_no_verdict(report.bundle):
             continue
         opened = next(
             (
@@ -334,6 +374,18 @@ def _stopped_blocks(
     return [DisclosureBlock(section="answer", source="verdict", text=" ".join(said), tone=tone)]
 
 
+def _unplaced_blocks(campaign: EvalCampaign, reports: Mapping[str, Report], *, names: AspectNames) -> list[ReportBlock]:
+    """What is said, under the lead, of an unfinished run whose version holds no result yet on an aspect the campaign judges
+    the others on: no reading names it (:func:`~threetears.evals.analysis.completeness.unplaced_runs_said`)."""
+    said = [
+        f"On {names(aspect.label)}: {one}" if len(campaign.aspects) > 1 else one
+        for aspect in campaign.aspects
+        if not bundle_has_no_verdict(reports[aspect.label].bundle)
+        for one in unplaced_runs_said(reports[aspect.label].bundle)
+    ]
+    return [DisclosureBlock(section="answer", source="arms", text=" ".join(said))] if said else []
+
+
 def _lead_blocks(
     campaign: EvalCampaign,
     readings: CampaignReadings,
@@ -343,13 +395,15 @@ def _lead_blocks(
     forms: PageForms,
     aspect_forms: Mapping[str, PageForms],
 ) -> list[ReportBlock]:
-    """The page's lead, its verdict line, on every page where its caller states no answer of its own: one sentence
-    per candidate on each aspect in the campaign's order, naming the reading and both arms; for one arm measured, the arm's pass rate with its count. Never a cost reading, and never a
-    guardrail's, whose warning follows it.
+    """The page's lead, its verdict line, on every page where its caller states no answer of its own: one sentence naming
+    the reading and both arms; for one arm measured, the arm's pass rate with its count on each aspect. Never a cost
+    reading, and never a guardrail's, whose warning follows it. A page that compares more than one reading, on several
+    aspects or of several versions, takes a line for each version instead (:func:`~.lead.version_lead`). What each aspect
+    leads on is one choice whichever form words it (:func:`~.lead.leads_on`).
 
     Where the aspect's design lists its graders' measures (``AspectDesign.measure_order``, which an eval files in the
     order it lists its graders), the lead is the first of them a contrast tested that is no cost, in the aspect page's
-    own words (``Accuracy: the evidence cannot tell v2 and v1 apart, a lead.``,
+    own words (``Accuracy: the evidence leaves v2 and v1 undecided, a lead.``,
     :func:`~threetears.evals.analysis.report.verdict.led_sentences`): the measure an eval's printed line leads on, and the
     one its question asks, where it asks one. Where it lists none, the lead is the classifier's accuracy where the
     aspect reads one and no question is asked of it; else the question's measure, the aspect's pass rate (``Pass rate:
@@ -360,19 +414,27 @@ def _lead_blocks(
     grader's measure or check they tie on (:func:`~threetears.evals.analysis.report.verdict.arms_tie_on`) is passed over
     for the next one listed. Where they tie on the pass rate
     (:func:`~threetears.evals.analysis.report.verdict.arms_tie_on_pass_rate`), the aspect's own verdict line leads, on
-    the first reading that does separate the arms (``Reply cites policy check: Bad worse than C.``), or where none does
-    on the plain conclusion that the evidence cannot tell them apart, never listing what was compared; a choice,
-    which reads its arms on the pass rate alone, leads on that plain conclusion (``The evidence cannot tell C,
-    R-ground and Bad apart.``). The tied rows and pairs stay in the scorecard as data. On a page of one aspect the
-    advice opens the lead, read off the reading fixed in advance whatever the lead passes over
+    the first reading that does separate the arms (``Reply cites policy check: Bad shown worse than C.``), or where none does
+    on the plain conclusion that the evidence leaves them undecided, never listing what was compared; a choice,
+    which reads its arms on the pass rate alone, leads on that plain conclusion. The tied rows and pairs stay in the
+    scorecard as data. The advice opens its sentence (``Advice: switch to v2.``), at its own family's bar, read off the
+    reading fixed in advance whatever the lead passes over
     (:func:`~threetears.evals.analysis.report.verdict.advised_verdicts`). A reading
     the question does not ask is marked a lead, unless the campaign asks none, which its first line says once
-    (``Exploratory comparison.``). A choice leads on each aspect's pairs. One arm measured leads on its pass rate, as
+    (``Exploratory comparison.``). A choice leads on its pair. One arm measured leads on its pass rate, as
     its count (``reply passed 40 of 40 trials on 20 cases.``), its percent and interval in the scorecard under it. An aspect with none of these says what its fold heads it with. The tone is decided where every aspect
-    is asked a question, else open."""
+    is asked a question, else open; and failed where all the lead has to say is that the test setup failed, as on the
+    aspect's own page."""
     bundles = [reports[aspect.label].bundle for aspect in campaign.aspects]
     rule = "declared" if bundles and all(bundle.question_declared for bundle in bundles) else "exploratory"
+    # Those the lead speaks for: the page opened on what stopped any other.
+    spoken = [aspect for aspect in campaign.aspects if not bundle_has_no_verdict(reports[aspect.label].bundle)]
+    if spoken and all(leads_on(aspect, readings, reports[aspect.label]) == "setup failed" for aspect in spoken):
+        rule = "setup"
     tone = DisclosureBlock.verdict_tone(rule)
+    if compares_several(readings, reports):
+        return version_lead(campaign, readings, reports, names=names, forms=forms, aspect_forms=aspect_forms, tone=tone)
+    # One version read on one aspect, or one arm measured on each: only the second has several aspects to name.
     several = len(campaign.aspects) > 1
     asked = bool(campaign.question.strip())
     sentences: list[str] = []
@@ -382,99 +444,132 @@ def _lead_blocks(
     # leaves a contrast the bet read undecided, whose words grade its evidence.
     undecided = False
     graded_lead = False
+    # Whether a decision is said by how often luck alone would do it, a word the lead links before "undecided".
+    by_luck = False
+    # The rows said, for what to do about those left open, which follows them all; and whether one's plan is spent.
+    lucks = pair_lucks(readings, reports)
+    stated: list[tuple[AspectReading, ChangeLuck | None, AnalysisContextBundle, str]] = []
+    spent = False
     for aspect in campaign.aspects:
-        on = f" on {names(aspect.label)}" if several else ""
         report = reports[aspect.label]
         # Whether the lead has said how many trials each arm answered where nothing graded can fail one.
         answered_said = False
-        if bundle_stopped_short(report.bundle) is not None:
-            # No verdict over a run that did not finish: the page opened on what stopped it (``_stopped_blocks``).
+        if bundle_has_no_verdict(report.bundle):
+            # No version is judged beside a run that did not finish: the page opened on what stopped it
+            # (``_stopped_blocks``).
             continue
         order = aspect.design.measure_order if aspect.design is not None else []
         # The aspect's own verdict line's sentence, as its page and the quick print say it (verdict.py), in the forms
         # its page was built in.
         figures = contrast_evidence(report.bundle, forms=aspect_forms.get(aspect.label))
-        led_undecided: list[bool] = []
-        led_graded: list[bool] = []
-
-        def evidence(
-            verdict: Verdict,
-            figures: Callable[[Verdict], str | None] = figures,
-            bundle: AnalysisContextBundle = report.bundle,
-        ) -> str | None:
-            # Each led contrast's own reading says whether its sentence leaves the arms undecided; one the bet read
-            # says where the arm stands and grades its evidence instead.
-            graded = verdict.outcome == "not_separated" and graded_contrast(bundle, verdict)
-            led_undecided.append(verdict.outcome == "not_separated" and not graded)
-            led_graded.append(graded)
-            return figures(verdict)
-
+        leads = leads_on(aspect, readings, report)
+        if leads == "setup failed":
+            # No verdict, so no advice and no figure of it either: its line says what was lost, and what to do.
+            failed = aspect_line(aspect, readings, report, aspect_forms).lead
+            sentences.append(f"On {names(aspect.label)}: {failed}" if several else failed)
+            continue
         # What to do first, as the aspect's own page and the print say it, read off the reading fixed in advance
-        # whatever the lead below passes over as tied; a page of several aspects leaves it to each aspect's page.
-        if not several and (fixed := advised_verdicts(report.bundle, report.verdicts, order)):
+        # whatever the lead below passes over as tied.
+        if fixed := advised_verdicts(report.bundle, report.verdicts, order):
             advised = contrast_advice(report.bundle, forms=aspect_forms.get(aspect.label))(fixed)
-            sentences += [advised] if advised else []
-        if led := led_sentences(report.bundle, report.verdicts, order, asked=asked, on=on, evidence=evidence):
-            undecided = undecided or any(led_undecided)
-            graded_lead = graded_lead or any(led_graded)
-            sentences += led
-            decisions += [
-                decision.removesuffix(".")
-                for decision in led_sentences(report.bundle, report.verdicts, order, asked=asked, on=on)
-            ]
-        elif (
-            not holds_a_check(report.bundle)
-            and not readings.on_aspect(aspect.label)
-            and not any(pair.aspect == aspect.label for pair in readings.pairs)
-        ):
+            sentences += [advised.said] if advised is not None else []
+        led_as = partial(
+            led_sentences,
+            report.bundle,
+            report.verdicts,
+            order,
+            asked=asked,
+            words=contrast_lead(report.bundle, forms=aspect_forms.get(aspect.label)),
+        )
+        if leads == "contrasts":
+            sentences += led_as(evidence=figures)
+            turns = led_said_by(report.bundle, led_verdicts(report.bundle, report.verdicts, order))
+            undecided = undecided or turns.undecided
+            graded_lead = graded_lead or turns.graded
+            by_luck = by_luck or turns.by_luck
+            decisions += [decision.removesuffix(".") for decision in led_as()]
+        elif leads == "own line":
             # Nothing the aspect grades can fail a trial and no row compares how often the arms answered, so it has no
             # rate to lead on: its own verdict line, as its page and the quick print say it, nothing decided, so
             # nothing set in bold.
-            line = _aspect_line(aspect, readings, report, aspect_forms)
+            line = aspect_line(aspect, readings, report, aspect_forms)
             undecided = undecided or line.undecided
-            said = as_sentence(line.lead or line.text)
+            said = as_sentence(line.lead)
             answered_said = True
             sentences.append(f"On {names(aspect.label)}: {said}" if several else said)
-            if not line.lead:
-                # The whole line says the trials nothing graded already.
-                continue
-        elif (tied := arms_tie_on_pass_rate(report.bundle)) and readings.kind == "choice":
+        elif leads == "tie" and readings.kind == "choice":
             # Every arm passed the same count of the same trials, so no pair on the pass rate can separate them, and a
-            # choice reads its arms on nothing else: the lead is the plain conclusion that the evidence cannot tell
-            # them apart, as the aspect's fold says it, never each tied pair.
+            # choice reads its arms on nothing else: the lead says there is no clear difference between them, once, as the
+            # aspect's fold says it, never each tied pair.
             undecided = True
-            plain = aspect_shows(readings, aspect.label, bundle=report.bundle)
-            decision = f"On {names(aspect.label)}, {plain}" if several else as_sentence(plain)
+            decision = as_sentence(aspect_shows(readings, aspect.label, bundle=report.bundle))
+            spent = spent or read_past_plan(report.bundle) is not None
             sentences.append(f"{decision}.")
             decisions.append(decision)
-        elif tied:
+        elif leads == "tie":
             # The pass rate cannot lead: the aspect's own verdict line does, as its page and the quick print say it,
             # on the first reading that separates the arms, or plainly that none does.
-            line = _aspect_line(aspect, readings, report, aspect_forms)
+            line = aspect_line(aspect, readings, report, aspect_forms)
             undecided = undecided or line.undecided
             graded_lead = graded_lead or line.graded
-            opened = f"On {names(aspect.label)}: " if several else ""
-            sentences.append(f"{opened}{as_sentence(line.lead)}")
+            by_luck = by_luck or line.by_luck
+            sentences.append(as_sentence(line.lead))
             decisions += [
                 as_sentence(decision) if index == 0 else decision for index, decision in enumerate(line.decisions)
             ]
-        elif rows := readings.on_aspect(aspect.label):
+        elif leads == "rows":
             undecided = undecided or reads_undecided(readings, aspect.label)
             # Where nothing graded can fail a trial, the row is the share answered and is named so.
             words = rate_words([report.bundle])
             answered_said = words is ANSWERED_WORDS
-            for row in rows:
-                decision = (
-                    f"{words.heading}{on}: {row_sentence(row, readings.control_label)}"
-                    f"{'' if row.confirmatory or not asked else ', a lead'}"
+            for row in readings.on_aspect(aspect.label):
+                luck = row_luck(row, report.bundle, readings.control)
+                held = row_held(row, report.bundle, readings.control)
+                past_plan = row_past_plan(row, report.bundle, readings.control)
+                said = row_sentence(
+                    row,
+                    readings.control_label,
+                    luck=luck,
+                    size=change_size(row, forms),
+                    held=held,
+                    margin="" if row.margin is None else forms.declared(row.margin).text,
+                    spent=past_plan,
                 )
-                sentences.append(f"{decision}. {row_figures(row, readings.control_label, forms=forms, words=words)}")
+                spent = spent or past_plan is not None
+                stated.append((row, luck, report.bundle, ""))
+                by_luck = by_luck or luck is not None
+                decision = f"{words.heading}: {said}{marked_lead(row, luck) if asked else ''}"
+                # The decision is what the page sets in bold; the figure it is read from follows it, regular.
+                against = f"; {MARGIN_UNCLEAR}" if row.reading == "unclear" and row.margin is not None else ""
+                # One the margin decides says its luck in a sentence of its own.
+                if luck is None or row.reading == "within_margin":
+                    closed = f"{decision}{against if luck is not None else ''}."
+                else:
+                    held_open = luck.unknown_said(row.arm_label, readings.control_label)
+                    if luck.undecided and row.reading == "unclear":
+                        closed = f"{decision}: {held_open}{against}."
+                    else:
+                        chance = "" if luck.silent else f": {luck.alone[0].lower()}{luck.alone[1:].removesuffix('.')}"
+                        closed = f"{decision}{chance}{against}."
+                        closed += f" {held_open}." if held_open else ""
+                figures_said = row_figures(
+                    row,
+                    readings.control_label,
+                    forms=forms,
+                    words=words,
+                    luck=luck,
+                    bundle=report.bundle,
+                    control_key=readings.control,
+                )
+                sentences.append(f"{closed} {figures_said}".rstrip())
                 decisions.append(decision)
-        elif paired := pairs_words(readings, aspect.label, marked=asked):
+        elif leads == "pairs" and (paired := pairs_words(readings, aspect.label, report.bundle)):
             undecided = undecided or reads_undecided(readings, aspect.label)
+            by_luck = by_luck or aspect.label in lucks
+            spent = spent or read_past_plan(report.bundle) is not None
             # An arm's label is a name, printed as given, even where it opens the sentence; the undecided reading's
             # own words open with a capital, as a sentence does (:func:`as_sentence`).
-            decision = f"On {names(aspect.label)}, {paired}" if several else as_sentence(paired)
+            decision = as_sentence(paired)
             sentences.append(f"{decision}.")
             decisions.append(decision)
         elif measured := _measured_lead(aspect, readings, report.bundle):
@@ -490,37 +585,26 @@ def _lead_blocks(
             decisions.append(decision)
         # Every count above is over the graded trials: an arm with trials nothing graded says so beside them, as the
         # quick print's comparison line does (one owner, :func:`~threetears.evals.analysis.report.verdict.passed_clause`).
-        labels = readings.arm_labels()
-        if ungraded := ungraded_sentences(report.bundle, lambda key: labels.get(key, key), case_namer(report.bundle)):
-            sentences.append(ungraded.strip())
+        if ungraded := not_graded(readings, report.bundle, aspect.label):
+            sentences.append(ungraded)
         # Where nothing graded can fail a trial, an arm that failed to answer some says how many it answered, so the
         # lead never reads as every case answered.
+        labels = readings.arm_labels()
         if not answered_said and (answered := answered_sentences(report.bundle, lambda key: labels.get(key, key))):
             sentences.append(answered.strip())
 
     if not sentences:
         # Every aspect has a run that did not finish, so the page's opening is all there is to lead with.
         return []
+    sentences += next_steps(stated, family_size=readings.family_size, forms=forms)
+    if spent:
+        sentences.append(ASK_AGAIN)
     text = " ".join(sentences)
-    # Where a decision the lead says leaves arms undecided, its words say the evidence cannot tell them apart, and the
-    # lead links that phrase's one definition at its first use.
-    term = CANNOT_TELL_APART if undecided else EVIDENCE_TERM if graded_lead else None
+    # The lead links the one definition of the word its decisions turn on, at its first use.
+    term = linked_term(by_luck=by_luck, undecided=undecided, graded=graded_lead)
     # Code's own decisions: bold falls away where a host's name would cut a code span, never refusing the page.
     emphasis = DisclosureBlock.code_emphasis(text, decisions)
     return [DisclosureBlock(section="answer", source="verdict", text=text, tone=tone, term=term, emphasis=emphasis)]
-
-
-def _aspect_line(
-    aspect: Aspect, readings: CampaignReadings, report: Report, aspect_forms: Mapping[str, PageForms]
-) -> VerdictLine:
-    """The aspect's own verdict line, as its page and the quick print say it (:func:`aspect_verdict`): over its graders'
-    order, each arm by the campaign's label, in the forms its page was built in."""
-    return aspect_verdict(
-        report.bundle,
-        measure_order=aspect.design.measure_order if aspect.design is not None else [],
-        arm_labels=readings.arm_labels(),
-        forms=aspect_forms.get(aspect.label),
-    )
 
 
 def _check_lead(lead: Sequence[ReportBlock]) -> None:
@@ -597,6 +681,13 @@ def _arms_blocks(
         candidates = [label for key, label in readings.arm_labels().items() if key != readings.control]
     line = arms_line(_title(campaign), control=control, candidates=candidates, aspects=aspects)
     return [DisclosureBlock(section="header", source="arms", text=line)] if line else []
+
+
+def _awaited_arm_warnings(campaign: EvalCampaign, readings: CampaignReadings) -> list[ReportBlock]:
+    """The arms declared before their runs that no run is on, and that some runs are on none, said once; nothing where
+    each has one and every run is on one."""
+    words = awaited_arms_words(campaign, readings.arm_labels())
+    return [DisclosureBlock(section="warnings", source="arms", text=words)] if words is not None else []
 
 
 def _checked_reports(

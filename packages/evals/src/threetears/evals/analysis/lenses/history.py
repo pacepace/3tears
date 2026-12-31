@@ -22,7 +22,7 @@ from threetears.evals.kernel.errors import RefusedInput
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.identity import case_set_fingerprint
-from threetears.evals.kernel.metrics import MetricDescriptor, describe_rubric_dim
+from threetears.evals.kernel.metrics import MetricDescriptor, describe_rubric_dim, is_latency_measure
 from threetears.evals.kernel.result_condition import (
     counted_rubric_scores,
     counted_score,
@@ -474,9 +474,9 @@ class HistoryResult(EvalBaseModel):
     #: read alone still declares its posture. Derived before any series is assembled, so
     #: an answer with no series at all still carries it.
     attribution_disclosure: str | None = None
-    #: That latency read under concurrency was left out of a latency series — no step of it reads a
-    #: contended latency — and how much; ``None`` for any other measure, and when every latency in the
-    #: series was read serially (:mod:`~threetears.evals.analysis.contention`).
+    #: That latency read under concurrency was left out of a series of elapsed time (``total_ms``, or a host measure
+    #: of it) — no step of it reads a contended reading — and how much; ``None`` for any other measure, and when every
+    #: reading in the series was taken serially (:mod:`~threetears.evals.analysis.contention`).
     contended_latency_disclosure: str | None = None
 
 
@@ -793,14 +793,17 @@ def compute_history(
     # sibling disclosures on this surface are already assembled ahead of.
     attribution_withheld = _attribution_withheld(descriptor)
     # The host's declared margin on the measure — the one margin a bar is read against too. Only it
-    # licenses an `equivalent` step; the caller's gate never does.
+    # licenses an `equivalent` step; the caller's gate never does. One declared as 0 leaves nothing to be equivalent within.
     margin = descriptor.materiality_threshold
-    flag_test = PAIRED_TEST_NAME if margin is None else f"{PAIRED_TEST_NAME}; {EQUIVALENCE_TEST_NAME}"
+    flag_test = PAIRED_TEST_NAME if not margin else f"{PAIRED_TEST_NAME}; {EQUIVALENCE_TEST_NAME}"
 
-    # A latency series never steps across a contended reading: latency read under concurrency is removed
-    # before any point is built, so a regression flag compares only latency taken serially (#701).
+    # A series of elapsed time never steps across a contended reading: latency read under concurrency is removed
+    # before any point is built, so a regression flag compares only time taken serially (#701). Decided by the
+    # measure's own descriptor, so a host's measure of elapsed time is held to it as `total_ms` is.
     contended = (
-        {result.id for result in withheld_latency(results, profile.measures)} if metric == METRIC_TOTAL_MS else set()
+        {result.id for result in withheld_latency(results, profile.measures)}
+        if is_latency_measure(descriptor)
+        else set()
     )
     if contended:
         results = withhold_contended_latency(results, profile.measures)

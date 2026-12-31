@@ -1,5 +1,5 @@
-"""What a page's forms hand out and decide by: a figure as decided (:class:`Printed`), an interval, the ledger's
-entry, money left to its column's form, a judge's preference shares, and one measure's form (:class:`MeasureForm`).
+"""What a page's forms hand out and decide by beyond a figure as decided (``fixed.Printed``): an interval, money left to
+its column's form, a judge's preference shares, and one measure's form (:class:`MeasureForm`).
 """
 
 from __future__ import annotations
@@ -9,32 +9,10 @@ from dataclasses import dataclass, field
 from threetears.evals.analysis.quantities import MONEY, PERCENT
 from threetears.evals.analysis.report.blocks import TableCell
 from threetears.evals.analysis.report.cost_unit import MoneyRuler
-from threetears.evals.analysis.report.number_forms.kinds import Role, _MeasureKind, _ReadsAs
+from threetears.evals.analysis.report.number_forms.kinds import _MeasureKind, _ReadsAs
 from threetears.evals.analysis.report.number_forms.policy import policy_percent
 from threetears.evals.analysis.report.parts.look import Quantity
 from threetears.evals.analysis.report.unit_once import interval_alone
-from threetears.evals.kernel.numbers import MoneyForm
-
-
-@dataclass(frozen=True)
-class Printed:
-    """One figure as decided: its value and its text, with the parts a renderer may lay out apart.
-
-    :ivar value: The figure as given (as stored, before any scale); None for an absent one.
-    :ivar text: The whole text, as every surface prints it.
-    :ivar digits: The number with its sign, never its unit: money's without its ``$`` (``-0.30`` of ``-$0.30``), so a
-        cell under a head that names the unit prints it alone.
-    :ivar unit: The unit written beside it (``usd`` for money); empty for none.
-    :ivar held: On a code page, the number a table's cell holds for the figure beside its text, which a program sorts
-        by: scaled into the unit it is printed in and rounded to the precision it reads at; None for an absent figure,
-        and on a written page.
-    """
-
-    value: float | None
-    text: str
-    digits: str
-    unit: str
-    held: float | None = None
 
 
 @dataclass(frozen=True)
@@ -80,27 +58,9 @@ class _PrintedInterval:
 
 
 @dataclass(frozen=True)
-class _Issued:
-    """One text a page's forms handed out: what the ledger holds.
-
-    :ivar measure: The measure's key; empty for a figure that is no measurement.
-    :ivar kind: The measure's kind; empty for a figure that is no measurement.
-    :ivar role: What the figure is to its measure, or its fixed form.
-    :ivar value: The figure, or an interval's two ends, as given.
-    :ivar text: Its text.
-    """
-
-    measure: str
-    kind: _MeasureKind
-    role: Role
-    value: float | tuple[float, float] | None
-    text: str
-
-
-@dataclass(frozen=True)
 class ColumnMoney:
-    """An amount of money a table's builder leaves to its set's one form (:meth:`PageForms.money_columns`): the form is
-    chosen over every amount the column (or the row's figure type) holds, which no one cell's builder sees.
+    """An amount of money a table's builder leaves to the table's writer (:meth:`PageForms.money_columns`), which records
+    each as it prints.
 
     :ivar value: The amount, in dollars on the table's ruler.
     :ivar low: Its interval's low end, on the same ruler; None for none.
@@ -205,8 +165,6 @@ class MeasureForm:
     :ivar change_unit: The unit written beside a change (``pts`` for a rate's).
     :ivar factor: What a level as given is multiplied by to be printed (100 for a share read in percent).
     :ivar change_factor: What a change as given is multiplied by to be printed.
-    :ivar money: The form money levels are written in; None for no money.
-    :ivar change_money: The form money changes are written in; None for no money.
     :ivar span: How far a change can reach either way, as printed (100 points, a rubric's width); None for unbounded.
     :ivar levels: How the written page draws a level (its unit, its factor, its money); None on a code page.
     :ivar changes: How the written page draws a change; None on a code page.
@@ -229,8 +187,6 @@ class MeasureForm:
     change_unit: str
     factor: float
     change_factor: float
-    money: MoneyForm | None = None
-    change_money: MoneyForm | None = None
     span: float | None = None
     levels: Quantity | None = field(default=None, compare=False)
     changes: Quantity | None = field(default=None, compare=False)
@@ -245,5 +201,4 @@ __all__ = [
     "ColumnMoney",
     "MeasureForm",
     "PreferenceShares",
-    "Printed",
 ]

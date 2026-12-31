@@ -3,7 +3,7 @@
 A floor (:class:`~threetears.evals.kernel.declaration.Floor`) is a typed clause on one aspect:
 ``RateDrop(max_points=10)`` (no pass rate may drop by more than 10 points against the control) or ``CostLower()``
 (the candidate must cost less per reply). **A floor warns.** It never decides the page or removes an option: code
-reports, the writer recommends and a person decides, so a broken floor is the first line of the page and the call that
+reports, the writer recommends and a person decides, so a broken floor has a line on the page's first screen and the call that
 adopts the candidate anyway records it as overridden. Read broken on an asked aspect, it caps the candidate's standing
 in code's dominance read (:mod:`~threetears.evals.analysis.report.call`).
 :func:`evaluate_floor` reads one floor on one candidate (:func:`read_floor` with the per-rate detail the page prints),
@@ -51,10 +51,12 @@ Every sentence here names the arms by the names the page gives them, never by th
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import reduce
-from typing import Literal, cast
+from statistics import NormalDist
+from typing import Annotated, Literal, NamedTuple, cast
 
 from pydantic import Field
 
@@ -65,9 +67,13 @@ from threetears.evals.analysis.bundle.schema import (
     TRIAL_PASS_NAME,
     AnalysisContextBundle,
     ArmScoreboard,
+    ComparisonFamily,
     FamilyComparison,
     FloorContrast,
+    UnknownPasses,
 )
+from threetears.evals.analysis.depth import case_spread
+from threetears.evals.analysis.separation import POWER, EveryCaseAlike, PastAnyPlan, reading_cases_to_settle
 from threetears.evals.analysis.stats import (
     INTERVAL_LEVEL,
     PROJECTION_CASE_CAP,
@@ -76,12 +82,25 @@ from threetears.evals.analysis.stats import (
     SMALL_N_BAND_FLOOR,
     bounded_cases_to_clear,
     bounded_difference_interval,
+    covering_interval,
     cases_to_clear,
     difference_interval,
+    interval_holds,
+    interval_permits_separation,
+    t_critical_two_sided,
 )
 from threetears.evals.analysis.said import Said, SaidFigure
-from threetears.evals.analysis.significance import looks_confidence
-from threetears.evals.analysis.style import code, declared_check_name, humanize, judged_name, measure_name
+from threetears.evals.analysis.significance import look_parts, looks_confidence
+from threetears.evals.analysis.style import (
+    code,
+    declared_check_name,
+    humanize,
+    judged_name,
+    measure_name,
+    LATE_COMPARISON,
+    unfinished_said,
+    unknown_passes_said,
+)
 from threetears.evals.kernel.analysis_measures import MeasureSummary
 from threetears.evals.kernel.declaration import CostLower, DecisionClause, Floor, RateDrop
 from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MATCH_MEASURE, goal_check_of, reads_as_rate, rule_rates
@@ -102,7 +121,9 @@ FloorState = Literal["broken", "held", "unclear"]
 #: ``past_lost_trials`` or ``past_point_only`` (past on the point estimate alone: no interval computed, the lost trials
 #: could still bring it within, or its interval reaches back within), ``unshown_uncomputed``, ``unshown_reaches`` or
 #: ``unshown_lost_trials`` (not shown within: no interval computed, its interval reaching past, or the lost trials could
-#: still take it past); a floor that read no rate because none was ``unmeasured`` on both arms, or its usable cases were
+#: still take it past); ``unfinished``, a rate or a cost shown within its floor while a run it reads has trials to come;
+#: ``late``, one shown within it on a comparison that came after the campaign's first could be read, under a plan of looks;
+#: a floor that read no rate because none was ``unmeasured`` on both arms, or its usable cases were
 #: ``uncounted``; and a cost floor's: ``cost_unmeasured``, ``cost_uncompared`` (no case carries it on both arms),
 #: ``cost_too_few``, ``cost_alike`` (every case cost alike, so no interval exists), ``cost_more`` (broken),
 #: ``cost_less`` (held) and ``cost_unseparated``.
@@ -118,6 +139,8 @@ _FloorCase = Literal[
     "unshown_uncomputed",
     "unshown_reaches",
     "unshown_lost_trials",
+    "unfinished",
+    "late",
     "unmeasured",
     "uncounted",
     "cost_unmeasured",
@@ -128,6 +151,10 @@ _FloorCase = Literal[
     "cost_less",
     "cost_unseparated",
 ]
+
+
+#: The cases a floor shown within its margin stands as where nothing may be claimed of the comparison, whatever its cases.
+_CLAIMS_NOTHING: frozenset[_FloorCase] = frozenset({"unfinished", "late"})
 
 
 class FloorDecision(EvalDocumentModel):
@@ -148,6 +175,8 @@ class FloorDecision(EvalDocumentModel):
         "unshown_uncomputed",
         "unshown_reaches",
         "unshown_lost_trials",
+        "unfinished",
+        "late",
         "unmeasured",
         "uncounted",
         "cost_unmeasured",
@@ -160,9 +189,16 @@ class FloorDecision(EvalDocumentModel):
     ] = Field(
         description=(
             "Which reason applies, each one sentence a page words: a rate `broken` or `held`; unclear as "
-            "`inseparable`, `too_few_*`, `past_*` or `unshown_*`; a floor that read no rate as `unmeasured` or "
-            "`uncounted`; and a cost floor's `cost_*`."
+            "`inseparable`, `too_few_*`, `past_*` or `unshown_*`; `unfinished`, where it would read held and a run it "
+            "reads has trials to come, `late` where it came after the campaign's first comparison could be read; a floor that read no rate as `unmeasured` or `uncounted`; and a cost floor's "
+            "`cost_*`."
         )
+    )
+    # Left out of the document but on an unfinished one.
+    waits_on: tuple[bool, bool] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="For `unfinished`: whether a run of the control's has trials to come, then one of the candidate's.",
     )
     measure: str | None = Field(
         default=None,
@@ -183,12 +219,23 @@ class FloorDecision(EvalDocumentModel):
         ),
     )
     margin: float | None = Field(default=None, description="The floor's margin, in points; None for a cost floor.")
+    # Left out of the document while unset, so a decision no unknown trial keeps open reads as it did.
+    unknown_passes: tuple[tuple[int, int], tuple[int, int]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="On an unclear rate that the trials with a known pass alone would decide: the control's trials whose "
+        "pass is unknown and those it ran, then the candidate's.",
+    )
     control_passed: int | None = Field(default=None, description="What the control passed, where the reason counts.")
     control_n: int | None = Field(default=None, description="What the control measured, likewise.")
     candidate_passed: int | None = Field(default=None, description="What the candidate passed, likewise.")
     candidate_n: int | None = Field(default=None, description="What the candidate measured, likewise.")
     fewest: int | None = Field(
-        default=None, description="For a reason under the case floor: the fewer usable cases of the two arms."
+        default=None,
+        description=(
+            "The fewer usable cases of the two arms: for a reason under the case floor, and for a cost floor read "
+            "held (`cost_less`), whose claim rests on that many cases (`cost_held_note`)."
+        ),
     )
     low: float | None = Field(
         default=None,
@@ -203,6 +250,35 @@ class FloorDecision(EvalDocumentModel):
             "The drop in points the reason states as its high figure: the worst drop the interval allows, which "
             "`held` says (`at most`) where it is above zero, `unshown_reaches` (`as much as`) and `past_point_only` "
             "(its far end)."
+        ),
+    )
+
+
+class FloorRate(EvalDocumentModel):
+    """One rate a rerun must settle for a floor to be settled, and what a rerun of it is sized from."""
+
+    reading: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The rate, as a floor's clause names it; left out for the trials' own pass rate, which none names.",
+    )
+    change: float = Field(
+        description=(
+            "The candidate minus the control on the rate, in points (positive = better): the mean of the per-case "
+            "shares its interval reads."
+        )
+    )
+    cases: int = Field(
+        ge=0,
+        description="The cases the change is read on, each arm: fewer than the aspect's where only some carry the rate.",
+    )
+    case_spread: float | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description=(
+            "One case's spread of the change, in points, where the two arms' cases pair (`Precision.case_spread` on "
+            "the pass rate); left out where they do not, and each arm is read on cases of its own."
         ),
     )
 
@@ -256,6 +332,18 @@ class FloorStatus(EvalDocumentModel):
             "floor. A floor speaks for the one rate it read, never its whole aspect."
         ),
     )
+    # Left out of the document when it holds none, so a status frozen before the field, one decided by the trials' own
+    # pass rate alone and a cost floor's read as they did.
+    to_settle: list[FloorRate] = Field(
+        default_factory=list,
+        exclude_if=lambda rates: not rates,
+        description=(
+            "The rates a rerun must settle for the floor to be settled, each with what it is sized from, the one that "
+            "decided the status first: every rate an unclear floor leaves open, since it holds only when each does; "
+            "else the deciding one alone (an unclear one past its margin among them), since any one breaks it. Left "
+            "out where that is the trials' own pass rate alone, whose change and spread the aspect's reading states."
+        ),
+    )
 
     def reason(self, name: str, *, control: str) -> str:
         """Why, in one plain sentence naming the arms and the rate, with the counts it rests on: worded when a page is
@@ -290,11 +378,19 @@ class RateReading:
     pass rate, None elsewhere. Each case's share
     weighs the same in the interval whatever its trials, while the passed-of-measured counts pool every trial.
     ``judged`` says ``measure`` is a judged dimension's id, which the rate is named by as one (:func:`_rate_name`).
-    ``looks`` is the looks the aspect's design plans, where it plans more than one: a claim that the drop stays within a
-    margin is then read on the interval at :func:`~threetears.evals.analysis.significance.looks_confidence`
-    (:meth:`held_worst_drop`), so it holds its tail over every planned look whose size was fixed before its data (over
+    ``unknown`` is the trials whose pass is unknown, where there are any: every interval read here covers the rate with
+    each of them failed and with each passed.
+    ``looks`` is the looks a claim that the drop stays within a margin shares its error with, where that is more than one:
+    for a floor those the aspect's design plans, and for the margin the aspect accepts those this look allows for
+    (:func:`~threetears.evals.analysis.significance.look_parts`, planned or not). The claim is then
+    read on the interval at :func:`~threetears.evals.analysis.significance.looks_confidence`
+    (:meth:`held_worst_drop`), so it holds its tail over every look counted whose size was fixed before its data (over
     planner-sized extends, not shown); a drop shown past the margin is read at
     ``confidence`` whatever is planned, so it warns at every look.
+    ``waits_on`` is whether a run of the control's has trials to come, and one of the arm's: no claim that the drop stays
+    within a margin is made until none has, and a drop shown past it still warns. Nor is one made where the comparison
+    came ``late``, after the campaign's first could be read under a plan of looks
+    (:mod:`~threetears.evals.analysis.bundle.counted`): its looks are in no count.
     """
 
     name: str
@@ -314,6 +410,75 @@ class RateReading:
     passes: tuple[tuple[int, ...], tuple[int, ...]] | None = None
     judged: bool = False
     looks: int | None = None
+    unknown: UnknownPasses | None = None
+    waits_on: tuple[bool, bool] = (False, False)
+    late: bool = False
+
+    def interval_at(self, confidence: float) -> tuple[float, float] | None:
+        """The bounded interval on ``samples`` at ``confidence``; where some trials' pass is ``unknown``, one that covers
+        the difference with every one of them failed and with every one passed, so whatever is read off it holds both
+        ways. None with no per-case values."""
+        if self.samples is None:
+            return None
+        both_ways = [] if self.unknown is None else [self.unknown.at_worst, self.unknown.at_best]
+        return covering_interval(
+            [
+                bounded_difference_interval(*sides, paired=paired, value_range=_RATE_RANGE, confidence=confidence)
+                for sides, paired in (
+                    (self.samples, self.paired),
+                    *((each, self.unknown is not None and self.unknown.paired) for each in both_ways),
+                )
+            ]
+        )
+
+    def held_open(self, control: str, candidate: str) -> str | None:
+        """Why no claim is made where the trials with a known pass alone would make one: those whose pass is unknown are
+        enough to change it, by arm. None where they are not the reason.
+
+        :param control: What the sentence calls the control.
+        :param candidate: What it calls the arm.
+        :return: The sentence, with no closing stop.
+        """
+        if self.unknown is None or self.interval is None or (alone := self.known().interval) is None:
+            return None
+        if not interval_permits_separation(alone) or interval_permits_separation(self.interval):
+            return None
+        return unknown_passes_said(
+            control,
+            candidate,
+            unknown=(self.unknown.control, self.unknown.contrast),
+            ran=(self.unknown.control_ran, self.unknown.contrast_ran),
+            whole_pass=self.measure is None,
+        )
+
+    def known(self) -> RateReading:
+        """The rate read on the trials whose pass is known alone, as if no other had run."""
+        if self.unknown is None or self.confidence is None:
+            return self
+        alone = replace(
+            self,
+            unknown=None,
+            control_remaining=max(0, self.control_remaining - self.unknown.control),
+            candidate_remaining=max(0, self.candidate_remaining - self.unknown.contrast),
+        )
+        return replace(alone, interval=alone.interval_at(self.confidence))
+
+    @property
+    def control_ran(self) -> int:
+        """Every trial the control ran."""
+        return self.control_n + self.control_remaining
+
+    @property
+    def candidate_ran(self) -> int:
+        """Every trial the arm ran."""
+        return self.candidate_n + self.candidate_remaining
+
+    @property
+    def lost(self) -> tuple[int, int]:
+        """The trials the setup lost, the control's and the arm's: those that could still be added, less the ones that ran and
+        whose pass is unknown."""
+        unread = (0, 0) if self.unknown is None else (self.unknown.control, self.unknown.contrast)
+        return max(0, self.control_remaining - unread[0]), max(0, self.candidate_remaining - unread[1])
 
     def drop_bounds(self) -> tuple[float, float]:
         """The arm's drop from the control in points, at best and at worst for the arm."""
@@ -332,24 +497,38 @@ class RateReading:
 
     def held_worst_drop(self) -> float | None:
         """The largest drop in points the interval a claim of no worse than a margin reads allows: the interval's own
-        (:meth:`worst_drop`), or under a plan of more than one look the bounded interval on the same per-case values at
-        :func:`~threetears.evals.analysis.significance.looks_confidence`. None without an interval."""
+        (:meth:`worst_drop`), or where it shares its error with more than one look (``looks``) the bounded interval on the
+        same per-case values at :func:`~threetears.evals.analysis.significance.looks_confidence`. None without an
+        interval."""
         if not self.looks or self.looks <= 1 or self.samples is None or self.confidence is None:
             return self.worst_drop()
-        control, candidate = self.samples
-        interval = bounded_difference_interval(
-            control,
-            candidate,
-            paired=self.paired,
-            value_range=_RATE_RANGE,
-            confidence=looks_confidence(self.confidence, self.looks),
-        )
+        interval = self.interval_at(looks_confidence(self.confidence, self.looks))
         return None if interval is None else -100 * interval[0]
 
     def least_drop(self) -> float | None:
         """The smallest drop in points the interval allows, negative where it allows a gain; None without an
         interval."""
         return None if self.interval is None else -100 * self.interval[1]
+
+    def change(self) -> float:
+        """The arm's rate minus the control's, in points: the mean of the per-case shares the interval reads, so it
+        always lies in it; on the trial counts only where the rate carries no per-case shares."""
+        if self.samples is None:
+            return -self.point_drop()
+        control, candidate = self.samples
+        return 100 * (math.fsum(candidate) / len(candidate) - math.fsum(control) / len(control))
+
+    def cases(self) -> int | None:
+        """The cases the rate is read on, each arm: those both ran where they pair, else the fewer of the two arms'
+        own. None where the rate carries no per-case shares."""
+        return None if self.samples is None else min(len(side) for side in self.samples)
+
+    def case_spread(self) -> float | None:
+        """One case's spread of :meth:`change`, in points (:func:`~threetears.evals.analysis.depth.case_spread`): what a
+        rerun of the rate is sized by. None where the arms' cases do not pair, or fewer than two do."""
+        if self.samples is None or not self.paired:
+            return None
+        return case_spread(self.samples, self.trials, passes=self.passes)
 
     def point_drop(self) -> float:
         """The arm's drop from the control in points on what each measured: the point estimate, 0 where an arm
@@ -388,8 +567,10 @@ class FloorReadings:
     any per-case costs were carried for the pair at all, so an absent interval reads as not compared or as no spread.
     ``check_names`` is each goal check's name by its expression (``AnalysisContextBundle.named_checks``), which a
     floor naming a check no rate here carries is said by. ``cost_held_interval`` is the cost interval a cost floor's
-    ``held`` reads under a plan of more than one look, at
-    :func:`~threetears.evals.analysis.significance.looks_confidence`; None reads ``cost_interval``.
+    ``held`` reads under a plan of more than one look, at ``cost_held_confidence``
+    (:func:`~threetears.evals.analysis.significance.looks_confidence`); None reads ``cost_interval``. ``cost_cases`` is
+    the cases those intervals read, the ones both arms priced where they pair; None reads the arms' own. ``waits_on`` is
+    each rate's (:attr:`RateReading.waits_on`), read by a cost floor too, as ``late`` is.
     """
 
     rates: tuple[RateReading, ...]
@@ -402,12 +583,23 @@ class FloorReadings:
     confidence: float = INTERVAL_LEVEL
     check_names: Mapping[str, str] = field(default_factory=dict)
     cost_held_interval: tuple[float, float] | None = None
+    cost_held_confidence: float | None = None
+    cost_cases: int | None = None
+    waits_on: tuple[bool, bool] = (False, False)
+    late: bool = False
 
     def fewest_cases(self) -> int | None:
         """The fewer usable cases of the two arms; None when either was not counted."""
         if self.control_cases is None or self.candidate_cases is None:
             return None
         return min(self.control_cases, self.candidate_cases)
+
+    def run_cases(self) -> int | None:
+        """The cases a run of today's size holds, each arm: those the overall pass rate is read on (the ones both arms
+        ran, where they pair), else the fewer of the two arms' own; None where nothing counts them."""
+        overall = self.pass_rate()
+        read_on = None if overall is None else overall.cases()
+        return self.fewest_cases() if read_on is None else read_on
 
     def read_by(self, clause: RateDrop) -> tuple[RateReading, ...]:
         """The rates ``clause`` reads: every one, or the one it names."""
@@ -564,7 +756,30 @@ def evaluate_floor(
         reading=verdict.rate.reading() if verdict.rate is not None else None,
         interval=verdict.interval(),
         decision=verdict.decision,
+        to_settle=_to_settle(verdict),
     )
+
+
+def _to_settle(verdict: FloorVerdict) -> list[FloorRate]:
+    """The rates a rerun must settle for the floor to be settled, as its status states them
+    (:attr:`FloorStatus.to_settle`)."""
+    lead, clause = verdict.rate, verdict.floor.clause
+    if lead is None or not isinstance(clause, RateDrop) or verdict.decision.case in _CLAIMS_NOTHING:
+        return []
+    rates = [lead]
+    if verdict.outcome == "unclear" and lead.change() > -clause.max_points:
+        rates += [
+            read.rate
+            for read in verdict.rates
+            if read.outcome == "unclear" and read.decision.case not in _CLAIMS_NOTHING and read.rate is not lead
+        ]
+    if len(rates) == 1 and lead.measure is None:
+        return []
+    return [
+        FloorRate(reading=rate.reading(), change=rate.change(), cases=cases, case_spread=rate.case_spread())
+        for rate in rates
+        if (cases := rate.cases()) is not None
+    ]
 
 
 def _margin(points: float) -> SaidFigure:
@@ -650,7 +865,22 @@ def _floor_reason(decision: FloorDecision, *, name: str, control: str, candidate
     :return: The reason, lower case, with no closing stop.
     :raises ValueError: The decision lacks a figure its reason states.
     """
+    if decision.unknown_passes is not None:
+        ours, theirs = decision.unknown_passes
+        held_open = unknown_passes_said(
+            control,
+            candidate,
+            unknown=(ours[0], theirs[0]),
+            ran=(ours[1], theirs[1]),
+            whole_pass=decision.measure is None,
+        )
+        known = decision.model_copy(update={"unknown_passes": None})
+        return Said.of(_floor_reason(known, name=name, control=control, candidate=candidate), f": {held_open}")
     case = decision.case
+    if case == "unfinished":
+        return Said.of(unfinished_said(control, candidate, waits_on=decision.waits_on or (False, True)))
+    if case == "late":
+        return Said.of(f"nothing is claimed of {candidate} against {control}: {LATE_COMPARISON}")
     if case in _COST_REASONS:
         return _cost_reason(decision, control, candidate)
     if case == "unmeasured":
@@ -757,6 +987,39 @@ def _cost_reason(decision: FloorDecision, control: str, candidate: str) -> Said:
     return Said.of("the cost difference did not separate")
 
 
+def cost_held_note(statuses: Sequence[FloorStatus]) -> Said | None:
+    """What a page says once of its cost floors read held: how many cases the claim rests on, and what that many
+    cannot rule out. ``v2 costs less per reply, from 20 cases; a rare, very dear reply could be missed``.
+
+    "Costs less" is a claim of safety read on the paired t interval over the cases' costs. Where a candidate is
+    cheaper on every reply but a rare one that costs many times the rest (an agent that sometimes loops), a sample
+    of a few dozen replies often holds no such reply, and nothing in it says one exists: with one reply in a
+    hundred at eleven times the rest and the arms' mean costs equal, 31% of samples of 20 cases of 6 tries held
+    none, and 64% of those read the floor held (20% in all, where the interval states 2.5%). No interval on those
+    cases can know it, and a cap wide enough to hold such a reply leaves every cost comparison unclear, so the
+    claim stands and says what it rests on (``docs/open-problems.md``).
+
+    Only a floor read held says it. One read broken claims the candidate costs more, which a rare dear reply of
+    the candidate's would only strengthen, and one left unclear claims nothing.
+
+    :param statuses: A page's floor statuses (``CampaignReadings.floors``).
+    :return: The sentence, with no closing stop, naming each arm a cost floor is read held for and the fewest
+        cases among them; None where none is.
+    """
+    held = [status for status in statuses if status.status == "held" and status.decision.case == "cost_less"]
+    if not held:
+        return None
+    arms = list(dict.fromkeys(status.arm_label for status in held))
+    named = arms[0] if len(arms) == 1 else f"{', '.join(arms[:-1])} and {arms[-1]}"
+    claim = f"{named} cost{'s' if len(arms) == 1 else ''} less per reply"
+    counted = [status.decision.fewest for status in held if status.decision.fewest is not None]
+    rests = "; a rare, very dear reply could be missed"
+    if not counted:
+        # Readings frozen before the count was kept with the claim.
+        return Said.of(claim + rests)
+    return Said.of(f"{claim}, from ", _count(min(counted)), " cases" + rests)
+
+
 def floor_subject(
     decision: FloorDecision, bundle: AnalysisContextBundle, *, check_names: Mapping[str, str] | None = None
 ) -> str:
@@ -776,9 +1039,14 @@ def floor_subject(
 
 
 def _verdict(
-    rate: RateReading, outcome: FloorOutcome, decision: FloorDecision, control: str, candidate: str
+    rate: RateReading, outcome: FloorOutcome, decision: FloorDecision, control: str, candidate: str, fewest: int = 0
 ) -> RateVerdict:
     """One rate's verdict, its reason worded from its decision by :func:`_floor_reason`, the one wording."""
+    if outcome == "unclear" and (held := rate.unknown) is not None:
+        # Whether the trials whose pass is unknown are what keeps it open.
+        if _rate_decision(rate.known(), fewest, decision.margin or 0.0, named=decision.named)[0] != "unclear":
+            sides = ((held.control, held.control_ran), (held.contrast, held.contrast_ran))
+            decision = decision.model_copy(update={"unknown_passes": sides})
     return RateVerdict(
         rate, outcome, decision, _floor_reason(decision, name=rate.name, control=control, candidate=candidate)
     )
@@ -786,7 +1054,8 @@ def _verdict(
 
 def _rate_decision(rate: RateReading, fewest: int, margin: float, *, named: bool) -> tuple[FloorOutcome, FloorDecision]:
     """One rate a rate floor reads, in one of three states, read in this order: broken (its whole interval past the
-    margin, over enough cases), then held (its interval within the margin, over enough cases), then unclear, whose
+    margin, over enough cases), then held (its interval within the margin, over enough cases and every run finished:
+    ``unfinished`` where one has not, ``late`` where it came late), then unclear, whose
     reason is the first that applies: both arms passing every trial or none (it cannot separate them), too few cases
     for any interval, a drop past the margin on the point estimate alone, then a drop not shown within the margin.
 
@@ -806,6 +1075,10 @@ def _rate_decision(rate: RateReading, fewest: int, margin: float, *, named: bool
     if floored and near is not None and near > margin and least > margin:
         return "broken", decided("broken", low=min(near, least))
     if floored and shown_within is not None and shown_within <= margin and most <= margin:
+        if rate.late:
+            return "unclear", decided("late")
+        if any(rate.waits_on):
+            return "unclear", on_rate.model_copy(update={"case": "unfinished", "waits_on": rate.waits_on})
         return "held", decided("held", high=shown_within)
     past = rate.point_drop() > margin
     if rate.degenerate():
@@ -830,7 +1103,7 @@ def _rate_verdict(
 ) -> RateVerdict:
     """One rate a rate floor reads, read on its own (:func:`_rate_decision`), its reason in words naming the arms."""
     outcome, decision = _rate_decision(rate, fewest, margin, named=named)
-    return _verdict(rate, outcome, decision, control, candidate)
+    return _verdict(rate, outcome, decision, control, candidate, fewest)
 
 
 def _rate_floor(
@@ -869,7 +1142,8 @@ def _rate_floor(
 
 def _cost_floor(readings: FloorReadings) -> tuple[FloorOutcome, FloorDecision]:
     """A cost floor, read on its own interval as a rate floor is: broken where the interval on the cost difference lies
-    wholly above zero, held where it lies wholly below, each over enough cases; otherwise unclear, saying why."""
+    wholly above zero, held where it lies wholly below, each over enough cases, and held only once every run it reads has
+    finished; otherwise unclear, saying why."""
     if readings.control_cost is None or readings.candidate_cost is None:
         return "unclear", FloorDecision(case="cost_unmeasured")
     if not readings.cost_compared:
@@ -887,7 +1161,11 @@ def _cost_floor(readings: FloorReadings) -> tuple[FloorOutcome, FloorDecision]:
     # Cheaper is a claim of safety, read on the interval a plan of looks tightens.
     held = readings.cost_held_interval if readings.cost_held_interval is not None else interval
     if held[1] < 0:
-        return "held", FloorDecision(case="cost_less")
+        if readings.late:
+            return "unclear", FloorDecision(case="late")
+        if any(readings.waits_on):
+            return "unclear", FloorDecision(case="unfinished", waits_on=readings.waits_on)
+        return "held", FloorDecision(case="cost_less", fewest=fewest)
     return "unclear", FloorDecision(case="cost_unseparated")
 
 
@@ -926,9 +1204,10 @@ def _floor_contrast(
 def _contrast(
     bundle: AnalysisContextBundle, reading: str, name: str, control: str, candidate: str
 ) -> FamilyComparison | None:
-    """The contrast of ``candidate`` against ``control`` on one reading in the aspect's family, carrying the per-case
-    values a floor's interval is computed again from. None when the family tested none, or none carrying them."""
-    for family in bundle.multiple_comparisons.families:
+    """The contrast of ``candidate`` against ``control`` on one reading, among those the aspect is decided on or its
+    leads, carrying the per-case values a floor's interval is computed again from. None when neither tested it, or none
+    carries them."""
+    for family in bundle.multiple_comparisons.stated_families():
         for comparison in family.comparisons:
             if (
                 comparison.reading == reading
@@ -975,36 +1254,46 @@ def _compared_as(name: str) -> str:
     return ACCURACY_MEASURE if name == MATCH_MEASURE else name
 
 
+def _turned(sides: tuple[list[float], list[float]]) -> tuple[list[float], list[float]]:
+    """Two arms' shares per case with the other end better: ``1 - v`` for each."""
+    ours, theirs = sides
+    return [1.0 - v for v in ours], [1.0 - v for v in theirs]
+
+
 def _read_on(
     rate: RateReading, comparison: FamilyComparison | FloorContrast | None, *, confidence: float
 ) -> RateReading:
     """``rate`` with what its contrast carries: its per-case values with higher better (each ``1 - v`` where lower is
-    better, on the rate's 0-1 range), whether they are paired, and the bounded interval on them computed again at
-    ``confidence``, uncorrected."""
+    better, on the rate's 0-1 range), the same values with its unread trials at each end, turned with them, whether they
+    are paired, and the bounded interval on them computed again at ``confidence``, uncorrected."""
     if comparison is None or comparison.case_values is None:
         return rate
     control, contrast = comparison.case_values
+    unknown = comparison.unknown_passes
     if isinstance(comparison, FamilyComparison) and not comparison.higher_is_better:
-        control, contrast = [1.0 - v for v in control], [1.0 - v for v in contrast]
+        control, contrast = _turned((control, contrast))
+        if unknown is not None:
+            # The ends are named by which is better, so they keep their names: only their values turn.
+            unknown = unknown.model_copy(
+                update={"at_worst": _turned(unknown.at_worst), "at_best": _turned(unknown.at_best)}
+            )
     paired = comparison.test == "paired"
-    interval = bounded_difference_interval(
-        control, contrast, paired=paired, value_range=_RATE_RANGE, confidence=confidence
-    )
     trials = comparison.case_trials if isinstance(comparison, FloorContrast) else None
     passes = comparison.case_passed if isinstance(comparison, FloorContrast) else None
     # Trials that do not line up with the shares they sit beside are none: no depth is read off them.
     if trials is not None and (len(trials[0]), len(trials[1])) != (len(control), len(contrast)):
         trials = passes = None
-    return replace(
+    read = replace(
         rate,
-        interval=interval,
         samples=(tuple(control), tuple(contrast)),
         paired=paired,
+        unknown=unknown,
         confidence=confidence,
         rig=comparison.control.apparatus_class_id,
         trials=None if trials is None else (tuple(trials[0]), tuple(trials[1])),
         passes=None if passes is None or trials is None else (tuple(passes[0]), tuple(passes[1])),
     )
+    return replace(read, interval=read.interval_at(confidence))
 
 
 def floor_readings(
@@ -1050,7 +1339,6 @@ def floor_readings(
     if control not in boards or candidate not in boards or _answer_split(bundle, control, candidate):
         return FloorReadings(rates=(), check_names=dict(check_names or {}))
     ours, theirs = boards[control], boards[candidate]
-    lost_control, lost_candidate = sum(ours.lost.values()), sum(theirs.lost.values())
     rates = [_trials_rate(bundle, ours, theirs, confidence=confidence)]
     oriented = rule_rates(bundle.measure_catalog.values())
     measures: dict[str, dict[str, tuple[int, int]]] = {}
@@ -1071,8 +1359,8 @@ def floor_readings(
                         _rate_name(bundle, name, check_names=check_names),
                         *by_arm[control],
                         *by_arm[candidate],
-                        lost_control,
-                        lost_candidate,
+                        _could_add(ours, by_arm[control][1]),
+                        _could_add(theirs, by_arm[candidate][1]),
                         measure=name,
                     ),
                     _contrast(bundle, "measure", _compared_as(name), control, candidate),
@@ -1107,8 +1395,8 @@ def floor_readings(
                         _rate_name(bundle, judged.name, judged=True),
                         *counts[control],
                         *counts[candidate],
-                        lost_control,
-                        lost_candidate,
+                        _could_add(ours, counts[control][1]),
+                        _could_add(theirs, counts[candidate][1]),
                         measure=judged.name,
                         judged=True,
                     ),
@@ -1125,14 +1413,13 @@ def floor_readings(
     # The looks the aspect's design plans: a claim that a candidate is no worse holds its tail over every one of them
     # whose size was fixed before its data (over planner-sized extends, not shown).
     planned = bundle.reading_scope.looks.planned if bundle.reading_scope.looks is not None else None
+    held_at = looks_confidence(confidence, planned) if planned is not None and planned > 1 else None
     cost_held_interval = (
         None
-        if cost is None or planned is None or planned <= 1
-        else difference_interval(
-            *cost.case_values, paired=cost.test == "paired", confidence=looks_confidence(confidence, planned)
-        )
+        if cost is None or held_at is None
+        else difference_interval(*cost.case_values, paired=cost.test == "paired", confidence=held_at)
     )
-    rates = [_looked(bundle, rate) for rate in rates]
+    rates = [_looked(bundle, rate, control, candidate) for rate in rates]
     return FloorReadings(
         rates=tuple(rates),
         control_cost=ours.reply_cost_usd,
@@ -1144,6 +1431,10 @@ def floor_readings(
         confidence=confidence,
         check_names=dict(check_names or {}),
         cost_held_interval=cost_held_interval,
+        cost_held_confidence=held_at,
+        cost_cases=None if cost is None else min(len(side) for side in cost.case_values),
+        waits_on=_waits_on(bundle, control, candidate),
+        late=_came_late(bundle, control, candidate),
     )
 
 
@@ -1207,41 +1498,52 @@ def margin_reading(
     readings: FloorReadings,
     rate: RateReading,
     *,
+    parts: int | None,
     aspect: str,
     margin: float,
     control: str,
     candidate: str,
-    confidence: float = INTERVAL_LEVEL,
 ) -> FloorVerdict:
-    """The pass rate read against a drop of the aspect's margin: the floor's own reading (:func:`read_floor` on
-    :class:`~threetears.evals.kernel.declaration.RateDrop`) of ``rate`` alone, at ``confidence``. The one reading a
-    change's row calls no worse than the margin where it reads ``held`` (``within_margin``), and a tie on the pass rate
-    is settled by, so the two can never disagree.
+    """The pass rate read against the drop the aspect accepts, by the test a floor is read by (:func:`read_floor` on
+    :class:`~threetears.evals.kernel.declaration.RateDrop`), on ``rate`` alone. The one reading that says a drop is inside
+    the margin (``held``): a change's row, a tie on the pass rate, the verdict stored and the gate each take it, so no two
+    of them can disagree.
+
+    **The claim pays for its looks**, as a call of better or worse does: it is read at
+    :func:`~threetears.evals.analysis.significance.looks_confidence` over ``parts``, and never past the last look planned. A
+    floor declared on
+    the pass rate at the same points is read at one level at every look with no plan, so it may be held where this is still
+    open, and is never open where this is inside. A drop shown past the margin is read at the nominal level, and warns at
+    every look. A quick comparison's question is read on its bet's own interval (:class:`PassBet`).
 
     :param readings: The candidate's floor readings, whose usable cases the floor reads.
-    :param rate: The pass rate, its interval at ``confidence``.
+    :param rate: The pass rate, on the interval the claim is read on (:class:`PassBet`).
+    :param parts: How many looks the claim shares its error with; None past the last look planned.
     :param aspect: The aspect's label.
     :param margin: The margin, in points.
     :param control: What the reason calls the control.
     :param candidate: What the reason calls the candidate.
-    :param confidence: The level the rate's interval is read at.
-    :return: The floor's verdict: ``broken``, ``held`` or ``unclear``, and why.
+    :return: The verdict: ``broken``, ``held`` or ``unclear``, and why.
     """
     floor = Floor(aspect=aspect, clause=RateDrop(max_points=margin))
-    alone = replace(readings, rates=(rate,), confidence=confidence)
-    return read_floor(floor, alone, control=control, candidate=candidate)
+    alone = replace(readings, rates=(replace(rate, looks=parts),))
+    read = read_floor(floor, alone, control=control, candidate=candidate)
+    if parts is not None or read.outcome == "broken":
+        return read
+    spent = f"{candidate}'s drop is not read against the margin past the last look planned"
+    return replace(read, outcome="unclear", reason=Said.of(spent))
 
 
 def margin_held(bundle: AnalysisContextBundle, control: str, candidate: str) -> bool:
     """Whether the candidate's pass rate is shown no worse than the control's by more than the aspect's declared
-    margin (the declaration the bundle carries, the aspect's a change's row reads), at the nominal level: the reading a
+    margin (the declaration the bundle carries, the aspect's a change's row reads): the reading a
     change's row calls ``within_margin`` (:func:`margin_reading`), on the pass rate alone, every other floor reading
-    left uncomputed. False with no margin declared, or no interval to read.
+    left uncomputed. False with no margin declared, no interval to read, or past the last look planned.
 
     :param bundle: The aspect's evidence, whose declaration holds the margin.
     :param control: The control's variant key.
     :param candidate: The candidate's variant key.
-    :return: True where the floor reads ``held``.
+    :return: True where the drop is shown inside it.
     """
     margin = bundle.declared.margin if bundle.declared is not None else None
     if margin is None:
@@ -1250,19 +1552,112 @@ def margin_held(bundle: AnalysisContextBundle, control: str, candidate: str) -> 
     if control not in boards or candidate not in boards or _answer_split(bundle, control, candidate):
         return False
     ours, theirs = boards[control], boards[candidate]
-    rate = _looked(bundle, _trials_rate(bundle, ours, theirs, confidence=INTERVAL_LEVEL))
+    rate = _looked(bundle, _trials_rate(bundle, ours, theirs, confidence=INTERVAL_LEVEL), control, candidate)
     if rate.interval is None:
         return False
-    readings = FloorReadings(rates=(rate,), control_cases=ours.usable_cases, candidate_cases=theirs.usable_cases)
-    verdict = margin_reading(readings, rate, aspect=bundle.aspect, margin=margin, control=control, candidate=candidate)
+    bet = pass_bet(bundle, control, candidate)
+    if bet is not None:
+        if bet.within_margin:
+            return True
+        rate = bet.against_a_margin(rate)
+    verdict = margin_reading(
+        FloorReadings(rates=(rate,), control_cases=ours.usable_cases, candidate_cases=theirs.usable_cases),
+        rate,
+        parts=margin_parts(bundle) if bet is None else 1,
+        aspect=bundle.aspect,
+        margin=margin,
+        control=control,
+        candidate=candidate,
+    )
     return verdict.outcome == "held"
 
 
-def _looked(bundle: AnalysisContextBundle, rate: RateReading) -> RateReading:
-    """``rate`` under the looks the aspect's design plans: a claim that a candidate is no worse holds its tail over
-    every one of them whose size was fixed before its data (over planner-sized extends, not shown)."""
+class PassBet(NamedTuple):
+    """A quick comparison's pass rate on one arm, as its bet read it, with the family it was read in (:func:`pass_bet`)."""
+
+    family: ComparisonFamily
+    comparison: FamilyComparison
+
+    @property
+    def within_margin(self) -> bool:
+        """Whether the question the comparison asks is answered inside its margin on this row: shown no worse than the margin,
+        or called better, which is no worse at all."""
+        one = self.comparison
+        return one.verdict in ("equivalent", "improved") or bool(one.within_margin)
+
+    def against_a_margin(self, rate: RateReading) -> RateReading:
+        """``rate`` on the interval a margin is read on, which holds however often the comparison is read: the bet's that
+        leans to neither side, or for an arm called better the one that calls it. No interval where the cases disagree on
+        that test."""
+        family, one = self
+        if one.verdict == "improved":
+            return replace(rate, interval=one.interval, confidence=one.interval_level or family.interval_level)
+        held = one.bounded_interval if interval_holds(one.bounded_interval, one.delta) else None
+        return replace(rate, interval=held, confidence=family.bounded_level or family.interval_level)
+
+
+def pass_bet(bundle: AnalysisContextBundle, control: str, candidate: str) -> PassBet | None:
+    """A candidate's pass rate as a quick comparison's bet reads it. A question's verdict, advice, gate and exit code are the
+    bet's, so what every page says of the pass rate is too.
+
+    :param bundle: The aspect's evidence.
+    :param control: The control's variant key.
+    :param candidate: The candidate's variant key.
+    :return: The reading; None on a campaign, which calls its comparisons together, and whose margin pays for its looks
+        (:func:`margin_parts`).
+    """
+    for family in bundle.multiple_comparisons.families:
+        for one in family.comparisons:
+            sides = one.control.variant_key, one.contrast.variant_key
+            read = one.evidence_better is not None and (one.reading == "trial" or one.whole_pass)
+            if read and sides == (control, candidate):
+                return PassBet(family, one)
+    return None
+
+
+def margin_parts(bundle: AnalysisContextBundle) -> int | None:
+    """How many looks a claim that an aspect's pass rate stays inside the margin it accepts shares its error with, at the
+    look its evidence is read at (:func:`~threetears.evals.analysis.significance.look_parts`).
+
+    :param bundle: The aspect's evidence, whose looks it holds.
+    :return: The parts; None past the last look planned.
+    """
+    looks = bundle.reading_scope.looks
+    return look_parts(None, None) if looks is None else look_parts(looks.planned, looks.taken)
+
+
+def _could_add(board: ArmScoreboard, read: int) -> int:
+    """How many lost trials could still add to one check's rate, read on ``read`` of the arm's: every one the setup
+    lost, and of those lost for want of a pass check alone (``pass_unread``), whose other checks count as read, only as
+    many as this check has no reading of."""
+    unread = board.lost.get("pass_unread", 0)
+    setup = sum(board.lost.values()) - unread
+    return setup + min(unread, max(0, board.ran - setup - read))
+
+
+def _looked(bundle: AnalysisContextBundle, rate: RateReading, control: str, candidate: str) -> RateReading:
+    """``rate`` under the looks the aspect's design plans, the runs it waits for and whether its comparison came late: a claim that a candidate is no worse
+    holds its tail over every planned look whose size was fixed before its data (over planner-sized extends, not shown),
+    and is made only once every run it reads has finished."""
     planned = bundle.reading_scope.looks.planned if bundle.reading_scope.looks is not None else None
-    return replace(rate, looks=planned) if planned is not None and planned > 1 else rate
+    return replace(
+        rate,
+        looks=planned if planned is not None and planned > 1 else None,
+        waits_on=_waits_on(bundle, control, candidate),
+        late=_came_late(bundle, control, candidate),
+    )
+
+
+def _waits_on(bundle: AnalysisContextBundle, control: str, candidate: str) -> tuple[bool, bool]:
+    """Whether a run of each arm's on the aspect has trials to come."""
+    counted = bundle.versions_counted
+    return (False, False) if counted is None else counted.waits_on(control, candidate)
+
+
+def _came_late(bundle: AnalysisContextBundle, control: str, candidate: str) -> bool:
+    """Whether either arm came to the aspect after the campaign's first comparison could be read, under a plan of looks."""
+    counted = bundle.versions_counted
+    return counted is not None and bool({control, candidate} & set(counted.late))
 
 
 def _trials_rate(
@@ -1328,54 +1723,68 @@ def control_cannot_show(
 
 
 # =============================================================================
-# The cases that would show a floor holds: an unclear floor's interval, computed again at more independent cases
+# The cases that would show a floor holds, four reruns in five
 # =============================================================================
 
 #: How a projection says what showing a floor holds needs on one side of the question: ``more`` cases than the run
-#: had (``cases`` of them), ``enough`` (the run's own ``cases`` already clear), ``lost`` (the interval already clears and only the
+#: had (``cases`` of them), ``enough`` (a rerun of the run's own ``cases`` would), ``lost`` (the interval already clears and only the
 #: lost trials keep the drop from being shown within the margin), ``never`` (no number of cases would), or ``beyond``
-#: (more than ``cases``, the most searched).
-NeedKind = Literal["more", "enough", "lost", "never", "beyond"]
+#: (more than ``cases``, the most a plan names).
+NeedKind = Literal["more", "enough", "lost", "unread", "never", "beyond", "disagree"]
 
 #: Each kind's rank when two floors are needed together: the one needing more decides.
-_NEED_RANK: dict[str, int] = {"enough": 0, "lost": 1, "more": 2, "beyond": 3, "never": 4}
+_NEED_RANK: dict[str, int] = {"enough": 0, "lost": 1, "more": 2, "beyond": 3, "unread": 4, "never": 5, "disagree": 6}
 
 
 @dataclass(frozen=True)
 class CasesNeeded:
-    """What showing a floor holds needs on one side of the question (:data:`NeedKind`), and the cases that says."""
+    """What showing a floor holds needs on one side of the question (:data:`NeedKind`), and the cases that says.
+    ``least`` marks a ``more`` read on cases that all read alike: the fewest that could show it, no share of reruns
+    promised, since nothing says how far new cases will vary."""
 
     kind: NeedKind
     cases: int = 0
+    least: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
 
     def most(self, other: CasesNeeded) -> CasesNeeded:
         """The more demanding of the two, as showing both reads them."""
-        return max(self, other, key=lambda need: (_NEED_RANK[need.kind], need.cases))
+        return max(self, other, key=lambda need: (_NEED_RANK[need.kind], need.cases, need.least))
 
 
 @dataclass(frozen=True)
 class SampleProjection:
-    """The independent cases that would show an unclear floor holds, from the interval that left it unclear
-    (:func:`floor_projection`), or that would settle an aspect's pass rate against its margin (:func:`project_rate`).
+    """The independent cases that would show an unclear floor holds (:func:`floor_projection`), or that would settle an
+    aspect's pass rate against its margin (:func:`project_rate`).
+
+    **What a count promises.** If the truth is what its side of the question assumes, four fresh runs in five of that
+    many cases show it (:data:`~threetears.evals.analysis.separation.POWER`), each read once by the test that reads the
+    claim, at the level that test reads it at. It is the whole of a run, not the cases to add. A count marked
+    ``least`` promises none (:class:`CasesNeeded`).
 
     **Only holding is projected.** A floor shown broken has already warned; more cases are what would show an unclear
     one holds, so that is the one reading they can change.
 
-    ``cases`` is the usable cases the interval was read over, the fewer of the two arms'. ``if_none`` is what holding
+    ``cases`` is the usable cases a run of today's size holds: those both arms ran where they pair, else the fewer of
+    the two arms' (:meth:`FloorReadings.run_cases`). ``if_none`` is what holding
     needs if the arms truly do not differ, the optimistic bound; ``if_observed`` the same if they differ as the run
     observed. A count is always more than ``cases`` and at least the case floor: one the run already reaches is
-    ``enough``, or ``lost`` where the interval clears and only the lost trials stand in the way. ``per_case_usd`` is
-    what one case costs over every arm (:func:`case_cost_usd`), None where unpriced. A count is of cases: repeats of a
-    case narrow an interval far less than new cases, and none is counted.
+    ``enough``, or ``lost`` where the interval clears and only the lost trials stand in the way. Where the interval over
+    the trials that were read clears, and only those that were not keep it open, both sides are ``unread``: no number of
+    cases shows it until the checks are recorded. ``per_case_usd`` is
+    what one case costs over the two arms compared (:func:`case_cost_usd`), None where unpriced. A count is of cases:
+    repeats of a case narrow an interval far less than new cases, and none is counted. ``new_campaign`` says the claim can
+    be read only in a new campaign, so every case counted is new: an aspect's margin whose campaign has no look left, or
+    whose control or question was set after its results. A floor is read whatever looks were planned.
     """
 
     cases: int
     if_none: CasesNeeded
     if_observed: CasesNeeded
     per_case_usd: float | None = None
+    new_campaign: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
 
     def cost(self, need: CasesNeeded) -> float | None:
-        """What running the cases ``need`` counts over every arm costs; None where unpriced or it counts none."""
+        """What running the cases ``need`` counts over the two arms costs; None where unpriced or it counts none."""
         if need.kind != "more" or self.per_case_usd is None:
             return None
         return need.cases * self.per_case_usd
@@ -1396,7 +1805,7 @@ class SampleProjection:
         )
 
 
-def _needed(found: int | None, cases: int, *, cap: int = PROJECTION_CASE_CAP) -> CasesNeeded:
+def _needed(found: int | None, cases: int, *, cap: int = PROJECTION_CASE_CAP, least: bool = False) -> CasesNeeded:
     """A count found by a search as what holding needs: more than this run's ``cases``, at least the floor."""
     if found is None:
         return CasesNeeded("never")
@@ -1404,119 +1813,206 @@ def _needed(found: int | None, cases: int, *, cap: int = PROJECTION_CASE_CAP) ->
         return CasesNeeded("beyond", cap)
     if found <= cases and cases >= _FLOOR:
         return CasesNeeded("enough", cases)
-    return CasesNeeded("more", max(found, _FLOOR, cases + 1))
+    return CasesNeeded("more", max(found, _FLOOR, cases + 1), least)
 
 
 def project_sample(
-    *, half_width: float, cases: int, margin: float, observed: float, per_case_usd: float | None = None
+    *,
+    half_width: float,
+    cases: int,
+    margin: float,
+    observed: float,
+    confidence: float = INTERVAL_LEVEL,
+    per_case_usd: float | None = None,
 ) -> SampleProjection:
-    """The cases a t interval needs to show a floor holds, if the arms do not differ and if they differ as observed,
-    scaled as ``1/√n`` (:func:`~threetears.evals.analysis.stats.cases_to_clear`): a cost floor's.
+    """The cases a t interval needs to show a floor holds in four reruns of five, if the arms do not differ and if they
+    differ as observed, scaled as ``1/√n`` (:func:`~threetears.evals.analysis.stats.cases_to_clear`): a cost floor's.
 
     Every figure is on the floor's worse side and in one unit: ``observed`` is the observed difference toward worse
     (the cost an arm adds per reply), ``margin`` how far the true difference may go that way with the floor still
-    holding (zero for cost), and ``half_width`` how far the interval reaches past ``observed`` on that side. A rate
-    floor reads the bounded interval, which this scaling overstates: :func:`project_rate` computes it again instead.
+    holding (zero for cost), and ``half_width`` how far the interval reaches past ``observed`` on that side. A rerun's
+    own difference falls either side of the truth, so an interval that only just fits clears in half of them; four in
+    five need room for the half-width and :data:`~threetears.evals.analysis.separation.POWER`'s quantile of the
+    difference's own error beside it. The error is read off the half-width at its level and today's cases. A rate
+    floor reads the bounded interval, which narrows faster than this: :func:`project_rate` sizes it.
 
     :param half_width: How far the interval reaches past the observed difference on the worse side, at least 0.
     :param cases: The independent cases the interval was read over, at least 1.
     :param margin: The worst true difference with which the floor still holds.
     :param observed: The observed difference toward worse.
-    :param per_case_usd: What one case costs over every arm; None where unpriced.
+    :param confidence: The two-sided level the interval was read at.
+    :param per_case_usd: What one case costs over the two arms; None where unpriced.
     :return: The projection.
     :raises ValueError: As :func:`~threetears.evals.analysis.stats.cases_to_clear`.
     """
+    luck = NormalDist().inv_cdf(POWER) / t_critical_two_sided(confidence, max(1, cases - 1))
+    reach = half_width * (1 + luck)
     return SampleProjection(
         cases=cases,
-        if_none=_needed(cases_to_clear(half_width, cases, margin), cases),
-        if_observed=_needed(cases_to_clear(half_width, cases, margin - observed), cases),
+        if_none=_needed(cases_to_clear(reach, cases, margin), cases),
+        if_observed=_needed(cases_to_clear(reach, cases, margin - observed), cases),
         per_case_usd=per_case_usd,
     )
 
 
-def project_rate(
-    rate: RateReading, *, cases: int, margin: float, per_case_usd: float | None = None
-) -> SampleProjection | None:
-    """The cases that would show one rate within a margin (a floor's, or an aspect's), if the arms do not differ and if
-    they differ as observed, from the bounded interval computed again at each count.
+#: How near the margin, in points, a change reads as on it: a distance of rounding, which no number of cases settles.
+#: Wider than the sizing rule's own (``separation``), so a change that rule finds on its line never reaches it.
+_ON_THE_MARGIN = 1e-6
 
-    The rate's own per-case values (``RateReading.samples``, the ones its bounded interval read) are repeated to each
-    count and the bounded interval read again at the level its ``held`` is read at: the rate's own
-    (``RateReading.confidence``), or under a plan of looks the tighter one
-    (:func:`~threetears.evals.analysis.significance.looks_confidence`), so the cases it names lift the claim at the
-    level it is actually read at (:func:`~threetears.evals.analysis.stats.bounded_cases_to_clear`), and the count keeps the run's spread and the
-    interval's small-sample excess. With no true difference the interval may reach the whole margin below its
-    estimate; as observed, the margin less the drop the per-case values show. Where the interval already keeps the
-    drop within the margin as observed and the floor is met, only the lost trials kept it open (``lost``).
+
+def project_rate(
+    rate: RateReading, *, cases: int, margin: float, per_case_usd: float | None = None, rerun_looks: int | None = None
+) -> SampleProjection | None:
+    """The cases that would show one rate within a margin (a floor's, or an aspect's) in four reruns of five, if the
+    arms do not differ and if they differ as observed.
+
+    Sized by the one rule every size of a pass rate is
+    (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), from the spread of one case's change where
+    the arms pair by case (:meth:`RateReading.case_spread`), else from the control's own rate, and at the level the
+    rate's ``held`` is read at: the rate's own (``RateReading.confidence``), or under a plan of looks the tighter one
+    (:func:`~threetears.evals.analysis.significance.looks_confidence`). So the count here is the one a
+    ``settle.margin.`` or ``settle.floor.`` key states for the same reading. Where every case reads alike that key
+    refuses a size, and the count is the one its refusal names, marked ``least``. Where the interval already keeps the
+    drop within the margin and the floor is met, only the lost trials kept it open (``lost``); where it does so over the
+    trials that were read alone, only the others did (``unread``, on both sides), and no count is given. A count assumes
+    a rerun loses no trial and reads each on every check, since a claim within a margin holds every lost one, and every
+    unread one, against the candidate.
+
+    :param rate: One rate read and left unclear.
+    :param cases: The usable cases a run of today's size holds, each arm (:meth:`FloorReadings.run_cases`): where the
+        rate is one only some of them carry, a count is the run that holds enough of those.
+    :param margin: The margin, in points.
+    :param per_case_usd: What one case costs over the two arms; None where unpriced.
+    :param rerun_looks: How many looks the rerun's claim shares its error with, where that is not ``rate.looks``: with no
+        plan each look allows for one more than the last
+        (:func:`~threetears.evals.analysis.separation.margin_rerun_parts`).
+    :return: The projection; None where the rate carries no per-case values or no level to read them at.
+    """
+    read_on = rate.cases()
+    if rate.samples is None or rate.confidence is None or read_on is None or read_on < 2:
+        return None
+    level = looks_confidence(rate.confidence, rerun_looks or rate.looks)
+    spread = rate.case_spread()
+    run = max(cases, read_on)
+
+    def needed(change: float) -> CasesNeeded:
+        """What showing a true change of ``change`` points within the margin needs."""
+        if margin + change <= _ON_THE_MARGIN:
+            return CasesNeeded("never")
+        least = False
+        try:
+            found = reading_cases_to_settle(
+                spread,
+                change,
+                -margin,
+                level,
+                sided=2,
+                power=POWER,
+                rate=100 * rate.control_passed / rate.control_n if rate.control_n else None,
+            )
+        except PastAnyPlan:
+            return CasesNeeded("beyond", PROJECTION_CASE_CAP)
+        except EveryCaseAlike as alike:
+            found, least = alike.fewest, True
+        return _needed(math.ceil(found * run / read_on), run, least=least)
+
+    held = rate.held_worst_drop()
+    alone = rate.known().held_worst_drop() if rate.unknown is not None else None
+    if alone is not None and alone <= margin < (math.inf if held is None else held) and run >= _FLOOR:
+        unread = CasesNeeded("unread")
+        return SampleProjection(cases=run, if_none=unread, if_observed=unread, per_case_usd=per_case_usd)
+    observed = needed(rate.change())
+    if held is not None and held <= margin and run >= _FLOOR:
+        observed = CasesNeeded("lost")
+    elif observed.kind == "enough":
+        # A run of these cases would show it four times in five, and this one did not: a rerun is of more than these.
+        observed = CasesNeeded("more", run + 1, spread == 0)
+    return SampleProjection(cases=run, if_none=needed(0.0), if_observed=observed, per_case_usd=per_case_usd)
+
+
+def _clears_repeated(rate: RateReading, room: float, level: float) -> tuple[int, int | None]:
+    """The most cases searched, and the fewest at which the rate's interval at ``level``, on this run's own cases
+    repeated, reaches no further than ``room`` points below its estimate
+    (:func:`~threetears.evals.analysis.stats.bounded_cases_to_clear`).
+
+    An unpaired rate's interval is read over each arm's cases apart, at a cost in proportion to them, so its search
+    stops sooner and coarser: at :data:`~threetears.evals.analysis.stats.UNPAIRED_PROJECTION_CAP`, or four times the
+    cases observed where that is more, so it always reads past what the run held."""
+    assert rate.samples is not None
+    control, contrast = rate.samples
+    observed = max(len(control), len(contrast))
+    cap = PROJECTION_CASE_CAP if rate.paired else max(UNPAIRED_PROJECTION_CAP, 4 * observed)
+    return cap, bounded_cases_to_clear(
+        control,
+        contrast,
+        paired=rate.paired,
+        value_range=_RATE_RANGE,
+        confidence=level,
+        room=room / 100,
+        cap=cap,
+        resolution=0.0 if rate.paired else UNPAIRED_PROJECTION_RESOLUTION,
+    )
+
+
+def project_rate_by_repeats(rate: RateReading, *, cases: int, margin: float) -> SampleProjection | None:
+    """A rate's projection as it was before its counts promised a share of reruns: the cases at which the interval on
+    this run's own cases, repeated, clears the margin, which about half of reruns that size do.
+
+    Read for one thing alone: a version 3 campaign fingerprint digests the readings it was taken over, this projection
+    with them, so what was stored under one still matches the same evidence. No page and no reading states it.
 
     :param rate: One rate read and left unclear.
     :param cases: The fewer usable cases of the two arms.
     :param margin: The margin, in points.
-    :param per_case_usd: What one case costs over every arm; None where unpriced.
-    :return: The projection; None where the rate carries no per-case values or no level to read them at.
+    :return: The projection, unpriced; None where the rate carries no per-case values or no level to read them at.
     """
-    if rate.samples is None or rate.confidence is None:
+    if rate.samples is None or rate.confidence is None or min(len(side) for side in rate.samples) < 2:
         return None
-    control, contrast = rate.samples
-    if len(control) < 2 or len(contrast) < 2:
-        return None
-    paired = rate.paired
     level = looks_confidence(rate.confidence, rate.looks)
-    # An unpaired rate's interval is read over each arm's cases apart, at a cost in proportion to them: its search
-    # stops sooner and coarser (UNPAIRED_PROJECTION_CAP, or four times the cases observed where that is more, so it
-    # always reads past what the run held), so a page of unclear rows is laid out in seconds.
-    observed_cases = max(len(control), len(contrast))
-    cap = PROJECTION_CASE_CAP if paired else max(UNPAIRED_PROJECTION_CAP, 4 * observed_cases)
-    resolution = 0.0 if paired else UNPAIRED_PROJECTION_RESOLUTION
 
-    def search(room: float) -> int | None:
-        return bounded_cases_to_clear(
-            control,
-            contrast,
-            paired=paired,
-            value_range=(0.0, 1.0),
-            confidence=level,
-            room=room,
-            cap=cap,
-            resolution=resolution,
-        )
+    def needed(room: float) -> CasesNeeded:
+        cap, found = _clears_repeated(rate, room, level)
+        return _needed(found, cases, cap=cap)
 
-    drop = (sum(control) / len(control) - sum(contrast) / len(contrast)) * 100
-    observed = _needed(search((margin - drop) / 100), cases, cap=cap)
+    observed = needed(margin + rate.change())
     if observed.kind == "enough":
         observed = CasesNeeded("lost")
-    return SampleProjection(
-        cases=cases,
-        if_none=_needed(search(margin / 100), cases, cap=cap),
-        if_observed=observed,
-        per_case_usd=per_case_usd,
-    )
+    return SampleProjection(cases=cases, if_none=needed(margin), if_observed=observed)
 
 
-def case_cost_usd(bundle: AnalysisContextBundle) -> float | None:
-    """What one more case costs over every arm, from what the run spent per case: every arm's test cost over the most
-    cases an arm ran.
+def case_cost_usd(bundle: AnalysisContextBundle, arms: Sequence[str]) -> float | None:
+    """What one more case costs over the two arms a reading compares, each run as often as today: each arm's test cost
+    (every role's, the judging with the rest) over the cases it ran, as a ``settle.`` key prices a rerun.
 
-    :param bundle: The campaign's evidence.
-    :return: The cost in US dollars; None where an arm went unpriced or no case ran.
+    :param bundle: The aspect's evidence.
+    :param arms: The arms a rerun runs, by variant key.
+    :return: The cost in US dollars; None where an arm ran no case there, went unpriced, or had only some of its calls
+        priced.
     """
-    spent = [board.test_cost_usd for board in bundle.scoreboard]
-    cases = max((board.cases for board in bundle.scoreboard), default=0)
-    if not cases or any(cost is None for cost in spent):
-        return None
-    return sum(cost or 0.0 for cost in spent) / cases
+    boards = {board.variant_key: board for board in bundle.scoreboard}
+    total = 0.0
+    for arm in arms:
+        board = boards.get(arm)
+        if board is None or board.test_cost_usd is None or not board.cases:
+            return None
+        pricing = board.pricing
+        if pricing is not None and pricing.calls is not None and (pricing.priced_calls or 0) < pricing.calls:
+            return None
+        total += board.test_cost_usd / board.cases
+    return total
 
 
 def floor_projection(verdict: FloorVerdict, *, per_case_usd: float | None = None) -> SampleProjection | None:
     """The cases that would show one unclear floor holds, from the interval the floor was read on.
 
-    A rate floor reads each rate it left unclear through :func:`project_rate`, over the fewer usable cases of the two
-    arms, and needs the most any of them needs. A cost floor reads the cost contrast's t interval, scaled
+    A rate floor reads each rate it left unclear through :func:`project_rate` and needs the most any of them needs:
+    four reruns in five show that rate held, and somewhat fewer show several open rates held at once. A cost floor
+    reads the cost contrast's t interval, scaled
     (:func:`project_sample`), its midpoint the observed difference and its margin zero, so arms that do not differ are
     never shown cheaper.
 
     :param verdict: The floor as read on one candidate.
-    :param per_case_usd: What one case costs over every arm (:func:`case_cost_usd`); None where unpriced.
+    :param per_case_usd: What one case costs over the two arms (:func:`case_cost_usd`); None where unpriced.
     :return: The projection; None for a floor broken or held, and where the cases were not counted or a rate it left
         unclear carries nothing to project from.
     """
@@ -1524,13 +2020,25 @@ def floor_projection(verdict: FloorVerdict, *, per_case_usd: float | None = None
     fewest = readings.fewest_cases() if readings is not None else None
     if verdict.outcome != "unclear" or readings is None or fewest is None or fewest < 1:
         return None
+    if verdict.decision.case in _CLAIMS_NOTHING:
+        # What it waits for is a run already launched, and a comparison that came late stays so: no count of cases answers it.
+        return None
     clause = verdict.floor.clause
     if isinstance(clause, CostLower):
         if readings.cost_interval is None:
             return None
-        low, high = readings.cost_interval
+        # The interval the floor is held on: under a plan of looks the tighter one, so the cases projected are the
+        # ones that lift the claim at the level it is read at, as a rate's are (project_rate).
+        (low, high), level = readings.cost_interval, readings.confidence
+        if readings.cost_held_interval is not None:
+            (low, high), level = readings.cost_held_interval, readings.cost_held_confidence or level
         return project_sample(
-            half_width=(high - low) / 2, cases=fewest, margin=0.0, observed=(low + high) / 2, per_case_usd=per_case_usd
+            half_width=(high - low) / 2,
+            cases=readings.cost_cases or fewest,
+            margin=0.0,
+            observed=(low + high) / 2,
+            confidence=level,
+            per_case_usd=per_case_usd,
         )
     found = rate_projections(verdict, per_case_usd=per_case_usd)
     return None if found is None else reduce(SampleProjection.joined, (projection for _, projection in found))
@@ -1544,20 +2052,20 @@ def rate_projections(
     very projections the count is made of.
 
     :param verdict: The floor as read on one candidate.
-    :param per_case_usd: What one case costs over every arm (:func:`case_cost_usd`); None where unpriced.
+    :param per_case_usd: What one case costs over the two arms (:func:`case_cost_usd`); None where unpriced.
     :return: Each unclear rate and its projection, in the floor's order; None for a floor broken or held, a cost
         floor, where the cases were not counted, where no rate is unclear, and where any unclear rate carries nothing
         to project from (so the floor has no count).
     """
     readings = verdict.readings
-    fewest = readings.fewest_cases() if readings is not None else None
+    run_cases = readings.run_cases() if readings is not None else None
     clause = verdict.floor.clause
-    if verdict.outcome != "unclear" or fewest is None or fewest < 1 or not isinstance(clause, RateDrop):
+    if verdict.outcome != "unclear" or not run_cases or not isinstance(clause, RateDrop):
         return None
     found = [
-        (read, project_rate(read.rate, cases=fewest, margin=clause.max_points, per_case_usd=per_case_usd))
+        (read, project_rate(read.rate, cases=run_cases, margin=clause.max_points, per_case_usd=per_case_usd))
         for read in verdict.rates
-        if read.outcome == "unclear"
+        if read.outcome == "unclear" and read.decision.case not in _CLAIMS_NOTHING
     ]
     projected = tuple((read, projection) for read, projection in found if projection is not None)
     if not projected or len(projected) < len(found):
@@ -1572,7 +2080,7 @@ def floors_projection(
     (:func:`floor_projection`).
 
     :param verdicts: The floors as read on one candidate.
-    :param per_case_usd: What one case costs over every arm; None where unpriced.
+    :param per_case_usd: What one case costs over the two arms; None where unpriced.
     :return: The projection; None where no floor is unclear, or one left unclear cannot be projected.
     """
     found = [
@@ -1591,14 +2099,19 @@ __all__ = [
     "FloorReadings",
     "FloorVerdict",
     "margin_held",
+    "PassBet",
+    "pass_bet",
+    "margin_parts",
     "margin_reading",
     "NeedKind",
+    "project_rate_by_repeats",
     "RateReading",
     "RateVerdict",
     "SampleProjection",
     "aspect_pass_rate",
     "case_cost_usd",
     "control_cannot_show",
+    "cost_held_note",
     "definitions_moved",
     "evaluate_floor",
     "floor_projection",

@@ -45,16 +45,19 @@ async def test_one_change_prints_one_text_on_the_written_page_the_code_page_an_a
         store=":memory:", scope=SCOPE
     )
     (fold,) = result.page.aspects
-    (row,) = [
-        row
-        for block in fold.report.blocks
-        if isinstance(block, TableBlock) and block.name == "comparisons"
-        for row in block.rows
-        if row["reading"].text == "Accuracy"
-    ]
-    change, interval = row["change"].text, row["interval"].text
+    row, strict = (
+        next(
+            row
+            for block in fold.report.blocks
+            if isinstance(block, TableBlock) and block.name == name
+            for row in block.rows
+            if row["reading"].text == "Accuracy"
+        )
+        for name in ("comparisons", "comparison_statistics")
+    )
+    change, interval = row["change"].text, strict["interval"].text
     # careful against hasty, 100% against 50% of 16 paired cases: whole points, which the interval's width sets.
-    assert (change, interval) == ("+50 pts", "+5 to +84 pts")
+    assert (change, interval) == ("+50 pts", "+7 to +96 pts")
 
     held = report_input(off_loop(assemble_campaign_bundle, result.host, result.campaign_id, SCOPE))
     (contrast,) = held.contrasts
@@ -65,7 +68,7 @@ async def test_one_change_prints_one_text_on_the_written_page_the_code_page_an_a
     assert written.interval(contrast.measure, low, high, change=True).text == interval
 
     # The quick line and the code page's lead say the estimate and the interval's ends in words, at the page's digits.
-    said = "careful is 50 points ahead of hasty. The interval puts careful between 5 and 84 points better"
+    said = "careful is 50 points ahead of hasty. The likely range puts careful between 7 and 96 points better"
     # The verdict line, under the advice the print opens on.
     assert said in result.render().splitlines()[1]
     assert said in campaign_report_markdown(result.page)

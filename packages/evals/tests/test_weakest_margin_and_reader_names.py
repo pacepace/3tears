@@ -117,10 +117,10 @@ def test_the_weakest_keys_render_in_their_lines_units() -> None:
     # pass rate's compared intervals set (owner ruling, set digits; the precision rule, 2026-11-14); the margin as
     # declared.
     assert render(said, {}, forms=PageForms.of(_input("r5"))) == (
-        "qwen3.8-flash (A): -12.8 against the margin on character adherence (v2) at -15, gap 2.2"
+        "qwen3.8-flash: -12.8 against the margin on character adherence (v2) at -15, gap 2.2"
     )
     assert render(said, {}, forms=PageForms.of(_input("r1"))) == (
-        "Atlas-M (B): 90% against Resolves the issue in Troubleshooting (multi-turn) at 90%, gap 0"
+        "Atlas-M: 90% against Resolves the issue in Troubleshooting (multi-turn) at 90%, gap 0"
     )
     assert render("{weakest.margin|pts}", {}, forms=PageForms.of(_input("r4"))) == "-0.6"
 

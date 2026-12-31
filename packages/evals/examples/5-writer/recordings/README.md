@@ -97,3 +97,18 @@ part of what each call is matched on: change one after recording, and record the
 A judge call is keyed by its inputs, above. A turn recording is keyed by everything it does not check: the arm, the skill's digest, the model, the effort, the
 revisions and the case's snapshot. Edit `skills/lead-first.md`, or refreeze a case, and its old recordings are no
 longer found: a run with no key refuses again, and one with both keys records them afresh.
+
+**Shortened to page one's caps, 2026-12-22.** Report documents are held to a short page one (a headline of 90 characters as printed, at most four entries, one-clause conditions, `compare`). These documents were written before it, so every submission in `turns/` was cut by rule at its own sentence and clause ends, its cut sentences moved into the first claim's text, and `compare` and `also_tested` filled from the snapshot. The retired undecided phrases were replaced one for one. No figure, block, caveat, ending or cost moved, and a draft that was sent back for a fault still holds it. The words are no longer verbatim what a model wrote: read them for shape, not for style.
+
+The judge's calls were keyed again to the shortened documents and nothing was sent: every line's answer, cost and cell are as recorded. So a judge's words may quote a headline the page no longer prints, and the shares below are its opinion of the pages as they read then. Recording both again is the paid command above.
+
+**A few words cut, 2026-12-24.** Money came to print cents under $100, so an amount runs longer (`$6.01` for `$6`) and
+entries of three reports ran past page one's caps: `r1 without its gates` on both arms and `r1 reading only bars` on
+the shipped one. Each lost a word or two and no figure ("the order is the same in every task" reads "the order holds
+in every task"), and the 18 judge calls about the two documents that moved are keyed to them as they read now, nothing
+sent.
+
+**Keyed to cases frozen again, 2026-12-24.** The report input moved to its second shape when a campaign's calls came to
+be corrected together, so each case has a new snapshot id. The 14 turn files are renamed and the 112 judge calls keyed
+to the new ids; no document, answer or cost moved, and nothing was sent. The kairo case moved a second time, when its
+rows' stored reasons were dropped for not saying what the moved rows read: 2 turn files and 16 calls.

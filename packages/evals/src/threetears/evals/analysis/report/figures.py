@@ -15,12 +15,13 @@ dimension on a pass/fail scale is a share like any other.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from typing import NamedTuple
 
+from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
+from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.quantities import MONEY, PERCENT, display_scale, is_money
 from threetears.evals.analysis.report.cost_unit import money_ruler
-from threetears.evals.kernel.numbers import MoneyForm
 from threetears.evals.kernel.metrics import (
     METRIC_DESCRIPTORS,
     MetricDescriptor,
@@ -87,12 +88,11 @@ class MeasureRuler(NamedTuple):
     factor: float
     unit: str
     per: str = ""
-    money: MoneyForm | None = None
 
     def scaled(self, heading: str) -> str:
         """``heading`` with the scale a reader needs to read its figures, where the figures do not carry it.
 
-        A cost stated per 1,000 replies (or per 1,000,000, where it is under a cent per 1,000) says so after its
+        A cost stated per 1,000 replies (or per 1,000,000, where cents say too little of it) says so after its
         name (``Production cost, per 1,000 replies``), as every page spells it, since ``$0.0459`` alone reads as a cost
         per reply; every other ruler's figures carry their own unit, so the heading stands alone.
         """
@@ -119,7 +119,9 @@ SHARE = MeasureRuler(100.0, PERCENT)
 
 
 def measure_rulers(
-    surface: DecisionSurface, catalog: Mapping[str, MetricDescriptor] | None = None
+    surface: DecisionSurface,
+    catalog: Mapping[str, MetricDescriptor] | None = None,
+    beside: Mapping[str, Sequence[float]] | None = None,
 ) -> dict[str, MeasureRuler]:
     """Each measure's one ruler for a whole report, chosen over every figure the decision surface states of it.
 
@@ -135,6 +137,8 @@ def measure_rulers(
     :param surface: The decision surface.
     :param catalog: The bundle's ``measure_catalog``, when the caller has the bundle; None reads the engine's
         descriptions alone.
+    :param beside: The changes and interval ends a page prints beside each measure's figures, by measure, which money's
+        count is chosen with too (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`); None for none.
     :return: Every measure the surface describes, by name, to its ruler; a measure absent here has none
         (:data:`UNITLESS`).
     """
@@ -150,7 +154,9 @@ def measure_rulers(
     for name, facts in surface.measures.items():
         described = catalog.get(name) if catalog is not None else None
         factor, unit = display_scale(values[name], facts.unit, share=_is_share(name, facts, described))
-        rulers[name] = _money_ruler(values[name]) if is_money(unit) else MeasureRuler(factor, unit)
+        rulers[name] = (
+            _money_ruler(values[name], (beside or {}).get(name, ())) if is_money(unit) else MeasureRuler(factor, unit)
+        )
     return rulers
 
 
@@ -164,23 +170,22 @@ def _is_share(name: str, facts: MeasureFacts, described: MetricDescriptor | None
     return classifier_label_of(name) is not None or goal_check_of(name) is not None
 
 
-def _money_ruler(amounts: Iterable[float | None]) -> MeasureRuler:
+def _money_ruler(amounts: Iterable[float | None], beside: Iterable[float] = ()) -> MeasureRuler:
     """Money's ruler over the per-reply amounts it will state, by the one owner of money's scale
     (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`, #993): per 1,000 replies, or per 1,000,000
-    where some amount is under a cent per 1,000, its form chosen from every amount; the ruler the campaign's scorecard
+    where cents say too little of them per 1,000, the ruler the campaign's scorecard
     and its written page state the measure on, so one measure reads on one ruler on every page (``$20``, never
     ``$0.020`` beside it)."""
-    ruler = money_ruler(amounts, per=1, start=1000)
+    ruler = money_ruler(amounts, per=1, start=1000, beside=beside)
     per = {1000: PER_THOUSAND_REPLIES, 1_000_000: PER_MILLION_REPLIES}.get(ruler.counted, "")
-    return MeasureRuler(ruler.scale, MONEY, per, ruler.form)
+    return MeasureRuler(ruler.scale, MONEY, per)
 
 
 def reply_cost_ruler(costs: Iterable[float | None]) -> MeasureRuler:
     """The ruler the scoreboard's cost per reply is stated on, by the one rule a cost measure's ruler follows.
 
     :param costs: Each arm's cost per reply; None for an arm whose cost was not measured.
-    :return: Money per reply, or per 1,000 (1,000,000) replies where some measured cost is under a cent per reply (per
-        1,000), as the one owner of money's scale states it.
+    :return: Money per 1,000 replies, or per 1,000,000, as the one owner of money's scale states it.
     """
     return _money_ruler(costs)
 
@@ -228,7 +233,32 @@ class Rulers(NamedTuple):
         return self.measures.get(name, UNITLESS)
 
 
-def report_rulers(surface: DecisionSurface, catalog: Mapping[str, MetricDescriptor] | None = None) -> Rulers:
+def bundle_rulers(bundle: AnalysisContextBundle) -> Rulers:
+    """Every ruler an aspect's pages state its readings on, chosen over its decision surface and over the changes and
+    intervals of its comparisons and guardrails, which the same pages print on them.
+
+    :param bundle: The aspect's evidence.
+    :return: The rulers.
+    """
+    compared = [
+        (one.name, one.reading, one.delta, one.interval)
+        for family in bundle.multiple_comparisons.stated_families()
+        for one in family.comparisons
+    ]
+    if bundle.guardrails is not None:
+        compared += [(one.name, one.reading, one.delta, one.interval) for one in bundle.guardrails.checks]
+    beside: dict[str, list[float]] = {}
+    for name, reading, delta, interval in compared:
+        if reading == "measure":
+            beside.setdefault(name, []).extend(end for end in (delta, *(interval or ())) if end is not None)
+    return report_rulers(bundle_decision_surface(bundle), bundle.measure_catalog, beside)
+
+
+def report_rulers(
+    surface: DecisionSurface,
+    catalog: Mapping[str, MetricDescriptor] | None = None,
+    beside: Mapping[str, Sequence[float]] | None = None,
+) -> Rulers:
     """Every ruler a report states its readings on, chosen once over the decision surface.
 
     A judged dimension's ruler is read off the surface's own facts for it: a dimension scored on a 0–1 scale is a
@@ -236,12 +266,13 @@ def report_rulers(surface: DecisionSurface, catalog: Mapping[str, MetricDescript
 
     :param surface: The decision surface.
     :param catalog: The bundle's ``measure_catalog``, when the caller has the bundle (see :func:`measure_rulers`).
+    :param beside: The changes printed beside each measure's figures (see :func:`measure_rulers`).
     :return: The rulers.
     """
     dimensions = {
         name: SHARE if facts.value_range == (0.0, 1.0) else UNITLESS for name, facts in surface.dimensions.items()
     }
-    return Rulers(measure_rulers(surface, catalog), dimensions)
+    return Rulers(measure_rulers(surface, catalog, beside), dimensions)
 
 
 __all__ = [
@@ -257,6 +288,7 @@ __all__ = [
     "UNITLESS",
     "MeasureRuler",
     "Rulers",
+    "bundle_rulers",
     "measure_rulers",
     "reply_cost_ruler",
     "report_rulers",

@@ -53,8 +53,11 @@ retired planned page) are here, once:
   states it, never rounded.
 - **Row order** (:meth:`ChartContext.arm_order`): a chart's rows in its query's order, else the page's.
 - **The descriptive rule** (:func:`separated`): a change code computes from two point figures is bold where it lies
-  beyond 1.96 times the two standard errors' hypotenuse (a half-width counts as 1.96 standard errors), muted
-  otherwise, and uncorrected (GENERATOR §5.2).
+  beyond the hypotenuse of the two figures' 95% half-widths, muted otherwise, and uncorrected (GENERATOR §5.2). A
+  figure's half-width is its own where it states one, else its standard error times the t multiplier at its cases
+  (:func:`spread`), never a fixed 1.96: over three cases an arm that multiple called a change that was not there
+  about one time in eight (#1183). A figure whose standard error states no count has no multiplier, and its row is
+  not read.
 
 Anything a resolver cannot draw is refused, never drawn empty: :meth:`ChartContext.refuse` raises an
 :class:`~threetears.evals.analysis.errors.UnresolvableReference` naming the chart's kind and source, which the service
@@ -75,16 +78,26 @@ from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
 from threetears.evals.analysis.quantities import MONEY, POINTS
-from threetears.evals.analysis.report.charts import ChartReference, KitChart, LegendItem, ScatterPoint
-from threetears.evals.analysis.report.cost_unit import REPLIES, per_noun
+from threetears.evals.analysis.report.charts import (
+    BarsChart,
+    ChartReference,
+    DotIntervalChart,
+    ForestChart,
+    KitChart,
+    LegendItem,
+    ScatterPoint,
+)
+from threetears.evals.analysis.report.cost_unit import REPLIES, per_count, per_noun, priced_in_part, priced_words
 from threetears.evals.analysis.report.keys.figure import Figure
-from threetears.evals.analysis.report.keys.names import input_check_name, reader_name
+from threetears.evals.analysis.report.keys.names import input_check_name, reader_name, known_capitals
 from threetears.evals.analysis.report.keys.resolve import figure_unit, held_kind, resolve
-from threetears.evals.analysis.report.parts.look import PageLook, Quantity, quantity, series_token
+from threetears.evals.analysis.report.luck_words import RangeRead
+from threetears.evals.analysis.report.parts.look import ArmLook, PageLook, Quantity, quantity, series_token
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.style import judged_name
 from threetears.evals.analysis.report.parts.model import WRITER_SECTION
 from threetears.evals.analysis.report.parts.words import (
+    SCOREBOARD_NAMES,
     ASPECT_MEASURE_TEMPLATE,
     COMPUTED_NOTE,
     COMPUTED_REPEATS_NOTE,
@@ -94,6 +107,7 @@ from threetears.evals.analysis.report.parts.words import (
     MISSING_TEMPLATE,
     REFERENCE_TEMPLATE,
     MONEY_DRAWN_NOTE,
+    MONEY_UNIT,
 )
 from threetears.evals.analysis.report_input import (
     Cell,
@@ -101,11 +115,13 @@ from threetears.evals.analysis.report_input import (
     Criterion,
     FloorRead,
     ReportInput,
+    ScoreboardRow,
     Stat,
     Stratum,
     Task,
 )
 from threetears.evals.analysis.report_margins import criterion_aspect, criterion_place, lead_aspect
+from threetears.evals.analysis.stats import ci_half_width
 from threetears.evals.analysis.report.rows import SourceRow, query_rows
 from threetears.evals.analysis.style import measure_name
 from threetears.evals.kernel.chart_query import ChartQuery, ChartSpec
@@ -154,9 +170,6 @@ __all__ = [
     "with_hollow_key",
 ]
 
-#: The z a 95% interval spans either side, which the descriptive rule reads a change against (GENERATOR §5.2).
-_Z95 = 1.96
-
 #: The statistics a figure is drawn at where it has no mean, in the order they are tried after a criterion's own.
 _FALLBACK_STATISTICS = ("p95", "p50")
 
@@ -181,6 +194,12 @@ class ChartContext:
         """The report input the plan was written against (a configs chart's, its grid): the forms', so the chart never
         reads one input in another's forms."""
         return self.forms.report_input
+
+    @property
+    def base(self) -> ArmLook | None:
+        """The arm a change is drawn from: the control, else the campaign's reference arm; None where it names neither."""
+        base = self.report_input.base_arm
+        return self.look.arm(base.id) if base is not None else None
 
     @property
     def query(self) -> ChartQuery:
@@ -233,10 +252,12 @@ class Drawn:
 
     :ivar block: The chart, carrying the kit's data, or a table.
     :ivar notes: Code's captions, in order.
+    :ivar read: How the ranges it draws of its changes are read, where they are not the changes' likely ranges.
     """
 
     block: ChartBlock | TableBlock
     notes: tuple[str, ...] = field(default=())
+    read: tuple[RangeRead, ...] = field(default=())
 
 
 #: A chart kind's resolver: the context in, the drawn chart out.
@@ -281,8 +302,8 @@ def money_drawn(
     table_unit: str | None = None,
 ) -> Drawn:
     """A chart that draws money, as a resolver returns it: its block (:func:`chart_block`) and code's lines under it,
-    then a line for each money figure saying what its dollars are per where its figures do not say it themselves
-    (:func:`money_notes`, the one owner of money's words), so no chart draws money a thousand times over unstated.
+    what its dollars are per in its head where that is one thing (:func:`money_units`), else a line for each money figure
+    saying it (:func:`money_notes`), so no chart draws money a thousand times over unstated.
 
     :param context: The chart being resolved.
     :param data: The kit's chart data.
@@ -292,8 +313,12 @@ def money_drawn(
     :param table_unit: As :func:`chart_block` reads it.
     :return: The drawn chart.
     """
-    lines = tuple(notes)
+    lines, money = tuple(notes), list(money)
     per = tuple(line for line in money_notes(context.report_input, money) if line not in lines)
+    units = money_units(context.report_input, money)
+    if per and len(units) == 1 and isinstance(data, BarsChart | ForestChart | DotIntervalChart):
+        # One unit for everything drawn is the chart's own, said once in its head, never in a caption of its own.
+        data, per = data.model_copy(update={"unit_head": units[0]}), ()
     return Drawn(chart_block(context, data, read_at=read_at, table_unit=table_unit), (*lines, *per))
 
 
@@ -356,7 +381,8 @@ def _reader_name(report_input: ReportInput, key: str, *, kind: str | None) -> st
             return check
         return measure_name(key) if label is None else label
     if key in report_input.judged:
-        return judged_name(key, report_input.judged[key].label)
+        label = report_input.judged[key].label
+        return label or known_capitals(judged_name(key), report_input)
     return measure_name(key)
 
 
@@ -403,9 +429,6 @@ def money_words(
 #: The units a money measure declares, whose key's currency word no reader name keeps.
 _MONEY_UNITS = frozenset({"usd", "usd_per_1k", "usd_per_1m"})
 
-#: The reader's name for the scoreboard's money per reply, which its key names in code alone.
-_REPLY_COST_NAME = "Cost per reply"
-
 #: A money key's last word, which names the currency, never what the money is: ``cost usd`` reads ``cost``.
 _CURRENCY_WORD = re.compile(r"[\s_]+usd$", re.I)
 
@@ -415,8 +438,36 @@ def _money_name(report_input: ReportInput, key: str, *, kind: str | None = None,
     and a name made of its key without the currency its key ends on (``cost usd`` reads ``cost``), so no line under a
     chart names a code key or says ``usd`` beside ``dollars``."""
     if key == _SCOREBOARD_PER_REPLY:
-        return _REPLY_COST_NAME
+        return SCOREBOARD_NAMES[key]
     return measure_words(report_input, key, kind=kind, prose=prose)
+
+
+def priced_share(context: ChartContext, arm: str) -> str | None:
+    """What a chart says beside an arm's money where it counts only part of the arm's calls: off the row the cost is
+    drawn from where the chart reads the scoreboard, so every surface of one query says the same count; else the lead
+    aspect's (:func:`~threetears.evals.analysis.report.cost_unit.priced_in_part`).
+
+    :param context: The chart being drawn.
+    :param arm: The arm, by id.
+    :return: The words, or None.
+    """
+    if context.query.source != "scoreboard":
+        return priced_in_part(context.report_input, arm)
+    board = {row.arm: row.item for row in context.rows() if isinstance(row.item, ScoreboardRow)}
+    return priced_words(board.get(arm))
+
+
+def scoreboard_words(report_input: ReportInput, key: str, drawn: Quantity) -> str:
+    """What a reader calls a scoreboard figure (:data:`~threetears.evals.analysis.report.parts.words.SCOREBOARD_NAMES`),
+    with the count its money is drawn per in it (:func:`money_words`: ``Cost per 1,000 replies``): the one name a table,
+    a bar's group and a scatter's axis give it, so none prints the field it is held in.
+
+    :param report_input: The report input.
+    :param key: The scoreboard figure.
+    :param drawn: How its figures are drawn.
+    :return: The words.
+    """
+    return money_words(report_input, key, drawn, name=SCOREBOARD_NAMES.get(key, ""))
 
 
 def money_notes(report_input: ReportInput, drawn: Iterable[tuple[str, Quantity]]) -> list[str]:
@@ -431,7 +482,7 @@ def money_notes(report_input: ReportInput, drawn: Iterable[tuple[str, Quantity]]
     """
     lines: list[str] = []
     for key, quantity_drawn in drawn:
-        if quantity_drawn.unit != MONEY or quantity_drawn.money is None or not quantity_drawn.counted:
+        if quantity_drawn.unit != MONEY or not quantity_drawn.counted:
             continue
         if quantity_drawn.counted == quantity_drawn.own:
             continue
@@ -440,6 +491,21 @@ def money_notes(report_input: ReportInput, drawn: Iterable[tuple[str, Quantity]]
         if line not in lines:
             lines.append(line)
     return lines
+
+
+def money_units(report_input: ReportInput, drawn: Iterable[tuple[str, Quantity]]) -> list[str]:
+    """What each money figure a chart draws is in, where its figures do not say it themselves (``$ per 1,000 replies``),
+    each once: what :func:`money_notes` says in a line a figure.
+
+    :param report_input: The report input.
+    :param drawn: Each money figure the chart draws, by key, with its quantity.
+    :return: The units.
+    """
+    found: dict[str, None] = {}
+    for key, amount in drawn:
+        if amount.unit == MONEY and amount.counted and amount.counted != amount.own:
+            found[MONEY_UNIT.format(per=per_count(money_noun(report_input, key), amount.counted))] = None
+    return list(found)
 
 
 @dataclass(frozen=True)
@@ -650,13 +716,21 @@ def stat_interval(stat: Stat) -> tuple[float, float] | None:
 
 
 def spread(stat: Stat) -> float | None:
-    """A figure's 95% half-width for the descriptive rule: 1.96 standard errors, else its half-width.
+    """A figure's 95% half-width for the descriptive rule: its standard error times the t multiplier at its cases
+    (:func:`~threetears.evals.analysis.stats.ci_half_width`), else its stated half-width.
+
+    The multiplier is read at the figure's distinct cases, or at its observations where it states no cases. Two
+    figures' half-widths combined by their hypotenuse are then at least the unpaired test's own reach on the fewer
+    cases of the two (:func:`~threetears.evals.analysis.stats.composite_significance`), so arms that do not differ
+    are bold at most 5% of the time on normal values at every count (``tests/test_chart_descriptive_rule.py``).
 
     :param stat: The figure.
-    :return: The half-width, in the figure's units; None where it carries neither.
+    :return: The half-width, in the figure's units; None where it carries neither, and where its standard error
+        states no count, or one under two, to read a multiplier at.
     """
     if stat.sem is not None:
-        return _Z95 * float(stat.sem)
+        cases = stat.n_cases if stat.n_cases is not None else stat.n
+        return None if cases is None else ci_half_width(float(stat.sem), cases)
     return float(stat.half_width) if stat.half_width is not None else None
 
 
@@ -990,8 +1064,8 @@ def unit_quantities(context: ChartContext, values: Mapping[str, Sequence[float]]
         )
         for each in shown
     }
-    # Each figure at its own factor, times what the class's money is drawn at past it (a thousand where some amount is
-    # under a cent: look's money), so every figure on the axis is drawn as its one form reads it.
+    # Each figure at its own factor, times what the class's money is drawn at past it (a thousand where cents say too
+    # little of an amount: look's money), so every figure on the axis is drawn as its one form reads it.
     quantities = {}
     for key in values:
         lead_factor = forms.chart_quantity(lead[alike[key]], measure=key, kind=kinds[key]).factor
@@ -1003,7 +1077,7 @@ def unit_quantities(context: ChartContext, values: Mapping[str, Sequence[float]]
 def own_fmt(context: ChartContext, key: str, drawn: Quantity) -> str | None:
     """The format a panel that draws one measure alone names: its measure's own, where the measures drawn alike on the
     chart share a finer one (:func:`unit_quantities`), so each panel's axis reads at its measure's precision; None
-    where it is the chart's, for money (one form over every amount) and for a panel of no one measure.
+    where it is the chart's, for money (one rule for every amount) and for a panel of no one measure.
 
     :param context: The chart being resolved.
     :param key: The one measure the panel draws; empty for none.
@@ -1020,7 +1094,7 @@ def own_fmt(context: ChartContext, key: str, drawn: Quantity) -> str | None:
 
 def _finest(candidates: Sequence[Quantity]) -> Quantity:
     """Of the quantities the measures drawn alike would each name, the one whose format names the most decimals
-    (``pct:1`` before ``pct:0``); the first where none names any (money, whose one form is chosen over every amount).
+    (``pct:1`` before ``pct:0``); the first where none names any (money, whose format has one rule).
 
     :param candidates: Each measure's quantity, in the order the chart reads the measures; at least one.
     :return: The quantity the axis is named by.
@@ -1189,7 +1263,7 @@ def point_labels(context: ChartContext, arm: str, name: str, count: int) -> tupl
     :param name: What the point is called.
     :param count: How many points the panel it sits in draws.
     :return: ``(label, narrow_label)``: its name where the panel draws few points or it is stressed, else None;
-        narrow, the arm's tag where it is labelled.
+        narrow, where the names would lie across each other, the arm's tag where it is labelled.
     """
     if count > _LABEL_ALL_UP_TO and arm != context.emphasis:
         return None, None

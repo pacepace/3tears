@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 from functools import cache
 
 import pytest
@@ -35,7 +36,12 @@ from typing import Any
 
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
 from threetears.evals.analysis.agreement import claim_judge_keys
-from threetears.evals.analysis.bundle.cell_reads import judged_measures, judged_values
+from threetears.evals.analysis.bundle.cell_reads import (
+    judged_measures,
+    judged_values,
+    projected_readings,
+    unanswered_cases,
+)
 from threetears.evals.analysis.bundle.schema import ClaimCheckReading, ClaimQuestionCheck
 from threetears.evals.analysis.bundle.trials import read_trial
 from threetears.evals.analysis.caveats import caveat_step, uncalibrated_judges
@@ -54,15 +60,25 @@ from threetears.evals.kernel import claim_readings as public_claim_readings
 from threetears.evals.kernel.claims.readings import (
     CLAIM_LOST_OUTCOME,
     CLAIM_PENDING_OUTCOME,
+    claim_reading_names,
+    ranked_claim_reading_names,
     template_claim_readings,
 )
-from threetears.evals.kernel.declaration import BarOverride, UnreadableBarName, resolve_bar_name
+from threetears.evals.kernel.declaration import (
+    BarOverride,
+    DesignRefused,
+    UnreadableBarName,
+    refuse_an_undeclarable_design,
+    resolve_bar_name,
+)
+from threetears.evals.kernel.host import HostProfile, MeasureRegistry
 from threetears.evals.kernel.identity import IDENTITY_VERSION
+from threetears.evals.kernel.metrics import MetricDescriptor
 from threetears.evals.kernel.result_condition import resolve_result_condition
 from threetears.evals.kernel.result_reading import ResultView
-from threetears.evals.kernel.scoring import result_composite
+from threetears.evals.kernel.scoring import PassStandard, case_readings, result_composite
 from threetears.evals.schema import ClaimCriterion, EvalResult, EvalRun, EvalTemplate, PageBudget, RepairBudget
-from threetears.evals.schema.models import ClaimCut, ClaimJudgeCounts, ClaimTally, EvalCaseStratum
+from threetears.evals.schema.models import ClaimCut, ClaimJudgeCounts, ClaimTally, EvalCaseStratum, RubricDim
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.factories import (
     fixture_variant_key,
@@ -73,7 +89,7 @@ from packages.evals.tests.factories import (
     minimal_aspect_design,
 )
 from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
-from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
+from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
 
 #: The rules-answer rung's criterion (grounded in the arm's own documents) and the fiction rung's (grounded in none).
 RULES = "rules.claims"
@@ -98,10 +114,12 @@ def _counts(
     grounded: int = 0,
     skipped: int = 0,
     unstored: int = 0,
+    criterion_skipped: int = 0,
     model: str = "judge-a",
 ) -> ClaimJudgeCounts:
     """One judge key's counts over asserted world claims: ``false`` contradicted, ``skipped`` unchecked on the web, of
-    them ``unstored`` with no stored web check in a re-grade and the rest past the web budget."""
+    them ``unstored`` with no stored web check in a re-grade and the rest past the web budget, ``criterion_skipped`` of
+    those nominated by the criterion's opt-in to uncited claims rather than the judge."""
     return ClaimJudgeCounts(
         served_model=model,
         judge_temperature=0.0,
@@ -123,6 +141,7 @@ def _counts(
         web_checked=0,
         web_skipped=skipped,
         web_unstored=unstored,
+        web_skipped_criterion=criterion_skipped,
     )
 
 
@@ -245,14 +264,16 @@ class _StratifiedStorage(ToyhostStorage):
         return [EvalCaseStratum(id=case, stratum="early" if case < "tc-06" else "late") for case in test_case_ids]
 
 
-def _bundle(memory: Any = _memory_cell, lookup: Any = _lookup_cell, *, strata: bool = False) -> AnalysisContextBundle:
+def _bundle(
+    memory: Any = _memory_cell, lookup: Any = _lookup_cell, *, strata: bool = False, primary: Sequence[str] = ()
+) -> AnalysisContextBundle:
     runs, results = _campaign(memory, lookup)
     asked = min(run.created_at for run in runs)
     campaign = make_aspect_campaign(
         label="rules",
         template_id="tpl-rules",
         run_ids=[run.id for run in runs],
-        design=minimal_aspect_design(merit_axes=["quality"]),
+        design=minimal_aspect_design(merit_axes=["quality"], primary_readings=list(primary)),
         question="does looking the rules up make answers truer?",
         asked_at=asked,
         control=CampaignArm(
@@ -400,7 +421,7 @@ def test_a_claim_reading_never_enters_a_trial_s_pass_or_its_composite() -> None:
     lost = result.model_copy(update={"claim_tallies": {}, "claim_failures": {RULES: "deadline", SCOUT: "cost_cap"}})
 
     for rubric_threshold in (1, 3, 5):
-        trials = {read_trial(r, rubric_threshold=rubric_threshold, catalog={}) for r in (result, bare, lost)}
+        trials = {read_trial(r, PassStandard(threshold=rubric_threshold, catalog={})) for r in (result, bare, lost)}
         assert len(trials) == 1, "neither a tally nor a loss moves how the trial ends"
     assert result_composite(result) == result_composite(bare) == result_composite(lost)
 
@@ -489,6 +510,30 @@ def test_a_lopsided_loss_withholds_the_reading_and_keeps_it_out_of_the_family() 
         lookup = next(arm for arm in held.arms if arm.variant_key == fixture_variant_key(LOOKUP))
         assert lookup.n_claim_lost == CASES * K // 2 and lookup.n == CASES * K // 2
     assert measures[f"{SCOUT}_false_per_unit"].withheld is None, "another criterion keeps its cells"
+
+
+@pytest.mark.parametrize("ended", ["failed", "silent", "lost"])
+def test_a_failed_trial_is_unread_on_what_it_would_have_said_and_one_that_said_nothing_is_not(ended: str) -> None:
+    """A cell in twelve of the lookup arm's. One that answered and said nothing has nothing to count, which is its answer;
+    one that failed gave none, so its claims are as unknown as how they would have been judged. One the setup lost says
+    nothing of the arm."""
+
+    def cell(case: int, k: int) -> dict[str, Any]:
+        held = _lookup_cell(case, k)
+        if (case * K + k) % 12:
+            return held
+        if ended == "failed":
+            return {"candidate_error": "the model refused"}
+        if ended == "lost":
+            return {"infra_error": "the setup broke"}
+        return {"claim_tallies": {**held["claim_tallies"], RULES: _SILENT_TALLY}}
+
+    (family,) = _bundle(lookup=cell).multiple_comparisons.families
+    read = {comparison.name: comparison for comparison in family.comparisons}
+    failed = CASES * K // 12 if ended == "failed" else 0
+    share, per_unit = read[f"{RULES}_false_unit_share"], read[f"{RULES}_false_per_unit"]
+    assert (0 if share.unknown_passes is None else share.unknown_passes.contrast) == failed
+    assert (per_unit.unread_left_out or (0, 0)) == (0, failed), "a rate per answer has no top end"
 
 
 def test_a_withheld_claim_reading_raises_its_withheld_caveat_on_each_arm() -> None:
@@ -644,6 +689,89 @@ def test_a_silent_arm_raises_a_class_b_caveat_naming_it_and_the_page_says_so() -
         r"on the cells it spoke in; a silent cell is no loss and never reads as 0 false claims\.",
         line,
     ), line
+
+
+def _unsourced(sourced: bool | None, *, every: int = 1) -> Any:
+    """An arm whose claims all read unverifiable, in one cell of ``every`` with what its tally records of a source, and
+    whose other cells had a source that settled them."""
+
+    def cell(case: int, k: int) -> dict[str, Any]:
+        held = _lookup_cell(case, k)
+        if not case % every:
+            unsettled = _tally(by_judge=(_counts(4, specific=4).model_copy(update={"unverifiable": 4}),))
+            held["claim_tallies"][RULES] = unsettled.model_copy(update={"truth_sourced": sourced})
+        return held
+
+    return cell
+
+
+_TRUTH_READINGS = (f"{RULES}_false_per_unit", f"{RULES}_false_unit_share")
+
+
+@pytest.mark.parametrize("sourced", [False, None])
+def test_claims_nothing_could_check_have_no_false_claims_figure_and_raise_a_caveat_from_the_store(
+    sourced: bool | None,
+) -> None:
+    """#1303: with no key fact, case document or web search every claim reads unverifiable, so 0 false claims says
+    nothing. The stored tally records it (False), or was stored before it did (None) and no cell of either arm shows a
+    claim was ever checked: either way the truth readings carry no figure, the grounded share stands, and the caveat
+    and the page say why."""
+    bundle = _bundle(memory=_unsourced(sourced), lookup=_unsourced(sourced))
+    measures = {measure.name: measure for measure in bundle.judged_measures}
+    for name in _TRUTH_READINGS:
+        assert [(arm.n, arm.mean, arm.n_claim_unchecked) for arm in measures[name].arms] == [(0, None, CASES * K)] * 2
+    assert all(arm.n == CASES * K for arm in measures[f"{RULES}_grounded_share"].arms)
+
+    built = report_input(campaign_bundle(bundle))
+    assert built.caveat_list is not None
+    caveat = next(c for c in built.caveat_list if c.id == f"claims_unchecked:{RULES}")
+    assert (caveat.kind, caveat.cls, len(caveat.arms)) == ("claims_unchecked", "B", 2)
+    assert set(caveat.readings) == {f"rules/{name}" for name in _TRUTH_READINGS}
+    page = report_markdown(build_code_only_report(bundle, assembled_at="2026-11-22T00:00:00+00:00", campaign_name="c"))
+    (line,) = [held for held in page.splitlines() if held.startswith("Nothing on record checked")]
+    assert "read as not checked, never as 0" in line and line.count("24 cells of ") == 2
+
+
+def test_one_unsettled_cell_stored_before_the_record_is_no_false_alarm() -> None:
+    """A tally stored before it recorded a source, whose claims nothing settled, is read as it was where any other cell
+    shows the criterion's claims were checked: a source may settle none of one cell's claims."""
+    bundle = _bundle(lookup=_unsourced(None, every=3))
+    for name in _TRUTH_READINGS:
+        measure = next(m for m in bundle.judged_measures if m.name == name)
+        assert {(arm.n, arm.n_claim_unchecked) for arm in measure.arms} == {(CASES * K, 0)}
+
+
+def test_a_case_with_no_source_leaves_the_mean_and_is_counted() -> None:
+    """Where some cases hold no evidence, the arm's false claims are read over the cells that could be checked."""
+    bundle = _bundle(memory=_unsourced(False, every=3), lookup=_unsourced(False, every=3))
+    measure = next(m for m in bundle.judged_measures if m.name == _TRUTH_READINGS[0])
+    unchecked = len(range(0, CASES, 3)) * K
+    assert {(arm.n, arm.n_claim_unchecked) for arm in measure.arms} == {(CASES * K - unchecked, unchecked)}
+    assert measure.withheld is None, "the same cases on both arms: no arm is favoured"
+
+
+def _dropping(case: int, k: int) -> dict[str, Any]:
+    """The lookup arm, its extraction having dropped two items in one cell of six."""
+    held = _lookup_cell(case, k)
+    if (case * K + k) % 6 == 0:
+        held["claim_tallies"][RULES] = held["claim_tallies"][RULES].model_copy(update={"dropped": 2})
+    return held
+
+
+def test_dropped_claims_raise_a_caveat_naming_the_arm_and_how_many() -> None:
+    """#1510: a dropped item has no verdict, so an arm that loses more of them can read fewer false claims. The truth
+    readings carry how many each arm lost; the grounded shares do not, since their bracket already counts them."""
+    bundle = _bundle(lookup=_dropping)
+    dropped = 2 * sum((case * K + k) % 6 == 0 for case in range(CASES) for k in range(1, K + 1))
+    built = report_input(campaign_bundle(bundle))
+    assert built.caveat_list is not None
+    caveat = next(c for c in built.caveat_list if c.id == f"claims_dropped:{RULES}")
+    assert (caveat.kind, caveat.cls, len(caveat.arms)) == ("claims_dropped", "B", 1)
+    assert set(caveat.readings) == {f"rules/{name}" for name in _TRUTH_READINGS}
+    assert built.judged[_TRUTH_READINGS[0]].dropped == {caveat.arms[0]: dropped}
+    page = report_markdown(build_code_only_report(bundle, assembled_at="2026-11-22T00:00:00+00:00", campaign_name="c"))
+    (line,) = [held for held in page.splitlines() if held.startswith("Claim grading dropped")]
+    assert f"dropped {dropped} claims of " in line and "may be undercounted" in line
 
 
 def _undeclared(share: int) -> Any:
@@ -810,7 +938,16 @@ def test_no_bar_is_read_on_a_claim_reading_ranked_diagnostic_or_withheld() -> No
         update={"bars": [BarOverride(measure_id=f"{RULES}_false_per_unit", threshold=5.0, direction="lower_is_better")]}
     )
     (adjudication,) = bar_adjudications(
-        "b", design, by_cell, records, tiers=[], frontier_bar=None, profile=toyhost_profile()
+        "b",
+        design,
+        by_cell,
+        records,
+        tiers=[],
+        frontier_bar=None,
+        profile=toyhost_profile(),
+        applying=case_readings(every),
+        projected=projected_readings(records),
+        unanswered=unanswered_cases(every),
     )
     assert adjudication.state != "adjudicated" and not adjudication.verdicts, "a withheld claim reading clears no bar"
 
@@ -932,7 +1069,7 @@ def test_the_aspect_page_says_each_claims_caveat_under_its_scoreboard_on_the_arm
         r"cells it graded\.$",
         "pending": r"^The claims on rules\.claims are not yet known for 1 cell of (?P<arm>.+): each waits on its stored "
         r"grade, which is no loss\.$",
-        "web skipped": r"^The web budget of rules\.claims skipped claims in 2 cells of (?P<arm>.+): each reads "
+        "web skipped": r"^The web check of rules\.claims left claims unchecked in 2 cells of (?P<arm>.+): each reads "
         r"unverifiable, never false, so its false claims there may be undercounted\.$",
         "web lost": r"^The web check of rules\.claims failed in 1 cell of (?P<arm>.+): its undecided claims read "
         r"unverifiable, never false, so its false claims there may be undercounted\.$",
@@ -971,7 +1108,7 @@ def test_a_claim_a_regrade_had_no_stored_web_check_for_is_its_own_caveat_and_lin
 
     page = report_markdown(build_code_only_report(bundle, assembled_at="2026-11-22T00:00:00+00:00", campaign_name="c"))
     said = {
-        "budget": r"^The web budget of rules\.claims skipped claims in 1 cell of (?P<arm>.+): each reads unverifiable, "
+        "budget": r"^The web check of rules\.claims left claims unchecked in 1 cell of (?P<arm>.+): each reads unverifiable, "
         r"never false, so its false claims there may be undercounted\.$",
         "unstored": r"^A re-grade of rules\.claims found no stored web check for some claims in 1 cell of (?P<arm>.+), "
         r"and searched nothing: each reads unverifiable, never false, so its false claims there may be undercounted; "
@@ -980,6 +1117,27 @@ def test_a_claim_a_regrade_had_no_stored_web_check_for_is_its_own_caveat_and_lin
     for pattern in said.values():
         (line,) = [match for match in (re.match(pattern, held) for held in page.splitlines()) if match]
         assert line["arm"]
+
+
+def test_the_budget_skipping_only_the_criterions_own_nominations_raises_no_caveat_and_a_doubted_claim_still_does() -> (
+    None
+):
+    """Under a web budget that nominates uncited claims, skipping the criterion's nominations past the budget is the
+    opt-in's designed reach, which a rerun would skip again: no caveat says to rerun, and the undetermined_skipped
+    reading counts them. A claim the judge doubted that the budget skipped is still the caveat's."""
+
+    def built(criterion_skipped: int) -> set[str]:
+        def lookup(case: int, k: int) -> dict[str, Any]:
+            held: dict[str, Any] = _lookup_cell(case, k)
+            if case == 2 and k == 1:
+                counts = _counts(4, specific=4, grounded=3, skipped=2, criterion_skipped=criterion_skipped)
+                held["claim_tallies"][RULES] = _tally(grounded=3, by_judge=(counts,))
+            return held
+
+        return {caveat.id for caveat in report_input(campaign_bundle(_bundle(lookup=lookup))).caveat_list or ()}
+
+    assert f"claims_web_skipped:{RULES}" not in built(2), "every skipped claim was the criterion's own nomination"
+    assert f"claims_web_skipped:{RULES}" in built(1), "one skipped claim was doubted by the judge"
 
 
 def test_cells_stored_without_their_text_maps_are_a_method_caveat_and_no_reading_moves() -> None:
@@ -1167,7 +1325,9 @@ def test_the_page_leads_with_the_grounded_share_its_bracket_as_detail_its_unplac
     assert "of placed claims" not in control, "the control left no claim unplaced"
     assert cases.endswith("; 2 of the arm's cells and 1 of the control's cells lost to claim grading"), cases
     unplaced = _row(page, f"{_UNPLACED} (rules.claims, judged)")
-    assert unplaced[1] == "0%" and unplaced[2].startswith("11%"), "its own ranked reading, beside the grounded share"
+    # The control left no claim unplaced on any cell: 0%, with the range its cases still allow, never ``0 to 0``.
+    assert re.fullmatch(r"0% \(0 to \d+\)", unplaced[1]), unplaced[1]
+    assert unplaced[2].startswith("11%"), "its own ranked reading, beside the grounded share"
     assert "of placed claims" not in " ".join(unplaced)
     truth = _row(page, "False claims per answer (rules.claims, judged)")
     assert "lost to claim grading" not in truth[-1], "a lost ground step costs no truth reading"
@@ -1212,3 +1372,108 @@ def test_the_grounded_share_reads_as_a_screen_until_a_claim_read_checks_the_grad
     assert any(screen in said for said in read("true")), "a read of truth alone leaves support unchecked"
     assert not any(screen in said for said in read("grounded"))
     assert f"{RULES}_grounded_share" in uncalibrated_judges(report_input(campaign_bundle(_placed())))
+
+
+# --- what a claims-only eval may declare ----------------------------------------------------------------------------
+
+#: A unit dimension the claims-only template declares beside its criteria: its rate ranks, its number of units does not.
+_UNIT_DIM = "rules.answers_the_question"
+#: Readings a host derives from the rules criterion: one with a better end, and one with none.
+_DERIVED_RANKED = f"{RULES}_rules_cited"
+_DERIVED_UNDIRECTED = f"{RULES}_rules_mentioned"
+
+
+def _claims_only_template() -> EvalTemplate:
+    return make_template(
+        id="tpl-claims-only",
+        rubric=[],
+        claim_criteria=[_criterion(RULES, grounded=True), _criterion(SCOUT, grounded=False)],
+        unit_rubric=[
+            RubricDim(name=_UNIT_DIM, description="the answer says the rule", scale="pass_fail", judge="builtin")
+        ],
+    )
+
+
+def _derived(name: str, higher_is_better: bool | None) -> MetricDescriptor:
+    return MetricDescriptor(
+        name=name,
+        reader_name=name.rsplit("_", 2)[-1].capitalize() + f" of the rules ({name[-5:]})",
+        data_type="numeric",
+        family="claims",
+        transferability_class="judge_mediated",
+        attribution_scope="end_to_end",
+        description="A reading the host derives from the rules criterion's claims.",
+        higher_is_better=higher_is_better,
+        derived_from=RULES,
+    )
+
+
+def _deriving_profile() -> HostProfile:
+    base = toyhost_profile()
+    derived = [_derived(_DERIVED_RANKED, True), _derived(_DERIVED_UNDIRECTED, None)]
+    return replace(
+        base,
+        measures=MeasureRegistry([*TOYHOST_MEASURES, *derived], families=base.measures.families),
+        claim_readers={RULES: lambda _view: {}},
+    )
+
+
+#: Every reading of the claims-only template that can decide: its criteria's ranked readings, its unit dimension's rate
+#: and the derived reading with a better end.
+_DECIDING = [
+    *ranked_claim_reading_names(RULES, grounded=True),
+    *ranked_claim_reading_names(SCOUT, grounded=False),
+    _UNIT_DIM,
+    _DERIVED_RANKED,
+]
+
+
+def _gate(**design: Any) -> None:
+    refuse_an_undeclarable_design(
+        minimal_aspect_design(**design),
+        behavior="b",
+        template=_claims_only_template(),
+        profile=_deriving_profile(),
+    )
+
+
+def test_a_claims_only_eval_may_lead_with_each_of_its_claim_readings() -> None:
+    for name in _DECIDING:
+        _gate(measure_order=[name])
+
+    with pytest.raises(DesignRefused, match="measure_order names 'rules.claims_false_per_untt'") as refused:
+        _gate(measure_order=["rules.claims_false_per_untt"])
+
+    listed = [name for name in _DECIDING if name not in refused.value.remedy]
+    assert not listed, f"the refusal lists every name the template's claims give, and leaves out {listed}"
+
+
+def test_every_reading_that_can_decide_is_a_primary_reading() -> None:
+    _gate(merit_axes=["quality"], primary_readings=_DECIDING)
+
+
+@pytest.mark.parametrize(
+    "reading",
+    [
+        *sorted(set(claim_reading_names(RULES, grounded=True)) - set(ranked_claim_reading_names(RULES, grounded=True))),
+        f"{_UNIT_DIM}_units",
+        _DERIVED_UNDIRECTED,
+    ],
+)
+def test_a_reading_with_no_better_end_is_no_primary_reading_and_is_refused_saying_so(reading: str) -> None:
+    """Named alone, it would leave the decision family empty once the runs were paid for."""
+    with pytest.raises(DesignRefused, match=f"primary_readings names '{re.escape(reading)}'") as refused:
+        _gate(merit_axes=["quality"], primary_readings=[reading])
+
+    assert f"'{reading}' declares no better end" in refused.value.fault
+    assert f"'{reading}'" not in refused.value.remedy and f"'{_DERIVED_RANKED}'" in refused.value.remedy
+
+
+def test_a_campaign_stored_with_a_reading_that_cannot_decide_still_loads_and_reads() -> None:
+    """The gate is on authoring writes alone, so a campaign accepted before this rule keeps reading."""
+    bundle = _bundle(primary=[f"{RULES}_claims"])
+
+    (family,) = bundle.multiple_comparisons.families
+    assert family.primary_readings == [f"{RULES}_claims"] and family.comparisons == []
+    report = build_code_only_report(bundle, assembled_at="2026-12-22T00:00:00+00:00", campaign_name="c")
+    assert f"{RULES}_claims was declared primary and no contrast carried it" in report_markdown(report)

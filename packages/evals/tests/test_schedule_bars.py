@@ -18,7 +18,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
 
 from threetears.evals.actions import eval_catalogue, standard_tools
 from threetears.evals.analysis.contention import CONCURRENT, EXECUTION_MODE
@@ -217,6 +216,10 @@ class _Slot:
     boundary: tuple[str, ...] = ()
     other_arm_passed: int | None = None
     faulted: int = 0
+    #: How many of its last cases nothing recorded the field accuracy of.
+    unread: int = 0
+    #: How many of its last cases the candidate failed, with nothing read of them.
+    failed: int = 0
     missed: bool = False
     #: The judged dimension's score on every case, served by the profiled judge; None scores the default tone alone.
     layout: tuple[int, int] | None = None
@@ -230,11 +233,13 @@ def _results(
     *,
     model: str,
     faulted: int,
+    unread: int = 0,
+    failed: int = 0,
     layout: tuple[int, int] | None = None,
     served: str | None = None,
 ) -> list[EvalResult]:
-    """One result per case: the first ``passed`` cases right, the rest wrong; the last ``faulted`` faulted. With
-    ``layout``, each case is also scored on the judged layout dimension by the profiled judge, the two scores in
+    """One result per case: the first ``passed`` cases right, the rest wrong; the last ``faulted`` faulted, the last
+    ``unread`` with no field accuracy recorded, and the last ``failed`` refused with nothing read. With ``layout``, each case is also scored on the judged layout dimension by the profiled judge, the two scores in
     turn."""
     return [
         make_eval_result(
@@ -243,7 +248,10 @@ def _results(
             scope_id=_SCOPE,
             test_case_id=case,
             model=model,
-            host_measures={"field_accuracy": 1.0 if index < passed else 0.0, "fields_stripped": 0.0},
+            host_measures={}
+            if index >= len(_CASES) - failed
+            else {"fields_stripped": 0.0}
+            | ({} if index >= len(_CASES) - unread else {"field_accuracy": 1.0 if index < passed else 0.0}),
             rubric_scores=[RubricScore(dim=_TONE, score=4, scale="ordinal", axis="capability", judge_temperature=0.0)]
             if layout is None
             else [
@@ -257,6 +265,7 @@ def _results(
                 )
             ],
             infra_error="the rig dropped the document" if index >= len(_CASES) - faulted else None,
+            candidate_error="the model refused" if index >= len(_CASES) - failed else None,
             usage=[] if served is None else [RoleUsage(role="candidate", model=model, served_model=served)],
         )
         for index, case in enumerate(_CASES)
@@ -305,7 +314,14 @@ def _store_window(
             )
             storage.save_eval_run(run)
             for result in _results(
-                run, passed, model=model, faulted=slot.faulted, layout=slot.layout, served=slot.served
+                run,
+                passed,
+                model=model,
+                faulted=slot.faulted,
+                unread=slot.unread,
+                failed=slot.failed,
+                layout=slot.layout,
+                served=slot.served,
             ):
                 storage.save_eval_result(result)
             run_ids.append(run.id)
@@ -484,8 +500,7 @@ def test_a_window_left_unstated_pools_fourteen_runs_over_the_repeats_and_never_f
     assert ScheduleBars().window_for(3) == 5
     assert ScheduleBars().window_for(20) == 2
     assert ScheduleBars(window=4).window_for(3) == 4
-    with pytest.raises(ValidationError):
-        ScheduleBars(window=1)
+    assert ScheduleBars(window=1).window_for(3) == 2, "a stored window under 2 pools the fewest a window can"
 
 
 @pytest.mark.parametrize(
@@ -494,7 +509,9 @@ def test_a_window_left_unstated_pools_fourteen_runs_over_the_repeats_and_never_f
         (ScheduleBars(fail_on=["missed", "regressed"], behavior=_BEHAVIOR), "['regressed'], which no bar verdict is"),
         (ScheduleBars(fail_on=["missed"]), "names no behaviour whose bars they are held to"),
         (ScheduleBars(fail_on=["missed"], behavior="summarise"), "registers no bar for behaviour 'summarise'"),
-        (ScheduleBars(behavior=_BEHAVIOR).model_copy(update={"window": 1}), "a window pools at least 2"),
+        (ScheduleBars(behavior=_BEHAVIOR, window=1), "a window pools at least 2"),
+        (ScheduleBars(behavior=""), "names a blank behaviour for its bars"),
+        (ScheduleBars(fail_on=["missed"], behavior=" "), "names a blank behaviour for its bars"),
     ],
 )
 def test_bars_a_tick_could_never_read_are_refused_where_a_schedule_is_written(bars: ScheduleBars, words: str) -> None:
@@ -528,6 +545,37 @@ def test_a_schedule_s_bars_are_stored_round_trip_and_an_edit_is_refused_as_a_cre
                 version=created.version,
             )
         )
+
+
+@pytest.mark.parametrize(
+    ("stored", "refused", "unproposed"),
+    [
+        ({"window": 1}, "a window pools at least 2", "has no completed run"),
+        ({"behavior": ""}, "names a blank behaviour", "names no behaviour for its bars"),
+    ],
+)
+def test_a_schedule_stored_with_bars_no_write_takes_still_reads_and_is_refused_at_its_next_write(
+    stored: dict[str, Any], refused: str, unproposed: str
+) -> None:
+    """One schedule the store cannot read leaves every schedule of its scope unticked, so what a write refuses, a read
+    takes: the schedule lists and ticks, and an edit that keeps the figure is refused by name."""
+    store = InMemoryDocumentStore()
+    host = _host(_profile(_ACCURACY), _Clock(_LAST_DAY.replace(hour=6, minute=40)), store)
+    created = asyncio.run(schedule_create(host, _declaration(_GATED), TOYHOST_SCOPE, created_by="ops"))
+    document = created.to_dict()
+    document["declaration"]["bars"] |= stored
+    off_loop(store.upsert, document)
+
+    read, _ = off_loop(host.eval_host.storage.load_schedule_with_etag, created.id, TOYHOST_SCOPE)
+
+    assert read is not None and read.to_dict()["declaration"]["bars"] == document["declaration"]["bars"]
+    outcomes = _Outcomes()
+    ticker = ScheduleTicker(host=host, environment=_ENV, scope_ids=[TOYHOST_SCOPE], outcomes=outcomes)
+    assert asyncio.run(ticker.tick()).unread == []
+    with pytest.raises(ValidationFailedError, match=refused):
+        asyncio.run(schedule_update(host, read.declaration, TOYHOST_SCOPE, version=read.version))
+    with pytest.raises(ValidationFailedError, match=unproposed):
+        bars_propose(host.eval_host, None, TOYHOST_SCOPE, schedule="nightly")
 
 
 def test_a_schedule_stating_no_bars_reads_none() -> None:
@@ -585,6 +633,54 @@ def test_a_faulted_result_is_left_out_of_a_bar_as_the_assembly_leaves_it_out() -
 
     (verdict,) = outcomes[0].bars
     assert verdict.n == 27 and verdict.value == pytest.approx(12 / 27)
+
+
+def test_results_the_measure_was_not_read_on_are_counted_at_both_ends_before_a_bar_is_cleared() -> None:
+    """Every result it was read on is right, and twelve of thirty were not read: under the bar had each been wrong."""
+    slots = [_Slot(passed=10), _Slot(passed=4, unread=6), _Slot(passed=4, unread=6)]
+    _, outcomes = _settled(slots, bars=_GATED, profile=_profile(_ACCURACY))
+
+    (verdict,) = outcomes[0].bars
+    assert (verdict.n, verdict.value, verdict.decision) == (18, 1.0, "undecided")
+    assert verdict.ci_low is not None and verdict.ci_low < 0.6
+    assert verdict.reason.endswith("straddles 0.7 (12 trials were not read on it, counted at both ends)")
+
+
+def test_a_document_the_model_refused_is_counted_at_both_ends_of_a_bar_and_left_out_where_nothing_bounds_it() -> None:
+    """Twelve of thirty refused, every other read right: nothing says how the refused ones would have come out, and the
+    fields stripped, a count with no range, say how many they are read without, though the bar is missed."""
+    slots = [_Slot(passed=10), _Slot(passed=4, failed=6), _Slot(passed=4, failed=6)]
+    none_allowed = replace(_STRIPPED, threshold=-1.0)
+    _, outcomes = _settled(slots, bars=_GATED, profile=_profile(_ACCURACY, none_allowed))
+
+    accuracy, stripped = outcomes[0].bars
+    assert (accuracy.n, accuracy.value, accuracy.decision) == (18, 1.0, "undecided")
+    assert accuracy.reason.endswith("straddles 0.7 (12 trials were not read on it, counted at both ends)")
+    assert (stripped.n, stripped.decision) == (18, "missed")
+    left_out = "(12 trials were not read on it and are left out, since the measure declares no range)"
+    assert stripped.reason.endswith(f"wholly on the bad side of -1 {left_out}")
+
+
+def test_the_documents_a_model_refuses_in_every_slot_are_counted_at_both_ends_of_a_bar() -> None:
+    """The same six of ten refused every time, so no run of the window read them: the bar cleared on the other four."""
+    _, outcomes = _settled([_Slot(passed=4, failed=6)] * 3, bars=_GATED, profile=_profile(_ACCURACY, _STRIPPED))
+
+    accuracy, stripped = outcomes[0].bars
+    assert (accuracy.n, accuracy.value, accuracy.decision) == (12, 1.0, "undecided")
+    assert accuracy.reason.endswith("straddles 0.7 (18 trials were not read on it, counted at both ends)")
+    assert (stripped.n, stripped.decision) == (12, "undecided")
+    assert "wholly on the good side of 1 only over the trials that were read (18 trials were not read on it" in (
+        stripped.reason
+    )
+    assert stripped.reason.endswith("; all of them failed, so declare a range on the measure to have them counted)")
+
+
+def test_documents_a_slot_answered_without_the_measure_are_not_counted_on_it_where_later_slots_refuse_them() -> None:
+    """The first slot answered six documents and read no accuracy of them, so the measure is not about them."""
+    slots = [_Slot(passed=4, unread=6), _Slot(passed=4, failed=6), _Slot(passed=4, failed=6)]
+    _, outcomes = _settled(slots, bars=_GATED, profile=_profile(_ACCURACY))
+
+    assert outcomes == [], "the bar cleared, and hands on nothing"
 
 
 def test_the_window_is_prepared_as_the_assembly_prepares_a_campaign_then_each_result_read_as_its_own_case() -> None:

@@ -288,11 +288,12 @@ async def test_a_reply_already_holding_the_placeholder_is_refused_when_it_is_rec
     path = tmp_path / "turns.jsonl"
     model = opus(Server(reply({"type": "text", "text": "the key is {snapshot}"}, stop="end_turn")), turn_recording=path)
 
-    with pytest.raises(RecordingRefused, match=r"holds the literal text \{snapshot\}"):
+    with pytest.raises(RecordingRefused, match=r"holds the literal text \{snapshot\}") as refused:
         await model.turn_session("analyst", snapshot=RECORDED_ON).turn(
             system="", messages=ask("?"), tools=(), max_tokens=1
         )
     assert not path.exists() or path.read_text(encoding="utf-8") == "", "nothing ambiguous is written"
+    assert refused.value.paid is None, "a handler reading a refusal's paid completion reads none: the reply carries it"
 
 
 @pytest.mark.parametrize(

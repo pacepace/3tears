@@ -81,8 +81,8 @@ CONTROL_REF = "f9ab6f74d"
 LIVE_ENV = "THREETEARS_EVALS_ONRAMP_LIVE"
 #: The turn profile an expected cost assumes: turns a run, prompt tokens a turn, output tokens a turn.
 PROFILE = (25, 15_000, 1_500)
-#: The engine's budget for one cell (one agent run and its regrade), in seconds: ``DEFAULT_CELL_TIMEOUT_S`` in
-#: ``threetears.evals.run.runner``. ``Eval`` takes no other, so a run's wall cap and its regrade's fit inside it.
+#: The budget for one cell (one agent run and its regrade), in seconds, which the eval is given
+#: (``Eval(cell_timeout_s=)``) and its runs store: a run's wall cap and its regrade's fit inside it.
 CELL_BUDGET_S = 600.0
 #: Key variables whose fallback lists (``THREETEARS_EVALS_<VARIABLE>_FALLBACKS``) would let one call be resent on a
 #: second key after a drop, past the bound a run holds.
@@ -310,6 +310,7 @@ def onramp_eval(
         k=k,
         name="onramp",
         max_cost_usd=max_cost_usd,
+        cell_timeout_s=CELL_BUDGET_S,
         question=(
             "Does the candidate docs build let an agent add a working eval more often?" if len(arms) > 1 else None
         ),
@@ -778,7 +779,8 @@ def earlier_stages(
 #: What a continued reading says of its earlier run's grades (:func:`earlier_stages`).
 EARLIER_REGRADED = (
     "the earlier run's secondary checks are graded by today's checks over its stored facts, so each is one definition "
-    "over every app; every primary grade is as it ran"
+    "over every app; every primary grade is as it ran, and a trial with no stored primary grade is read as its run ended "
+    "it (lost, or failed), never graded by today's check"
 )
 
 
@@ -803,8 +805,9 @@ def regraded(rows: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], l
     """Each stored trial's secondary checks graded again by today's checks over the facts its record holds (no
     container, no model call), and what moved: a line per arm and check whose count changed, and one per trial whose
     primary grade today's check would give otherwise, which should be none. The primary keeps its stored grade whatever
-    today's check says: it is the run's, and the comparison's. Rows with no record keep their stored grades. The stored
-    rows are not touched."""
+    today's check says: it is the run's, and the comparison's. A row that stored no primary grade is given none, so it
+    reads as its run ended it (:func:`~.reading._replay`): lost where the run lost it, else failed. Rows with no record
+    keep their stored grades. The stored rows are not touched."""
     again, said = [], []
     moved: dict[tuple[str, str], tuple[int, int]] = {}
     for row in rows:
@@ -812,11 +815,15 @@ def regraded(rows: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], l
         if not isinstance(record, Mapping) or not isinstance(record.get("checks"), Mapping):
             again.append(dict(row))
             continue
-        scores = {g.__name__: float(g({"app": record.get("app")}, dict(record))) for g in GRADERS}
+        scores = {
+            g.__name__: float(g({"app": record.get("app")}, dict(record)))
+            for g in GRADERS
+            if g.__name__ != PRIMARY or row["scores"].get(PRIMARY) is not None
+        }
         for name, score in scores.items():
             before, after = moved.get((str(row["arm"]), name), (0, 0))
             moved[(str(row["arm"]), name)] = (before + (row["scores"].get(name) == 1.0), after + (score == 1.0))
-            if name == PRIMARY and score != row["scores"].get(name):
+            if name == PRIMARY and score != row["scores"][name]:
                 said.append(f"PRIMARY MOVED: {row['arm']} {record.get('app')} repeat {row.get('repeat')}")
         kept = {PRIMARY: row["scores"][PRIMARY]} if PRIMARY in row["scores"] else {}
         again.append({**row, "scores": {**row["scores"], **scores, **kept}})

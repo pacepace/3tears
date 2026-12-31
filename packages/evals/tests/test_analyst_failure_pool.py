@@ -29,6 +29,7 @@ from threetears.evals.analysis.analyst.blocks import block_render
 from threetears.evals.analysis.analyst.facts import campaign_overview, examples_list
 from threetears.evals.analysis.analyst.keys import figure_keys_check
 from threetears.evals.analysis.analyst.snapshot import analyst_input, frozen_input
+from threetears.evals.analysis.bundle.trials import case_outcomes
 from threetears.evals.analysis.campaign_bundle import CampaignBundle
 from threetears.evals.analysis.errors import UnstatedFigure
 from threetears.evals.analysis.report.figure_keys import reader_name, resolve
@@ -320,6 +321,25 @@ def test_a_capped_aspect_that_kept_a_passed_trial_counts_every_failure_whatever_
     )
     row = next(row for row in examples_list(held, {}, limit=200).kept_from if row.aspect == capped)
     assert row.failed is not None and not row.unknown
+
+
+def test_an_aspect_past_the_trial_bound_counts_every_failure_and_every_case_as_with_none() -> None:
+    """The bound can leave out failures too, and whole cases: a bundle that says how every trial ended counts both as
+    the same evidence with every row does, so the analyst reads one count either way (#1226)."""
+    bundle = shape_bundle("s3")
+    first, *rest = bundle.aspects
+    bounded = first.model_copy(
+        update={
+            "trials": [trial for trial in first.trials if trial.state != "passed"][:1],
+            "trials_omitted": len(first.trials) - 1,
+            "case_outcomes": case_outcomes(first),
+        }
+    )
+    held = analyst_input(bundle.model_copy(update={"aspects": [bounded, *rest]}))
+    whole = analyst_input(bundle)
+
+    assert held.failed_trials == whole.failed_trials and whole.failed_trials
+    assert held.case_overlap == whole.case_overlap and whole.case_overlap
 
 
 @pytest.mark.parametrize("name", sorted(BUNDLES))

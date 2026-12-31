@@ -30,12 +30,14 @@ from threetears.evals.analysis.arms import arm_names, short_digest
 from threetears.evals.analysis.bundle.evidence import campaign_fingerprint
 from threetears.evals.analysis.bundle.schema import (
     AnalysisContextBundle,
+    LeverFacts,
     refuse_a_bundle_of_another_shape,
     unnamed_axes,
 )
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.campaign_readings import (
     CampaignReadings,
+    projection_by_repeats,
 )
 from threetears.evals.analysis.kinds import CampaignKind, campaign_kind
 from threetears.evals.analysis.errors import UnresolvableReference
@@ -63,8 +65,14 @@ log = get_logger(__name__)
 #: across every aspect (`readings.aggregate`). 4: names left the readings, with bundle shape 66 (owner ruling,
 #: 2026-11-11): a floor's status holds its decision as facts (`FloorStatus.decision`), a bar's its decision
 #: (`BarStatus.decision`), a measure's reading no name, and a derived arm spelled from several levers carries its
-#: spelling (`arm_spellings`). No earlier shape is read: a frozen copy of one is refused, and what holds it regenerated.
-CAMPAIGN_BUNDLE_SHAPE = 4
+#: spelling (`arm_spellings`). 5: every row the campaign is decided on is called together, with bundle shape 67 (owner
+#: ruling, 2026-12-24): a row holds one interval, one level and one figure where it held a gain's and a drop's, whether it
+#: is within its margin beside what it is called, and the readings how many comparisons they were called with. No earlier
+#: shape is read: a frozen copy of one is refused, and what holds it regenerated.
+CAMPAIGN_BUNDLE_SHAPE = 5
+
+#: The last shape whose rows were called within each aspect or each candidate, each by a rule of its own.
+_CALLED_BY_ASPECT = 4
 
 #: The campaign's own fields its fingerprint leaves out: what a list prints for it. A campaign renamed is the same
 #: evidence, so renaming it moves no fingerprint (its description never reaches the bundle at all).
@@ -81,6 +89,10 @@ _CAMPAIGN_FINGERPRINT_PREFIX: Final[str] = "v3:"
 #: The version a ``v3:`` campaign fingerprint named each aspect's bundle in.
 _ASPECT_NAMED_IN_V3: Final[str] = "v2:"
 
+#: Figures a reading gained since version 4 replaced version 3. A frame frozen before one reads back holding it as null,
+#: so version 3 leaves each out, or the fingerprint stored with that frame would stop matching it.
+_FIGURES_SINCE_V3: Final[frozenset[str]] = frozenset({"case_spread", "paired_cases", "to_settle", "within_level"})
+
 #: What each kind of campaign asks of its report, as the report input says it (``report_input_build``).
 KIND_MEANS: dict[str, str] = {
     "measurement": "One arm, measured: there is nothing to choose between, so the report recommends no arm.",
@@ -93,6 +105,17 @@ KIND_MEANS: dict[str, str] = {
         "A control and candidates: the report recommends a candidate the evidence separated, or keeps the control."
     ),
 }
+
+
+def _without_later_figures(node: Any) -> Any:
+    """A campaign's frame as version 3 digests it: without :data:`_FIGURES_SINCE_V3`, at any depth.
+
+    :param node: The frame, or any value inside it.
+    :return: The same value without those figures.
+    """
+    if isinstance(node, dict):
+        return {key: _without_later_figures(value) for key, value in node.items() if key not in _FIGURES_SINCE_V3}
+    return [_without_later_figures(value) for value in node] if isinstance(node, list) else node
 
 
 class ArmSpelling(EvalDocumentModel):
@@ -272,12 +295,25 @@ class CampaignBundle(EvalDocumentModel):
             return campaign_fingerprint(
                 self._declared_evidence(), [(bundle.aspect, bundle.fingerprint()) for bundle in self.aspects]
             )
-        frame = self.model_dump(mode="json", exclude={"aspects"})
+        then = self.model_copy(update={"readings": self._readings_in_v3()})
+        frame = then.model_dump(mode="json", exclude={"aspects"})
         frame["aspects"] = [
             {"aspect": bundle.aspect, "fingerprint": bundle.fingerprint(like=_ASPECT_NAMED_IN_V3)}
             for bundle in self.aspects
         ]
-        return _campaign_digest(frame)
+        return _campaign_digest(_without_later_figures(frame))
+
+    def _readings_in_v3(self) -> CampaignReadings:
+        """The readings as version 3 digested them: each unsettled row's cases counted the way they were while it was
+        the version stored, since version 4 has none of them to count another way."""
+        held = {bundle.aspect: bundle for bundle in self.aspects}
+        rows = [
+            row
+            if row.projection is None
+            else row.model_copy(update={"projection": projection_by_repeats(row, held[row.aspect])})
+            for row in self.readings.readings
+        ]
+        return self.readings.model_copy(update={"readings": rows})
 
     def _declared_evidence(self) -> dict[str, Any]:
         """The campaign's own evidence: its ids and what it declares, rendered without any field that holds its
@@ -301,15 +337,19 @@ class CampaignBundle(EvalDocumentModel):
         :param what: What holds it, as a sentence names it.
         :param remedy: What to do instead.
         :raises RefusedInput: Its ``schema_version`` is not :data:`CAMPAIGN_BUNDLE_SHAPE` (one frozen at an earlier
-            shape is refused saying it was frozen before names left the readings), or it is not a campaign bundle at
-            all (one aspect's bundle, frozen before one memo covered a campaign).
+            shape is refused saying whether names were still in its readings, or its rows called by another rule), or it
+            is not a campaign bundle at all (one aspect's bundle, frozen before one memo covered a campaign).
         """
         shape = data.get("schema_version")
         if "readings" in data and shape == CAMPAIGN_BUNDLE_SHAPE:
             return
         if "readings" not in data:
             when = "before one memo covered a campaign's every aspect"
-        elif isinstance(shape, int) and shape < CAMPAIGN_BUNDLE_SHAPE:
+        elif shape == _CALLED_BY_ASPECT:
+            when = (
+                "before every comparison a campaign is decided on was called together, over its aspects and its looks"
+            )
+        elif isinstance(shape, int) and shape < _CALLED_BY_ASPECT:
             when = (
                 "before names left the readings: its floors' reasons were worded, and its derived arms spelled, when "
                 "it was frozen"
@@ -496,6 +536,22 @@ class CampaignBundle(EvalDocumentModel):
             sorted({lever: name for bundle in self.aspects for lever, name in bundle.lever_names.items()}.items())
         )
 
+    @property
+    def lever_facts(self) -> dict[str, LeverFacts]:
+        """What a page says of each lever's levels, over every aspect's bundle
+        (:attr:`~threetears.evals.analysis.bundle.schema.AnalysisContextBundle.lever_facts`): one host declares what an
+        unset level means and which knob a surface was written from, so the aspects agree, and each adds the texts its
+        own runs held.
+
+        :return: Lever id to its facts, sorted by id.
+        """
+        held: dict[str, LeverFacts] = {}
+        for bundle in self.aspects:
+            for lever, facts in bundle.lever_facts.items():
+                known = held.get(lever, facts)
+                held[lever] = known.model_copy(update={"texts": {**facts.texts, **known.texts}})
+        return dict(sorted(held.items()))
+
     def label_of(self, variant_key: str) -> str:
         """What a reader calls the arm a variant key names: its arm's label, else the name its levels give it.
 
@@ -555,6 +611,8 @@ def _evidence_of(frame: Mapping[str, Any]) -> dict[str, Any]:
         ]
     if isinstance(declaration.get("arms"), list):
         declaration["arms"] = _unpresented(declaration["arms"], ARM_PRESENTATION_FIELDS)
+    if isinstance(declaration.get("planned_arms"), list):
+        declaration["planned_arms"] = _unpresented(declaration["planned_arms"], ARM_PRESENTATION_FIELDS)
     return {**frame, "declaration": declaration}
 
 

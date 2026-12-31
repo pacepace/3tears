@@ -12,7 +12,7 @@ configuration. It is not a row store: every statement is a BigQuery job, and a j
 
 ## Use
 
-Install the extra: `3tears-core[bigquery]`.
+Install the extra: `3tears[bigquery]`.
 
 ```python
 from threetears.core.backends import l3_store

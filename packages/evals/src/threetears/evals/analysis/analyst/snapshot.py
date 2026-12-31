@@ -26,7 +26,8 @@ from collections.abc import Mapping
 from pydantic import ValidationError
 
 from threetears.evals.analysis.campaign_bundle import CampaignBundle
-from threetears.evals.analysis.report_input import ReportInput, report_input_document_digest
+from threetears.evals.analysis.report.readable_arms import readable_arms
+from threetears.evals.analysis.report_input import REPORT_INPUT_SCHEMA, ReportInput, report_input_document_digest
 from threetears.evals.analysis.report_input_build import report_input as built_input
 from threetears.evals.kernel.errors import RefusedInput
 from threetears.evals.kernel.report_snapshot import (
@@ -118,15 +119,18 @@ def _example_result_ids(report_input: ReportInput, bundle: CampaignBundle) -> di
 
 
 def frozen_input(snapshot: EvalReportSnapshot) -> ReportInput:
-    """The report input a snapshot froze, checked against its digest and read under this build's model.
+    """The report input a snapshot froze, checked against its digest and read under this build's model, an arm nobody
+    labelled named by what it changed (:func:`~threetears.evals.analysis.report.readable_arms.readable_arms`): every
+    tool, page and check reads a snapshot through here, so each takes and prints the one name.
 
     The digest is checked on the raw document first, so an input changed in the store is refused as the input the
     snapshot does not hold, before any model reads it.
 
     :param snapshot: The stored snapshot.
     :return: Its report input.
-    :raises RefusedInput: The input does not digest to the one recorded beside it, or this build's report input model
-        does not read it; the remedy is to freeze again.
+    :raises RefusedInput: The input does not digest to the one recorded beside it, was frozen under another schema
+        (its readings and contrasts were called by another build's rule), or this build's report input model does not read
+        it; the remedy is to freeze again.
     """
     held = report_input_document_digest(snapshot.report_input)
     if held != snapshot.report_input_digest:
@@ -135,8 +139,15 @@ def frozen_input(snapshot: EvalReportSnapshot) -> ReportInput:
             f"{snapshot.report_input_digest}: it does not hold the input it names",
             remedy=FREEZE_AGAIN_REMEDY,
         )
+    schema = snapshot.report_input.get("schema")
+    if schema != REPORT_INPUT_SCHEMA:
+        raise RefusedInput(
+            f"snapshot {snapshot.id} froze a report input of schema {schema}, and this build reads {REPORT_INPUT_SCHEMA} "
+            "only: what an earlier one calls better or worse was decided by another rule",
+            remedy=FREEZE_AGAIN_REMEDY,
+        )
     try:
-        return ReportInput.model_validate(snapshot.report_input)
+        return readable_arms(ReportInput.model_validate(snapshot.report_input))
     except ValidationError as unread:
         raise RefusedInput(
             f"snapshot {snapshot.id}'s report input does not read as this build's report input "

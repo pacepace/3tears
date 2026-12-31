@@ -24,6 +24,10 @@ naming no report when it is not, :class:`ReportNotStored` included. Each is on t
 recorded on this module's logger at error level and on the result (:attr:`ReportWritten.gaps_not_stored`), beside the
 records to store again. A write that crashes before its end loses its gaps, as it loses the write.
 
+**A page code printed wrong is stored, and said.** An internal id above the stored page's appendix that no prose typed
+(:func:`~threetears.evals.analysis.report.doc_page.store.page_faults`) is this package's defect: it is logged at error
+level with the part that printed it and noted as a ``suspect`` gap, and never sent to the analyst.
+
 **Keys.** The caller passes the model, since the key is the host's to hold: a host builds
 ``Model(id, provider="anthropic", api_key=...)`` from the key it holds. Nothing here reads an environment variable.
 
@@ -54,6 +58,7 @@ from threetears.evals.analysis.report.doc_page.store import (
     doc_verdicts,
     generation_record,
     made_line,
+    page_faults,
     store_report_doc,
     stored_sessions,
 )
@@ -265,7 +270,9 @@ async def report_write(
         page=None,
     )
 
-    async def noted(report_doc_id: str | None, written: ReportWritten) -> ReportWritten:
+    async def noted(
+        report_doc_id: str | None, written: ReportWritten, faults: Sequence[DocVerdict] = ()
+    ) -> ReportWritten:
         # The write's gaps, naming the report it stored or none, stored and carried on its result. Neither reading
         # them nor storing them may cost the paid run its record, so a failure of either is recorded and returned.
         try:
@@ -279,6 +286,7 @@ async def report_write(
                 tally=written.generation["tally"],
                 drafts=drafts,
                 report_input=report_input,
+                page_faults=faults,
             )
         except Exception as exc:
             contain(exc, log=log, what="the report write's gaps could not be read from its sessions", level="error")
@@ -321,7 +329,12 @@ async def report_write(
     page = build(
         outcome.doc, report_input, strict=True, findings=outcome.findings, made=made_line(stored), draft=stored.draft
     )
-    return await noted(report_doc_id, replace(unstored, stored=stored, page=page))
+    # What code printed wrong on the page is this package's to fix, and no reason to refuse a paid report: the document
+    # is stored, and each fault is logged and noted for the operator.
+    faults = page_faults(outcome.doc, report_input, page)
+    for fault in faults:
+        log.error("report %s was stored, and its page %s; %s", report_doc_id, fault.fault, fault.remedy)
+    return await noted(report_doc_id, replace(unstored, stored=stored, page=page), faults)
 
 
 async def _keep_sessions(

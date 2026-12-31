@@ -422,8 +422,11 @@ class FakeCountingCampaignStore:
     def load_campaign(self, campaign_id: str, scope_id: str, /) -> EvalCampaign | None:
         return self._inner.load_campaign(campaign_id, scope_id)
 
-    def save_campaign(self, campaign: EvalCampaign, /) -> None:
-        self._inner.save_campaign(campaign)
+    def load_campaign_with_etag(self, campaign_id: str, scope_id: str, /) -> tuple[EvalCampaign | None, str | None]:
+        return self._inner.load_campaign_with_etag(campaign_id, scope_id)
+
+    def save_campaign(self, campaign: EvalCampaign, /, *, if_match: str | None = None) -> None:
+        self._inner.save_campaign(campaign, if_match=if_match)
 
     def list_campaigns(
         self,

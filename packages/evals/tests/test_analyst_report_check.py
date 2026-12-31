@@ -569,6 +569,31 @@ def _served(tool: MountedTool) -> list[str]:
 #: The evals tool moved again when an estimate came to carry the launch's spend mode and what its kind disclosed (#1618):
 #: launch_estimate's help page lists ``spend_mode`` and ``notices`` among what it returns. Diffed against the text served
 #: before: nothing else moved.
+#: The evals tool moved again when blind_reads_list came to page (#1233) and a closed blind read's line to name the
+#: ratings it lacks (#1234): blind_reads_list's help gains ``cursor`` and ``limit``, a paging line and ``next`` in what it
+#: returns, blind_read_get's gains a sentence, and each action returning a read's line lists ``ratings_stored`` and
+#: ``ratings_missing``; and when result_regrade's ``claims_definition`` came to say it reads the run's own template
+#: revision (#1627; its help page and the input schema); and when a job's status came to say why a report was refused
+#: and when a cancel was asked (``refusals``, ``cancel_requested_at``, in what each action returning one lists; #1633,
+#: #1274); and when the input schema came to say ``control_from_run_id`` accepts null (#1256). Diffed against the text
+#: served before: nothing else moved.
+#: The evals tool moved again when analyses_list, insights_list and claim_reads_list came to page (#1171): each help page
+#: gains ``cursor`` and ``limit``, a paging line and ``next`` in what it returns; and when analyses_undescribable's
+#: detail stopped saying it reads each analysis's variant index on every call (#1385). Diffed against the text served
+#: before: nothing else moved.
+#: The evals tool moved again when a campaign came to declare its arms before any run (#1517): campaign_create's detail and
+#: example, campaign_update's and campaign_runs_add's details. Diffed against the text served before: nothing else moved.
+#: The evals tool moved again when an aspect came to declare what its pass is made of: ``pass_checks`` in campaign_create,
+#: and in the aspects' description there and in campaign_update. Diffed against the text served before: nothing else moved.
+#: The evals tool moved again when campaign_create and campaign_update came to take ``volume_per_month`` (#1126).
+#: The evals tool moved again when analyst_gaps_list's detail came to name code's own suspect gaps: a tool that broke, and
+#: an internal id printed on a page.
+#: The evals tool moved again when campaign_runs_add came to put a run already in an aspect on its arm where it was on
+#: none. Diffed against the text served before: that action's detail alone.
+#: It moved again when a campaign came to be decided on what it named (owner ruling, 2026-12-24). Diffed against the text
+#: served before: ``primary_readings`` alone, in the input and in ``campaign_create`` and ``campaign_update``.
+#: Moved again when a margin came to be said as the drop you accept. Diffed against the text served before: the sentence on
+#: what a margin is, in ``campaign_create``'s detail and in its and ``campaign_update``'s ``aspects``.
 #: The evals tool moved again when an action's parameters came to refuse what its operation refuses of the arguments
 #: alone: the rule sentences written into parameter descriptions (claim_items and per_stratum "Not with" the other,
 #: schedule "Name exactly one of the two", cursor read "with the filters that page was read with",
@@ -576,7 +601,12 @@ def _served(tool: MountedTool) -> list[str]:
 #: and the two patterns the schema states (bars_overridden's items, built_by). And campaign_create's example declares a
 #: floor and campaign_update's names the control, beside a description, the values a remedy step leaves to its taker.
 #: Diffed against the text served before: nothing else moved.
-_EVALS_BYTES = "a0d795148b7d03f132673df625299a98a0956102724d90d99aab92a797486fa4"
+#: The evals tool moved again when the ``aspects`` of campaign_create and campaign_update came to say what ``planned_looks``
+#: is, and analyses_undescribable's result gained ``unreadable``. Diffed against the text served before: nothing else moved.
+#: The evals tool moved again when a judge campaign came to ask the scope's prompts. Diffed against the text served before:
+#: judge_cases_freeze's detail, which says what asks a criterion the launch names no config for, and the fields run_get
+#: returns, which gained ``judge_config_ids``.
+_EVALS_BYTES = "14ef216b4bfe54e0063337647f9cce6b37890a8dafdbbeb081b9174fd3da1ebd"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
@@ -591,10 +621,70 @@ _EVALS_BYTES = "a0d795148b7d03f132673df625299a98a0956102724d90d99aab92a797486fa4
 #: The editor's and the analyst's moved again when ``count.failures`` came to count the trials the pass rule failed, the
 #: scoreboard's ``failed``: the counts family's line reads "the examples kept and the trials the pass rule failed", and,
 #: in the editor's, the count and scoreboard keys say the two count the same trials.
+#: The editor's and the analyst's moved again when the grammar came to teach how likely luck is (a contrast's `luck`,
+#: `range` and `verdict`, the `said` and `tag` filters), an arm's key to print its name alone, and ``contrasts_list`` and
+#: ``arms_compare`` to say which question the luck answers and which the interval.
+#: The editor's and the analyst's moved again when the grammar came to teach what an arm's cost is made of, a cost as a
+#: multiple of the control's, a contrast's likely `range` and its A/A check, and ``contrasts_list`` to list the
+#: exploratory comparisons beside the corrected ones.
+#: The editor's and the analyst's moved again when the grammar came to name a measure recorded and compared on no arm
+#: (``not_compared.<measure>``).
+#: The editor's alone moved again when a cost source's luck and share of the gap came to be withheld with the luck of the
+#: whole cost: the grammar's line on them says a share is stated only where luck "is measured and" would not easily give
+#: the gap. Diffed against the text served before: nothing else moved.
+#: The editor's and the analyst's moved again when a reading's rerun came to be sized for the test that decides it,
+#: with its cost: ``settle_cases``'s page says a margin's and a paired pass-rate row's sizes are the strict test's,
+#: from the spread of one case's change, and that such a row prices each size; and, in the editor's, the grammar's
+#: ``settle.margin.``, ``settle.floor.`` and ``settle.passed.`` lines say the same and list ``cases``, the
+#: ``cost_needed`` fields and the detectable gaps, and ``cost.unreported.``'s says a missing cost is not counted, never
+#: "reported none". Diffed against the text served before: those five lines in the editor's, the one in the analyst's.
+#: The editor's and the analyst's moved again when money came to read cents under $100 and whole dollars from it (owner
+#: ruling, 2026-12-24): the `usd` and `usd_whole` lines. The editor's moved too when one cost gap came to be read over the
+#: cases both arms ran, and a monthly cost over several aspects as a range over them (#1126).
+#: The editor's moved again when two arms with no control came to be sized as paired where their pair reading states
+#: the spread of their case differences: the grammar's ``settle.passed.`` line says which basis a row is, and that the
+#: size is the same with a control or without. Diffed against the text served at 7f95a5103: that line alone. That
+#: commit's own text had already left its pin by two money lines, which this pin takes with it and which are the money
+#: rule's to answer for: ``usd_whole``'s example reads "$1,892" (was "$1,900"), in the analyst's too, and
+#: ``cost_per_month.``'s line no longer says "two significant figures from $100".
+#: Moved again when a cost gap over several aspects came to read from the least to the most, and a price to name the
+#: aspect it is read on (#1126): the `cost.gap.` and `price.` lines; and when the cost page came to say
+#: "a substituted delivery", the engine's own term, for a host's.
+#: The editor's moved again when a rerun came to be levelled by the claim it would be read as, and a size to have one
+#: account: the note every separation family carries (``spread.``, ``compare.`` and the six ``settle.`` families) says
+#: which sizes are a normal approximation and which the strict test's; ``settle.margin.``'s line says its sizes are at
+#: the one level the rerun is judged at; ``settle.passed.``'s says why two candidates beside a control are not paired.
+#: Diffed against the text served before: those eight lines.
+#: The editor's and the analyst's moved again when ``caveats_list`` came to name a check a pass is made of that was read
+#: on no trial of one arm (``pass_check_unread``), and when every size of a pass rate came to be the strict test's:
+#: ``settle_cases``'s detail says two arms nothing pairs are sized for it too, as if they ran different cases. In the
+#: editor's, the grammar's ``settle.margin.``, ``settle.floor.`` and ``settle.passed.`` lines say the same, that
+#: ``cases`` counts the cases both arms ran, and that a floor with several rates open is sized on the one that needs
+#: most. Diffed against the text served before: those five lines, and in the analyst's the two actions' details.
+#: The editor's moved again when a bar on a pass rate came to be sized for the interval a rate is read on:
+#: ``settle.criteria.``'s line says so, and the note every separation family carries says a size is a normal
+#: approximation except where its line says otherwise. Diffed against the text served before: those eight lines.
+#: Both moved again when a cost came to read per 1,000,000 wherever cents cannot tell its family apart, and when
+#: ``pass_check_unread`` came to be said of any share of an arm's trials, not of none alone. Diffed against the text
+#: served before: the three money lines and that kind's words.
+#: Both moved again when better and worse came to mean more than luck over the whole campaign (owner ruling, 2026-12-24).
+#: Diffed against the text served before: what ``contrasts_list`` says its interval is, and, in the editor's, what the
+#: grammar's ``contrast.`` line says it is and what its ``settle.passed.`` line says ``detectable_gap_strict`` reads.
+#: The editor's moved again when two arms' pass rates came to be sized for the test that calls one better or worse, at the
+#: level of the look that would read the rerun, and once more when that line was cut to fit its help page. Diffed
+#: against the text served before: the grammar's ``settle.passed.`` line alone.
+#: The editor's moved again when a quick comparison's range came to be the interval its call is read on, which holds zero up
+#: to a luck of 5%, never 10%. Diffed against the text served before: the ``contrast.`` line, which no longer says that
+#: a range holds zero exactly where luck is over 10%.
+#: The editor's moved again when a claim that a drop stays inside its margin came to pay for its looks. Diffed against the
+#: text served before: the grammar's ``settle.margin.`` line, on the level a rerun is judged at.
+#: The editor's and the analyst's moved again when a called gap came to be said in one word (owner ruling, 2026-12-25).
+#: Diffed against the text served before: the grammar's ``tag`` line, whose tags are "shown", "likely, not shown", "could be
+#: chance" and "a lead", and, in the editor's cut alone, the ``contrast.`` line, whose example verdict reads "shown worse".
 #: The editor's and the analyst's moved again when arm_ids came to refuse an arm named twice: its description says
 #: "none named twice" (the editor's input schema, and arms_compare's and settle_cases's help pages in both). Diffed
 #: against the text served before: nothing else moved.
-_EDITOR_BYTES = "5061942049dd80d3deea3749549bdbb272c59fb81cad73ce9a2b26de3b50cd8a"
+_EDITOR_BYTES = "91bae5f86cbed393b39df21d4e86f9b13f1f4b46ec7aa55030700d06330559b1"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -622,9 +712,19 @@ _ANALYST_ACTIONS_BEFORE = [
 #: only when a writer asks (``{criteria.p95.fast.v2.gap|signed}`` reads "+520 ms").
 #: Moved again when ``count.failures`` came to count the trials the pass rule failed: the counts family's line reads
 #: "the examples kept and the trials the pass rule failed".
+#: Moved again when the grammar and the two contrast actions came to say how likely luck is, and again for
+#: the keys of cost sources, multiples and likely ranges, and a contrast between two arms where neither is the control
+#: (see _EDITOR_BYTES), and again for money's one rule (see there too).
+#: Moved again for the sizes and cost of a reading's rerun (see _EDITOR_BYTES): ``settle_cases``'s page alone.
+#: Moved again by ``usd_whole``'s example alone, "$1,892" for "$1,900" (see _EDITOR_BYTES): the text served at
+#: 7f95a5103 had left the pin by that line.
+#: Moved again for the `cost.gap.` and `price.` lines (see _EDITOR_BYTES).
+#: Moved again for ``caveats_list``'s and ``settle_cases``'s details (see _EDITOR_BYTES).
+#: Moved again for ``contrasts_list``'s interval (see _EDITOR_BYTES).
+#: Moved again for the ``tag`` line (see _EDITOR_BYTES).
 #: Moved again when arm_ids came to refuse an arm named twice: arms_compare's and settle_cases's help pages say "none
 #: named twice".
-_ANALYST_BYTES = "3d3759ec14e0708d947b51cdaee1e61443d2920e656ff4be616213a1beaed9db"
+_ANALYST_BYTES = "e19352e8c23331af9130e342caf6e518e98376e795c4fca14087d6bc497a1d82"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:

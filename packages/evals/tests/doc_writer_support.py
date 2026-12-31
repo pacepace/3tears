@@ -62,6 +62,7 @@ TOY_DOC: Final[dict[str, Any]] = {
     "headline": "The two token budgets read alike on invoice extraction.",
     "lede": "Neither arm is shown ahead on this campaign's evidence.",
     "flag": None,
+    "compare": {"arms": ["1024tok"], "against": "256tok", "measures": ["passed"]},
     "recommends": [],
     "confidence": {
         "form": "low",

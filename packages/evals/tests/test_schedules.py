@@ -24,7 +24,7 @@ import pytest
 from pydantic import ValidationError
 
 from threetears.evals.analysis.contention import CONCURRENT, EXECUTION_MODE
-from threetears.evals.kernel import EvalStorage, StorageError, ValidationFailedError
+from threetears.evals.kernel import EvalStorage, StorageError, UnreadableRunError, ValidationFailedError
 from threetears.evals.kernel.host.measures import MeasureRegistry
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.metrics import MeasureFamily, MetricDescriptor
@@ -854,6 +854,114 @@ async def test_a_spend_read_totals_each_provider_s_units_by_mode_and_keeps_units
         "a cell's re-judges and re-grades count beside it"
     )
     assert spend.attempts_units_unknown == 1
+
+
+#: The window a bounded spend read counts from, a run created exactly at it, and the end of the history before it.
+_SINCE = datetime(2026, 11, 1, tzinfo=UTC)
+
+
+class _RunRowsRead(InMemoryDocumentStore):
+    """The reference store, counting the run rows its typed reads return."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.run_rows = 0
+
+    def by_doc_type(
+        self,
+        doc_type: str,
+        scope_id: str,
+        *,
+        order_by: str | None = None,
+        descending: bool = True,
+        limit: int | None = None,
+        after: tuple[Any, str] | None = None,
+        exclude: Sequence[str] = (),
+        field_in: Mapping[str, Sequence[Any]] | None = None,
+        **field_eq: Any,
+    ) -> list[dict[str, Any]]:
+        rows = super().by_doc_type(
+            doc_type,
+            scope_id,
+            order_by=order_by,
+            descending=descending,
+            limit=limit,
+            after=after,
+            exclude=exclude,
+            field_in=field_in,
+            **field_eq,
+        )
+        self.run_rows += len(rows) if doc_type == "eval_run" else 0
+        return rows
+
+
+def _spent_at(storage: EvalStorage, run_id: str, created_at: datetime, usd: float, **fields: Any) -> None:
+    """A run of one result, created at ``created_at``, that spent ``usd``."""
+    storage.save_eval_run(
+        make_eval_run(
+            id=run_id,
+            scope_id=TOYHOST_SCOPE,
+            created_at=created_at.isoformat(),
+            **{"status": "completed", "spend_mode": "decision", **fields},
+        )
+    )
+    storage.save_eval_result(make_eval_result(eval_run_id=run_id, scope_id=TOYHOST_SCOPE, cost_usd=usd))
+
+
+def _bounded_history(n_older: int) -> tuple[OpsHost, _RunRowsRead]:
+    """A scope of ``n_older`` runs before :data:`_SINCE`, and three since: one at it, one archived, one later."""
+    store = _RunRowsRead()
+    host = ops_fixture(store=store).host
+    storage = host.eval_host.storage
+    for run in storage.query_eval_runs(TOYHOST_SCOPE):
+        storage.delete_eval_run(run.id, TOYHOST_SCOPE)
+    for index in range(n_older):
+        _spent_at(storage, f"run-older-{index:04d}", _SINCE - timedelta(minutes=index + 1), 8.0)
+    _spent_at(storage, "run-at-since", _SINCE, 0.25)
+    _spent_at(storage, "run-archived", _SINCE + timedelta(days=1), 0.5, archived=True)
+    _spent_at(storage, "run-later", _SINCE + timedelta(days=2), 1.0)
+    store.run_rows = 0
+    return host, store
+
+
+async def test_a_spend_read_since_a_time_reads_the_window_s_runs_and_not_the_history_before_it() -> None:
+    rows: dict[int, int] = {}
+    for n_older in (150, 450):
+        host, store = off_loop(_bounded_history, n_older)
+
+        spend = await spend_by_mode(host, TOYHOST_SCOPE, since=_SINCE.isoformat())
+
+        assert spend.runs["decision"] == 3 and spend.usd["decision"] == 1.75, "the run at the time, and an archived one"
+        rows[n_older] = store.run_rows
+    assert rows[150] == rows[450] < 150, "what it read grew with the runs before the window"
+
+
+async def test_a_spend_read_since_a_time_counts_a_window_longer_than_a_page_whole() -> None:
+    host, _store = off_loop(_bounded_history, 250)
+
+    spend = await spend_by_mode(host, TOYHOST_SCOPE, since=(_SINCE - timedelta(minutes=240)).isoformat())
+
+    assert spend.runs["decision"] == 243 and spend.usd["decision"] == 240 * 8.0 + 1.75
+
+
+def _unreadable(store: InMemoryDocumentStore, run_id: str) -> None:
+    """Make a stored run one this build's model refuses."""
+    document = store.get(run_id, TOYHOST_SCOPE)
+    assert document is not None
+    store.upsert(document | {"k_runs": "several"})
+
+
+async def test_a_spend_read_since_a_time_refuses_an_unreadable_run_in_the_window_and_leaves_one_before_it() -> None:
+    host, store = off_loop(_bounded_history, 5)
+    off_loop(_unreadable, store, "run-older-0001")
+
+    spend = await spend_by_mode(host, TOYHOST_SCOPE, since=_SINCE.isoformat())
+    assert spend.usd["decision"] == 1.75, "a run it does not count is no part of the total"
+
+    off_loop(_unreadable, store, "run-at-since")
+    with pytest.raises(UnreadableRunError) as refused:
+        await spend_by_mode(host, TOYHOST_SCOPE, since=_SINCE.isoformat())
+    assert refused.value.run_ids == ["run-at-since"]
 
 
 async def test_running_a_schedule_now_is_an_apparatus_launch_of_its_stored_arguments() -> None:

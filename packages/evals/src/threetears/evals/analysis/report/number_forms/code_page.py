@@ -72,7 +72,6 @@ def _scorecard_form(
             change_unit=MONEY,
             factor=ruler.scale,
             change_factor=ruler.scale,
-            money=ruler.form,
             ruler=ruler,
         )
     cells: dict[tuple[str, str], list[MeasureReading]] = {}
@@ -152,7 +151,10 @@ def _code_change(form: MeasureForm, value: float) -> str:
 
 def _said_held(figure: SaidFigure, places: int) -> tuple[float, int]:
     """A floor's figure as printed and the places it prints at: ``places``, or as many more as keep a bound on its
-    side of zero and of the margin its sentence compares it with (owner's boundary rule), at most the policy's cap."""
+    side of zero and of the margin its sentence compares it with (owner's boundary rule), at most the policy's cap. One
+    stated beside its interval rounds to the nearest, as that does, where that keeps it on its side."""
+    if figure.nearest and not _said_crosses(figure, near := round(figure.value, places)):
+        return near, places
     held = _said_bound(figure, places)
     while places < _POLICY_MOST_PLACES and _said_crosses(figure, held):
         places += 1
@@ -191,10 +193,10 @@ def _code_interval(
     form: MeasureForm, low: float, high: float, *, change: bool, drawn: bool = False
 ) -> tuple[str, str, str]:
     """An interval as the code page states it, in its one form, ``low to high`` (:func:`policy_interval`): a change's
-    ends signed, in points for a rate, the unit once after the high end; money's ends each in its ruler's form. Ends
+    ends signed, in points for a rate, the unit once after the high end; money's ends each with its ``$``. Ends
     given as drawn (``drawn``: a rate already in percent) are not scaled again."""
     if form.ruler is not None and not change:
-        low_text, high_text = form.ruler.spell_ends(low, high)
+        low_text, high_text = form.ruler.spell(low), form.ruler.spell(high)
         return low_text, high_text, interval_beside(low_text, high_text)
     factor = 1.0 if drawn else form.change_factor if change else form.factor
     ends = [low * factor, high * factor]

@@ -9,7 +9,7 @@ given, stamped with the axis the judge would stamp: ``task.correct`` on the capa
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 
 from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
@@ -47,8 +47,9 @@ BOUNDARY = "boundary.correct"
 QUALITY_QUESTION = "does the contrast do the job better?"
 QUALITY_AXES: tuple[MeritAxis, ...] = ("quality",)
 
-#: Per dimension: its name, axis and each arm's per-case scores (control, contrast).
-Scored = tuple[str, RubricAxis, tuple[Sequence[int], Sequence[int]]]
+#: Per dimension: its name, axis and each arm's per-case scores (control, contrast), None where the judge could
+#: not tell.
+Scored = tuple[str, RubricAxis, tuple[Sequence[int | None], Sequence[int | None]]]
 
 
 def two_arm_bundle(
@@ -57,9 +58,12 @@ def two_arm_bundle(
     scale: RubricScale = "pass_fail",
     question: str = QUALITY_QUESTION,
     merit_axes: Sequence[MeritAxis] = QUALITY_AXES,
-    control: bool = True,
+    control: bool | str = True,
+    failed: Collection[int] = (),
     host_measures: tuple[Sequence[dict[str, float]], Sequence[dict[str, float]]] | None = None,
     profile: HostProfile | None = None,
+    primary: Sequence[str] = (),
+    running: bool = False,
 ) -> AnalysisContextBundle:
     """The control and one contrast over the same cases, each scored on every dimension in ``dimensions``.
 
@@ -72,12 +76,20 @@ def two_arm_bundle(
     :ptype question: str
     :param merit_axes: The axes the question names; empty for an unscoped one. Read only with a question.
     :ptype merit_axes: Sequence[MeritAxis]
-    :param control: Whether the control arm is declared the control.
-    :ptype control: bool
+    :param control: Whether the control arm is declared the control; a model's name declares that one's arm, whether or not
+        it has results here.
+    :ptype control: bool | str
+    :param failed: The cases the contrast's model failed on, which hold no score whatever ``dimensions`` say.
+    :ptype failed: Collection[int]
     :param host_measures: Each arm's per-case host measures, control first, when the test reads a measure.
     :ptype host_measures: tuple[Sequence[dict[str, float]], Sequence[dict[str, float]]] | None
     :param profile: The host vocabulary; the toy host's when None.
     :ptype profile: HostProfile | None
+    :param primary: The readings the design declares decide the question; with none, its pass rate alone does and every
+        other reading is a lead (owner ruling, 2026-12-24).
+    :ptype primary: Sequence[str]
+    :param running: Whether the contrast's run has trials to come.
+    :ptype running: bool
     :return: The assembled bundle.
     :rtype: AnalysisContextBundle
     """
@@ -85,7 +97,11 @@ def two_arm_bundle(
     runs = []
     results: dict[str, list[EvalResult]] = {}
     for side, model in enumerate((CONTROL, CONTRAST)):
-        run = make_eval_run(status="completed", candidate_model=model)
+        run = make_eval_run(
+            status="running" if running and side else "completed",
+            candidate_model=model,
+            rubric_scales={name: scale for name, _, _ in dimensions},
+        )
         runs.append(run)
         results[run.id] = [
             make_eval_result(
@@ -98,8 +114,16 @@ def two_arm_bundle(
                 cost_usd=None,
                 host_measures=dict(host_measures[side][case]) if host_measures is not None else {},
                 rubric_scores=[
-                    RubricScore(dim=name, scale=scale, axis=axis, score=scores[side][case], judge_temperature=0.0)
+                    RubricScore(dim=name, scale=scale, axis=axis, score=score, judge_temperature=0.0)
                     for name, axis, scores in dimensions
+                    if (score := scores[side][case]) is not None and not (side and case in failed)
+                ],
+                candidate_error="the model refused" if side and case in failed else None,
+                judge_cannot_tell={
+                    name: "It does not say." for name, _, scores in dimensions if scores[side][case] is None
+                },
+                judge_cannot_tell_boundary=[
+                    name for name, axis, scores in dimensions if axis == "boundary" and scores[side][case] is None
                 ],
             )
             for case in range(n_cases)
@@ -107,11 +131,14 @@ def two_arm_bundle(
     campaign = make_aspect_campaign(
         label="b",
         run_ids=[run.id for run in runs],
-        design=minimal_aspect_design(merit_axes=list(merit_axes) if question else None),
+        design=minimal_aspect_design(merit_axes=list(merit_axes) if question else None, primary_readings=list(primary)),
         question=question,
         asked_at=min(run.created_at for run in runs) if question else None,
         control=CampaignArm(
-            identity_version=IDENTITY_VERSION, label="control", role="control", variant_key=fixture_variant_key(CONTROL)
+            identity_version=IDENTITY_VERSION,
+            label="control",
+            role="control",
+            variant_key=fixture_variant_key(control if isinstance(control, str) else CONTROL),
         )
         if control
         else None,

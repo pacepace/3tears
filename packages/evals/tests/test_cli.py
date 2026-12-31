@@ -493,3 +493,17 @@ def test_run_hands_the_launch_both_generation_arguments(
     """The courier kind declines generation, so the launch refusing them is the proof they reached it."""
     assert run_cli([*_courier_run_args("planner-lite"), *given], host_factory=courier_launch_host) == 2
     assert said in capsys.readouterr().err
+
+
+def test_the_help_breaks_no_outcome_or_option_at_its_hyphens(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``strong-evidence-`` / ``worse`` over two lines is refused by the option it was copied from the help of."""
+    for columns in range(60, 110):
+        monkeypatch.setenv("COLUMNS", str(columns))
+        with pytest.raises(SystemExit):
+            run_cli(["gate", "--help"], host_factory=lambda: None)  # type: ignore[arg-type,return-value]
+        lines = capsys.readouterr().out.splitlines()
+        assert not [line for line in lines if re.search(r"\w-$", line)], columns
+        words = " ".join(lines).split()
+        assert "regressed,strong-evidence-worse,breached,undecided-guardrail)" in words, columns

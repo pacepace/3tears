@@ -1,9 +1,11 @@
 {
   "schema": "report-doc/1",
   "story": "decision",
-  "headline": "Use {arm:brisk-s.low.r1}, the cheapest configuration over the {criteria.pass_rate.threshold} pass-rate gate, though it clears it by only {criteria.pass_rate.brisk-s.low.r1.gap|abs|pts} point.",
-  "lede": "A fresh run of the same size would read it under the gate {settle.criteria.pass_rate.brisk-s.low.r1.overall.wrong_side} of the time. {arm:brisk-s.high.r1} clears with room for {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_cost_gap|abs|usd_whole} more a month.",
+  "headline": "Use {arm:brisk-s.low.r1}, the cheapest configuration over the {criteria.pass_rate.threshold} pass-rate",
+  "lede": "A fresh run of the same size would read it under the gate {settle.criteria.pass_rate.brisk-s.low.r1.overall.wrong_side} of the time.",
   "flag": "The one rule set in advance is the overall pass-rate gate at {criteria.pass_rate.threshold}, read on point estimates; nothing declared a latency budget, a per-task floor or a price per point.",
+  "compare": null,
+  "also_tested": null,
   "recommends": [
     "brisk-s.low.r1"
   ],
@@ -13,19 +15,19 @@
       {
         "id": "point_estimate:pass_rate",
         "label": null,
-        "material_if": "Material if the pick's true pass rate sits under the gate, which its clearance cannot rule out: then the high-reasoning Brisk-S configuration is the cheapest that passes. Cost, the other half of the call, is measured.",
+        "material_if": "Material if the pick's true pass rate sits under the gate, which its clearance cannot rule out",
         "checked": null
       },
       {
         "id": "best_of_n",
         "label": null,
-        "material_if": "Material in the same direction: the pick is the cheapest of {n_candidates|words} readings to land over the line, so a fresh run tends to read it lower. It touches the high-reasoning alternative far less, since that reads {criteria.pass_rate.brisk-s.high.r1.value}.",
+        "material_if": "Material in the same direction: the pick is the cheapest of {n_candidates|words} readings to land over the line, so a fresh run tends to read it lower",
         "checked": null
       },
       {
         "id": "no_control",
         "label": null,
-        "material_if": "Material only for claims that one configuration beats another; the call reads each configuration against the gate and on cost, and the two Brisk-S survivors are compared unpaired, which reads wider than a paired comparison would.",
+        "material_if": "Material only for claims that one configuration beats another; the call reads each configuration against the gate and on cost",
         "checked": null
       }
     ]
@@ -33,33 +35,29 @@
   "decision": [
     {
       "slot": "recommendation",
+      "title": null,
       "text": "Ship {arm:brisk-s.low.r1} at {cost_per_1k.brisk-s.low.r1|usd_per_1k}, the cheapest of the {count.passing.pass_rate|words} configurations over the gate."
     },
     {
       "slot": "why_not",
-      "text": "Atlas-M passes only with low or high reasoning, and its cheapest passing configuration, {arm:atlas-m.low.r1}, costs {cost_per_1k.atlas-m.low.r1|usd_per_1k}; where it passes, its pass rate is not separated from Brisk-S at the same settings."
+      "title": null,
+      "text": "Atlas-M passes only with low or high reasoning, and its cheapest passing configuration, {arm:atlas-m.low.r1}, costs {cost_per_1k.atlas-m.low.r1|usd_per_1k}; where it passes."
     },
     {
       "slot": "why_not",
+      "title": null,
       "text": "Nano-XS misses the gate at every setting; its best, {arm:nano-xs.high.r1}, reads {measure.pass_rate.nano-xs.high.r1.mean}, a miss more cases would only confirm."
     },
     {
       "slot": "watch",
-      "text": "The pick's clearance is the weakest margin on the page and is too thin for more cases to settle: about {settle.criteria.pass_rate.brisk-s.low.r1.overall.cases_needed|int} cases would give even odds of clearing it. If the gate must hold beyond noise, ship {arm:brisk-s.high.r1} instead; it buys clearance of the line, not a measured gain over the pick."
-    },
-    {
-      "slot": "watch",
-      "text": "Multi-hop questions ({task.multihop.brisk-s.low.r1.pass_rate.mean}) and ambiguous entities ({task.disamb.brisk-s.low.r1.pass_rate.mean}) are the pick's weak tasks; the gate reads overall, so it does not see them."
-    },
-    {
-      "slot": "next",
-      "text": "The gate's owner says whether the gate must hold beyond noise or on the point estimate: that alone chooses between the two Brisk-S configurations."
+      "title": null,
+      "text": "The pick's clearance is the weakest margin on the page and is too thin for more cases to settle: about {settle.criteria.pass_rate.brisk-s.low.r1.overall.cases_needed|int} cases would give even odds of clearing it."
     }
   ],
   "claims": [
     {
       "id": "c1",
-      "text": "Of {n_candidates|words} configurations, {count.passing.pass_rate|words} reach the gate, and {arm:brisk-s.low.r1} is the cheapest of them at {cost_per_1k.brisk-s.low.r1|usd_per_1k}.",
+      "text": "Of {n_candidates|words} configurations, {count.passing.pass_rate|words} reach the gate. {arm:brisk-s.low.r1} is the cheapest of them at {cost_per_1k.brisk-s.low.r1|usd_per_1k}. Use {arm:brisk-s.low.r1}, the cheapest configuration over the {criteria.pass_rate.threshold} pass-rate gate, though it clears it by only {criteria.pass_rate.brisk-s.low.r1.gap|abs|pts} point. {arm:brisk-s.high.r1} clears with room for {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_cost_gap|abs|usd_whole} more a month. Atlas-M passes only with low or high reasoning, and its cheapest passing configuration, {arm:atlas-m.low.r1}, costs {cost_per_1k.atlas-m.low.r1|usd_per_1k}; where it passes, its pass rate is not clear from Brisk-S at the same settings. If the gate must hold beyond noise, ship {arm:brisk-s.high.r1} instead; it buys clearance of the line, not a measured gain over the pick. Multi-hop questions ({task.multihop.brisk-s.low.r1.pass_rate.mean}) and ambiguous entities ({task.disamb.brisk-s.low.r1.pass_rate.mean}) are the pick's weak tasks; the gate reads overall, so it does not see them. The gate's owner says whether the gate must hold beyond noise or on the point estimate: that alone chooses between the two Brisk-S configurations.",
       "weight": "lead",
       "evidence": [
         {
@@ -86,7 +84,7 @@
     },
     {
       "id": "c2",
-      "text": "Its clearance sits inside the noise: a fresh run would read it under the gate {settle.criteria.pass_rate.brisk-s.low.r1.overall.wrong_side} of the time, against {settle.criteria.pass_rate.brisk-s.high.r1.overall.wrong_side} for {arm:brisk-s.high.r1}.",
+      "text": "Its clearance sits inside the noise: a fresh run would read it under the gate {settle.criteria.pass_rate.brisk-s.low.r1.overall.wrong_side} of the time. Against {settle.criteria.pass_rate.brisk-s.high.r1.overall.wrong_side} for {arm:brisk-s.high.r1}.",
       "weight": "lead",
       "evidence": [
         {
@@ -121,7 +119,7 @@
     },
     {
       "id": "c3",
-      "text": "Clearing the gate with room means {arm:brisk-s.high.r1} at {cost_per_1k.brisk-s.high.r1|usd_per_1k}, or {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_cost_gap|abs|usd_whole} more a month at today's volume, and it buys no pass-rate gain separated from the pick's ({compare.brisk-s.high.r1.brisk-s.low.r1.pass_rate.overall.interval|interval} points).",
+      "text": "Clearing the gate with room means {arm:brisk-s.high.r1} at {cost_per_1k.brisk-s.high.r1|usd_per_1k}. Or {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_cost_gap|abs|usd_whole} more a month at today's volume, and it buys no pass-rate gain separated from the pick's ({compare.brisk-s.high.r1.brisk-s.low.r1.pass_rate.overall.interval|interval} points).",
       "weight": "support",
       "evidence": [
         {
@@ -174,7 +172,7 @@
     },
     {
       "id": "c4",
-      "text": "Read task by task, with no per-task counts or floor, the pick sits under the gate's level on multi-hop questions ({task.multihop.brisk-s.low.r1.pass_rate.mean}) and ambiguous entities ({task.disamb.brisk-s.low.r1.pass_rate.mean}), while {arm:brisk-s.high.r1} reads at or above it in each task.",
+      "text": "Read task by task, with no per-task counts or floor, the pick sits under the gate's level on multi-hop questions. {task.multihop.brisk-s.low.r1.pass_rate.mean} and ambiguous entities ({task.disamb.brisk-s.low.r1.pass_rate.mean}), while {arm:brisk-s.high.r1} reads at or above it in each task.",
       "weight": "detail",
       "evidence": [
         {
@@ -224,7 +222,7 @@
     },
     {
       "id": "c5",
-      "text": "One retry is what lifts Brisk-S over the gate: at low reasoning it moves the pass rate from {measure.pass_rate.brisk-s.low.r0.mean} to {measure.pass_rate.brisk-s.low.r1.mean}, a gain whose interval is {lever.retry.brisk-s.low.r0.brisk-s.low.r1.pass_rate.interval|interval} points.",
+      "text": "One retry is what lifts Brisk-S over the gate: at low reasoning it moves the pass rate from {measure.pass_rate.brisk-s.low.r0.mean} to {measure.pass_rate.brisk-s.low.r1.mean}. A gain whose interval is {lever.retry.brisk-s.low.r0.brisk-s.low.r1.pass_rate.interval|interval} points.",
       "weight": "detail",
       "evidence": [
         {
@@ -266,7 +264,7 @@
     {
       "control": "Price of a pass-rate point a month",
       "binds": "Which frontier configuration is worth its cost, if the owner prices points instead of holding the gate.",
-      "outcome": "Under {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point|usd_whole} a point the low-reasoning pick holds; up to {price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.monthly_per_point|usd_whole}, high-reasoning Brisk-S; above that, {arm:atlas-m.high.r1}. Neither step's gain is separated from zero, so these prices are point readings with no bounded ends."
+      "outcome": "Under {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point|usd_whole} a point the low-reasoning pick holds; up to {price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.monthly_per_point|usd_whole}, high-reasoning Brisk-S; above that, {arm:atlas-m.high.r1}. Neither step's gain is clear, so these prices are point readings with no bounded ends."
     }
   ],
   "omitted": [

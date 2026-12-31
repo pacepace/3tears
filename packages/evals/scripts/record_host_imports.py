@@ -7,10 +7,12 @@ surface and ``tests/test_declared_holdbacks.py`` reads as the host's use of each
 reads for a kit of the ``tests`` kind only (owner ruling R-a, 2026-11-15: a kit a host runs in its own tests is used
 there). Both files are generated, never edited by hand: re-run this against the host's newest develop.
 
-    uv run python packages/evals/scripts/record_host_imports.py discodon /path/to/discodon/checkout
+    git -C /path/to/discodon/checkout fetch origin
+    uv run python packages/evals/scripts/record_host_imports.py discodon /path/to/discodon/checkout --ref origin/develop
 
-It reads the host's committed tree at ``HEAD`` (``git ls-files``, ``git show``), never the working tree, and changes
-nothing there.
+It reads the host's committed tree at ``--ref`` (``HEAD`` when none is given; ``git ls-tree``, ``git grep``,
+``git cat-file``), never the
+working tree, and changes nothing there.
 
 **What counts as production.** The host's tracked Python files, less its tests and its planning notes:
 
@@ -36,6 +38,7 @@ import ast
 import importlib
 import re
 import subprocess
+from functools import cache
 from pathlib import Path, PurePosixPath
 
 #: The package directory, whose fixtures this writes.
@@ -52,6 +55,26 @@ PREFIX = "threetears.evals"
 
 def _git(checkout: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(checkout), *args], check=True, capture_output=True, text=True).stdout
+
+
+def develop_ref(checkout: Path) -> str | None:
+    """The newest develop a checkout of a host knows of: its remote-tracking branch, else its local one.
+
+    :return: The ref, or ``None`` where the directory is no git checkout or has neither.
+    """
+    for ref in ("origin/develop", "develop"):
+        found = subprocess.run(
+            ["git", "-C", str(checkout), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], capture_output=True
+        )
+        if found.returncode == 0:
+            return ref
+    return None
+
+
+def _python_files(checkout: Path, ref: str) -> list[str]:
+    """The host's Python files at ``ref``."""
+    tracked = _git(checkout, "ls-tree", "-r", "-z", "--name-only", ref).split("\0")
+    return [path for path in tracked if path.endswith(".py")]
 
 
 def is_test(path: str) -> bool:
@@ -71,6 +94,7 @@ def is_note(path: str) -> bool:
     return PurePosixPath(path).parts[0].startswith(".")
 
 
+@cache
 def is_module(name: str) -> bool:
     """Whether ``name`` is an importable module (``threetears.evals.kernel``), not a name in one."""
     try:
@@ -120,50 +144,79 @@ def dotted(node: ast.expr) -> str | None:
     return None
 
 
-def production_files(checkout: Path) -> list[str]:
-    """The host's tracked Python files that are production by the rule above, at ``HEAD``."""
-    tracked = _git(checkout, "ls-files", "--", "*.py").split()
-    candidates = [path for path in tracked if not is_test(path) and not is_note(path)]
+def production_files(checkout: Path, *, ref: str = "HEAD") -> list[str]:
+    """The host's tracked Python files that are production by the rule above, at ``ref``."""
+    candidates = [path for path in _python_files(checkout, ref) if not is_test(path) and not is_note(path)]
     tools = [path for path in candidates if PurePosixPath(path).parts[0] == "tools"]
     if not tools:
         return candidates
     kept = [path for path in candidates if path not in tools]
+    patterns: dict[str, str] = {}
     for tool in tools:
         stem = PurePosixPath(tool).with_suffix("")
-        pattern = rf"{re.escape(stem.name)}\.py|{re.escape('.'.join(stem.parts))}\b"
-        named_by = subprocess.run(
-            ["git", "-C", str(checkout), "grep", "-l", "-E", pattern, "HEAD"], capture_output=True, text=True
-        ).stdout.split()
-        referrers = {hit.removeprefix("HEAD:") for hit in named_by} - {tool}
-        if any(not is_test(path) and not is_note(path) for path in referrers):
+        patterns[tool] = rf"{re.escape(stem.name)}\.py|{re.escape('.'.join(stem.parts))}\b"
+    # One search for every tool's names, then each tool's own over the files that matched any: a search apiece walks
+    # the whole tree once per tool.
+    naming = _grep(checkout, ref, "-E", *(option for pattern in patterns.values() for option in ("-e", pattern)))
+    referring = _contents(checkout, ref, sorted(path for path in naming if not is_test(path) and not is_note(path)))
+    for tool, pattern in patterns.items():
+        if any(path != tool and re.search(pattern, text) for path, text in referring.items()):
             kept.append(tool)
     return sorted(kept)
 
 
-def test_files(checkout: Path) -> list[str]:
-    """The host's tracked Python test files at ``HEAD``, its planning notes left out."""
-    return [path for path in _git(checkout, "ls-files", "--", "*.py").split() if is_test(path) and not is_note(path)]
+def test_files(checkout: Path, *, ref: str = "HEAD") -> list[str]:
+    """The host's tracked Python test files at ``ref``, its planning notes left out."""
+    return [path for path in _python_files(checkout, ref) if is_test(path) and not is_note(path)]
 
 
-def host_uses(checkout: Path, *, tests: bool = False) -> set[str]:
-    """Every package name the host's production files use, at ``HEAD``; with ``tests``, its test files instead."""
+def _grep(checkout: Path, ref: str, *pattern: str) -> set[str]:
+    """The files at ``ref`` holding a match of ``pattern`` (``git grep``'s own options and pattern)."""
+    searched = subprocess.run(
+        ["git", "-C", str(checkout), "grep", "-l", "-z", *pattern, ref], capture_output=True, text=True
+    )
+    if searched.returncode not in (0, 1):  # 1 is git grep's "nothing matched"
+        searched.check_returncode()
+    return {hit.removeprefix(f"{ref}:") for hit in searched.stdout.split("\0") if hit}
+
+
+def _contents(checkout: Path, ref: str, paths: list[str]) -> dict[str, str]:
+    """Each of ``paths`` as ``ref`` holds it, read through one ``git cat-file``."""
+    asked = "".join(f"{ref}:{path}\n" for path in paths).encode("utf-8")
+    answered = subprocess.run(
+        ["git", "-C", str(checkout), "cat-file", "--batch"], input=asked, check=True, capture_output=True
+    ).stdout
+    held: dict[str, str] = {}
+    at = 0
+    for path in paths:
+        end = answered.index(b"\n", at)
+        size = int(answered[at:end].rsplit(b" ", 1)[1])
+        held[path] = answered[end + 1 : end + 1 + size].decode("utf-8", errors="replace")
+        at = end + 1 + size + 1
+    return held
+
+
+def host_uses(checkout: Path, *, tests: bool = False, ref: str = "HEAD") -> set[str]:
+    """Every package name the host's production files use, at ``ref``; with ``tests``, its test files instead."""
+    files = test_files(checkout, ref=ref) if tests else production_files(checkout, ref=ref)
+    naming = _grep(checkout, ref, "-F", PREFIX)
     found: set[str] = set()
-    for path in test_files(checkout) if tests else production_files(checkout):
-        source = _git(checkout, "show", f"HEAD:{path}")
-        if PREFIX in source:
-            found |= used_names(source, path)
+    for path, source in _contents(checkout, ref, [path for path in files if path in naming]).items():
+        found |= used_names(source, path)
     return found
 
 
-def record(host: str, checkout: Path, *, into: Path = HOST_IMPORTS, tests_into: Path = HOST_TEST_IMPORTS) -> list[Path]:
-    """Write ``host``'s production use of the package, and its tests' use, and return the files written."""
-    commit = _git(checkout, "rev-parse", "--short", "HEAD").strip()
-    branch = _git(checkout, "rev-parse", "--abbrev-ref", "HEAD").strip()
-    date = _git(checkout, "log", "-1", "--format=%cs", "HEAD").strip()
+def record(
+    host: str, checkout: Path, *, ref: str = "HEAD", into: Path = HOST_IMPORTS, tests_into: Path = HOST_TEST_IMPORTS
+) -> list[Path]:
+    """Write ``host``'s production use of the package, and its tests' use, at ``ref``, and return the files written."""
+    commit = _git(checkout, "rev-parse", "--short", ref).strip()
+    branch = _git(checkout, "rev-parse", "--abbrev-ref", ref).strip() or ref
+    date = _git(checkout, "log", "-1", "--format=%cs", ref).strip()
     source = f"# From {host} {branch} at {commit} ({date})."
     lists = {
         into / f"{host}.txt": (
-            host_uses(checkout),
+            host_uses(checkout, ref=ref),
             [
                 f"# {host}'s production use of 3tears-evals, generated by packages/evals/scripts/record_host_imports.py: do not",
                 "# edit by hand. Production is the host's package source and the operator tools it names, never its tests",
@@ -171,7 +224,7 @@ def record(host: str, checkout: Path, *, into: Path = HOST_IMPORTS, tests_into: 
             ],
         ),
         tests_into / f"{host}.txt": (
-            host_uses(checkout, tests=True),
+            host_uses(checkout, tests=True, ref=ref),
             [
                 f"# {host}'s tests' use of 3tears-evals, generated by packages/evals/scripts/record_host_imports.py: do not",
                 "# edit by hand. Its tests only (the script states the rule); tests/test_declared_holdbacks.py counts a",
@@ -191,9 +244,10 @@ def main() -> None:
         "host",
         help="the host's name: the lists are written to tests/fixtures/host_imports/<host>.txt and host_test_imports/",
     )
-    parser.add_argument("checkout", type=Path, help="a git checkout of the host, read at HEAD")
+    parser.add_argument("checkout", type=Path, help="a git checkout of the host, read and never written")
+    parser.add_argument("--ref", default="HEAD", help="the commit to read, such as origin/develop (default: HEAD)")
     arguments = parser.parse_args()
-    for path in record(arguments.host, arguments.checkout):
+    for path in record(arguments.host, arguments.checkout, ref=arguments.ref):
         print(path)
 
 
