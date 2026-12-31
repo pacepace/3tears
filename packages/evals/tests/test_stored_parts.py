@@ -19,6 +19,7 @@ Contracts held here, on the in-memory store and the SQLite store alike:
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Iterator
 from functools import cache
 from pathlib import Path
@@ -206,30 +207,61 @@ def test_a_large_document_stored_whole_still_reads_and_is_split_once(store: Docu
     assert storage.split_stored_documents(["uni-1"]) == {"eval_analysis": 0, "eval_report_snapshot": 0}
 
 
-def test_a_split_that_loses_its_race_leaves_the_winner_whole_and_no_part(store: DocumentStore) -> None:
+class _Racing:
+    """The store, with another writer rewriting the document between a split's read and its write, the first ``times``
+    reads."""
+
+    def __init__(self, inner: DocumentStore, times: int) -> None:
+        self.inner = inner
+        self.left = times
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    def get_with_etag(self, doc_id: str, scope_id: str) -> tuple[dict[str, Any] | None, str | None]:
+        read = self.inner.get_with_etag(doc_id, scope_id)
+        if self.left:
+            self.left -= 1
+            self.inner.merge_fields(doc_id, scope_id, {"archived": True, "archived_reason": f"race {self.left}"})
+        return read
+
+
+def test_a_split_that_loses_every_race_leaves_the_winner_whole_and_no_part_and_says_so(
+    store: DocumentStore, caplog: pytest.LogCaptureFixture
+) -> None:
     analysis = large_analysis()
     store.upsert(analysis.to_dict())
-
-    class Racing:
-        """The store, with another writer rewriting the analysis between the split's read and its write."""
-
-        def __init__(self, inner: DocumentStore) -> None:
-            self.inner = inner
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(self.inner, name)
-
-        def get_with_etag(self, doc_id: str, scope_id: str) -> tuple[dict[str, Any] | None, str | None]:
-            read = self.inner.get_with_etag(doc_id, scope_id)
-            self.inner.merge_fields(doc_id, scope_id, {"archived": True})
-            return read
-
     storage = EvalStorage(store)
-    racing = EvalStorage(cast(DocumentStore, Racing(store)))
-    assert racing.split_stored_documents(["uni-1"]) == {"eval_analysis": 0, "eval_report_snapshot": 0}
+    racing = EvalStorage(cast(DocumentStore, _Racing(store, times=1000)))
+    with caplog.at_level(logging.WARNING):
+        assert racing.split_stored_documents(["uni-1"]) == {"eval_analysis": 0, "eval_report_snapshot": 0}
     assert rows(store, "uni-1", "eval_analysis_part") == []
     loaded = storage.load_analysis(analysis.id, "uni-1")
     assert loaded is not None and loaded.archived
+    (said,) = [record.getMessage() for record in caplog.records if "still stored whole" in record.getMessage()]
+    assert analysis.id in said and "uni-1" in said
+
+
+def test_a_split_that_loses_one_race_splits_what_the_winner_wrote(
+    store: DocumentStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Archiving an analysis rewrites one field and leaves it whole, so a split that gave up there left it whole too,
+    counted as one with nothing to split."""
+    analysis = large_analysis()
+    store.upsert(analysis.to_dict())
+    racing = EvalStorage(cast(DocumentStore, _Racing(store, times=1)))
+    with caplog.at_level(logging.WARNING):
+        assert racing.split_stored_documents(["uni-1"]) == {"eval_analysis": 1, "eval_report_snapshot": 0}
+    (head,) = rows(store, "uni-1", "eval_analysis")
+    assert MANIFEST_FIELD in head and len(canonical_json(head)) <= STORED_PART_BYTES
+    assert {part["head_id"] for part in rows(store, "uni-1", "eval_analysis_part")} == {analysis.id}
+    loaded = EvalStorage(store).load_analysis(analysis.id, "uni-1")
+    assert (
+        loaded is not None
+        and loaded.archived
+        and same(loaded.model_copy(update={"archived": False, "archived_reason": analysis.archived_reason}), analysis)
+    )
+    assert not [record for record in caplog.records if "still stored whole" in record.getMessage()]
 
 
 # --- deletes ---------------------------------------------------------------------------------------------------------

@@ -9,6 +9,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from typing import TypedDict
 
+from threetears.evals.analysis.asked import asked_parts
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, CaseOutcomes, TrialRow, TrialState
 from threetears.evals.analysis.bundle.trials import case_outcomes, counts_every_trial, holds_a_check
 from threetears.evals.analysis.report.aspect.common import (
@@ -207,10 +208,6 @@ def _wrong_first(trials: Sequence[TrialRow]) -> list[TrialRow]:
     return sorted(trials, key=lambda trial: _STATE_ORDER[trial.state])
 
 
-#: A heading in what a case asked: a ``## <name>`` line, which opens a part.
-_ASKED_HEADING = re.compile(r"^## (?P<name>[^\n]+)$", re.MULTILINE)
-
-
 class _AskedAndWorld(TypedDict):
     first_input: str
     world: str
@@ -218,24 +215,18 @@ class _AskedAndWorld(TypedDict):
 
 
 def _asked_and_world(asked: str) -> _AskedAndWorld:
-    """What a case asked, split from the world state its host wrote into it: each ``## <name>`` part whose body opens
-    on JSON (``{`` or ``[``), up to the next heading or the end, is the state's; everything else stays what the case
-    asked. The state is a fold of its own, counted by its parts, so no page prints a host's JSON open."""
-    starts = [match.start() for match in _ASKED_HEADING.finditer(asked)]
-    if not starts:
-        return {"first_input": asked, "world": "", "world_parts": []}
-    kept, world, names = [asked[: starts[0]]], [], []
-    for start, end in zip(starts, [*starts[1:], len(asked)], strict=True):
-        part = asked[start:end]
-        heading, _, body = part.partition("\n")
-        if body.lstrip().startswith(("{", "[")):
-            world.append(part.strip())
-            names.append(heading.removeprefix("## ").strip())
-        else:
-            kept.append(part)
+    """What a case asked, split from the world state its host wrote into it
+    (:func:`~threetears.evals.analysis.asked.asked_parts`). The state is a fold of its own, counted by its parts, so no
+    page prints a host's JSON open."""
+    parts = asked_parts(asked)
+    world = [part for part in parts if part.state]
     if not world:
         return {"first_input": asked, "world": "", "world_parts": []}
-    return {"first_input": "".join(kept).strip(), "world": "\n\n".join(world), "world_parts": names}
+    return {
+        "first_input": "".join(part.text for part in parts if not part.state).strip(),
+        "world": "\n\n".join(part.text.strip() for part in world),
+        "world_parts": [part.name for part in world],
+    }
 
 
 #: A trial id's number: ``T12`` is 12, so ids sort as numbers, never as text (``T11`` after ``T7``).

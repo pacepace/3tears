@@ -1172,7 +1172,9 @@ for profile in dropped.judge_profiles:                # the one kind that does n
     judge_profiles_record(host, JudgeProfilesRecord(judge_run_ids=profile.run_ids), profile.scope_id)
 ```
 
-`drop_derived` deletes nothing else: runs, results, cassettes and every durable document stay. Analyses come back by
+`drop_derived` deletes nothing else: runs, results, cassettes and every durable document stay. If it fails part-way, run
+it again: the judge profiles go last, so the second drop returns those still there, and the runs of each one already
+gone are in the log (`drop_derived: dropping judge profile`). Analyses come back by
 generating them again and insights with the analyses that mint them; a judge profile only by recording it again, and
 until then a campaign that took its judges' tier from it reads its own evidence's tier. The campaign rewrite (durable v16) is such a bump
 (regenerable v12: one analysis per campaign), and so is regenerable v13 (a summary across aspects, written by the
@@ -1205,7 +1207,8 @@ parts, so a delete that fails part way leaves only parts no head names, which `d
 
 **A document stored whole before parts existed still reads**, so deploying needs no migration. To shrink the large rows
 already stored, split them once, with the engine running or stopped: each document is replaced only if nothing wrote
-it since it was read, and running it again splits nothing.
+it since it was read, and running it again splits nothing. One written meanwhile is read again and split; one that was
+written each time is left whole and named in a warning (`still stored whole`), for you to run it again.
 
 ```python
 split = storage.split_stored_documents(["support"])  # {"eval_analysis": 12, "eval_report_snapshot": 9}

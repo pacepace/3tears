@@ -12,8 +12,9 @@ over the same in-memory evals-repo stand-in the campaign tests use.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic import ValidationError
@@ -32,8 +33,11 @@ from threetears.evals.kernel.campaign import (
     RunIndexEntry,
 )
 from threetears.evals.kernel.declaration import Aspect
-from threetears.evals.kernel.storage import DroppedJudgeProfile
+from threetears.evals.kernel.errors import StorageError
+from threetears.evals.kernel.storage import DroppedJudgeProfile, EvalStorage
+from threetears.evals.schema.store_port import DocumentStore
 from threetears.evals.schema.versioning import REGENERABLE_SCHEMA_VERSION
+from threetears.evals.storage import InMemoryDocumentStore
 
 # Reuse the campaign tests' in-memory evals-repo stand-in + storage wiring.
 from packages.evals.tests.factories import (
@@ -672,6 +676,71 @@ def test_drop_derived_returns_each_dropped_judge_profile_s_runs_to_record_it_aga
         DroppedJudgeProfile(scope_id="uni-1", profile_id="jp-1", run_ids=["judge-run-a", "judge-run-b"])
     ]
     assert store.get("jp-1", "uni-1") is None
+
+
+class _FailingDelete:
+    """A store that stops answering at the delete of one document."""
+
+    def __init__(self, inner: InMemoryDocumentStore, failing: str) -> None:
+        self._inner = inner
+        self._failing = failing
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def delete(self, doc_id: str, scope_id: str) -> bool:
+        if doc_id == self._failing:
+            raise StorageError(f"the store went away at {doc_id}")
+        return self._inner.delete(doc_id, scope_id)
+
+
+def _profile_row(profile_id: str, scope_id: str, runs: list[str]) -> dict[str, Any]:
+    return {
+        "id": profile_id,
+        "doc_type": "eval_judge_profile",
+        "scope_id": scope_id,
+        "schema_version": REGENERABLE_SCHEMA_VERSION - 1,
+        "run_ids": runs,
+    }
+
+
+def test_a_drop_that_fails_before_the_profiles_leaves_every_profile_for_the_next_one() -> None:
+    """Nothing makes a judge profile again but its runs, which only a finished drop hands back: every other document of
+    every scope goes first, so a drop that fails among those has lost no profile."""
+    storage, store = memory_storage()
+    insight = _make_insight()
+    store.upsert(_profile_row("jp-1", "a-scope", ["run-a"]))
+    store.upsert({**insight.to_dict(), "scope_id": "b-scope"})
+    failing = EvalStorage(cast(DocumentStore, _FailingDelete(store, insight.id)))
+
+    with pytest.raises(StorageError):
+        failing.drop_derived(["a-scope", "b-scope"])
+
+    assert store.get("jp-1", "a-scope") is not None
+    dropped = storage.drop_derived(["a-scope", "b-scope"])
+    assert dropped.judge_profiles == [DroppedJudgeProfile(scope_id="a-scope", profile_id="jp-1", run_ids=["run-a"])]
+
+
+def test_a_drop_that_fails_among_the_profiles_has_logged_the_runs_of_each_one_gone(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    storage, store = memory_storage()
+    held = {"jp-1": ["run-a", "run-b"], "jp-2": ["run-c"], "jp-3": ["run-d"]}
+    for profile_id, runs in held.items():
+        store.upsert(_profile_row(profile_id, "uni-1", runs))
+    failing = EvalStorage(cast(DocumentStore, _FailingDelete(store, "jp-2")))
+
+    with caplog.at_level(logging.WARNING), pytest.raises(StorageError):
+        failing.drop_derived(["uni-1"])
+
+    gone = {profile_id for profile_id in held if store.get(profile_id, "uni-1") is None}
+    assert gone, "the control: the drop deleted one before it failed"
+    said = [record.getMessage() for record in caplog.records]
+    for profile_id in gone:
+        (line,) = [one for one in said if f"judge profile {profile_id} " in one]
+        assert "uni-1" in line and all(run in line for run in held[profile_id])
+    left = {profile.profile_id for profile in storage.drop_derived(["uni-1"]).judge_profiles}
+    assert gone | left == set(held)
 
 
 def test_an_insight_from_before_the_bump_refuses_the_ledger_read_naming_the_operator_step() -> None:

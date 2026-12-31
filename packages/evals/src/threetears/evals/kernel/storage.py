@@ -1037,6 +1037,9 @@ def _require_field_in(store: DocumentStore) -> None:
 #: head; one stored whole holds them all.
 _ANALYSIS_HEAVY_FIELDS: tuple[str, ...] = ("aspects", "campaign_bundle", "document", "resolutions", "design_snapshot")
 
+#: How many times a document stored whole is read to be split before one written again each time is left as it is.
+_SPLIT_ATTEMPTS: Final = 3
+
 #: Each type a document too large for one row is stored in parts of (``kernel/stored_parts.py``): its part model and
 #: the fields its head keeps.
 _STORED_IN_PARTS: Final[Mapping[str, tuple[type[EvalAnalysisPart | EvalReportSnapshotPart], frozenset[str]]]] = (
@@ -4492,9 +4495,10 @@ class EvalStorage:
         (``kernel/stored_parts.py``), and one stored whole, by this build or an earlier one, still reads whole. This is
         the one-time step that shrinks the rows written whole before parts existed: each such document is read raw,
         one at a time, its parts are written, and its head replaces the whole row only if nothing wrote it since the
-        read (``if_match``), so it is safe while the engine runs. A document already in parts, one that fits a row, and
-        one written under another regenerable version (refused on read; :meth:`drop_derived` clears it) are left as
-        they are. Running it again splits nothing it split before.
+        read (``if_match``), so it is safe while the engine runs. One written meanwhile is read and split again; one
+        written again every time is left whole and named in a warning, for the next run. A document already in parts,
+        one that fits a row, and one written under another regenerable version (refused on read; :meth:`drop_derived`
+        clears it) are left as they are. Running it again splits nothing it split before.
 
         :param scopes: The scopes whose documents to split.
         :return: How many documents of each type were split, summed over the scopes.
@@ -4517,22 +4521,35 @@ class EvalStorage:
 
     def _split_whole(self, doc_type: str, doc_id: str, scope_id: str) -> bool:
         """Store one document written whole in parts when it exceeds a row's bound; whether it was."""
-        row, etag = self._store.get_with_etag(doc_id, scope_id)
-        if row is None or row.get("doc_type") != doc_type or MANIFEST_FIELD in row:
-            return False
-        if row.get("schema_version") != REGENERABLE_SCHEMA_VERSION:
-            return False
-        head, parts = split_document(row, part_doc_type=_part_type(doc_type), head_fields=_STORED_IN_PARTS[doc_type][1])
-        if not parts:
-            return False
-        self._write_parts(doc_type, parts, scope_id)
-        try:
-            self._save(head, if_match=etag)
-        except ConflictError:
-            # Written since the read: the document stored now names its own parts, and the ones written here go.
-            self._drop_unnamed_parts(doc_type, doc_id, scope_id)
-            return False
-        return True
+        for _ in range(_SPLIT_ATTEMPTS):
+            row, etag = self._store.get_with_etag(doc_id, scope_id)
+            if row is None or row.get("doc_type") != doc_type or MANIFEST_FIELD in row:
+                return False
+            if row.get("schema_version") != REGENERABLE_SCHEMA_VERSION:
+                return False
+            head, parts = split_document(
+                row, part_doc_type=_part_type(doc_type), head_fields=_STORED_IN_PARTS[doc_type][1]
+            )
+            if not parts:
+                return False
+            self._write_parts(doc_type, parts, scope_id)
+            try:
+                self._save(head, if_match=etag)
+            except ConflictError:
+                # Written since the read: the document stored now names its own parts, and the ones written here go. It
+                # may still be whole (archiving one rewrites a field), so it is read again.
+                self._drop_unnamed_parts(doc_type, doc_id, scope_id)
+                continue
+            return True
+        log.warning(
+            "split_stored_documents: %s %s in scope=%s was written each of the %d times it was read, so it is still "
+            "stored whole; run the split again",
+            doc_type,
+            doc_id,
+            scope_id,
+            _SPLIT_ATTEMPTS,
+        )
+        return False
 
     def drop_derived(self, scopes: Iterable[str]) -> DerivedDropped:
         """Delete every derived document in the scopes named — analyses, insights, report plans, snapshots, the parts
@@ -4548,7 +4565,10 @@ class EvalStorage:
         profile is the one that does not come back by itself: it is recorded only when an operator runs
         ``judge_profiles_record`` over its judge campaign's runs, and until then every campaign that took its judges'
         tier from it falls back to its own evidence's tier. So each dropped profile's runs are returned
-        (:attr:`DerivedDropped.judge_profiles`), read raw before the delete, to record it again from. Cassettes, which are regenerable records rather than derived ones, are left
+        (:attr:`DerivedDropped.judge_profiles`), read raw before the delete, to record it again from. A drop that fails
+        part-way returns nothing, so the profiles go last, after every scope's other documents, and each one's runs are
+        logged before it is deleted: running the drop again returns the profiles still there, and the log holds the
+        rest. Cassettes, which are regenerable records rather than derived ones, are left
         in place: a corpus is re-captured only when the cassette's own format moves. It iterates ids and deletes raw,
         like :meth:`drop_all_analyses`, because the documents it exists to remove are the ones no current model can
         read.
@@ -4562,10 +4582,20 @@ class EvalStorage:
         derived = sorted(doc_type for doc_type, facts in DOC_TYPE_FACTS.items() if facts.origin == "derived")
         counts: dict[str, int] = dict.fromkeys(derived, 0)
         profiles: list[DroppedJudgeProfile] = []
-        for scope_id in scopes:
-            for doc_type in derived:
+        named = list(scopes)
+        # Everything that regenerates by itself first, then the one kind that does not.
+        for doc_type in sorted(derived, key=lambda held: held == "eval_judge_profile"):
+            for scope_id in named:
                 if doc_type == "eval_judge_profile":
-                    profiles += self._judge_profile_runs(scope_id)
+                    held = self._judge_profile_runs(scope_id)
+                    for profile in held:
+                        log.warning(
+                            "drop_derived: dropping judge profile %s from scope=%s, recorded from runs %s",
+                            profile.profile_id,
+                            scope_id,
+                            profile.run_ids,
+                        )
+                    profiles += held
                 dropped = self._delete_every(doc_type, scope_id)
                 counts[doc_type] += dropped
                 if dropped:

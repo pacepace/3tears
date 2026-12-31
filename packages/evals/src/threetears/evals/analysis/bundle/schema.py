@@ -3504,7 +3504,10 @@ class TrialRow(EvalDocumentModel):
     judge: list[TrialJudgement] = Field(
         default_factory=list, description="What the judge said, dimension by dimension."
     )
-    first_input: str = Field(default="", description="What the case asked, as the judge was shown it; capped.")
+    first_input: str = Field(
+        default="",
+        description="What the case asked, as the judge was shown it; capped, its own words kept before any world state.",
+    )
     excerpt: str = Field(
         default="",
         description=(

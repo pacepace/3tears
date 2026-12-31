@@ -97,6 +97,7 @@ from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.style import judged_name
 from threetears.evals.analysis.report.parts.model import WRITER_SECTION
 from threetears.evals.analysis.report.parts.words import (
+    SCOREBOARD_NAMES,
     ASPECT_MEASURE_TEMPLATE,
     COMPUTED_NOTE,
     COMPUTED_REPEATS_NOTE,
@@ -427,9 +428,6 @@ def money_words(
 #: The units a money measure declares, whose key's currency word no reader name keeps.
 _MONEY_UNITS = frozenset({"usd", "usd_per_1k", "usd_per_1m"})
 
-#: The reader's name for the scoreboard's money per reply, which its key names in code alone.
-_REPLY_COST_NAME = "Cost per reply"
-
 #: A money key's last word, which names the currency, never what the money is: ``cost usd`` reads ``cost``.
 _CURRENCY_WORD = re.compile(r"[\s_]+usd$", re.I)
 
@@ -439,8 +437,21 @@ def _money_name(report_input: ReportInput, key: str, *, kind: str | None = None,
     and a name made of its key without the currency its key ends on (``cost usd`` reads ``cost``), so no line under a
     chart names a code key or says ``usd`` beside ``dollars``."""
     if key == _SCOREBOARD_PER_REPLY:
-        return _REPLY_COST_NAME
+        return SCOREBOARD_NAMES[key]
     return measure_words(report_input, key, kind=kind, prose=prose)
+
+
+def scoreboard_words(report_input: ReportInput, key: str, drawn: Quantity) -> str:
+    """What a reader calls a scoreboard figure (:data:`~threetears.evals.analysis.report.parts.words.SCOREBOARD_NAMES`),
+    with the count its money is drawn per in it (:func:`money_words`: ``Cost per 1,000 replies``): the one name a table,
+    a bar's group and a scatter's axis give it, so none prints the field it is held in.
+
+    :param report_input: The report input.
+    :param key: The scoreboard figure.
+    :param drawn: How its figures are drawn.
+    :return: The words.
+    """
+    return money_words(report_input, key, drawn, name=SCOREBOARD_NAMES.get(key, ""))
 
 
 def money_notes(report_input: ReportInput, drawn: Iterable[tuple[str, Quantity]]) -> list[str]:

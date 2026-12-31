@@ -114,6 +114,70 @@ def test_the_examples_table_details_column_holds_no_json() -> None:
             assert not any("{" in text or '"' in text for text in details)
 
 
+@pytest.mark.parametrize(
+    ("text", "read"),
+    [
+        (
+            '{"world": {"place": "Kairo", "weather": {"sky": "clear", "temp": 18}, "notes": "the listener has be…',
+            [("Input · world", "place Kairo; weather sky clear; temp 18; notes the listener has be")],
+        ),
+        (
+            '[{"role": "user", "content": "Something softer?"}, {"role": "assis…',
+            [("Input", "role user; content Something softer?, role assis")],
+        ),
+        (
+            '{"world": "{\\"place\\": \\"Kairo\\"}", "asked": "Something softer?"}',
+            [("Input · world", "place Kairo"), ("Input · asked", "Something softer?")],
+        ),
+        ('{"city": "Oslo", "guests": 16…', [("Input · city", "Oslo")]),
+        ('{"city": "Oslo", "open": tr…', [("Input · city", "Oslo")]),
+        ('{"city": "Oslo"}\nWhere can I park?', [("Input", "Where can I park?"), ("Input · city", "Oslo")]),
+        ("[1] says parking is free. Is it?", [("Input", "[1] says parking is free. Is it?")]),
+        ("[User] Where can I park?", [("Input", "[User] Where can I park?")]),
+    ],
+    ids=[
+        "an-object-cut-inside-its-first-value",
+        "a-list-cut-short",
+        "json-held-as-a-string",
+        "a-cut-number-is-no-figure",
+        "a-cut-word-is-no-value",
+        "words-after-an-object",
+        "a-numbered-note",
+        "a-named-speaker",
+    ],
+)
+def test_an_input_that_opens_on_json_reads_in_words_and_prose_stays_as_written(
+    text: str, read: list[tuple[str, str]]
+) -> None:
+    assert [(field.term, field.text) for field in _input_fields(text)] == read
+
+
+def test_json_nested_past_what_a_card_reads_still_draws_its_card() -> None:
+    for text in ("[" * 400, '{"a":' * 80, "[" * 200 + "]" * 200):
+        (field,) = _input_fields(text)
+        assert field.term == "Input" and field.text == text
+
+
+#: A case as a host hands it to a judge: the world it ran in, then what was asked in it.
+_CASE = (
+    "The world as it stood before the persona's first turn:\n\n"
+    '## music\n{\n  "catalog": [\n    {\n      "artist": "Two Shell"\n    }\n  ]\n}\n\n'
+    "## Jules\nwhat time is it?"
+)
+
+
+def test_an_example_shows_what_its_case_asked_and_names_the_world_it_came_with() -> None:
+    assert [(field.term, field.text) for field in _input_fields(_CASE)] == [
+        ("Input · Jules", "what time is it?"),
+        ("World state", "music"),
+    ]
+
+
+def test_an_example_frozen_with_its_words_cut_off_names_its_world_and_prints_no_json() -> None:
+    """What a snapshot froze before a case's words were kept first: the world alone, cut inside it."""
+    assert [(field.term, field.text) for field in _input_fields(_CASE[:100] + "…")] == [("World state", "music")]
+
+
 def _plans_with_examples() -> list[tuple[str, str, str]]:
     found: list[tuple[str, str, str]] = []
     for name in ("r1", "r2", "r3", "r4", "r5"):

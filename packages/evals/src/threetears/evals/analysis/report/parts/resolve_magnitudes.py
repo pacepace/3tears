@@ -62,6 +62,7 @@ from threetears.evals.analysis.report.parts.charting import (
     figure_kind,
     figure_stat,
     money_words,
+    scoreboard_words,
     missing_note,
     reference_line,
     slice_keys,
@@ -257,7 +258,7 @@ def _scoreboard_bars(context: ChartContext) -> tuple[list[_Bar], Quantity, set[s
                 arm,
                 value * drawn.factor,
                 None,
-                group=money_words(context.report_input, key, drawn) if len(keys) > 1 else "",
+                group=scoreboard_words(context.report_input, key, drawn) if len(keys) > 1 else "",
             ),
             key=key,
         )

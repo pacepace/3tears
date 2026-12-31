@@ -85,6 +85,7 @@ from threetears.evals.analysis.report.parts.charting import (
     figure_kind,
     floor_rate,
     money_words,
+    scoreboard_words,
     misses_line,
     missing_note,
     point_labels,
@@ -879,6 +880,7 @@ def _scatter(context: ChartContext) -> Drawn:
     ys = [point.y * y_drawn.factor for point in points]
     tasks = list(dict.fromkeys(point.task for point in points))
     scoreboard = context.query.source == "scoreboard"
+    named = scoreboard_words if scoreboard else money_words
 
     def lines(task: str | None) -> tuple[ChartReference | None, ChartReference | None]:
         if scoreboard:
@@ -925,9 +927,9 @@ def _scatter(context: ChartContext) -> Drawn:
                     tag=look.tag if look is not None else None,
                     tip=[
                         _arm_name(context, point.arm),
-                        f"{money_words(context.report_input, x_key, x_drawn)} {x_said}"
+                        f"{named(context.report_input, x_key, x_drawn)} {x_said}"
                         + _priced_part(context, point.arm, x_drawn),
-                        f"{money_words(context.report_input, y_key, y_drawn)} {y_said}"
+                        f"{named(context.report_input, y_key, y_drawn)} {y_said}"
                         + _priced_part(context, point.arm, y_drawn),
                     ],
                 )
@@ -949,12 +951,8 @@ def _scatter(context: ChartContext) -> Drawn:
                 "x_fmt": x_drawn.fmt,
                 "y_fmt": y_drawn.fmt,
                 "x_log": True if x_log else None,
-                "x_title": money_words(
-                    context.report_input, x_key, x_drawn, name=humanize("dimension", x_key) if scoreboard else ""
-                ),
-                "y_title": money_words(
-                    context.report_input, y_key, y_drawn, name=humanize("dimension", y_key) if scoreboard else ""
-                ),
+                "x_title": named(context.report_input, x_key, x_drawn),
+                "y_title": named(context.report_input, y_key, y_drawn),
                 "frontier": True,
                 "emphasis": context.emphasis,
                 **part,

@@ -42,6 +42,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 
+from threetears.evals.analysis.asked import cut_asked
 from threetears.evals.analysis.cells import unread_arms
 from threetears.evals.analysis.bundle.caps import (
     MAX_ERROR_CHARS,
@@ -1229,7 +1230,7 @@ def _row(
         outside_checks=list(reading.outside_checks),
         judged={score.dim: score.score for score in scores},
         judge=judge,
-        first_input=capped_text(evidence.case_material, MAX_INPUT_CHARS) if evidence is not None else "",
+        first_input=cut_asked(evidence.case_material, MAX_INPUT_CHARS, capped_text) if evidence is not None else "",
         excerpt=tail_text(evidence.artifact, MAX_EXCERPT_CHARS) if evidence is not None else "",
         error_words=capped_text("; ".join(errors), MAX_ERROR_CHARS) if errors and reading.state != "passed" else None,
         result_id=result.id,

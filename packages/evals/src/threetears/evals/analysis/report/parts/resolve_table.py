@@ -14,8 +14,9 @@ measures,       wide: a row per arm, a column per measure holding its figure (it
 judged,         criterion on it reads) with its interval; money stated per 1,000 of what it counts (per 1,000
                 replies for money per reply)
 configs
-scoreboard      the arm, the figure, its value (a count by cause as its total; the calls answered and
-                unanswered in words, never summed)
+scoreboard      the arm, the figure by its reader name, its value (a count by cause as its total; money per 1,000
+                replies where cents say too little of it per reply; the calls answered and unanswered in words,
+                never summed)
 floors          the floor, the arm, its status, the largest drop its interval allows, its margin
 strata, tasks   wide: a row per slice and arm, a column per measure holding its figure with its interval
 examples        the trial, the case, the stratum or task, the arm, the outcome, the reason
@@ -69,7 +70,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from threetears.evals.analysis.quantities import MONEY, is_money
 from threetears.evals.analysis.report.blocks import CellValue, TableBlock, TableCell, TableColumn, bare_columns
 from threetears.evals.analysis.report.charts import OPEN_ABOVE
-from threetears.evals.analysis.report.cost_unit import MoneyRuler, per_count
+from threetears.evals.analysis.report.cost_unit import MoneyRuler, per_count, priced_in_part
 from threetears.evals.analysis.report.luck_words import (
     LUCK_UNKNOWN,
     LUCK_WITHHELD,
@@ -90,6 +91,7 @@ from threetears.evals.analysis.report.parts.charting import (
     figure_kind,
     measure_words,
     money_words,
+    scoreboard_words,
     slice_name,
     stat_interval,
     stat_value,
@@ -142,6 +144,7 @@ from threetears.evals.analysis.report.rows import OVERALL, PriceStep, lever_arms
 from threetears.evals.analysis.report.parts.words import (
     PRICE_STEP_TEMPLATE,
     CELL_TEMPLATE,
+    SCOREBOARD_NAMES,
     INTERVAL_HEADER,
     CASES_WORD,
     SETTLE_NO_SIZE,
@@ -441,19 +444,33 @@ def _board_value(context: ChartContext, arm: str, held: object) -> CellValue:
 
 
 def _scoreboard(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
+    report_input = context.report_input
     boards = {row.arm: row.item for row in context.rows() if isinstance(row.item, ScoreboardRow)}
-    keys = list(context.query.measures) or list(ScoreboardRow.model_fields)
+    keys = list(context.query.measures) or list(SCOREBOARD_NAMES)
+    # Each figure drawn from every arm's, so an arm's cost reads per the count the others' do.
+    held = {key: {arm: _board_value(context, arm, getattr(boards[arm], key, None)) for arm in boards} for key in keys}
+    drawn = {
+        key: quantity_of(
+            figure_unit(report_input, key, source="scoreboard"),
+            [float(value) for value in values.values() if isinstance(value, int | float)],
+        )
+        for key, values in held.items()
+    }
+    aspect = context.query.aspect or None
     for arm in context.arm_order(boards):
         for key in keys:
-            value = _board_value(context, arm, getattr(boards[arm], key, None))
+            value = held[key][arm]
             if value is None and not context.query.measures:
                 continue
-            # A figure's name is the row's label, so it starts with a capital as every label does.
-            named = humanize("dimension", key)
+            cell: TableCell | ColumnMoney = context.forms.count_cell(value)
+            if drawn[key].unit == MONEY and isinstance(value, int | float):
+                # A cost read off part of an arm's calls is a smaller one, so it says so, as every surface of it does.
+                flag = priced_in_part(report_input, arm, aspect)
+                cell = ColumnMoney(value=value * drawn[key].factor, flag=flag)
             yield {
                 "arm": _arm(context, arm),
-                "figure": _words(label_case(named)),
-                "value": context.forms.count_cell(value),
+                "figure": _words(scoreboard_words(report_input, key, drawn[key])),
+                "value": cell,
             }
 
 

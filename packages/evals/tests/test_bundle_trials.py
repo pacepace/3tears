@@ -9,6 +9,7 @@ capped with the lost and failed kept first.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from functools import cache
 from typing import Any
@@ -17,6 +18,7 @@ import pytest
 
 from threetears.evals.analysis.bundle import trials as trials_module
 from threetears.evals.analysis.bundle.assemble import assemble_context_bundle
+from threetears.evals.analysis.bundle.caps import MAX_INPUT_CHARS
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, ArmScoreboard
 from threetears.evals.kernel.storage import EvalStorage
 from threetears.evals.schema import EvalResult, EvalTrace, GoalStateOutcome, JudgedArtifact, JudgeEvidence
@@ -145,6 +147,25 @@ def test_a_trial_shows_what_the_judge_was_handed_its_tail_and_the_case_label_its
     assert trial.first_input.startswith("Queue three songs")
     assert trial.excerpt.startswith("[… 520 characters earlier]") and trial.excerpt.endswith("the reply ends here")
     assert len(trial.excerpt) < 2100
+
+
+def test_a_trial_whose_case_opens_on_a_world_state_keeps_what_the_case_asked() -> None:
+    """A host writes the world before the words, thousands of characters of it: what is kept holds the words."""
+    world = json.dumps({"catalog": [{"artist": f"Artist {n}"} for n in range(80)]}, indent=2)
+    asked = f"The world as it stood:\n\n## music\n{world}\n\n## Jules\nwhat time is it?"
+    assert "Jules" not in asked[:2000], "the control: the words come long after the cap"
+    traced = _result("case-a", 1, has_trace=True)
+    trace = EvalTrace(
+        id=eval_trace_doc_id(traced.id),
+        scope_id="uni-1",
+        result_id=traced.id,
+        eval_run_id="run-1",
+        judge_evidence=JudgeEvidence(case_material=asked, artifact="Just past nine."),
+        judged_artifact=JudgedArtifact.TRANSCRIPT,
+    )
+    (trial,) = _bundle([traced], {traced.id: trace}).trials
+    assert len(trial.first_input) <= MAX_INPUT_CHARS
+    assert trial.first_input.startswith("The world as it stood:") and trial.first_input.endswith("what time is it?")
 
 
 class _TraceReadCounter(InMemoryDocumentStore):
