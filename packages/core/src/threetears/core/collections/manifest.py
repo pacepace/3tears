@@ -20,6 +20,12 @@ tables their collection classes name (:mod:`threetears.core.collections.undeclar
 where it starts, before it serves: the hub's app and its other serving processes, the SDK's runtime bootstrap, and
 3tears' tool-pod bootstrap and registry server. A listed module that fails to import fails the start: a process
 missing one would answer its tables from the fallback, the bug this exists to end.
+
+**Import it from here.** ``threetears.core.collections`` does not re-export it. The root ``conftest.py`` imports that
+package, and the test pool counts every file a module has ever imported by name as an input of whatever loads the
+module. Re-exported, this one made every package's collection modules, and all they import, inputs of every unit test,
+so a change to any of them re-ran the whole suite
+(``tests/enforcement/test_test_processes_do_not_load_the_manifest.py``).
 """
 
 from __future__ import annotations

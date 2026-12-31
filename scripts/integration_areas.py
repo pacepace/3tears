@@ -14,8 +14,8 @@ load:
 - the packages it depends on, transitively, read from each ``pyproject.toml``'s ``dependencies`` and
   ``optional-dependencies`` (an extra's code ships in the package and the workspace installs it);
 - every package registering a ``threetears.collections`` entry point, and what those depend on:
-  ``threetears.core.collections.load_declared_collections()`` imports each listed module at runtime, with no import
-  edge in the source;
+  ``threetears.core.collections.manifest.load_declared_collections()`` imports each listed module at runtime, with no
+  import edge in the source;
 - the packages its integration tests (the suite's paths in it, and the ``conftest.py`` files above them) import, and
   what those depend on: a test may import a package its own ``pyproject.toml`` never names (core's migration test
   reads agent/workspace's migrations). ``tests/integration`` has no ``pyproject.toml``, so its imports are all it has.
@@ -56,7 +56,7 @@ from typing import Any, NamedTuple
 #: the suites whose areas this script writes, in the order their tables appear in the block
 SUITES = ("integration", "integration_timing", "integration_yugabyte", "integration_yugabyte_timing")
 
-#: the entry-point group ``threetears.core.collections.load_declared_collections()`` imports at runtime
+#: the entry-point group ``threetears.core.collections.manifest.load_declared_collections()`` imports at runtime
 COLLECTIONS_GROUP = "threetears.collections"
 
 #: the repo's own integration tests: an area with no ``pyproject.toml``, its dependencies read from its imports alone

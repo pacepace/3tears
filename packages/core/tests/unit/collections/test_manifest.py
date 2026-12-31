@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 from prometheus_client import REGISTRY
 
-from threetears.core.collections import load_declared_collections
+from threetears.core.collections.manifest import load_declared_collections
 from threetears.core.collections.generation import has_write_generation, tenancy_of_table, written_l2_first
 from threetears.core.tenancy import TENANCY_UNDECLARED
 
@@ -88,7 +88,7 @@ print([r.extra_data["loader_ran"] for r in records])
 
 def test_a_process_can_ask_whether_the_loader_ran() -> None:
     script = """
-from threetears.core.collections import declared_collections_loaded, load_declared_collections
+from threetears.core.collections.manifest import declared_collections_loaded, load_declared_collections
 before = declared_collections_loaded()
 load_declared_collections()
 print(before, declared_collections_loaded())
@@ -123,7 +123,7 @@ def test_a_factory_made_class_bound_to_no_module_attribute_is_recorded(tmp_path:
         "[threetears.collections]\nfactory_made_collections = factory_made_collections\n"
     )
     script = """
-from threetears.core.collections import load_declared_collections
+from threetears.core.collections.manifest import load_declared_collections
 loaded = load_declared_collections()
 print("factory_made_collections" in loaded.modules, "factory_made_rows" in loaded.tables)
 """

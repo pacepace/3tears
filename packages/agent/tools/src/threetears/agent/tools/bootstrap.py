@@ -60,7 +60,8 @@ from prometheus_client.metrics_core import Metric
 from sqlalchemy import MetaData
 from threetears.core.arrow_pool import use_system_pool_if_installed
 from threetears.core.backends import BrokerGenerationSource
-from threetears.core.collections import bind_collections_bucket, load_declared_collections
+from threetears.core.collections import bind_collections_bucket
+from threetears.core.collections.manifest import load_declared_collections
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.tenancy import PodTenants

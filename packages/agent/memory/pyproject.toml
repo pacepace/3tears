@@ -39,7 +39,7 @@ dependencies = [
 ]
 
 # the modules defining this package's collection classes, imported at process start by
-# threetears.core.collections.load_declared_collections(), so every registry lookup knows their tables
+# threetears.core.collections.manifest.load_declared_collections(), so every registry lookup knows their tables
 [project.entry-points."threetears.collections"]
 "threetears.agent.memory.collections" = "threetears.agent.memory.collections"
 

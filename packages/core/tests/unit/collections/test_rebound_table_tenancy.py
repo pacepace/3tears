@@ -19,7 +19,7 @@ import pytest
 from prometheus_client import REGISTRY
 
 from threetears.core.backends.sql import SqlL3Backend
-from threetears.core.collections import load_declared_collections
+from threetears.core.collections.manifest import load_declared_collections
 from threetears.core.collections.generation import WRITE_GENERATION
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.schema_backed import (
