@@ -79,7 +79,7 @@ def _note_step(job: dict[str, Any], commit: str) -> dict[str, Any]:
     :return: the note step
     :rtype: dict[str, Any]
     """
-    steps = job["steps"]
+    steps: list[dict[str, Any]] = job["steps"]
     (note,) = [step for step in steps if step.get("id") == "note"]
     (save,) = [step for step in steps if str(step.get("uses", "")).startswith("actions/cache/save@")]
     timing = _suite_steps(job)[1]
