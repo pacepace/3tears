@@ -387,6 +387,16 @@ def break_the_json_ld_and_then_the_date_read() -> None:
     htmldate.find_date = broken_date
 
 
+def break_the_json_ld_read() -> None:
+    """A worker initializer: the JSON-LD read alone raises, in the worker only, and the page reads without it."""
+    import trafilatura.metadata
+
+    def broken(tree: object, metadata: object) -> NoReturn:
+        raise RuntimeError("the JSON-LD reader broke")
+
+    trafilatura.metadata.extract_meta_json = broken
+
+
 def contained_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     """The records ``contain()`` wrote, in this process, from Extract's modules."""
     return [
@@ -520,6 +530,25 @@ async def test_a_page_whose_json_ld_cannot_be_read_keeps_its_text_title_and_date
     assert EXTRACTION_NOTES_FACET not in result.facets
     [record] = contained_records(caplog)
     assert record.getMessage() == "a page's JSON-LD could not be read; its title is read from its other markup"
+
+
+async def test_json_ld_a_worker_could_not_read_is_recorded_in_the_caller_s_though_the_page_reads_whole(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The page keeps its title and date and carries no note, so the host's own record is all that says it."""
+    page = f"{SITE}/article/42"
+    transport = RecordedFetchTransport({ROBOTS: ALLOW, page: RecordedPage(body=ARTICLE)})
+    pooled = InitializedPoolWorkers(break_the_json_ld_read)
+    try:
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            result = await extract(candidate(page), transport=transport, workers=pooled)
+    finally:
+        pooled.pool.shutdown(wait=True)
+
+    assert result.title == "Capybara habitats" and EXTRACTION_NOTES_FACET not in result.facets
+    [record] = contained_records(caplog)
+    assert record.getMessage() == "a page's JSON-LD could not be read; its title is read from its other markup"
+    assert record.extra_data["stage_pid"] != os.getpid()  # type: ignore[attr-defined]
 
 
 async def test_reading_a_page_asks_the_host_for_no_name(monkeypatch: pytest.MonkeyPatch) -> None:
