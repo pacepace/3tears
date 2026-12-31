@@ -7,9 +7,19 @@ feature, a **patch** for everything else, a **major** only on the owner's word.
 this is the guard that would have refused it.
 
 **The comparison.** The public surface (:mod:`threetears.enforcement.release.surface`)
-at the highest ``vX.Y.Z`` tag against the WORKING TREE. Growth while the declared
-version is still on that tag's minor line is a finding. A minor or major bump
-moves the line, so growth there is what the bump is for.
+at the highest ``vX.Y.Z`` tag against the WORKING TREE. Growth under a declared
+patch on that tag's minor line is a finding. A minor or major bump moves the line,
+so growth there is what the bump is for.
+
+**It judges the version a tree would ship as, never the one already shipped.**
+A tree that still declares the latest tag's own version is between releases: that
+version is on the index and its tag exists, so this tree cannot ship under it
+(``threetears-release release`` refuses a tagged version). Growth there is not a
+finding; it is what the next bump must answer, and the gate judges that bump the
+moment it is declared. A patch declared over growth is refused, so the release
+branch's run refuses a patch cut and names ``minor``. Holding the tagged version
+to its own line instead turned every branch red from the first new name until
+the release was cut, which no branch but the release could fix.
 
 **The baseline is never optional.** With no tag visible, the gate passes in ONE
 state only: the declared version IS the repo's first release, so nothing was ever
@@ -19,7 +29,9 @@ the gate refuses rather than passing. A version BELOW the latest tag is refused.
 A tag whose tree or objects this clone lacks is refused, not read as empty.
 A declared version carrying a PEP 440 local label (``0.80.0+analyst.1``, a line
 pinned between releases) is read as its public part: the label orders above the
-plain release, so the gate holds it to that release's minor line.
+plain release, so the gate holds it to that release's minor line. A labelled
+version is a build of its own, so it is judged even when its public part is the
+latest tag's.
 
 **It is never vacuous.** Every run reads the working tree and requires each
 configured anchor -- a name the repo is known to export -- so a reader that stops
@@ -119,10 +131,13 @@ def _working_tree(config: ApiGrowthConfig) -> tuple[dict[str, TreeSurface], list
     return surfaces, findings
 
 
-def _growth_since(config: ApiGrowthConfig, tag_name: str, now: dict[str, TreeSurface], shown: str) -> list[str]:
+def _growth_since(
+    config: ApiGrowthConfig, tag_name: str, now: dict[str, TreeSurface], shown: str, *, judged: bool
+) -> list[str]:
     """findings for public surface added since *tag_name*, for a version on the tag's minor line.
 
-    A source root absent at the tag is wholly new, so all of its surface is growth.
+    A source root absent at the tag is wholly new, so all of its surface is growth. The baseline is read whether or
+    not growth is *judged*, so a clone that cannot read it is refused either way rather than passing unread.
 
     :param config: the gate's configuration
     :ptype config: ApiGrowthConfig
@@ -132,6 +147,8 @@ def _growth_since(config: ApiGrowthConfig, tag_name: str, now: dict[str, TreeSur
     :ptype now: dict[str, TreeSurface]
     :param shown: the declared version, for the message
     :ptype shown: str
+    :param judged: whether growth is a finding: False for the latest release's own version, which cannot ship again
+    :ptype judged: bool
     :return: findings; empty when nothing grew
     :rtype: list[str]
     """
@@ -155,7 +172,7 @@ def _growth_since(config: ApiGrowthConfig, tag_name: str, now: dict[str, TreeSur
             added = names - before.modules.get(module_path, set())
             if added:
                 grown.append(f"  {module_path}: {', '.join(sorted(added))}")
-    if grown:
+    if grown and judged:
         findings.append(
             f"the public API grew since {tag_name}, but the version {shown} is on the same minor line. New public "
             f"API or a new feature is a MINOR release: run `{config.remedy}`.\n" + "\n".join(grown)
@@ -167,8 +184,8 @@ def _growth_since(config: ApiGrowthConfig, tag_name: str, now: dict[str, TreeSur
 _LOCAL_LABEL = re.compile(r"\+[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*$")
 
 
-def _public_version(pyproject_text: str) -> Version:
-    """the ``[project] version`` a pyproject declares, read past any PEP 440 local label.
+def _public_version(pyproject_text: str) -> tuple[Version, bool]:
+    """the ``[project] version`` a pyproject declares, read past any PEP 440 local label, and whether it had one.
 
     ``0.80.0+analyst.1`` reads ``(0, 80, 0)``: a local label marks a build of that public version, never a
     release of its own, so growth is measured on that version's minor line. Anything else that is not
@@ -176,14 +193,16 @@ def _public_version(pyproject_text: str) -> Version:
 
     :param pyproject_text: ``pyproject.toml`` contents
     :ptype pyproject_text: str
-    :return: the declared version's public part
-    :rtype: Version
+    :return: the declared version's public part, and whether a local label followed it
+    :rtype: tuple[Version, bool]
     :raises ValueError: if there is no ``[project] version`` or its public part is not ``X.Y.Z``
     """
     project = tomllib.loads(pyproject_text).get("project", {})
     if "version" not in project:
         raise ValueError("no [project] version is declared")
-    return parse_version(_LOCAL_LABEL.sub("", str(project["version"]).strip()))
+    declared = str(project["version"]).strip()
+    public = _LOCAL_LABEL.sub("", declared)
+    return parse_version(public), public != declared
 
 
 def api_growth_findings(config: ApiGrowthConfig) -> list[str]:
@@ -195,7 +214,7 @@ def api_growth_findings(config: ApiGrowthConfig) -> list[str]:
     :rtype: list[str]
     """
     now, findings = _working_tree(config)
-    current = _public_version((config.repo_root / config.version_file).read_text(encoding="utf-8"))
+    current, labelled = _public_version((config.repo_root / config.version_file).read_text(encoding="utf-8"))
     shown = format_version(current)
     tags = release_tags(config.repo_root)
     if not tags and current != config.first_release:
@@ -210,5 +229,8 @@ def api_growth_findings(config: ApiGrowthConfig) -> list[str]:
         if current < tag_version:
             findings.append(f"the version {shown} is BELOW the latest release {tag_name}; versions only move forward.")
         elif current[:2] == tag_version[:2]:
-            findings.extend(_growth_since(config, tag_name, now, shown))
+            # the latest release itself (no label) shipped and cannot ship again: its growth is the next bump's to
+            # answer, though its baseline is still read
+            judged = current != tag_version or labelled
+            findings.extend(_growth_since(config, tag_name, now, shown, judged=judged))
     return findings
