@@ -1060,7 +1060,8 @@ its temperature. It starts from frozen cases, never generated ones.
   live (not retired). It is how an operator finds the ids `case_set_mint` takes to list all of them. A case this build
   cannot read is listed apart. A case's name is stored with it but not listed here; `cases_rename` changes it.
 - Then `run_launch` the judge template, one arm per judge: the arm's model, and its `config_ids` and `temperature`
-  as overlays. The trials call only the judge, and their spend is recorded under the `judge` role.
+  as overlays. A criterion `config_ids` leaves out is asked with your scope's active judge config, `"builtin"` asks the
+  engine's prompt, and the launch's `notices` say which prompt asks each. The trials call only the judge, and their spend is recorded under the `judge` role.
   See [judges and calibration](judges-and-calibration.md#evaluating-a-judge-as-a-subject).
 - `judge_profiles_record` (write) stores, from the campaign's finished runs (`judge_run_ids`), one profile per judge
   and criterion: both agreements, parse validity, the cases and runs it was measured on, and when. Any campaign that

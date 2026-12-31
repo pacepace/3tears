@@ -198,6 +198,7 @@ _UNPINNED_FIELDS: frozenset[str] = frozenset(
         "status",
         "completeness",
         "results_priced",
+        "largest_judging_hold_usd",
         "progress",
         "cancellation_reason",
         "budget_stop_reason",

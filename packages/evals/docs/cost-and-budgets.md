@@ -143,9 +143,11 @@ does not bind, never the thing that ends a comparison.
   phase beside it, each call only while the run is within its cap, so it can pass the cap by that last call alone.
   When the cap keeps such a phase's next dimension unasked after the judge had failed it on one, the cell is the
   judge's fault (excluded as one, and a re-judge recovers it), not set aside, and the stop record does not count it.
-  A judged run also starts no new cell once what has landed, what its running cells have spent and the judging they
-  hold reach the cap, reaching it exactly included: such a cell would pay for its candidate and have its judging set
-  aside. A cell whose deadline strikes while its judging waits for the cap's room is set aside the same way, but stops
+  A judged run also starts no new cell once what has landed and what its running cells have spent reach the cap,
+  reaching it exactly included: such a cell would pay for its candidate and have its judging set aside. Where it is
+  the judging the running cells hold that fills the cap, a new cell waits for a phase to end, since a phase is
+  seldom billed all it holds. **So a cap finishes the run when it holds the run's spend and, beside it, the most one
+  phase could be billed.** A cell whose deadline strikes while its judging waits for the cap's room is set aside the same way, but stops
   nothing: a phase waits only while another holds room it may not bill, so the cap's shortage was never established,
   and the cells after it are asked of the cap as every cell is. It is not counted on the cap's record either (its
   mark is its count: the summary's `n_not_judged`). So a hung judge call holding its room can see several cells pay
@@ -431,6 +433,18 @@ read-only and reports each arm's price and the launch's verdict, word for word. 
 pivot as `predicted_cost`, and each prediction sits only in the cell of its model and template. Once the
 launch ran, pass its run ids as `launched_run_ids` too, and each predicted cell says how many of its
 observations came from other runs — the history the prediction was drawn from among them.
+
+**The cap a judged run finishes under is larger than its price.** Its cap must hold, beside what the run spends, the
+most one trial's judging could be billed (above), so a cap set just over the estimate can stop a run with most of it
+unspent. Each run records the largest hold its judging asked for (`EvalRun.largest_judging_hold_usd`), and the
+estimate adds the largest of the runs it is priced from to the cap figure: `finishing_cap_usd`. It says so, and says
+when the launch's own cap is below it: `a cap of $0.31 lets it finish: ...`. The figure is never below the most one
+call is reserved at, since a launch refuses a smaller cap than that, and it is left out for an arm no cap would launch
+(a call nothing can price). It can be above the host's own ceiling (`host_ceiling_usd`), which a launch cannot raise, and
+the estimate says so. Where no run it is priced from recorded a hold (runs stored before this was recorded, run
+uncapped or lost), the figure leaves judging out and `finishing_cap_lower_bound` is true: the arm may need more, by an
+amount nothing says yet. The launch refuses nothing on it: a smaller cap is admitted, and bounds the run as any cap
+does.
 
 **What the launch could detect.** Beside the price, the estimate's `detectable_effect` block says, per
 reading a comparison would test, "with N cases and k repeats this campaign can detect Δ ≥ x (from runs …)".

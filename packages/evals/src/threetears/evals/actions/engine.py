@@ -3756,7 +3756,10 @@ def _engine_actions() -> tuple[Action, ...]:
                 "carries the earlier cases: the result's template_id is the one to launch and to freeze into next, and "
                 "runs of the two revisions never pool. "
                 "Then run_launch the judge template, one arm per judge (its model, and its overlays config_ids and "
-                "temperature); the trials call only the judge. Calls no model."
+                "temperature); the trials call only the judge. A criterion config_ids leaves out is asked with the "
+                "scope's active judge config, as any judged run asks it, and 'builtin' in place of a config's id asks "
+                "the engine's built-in prompt; the launch and launch_estimate say in their notices which prompt asks "
+                "each criterion. Calls no model."
             ),
         ),
         Action(

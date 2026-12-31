@@ -6,6 +6,34 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a judge campaign asks your prompts, and an estimate names a cap that finishes the run
+
+**Changed.** An arm of a judge campaign that names no judge config for a criterion asks it with your scope's active config, as
+every other judged run does. It was asked with the engine's built-in prompt, and nothing said so, so an agreement read as your
+prompt's was the engine's. The run records the config it was asked with, and the launch, `launch_estimate` and `run_get` name the
+prompt of each criterion; a sweep's notices say which arm each is of. `"builtin"` in place of a config's id asks the engine's prompt. An active config that pins another model
+than the arm's refuses the launch before anything is spent. Runs already stored mean what they did, and one taken up again asks
+what it recorded.
+
+**Changed.** `EvalStorage.split_stored_documents` returns its counts and each document it left whole because another writer
+changed it every time it was read (`DocumentsSplit`). It returned the counts and named those documents only in a log.
+
+**Added.** An estimate names the cap a judged run finishes under (`finishing_cap_usd`): its cap must hold, beside what it spends,
+the most one trial's judging could be billed, so a cap set just over the estimate could stop a run with most of it unspent. A run
+records that figure, and the estimate reads it off the runs it prices from; where none has it, it says the arm needs more.
+
+**Fixed.** A run no longer stops short of its cost cap because the judging its running cells hold fills it. A new cell waits for a
+phase to end, since a phase is seldom billed all it holds; the run stops once money spent reaches the cap.
+
+**Upgrading.** A judge campaign's arm that left its prompts out to ask the engine's must now name `"builtin"`, in schedules and
+sweeps too. A caller of `split_stored_documents` reads `.counts`.
+
+### search: reading a page asks the host nothing
+
+**Fixed.** Reading a page asked the machine for its host name each time, which a test runner that keeps results counts as a
+dependence on the machine, so no test that read a page could be kept. The name is asked only of a read that met a failure it
+must report, to say where it happened.
+
 ### evals: a report's scoreboard table and examples read in words
 
 **Fixed.** A report's scoreboard table named its rows by the fields they are held in and printed its cost per reply ("Reply

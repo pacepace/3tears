@@ -4512,7 +4512,7 @@ class EvalStorage:
                 )
         return deleted
 
-    def split_stored_documents(self, scopes: Iterable[str]) -> dict[str, int]:
+    def split_stored_documents(self, scopes: Iterable[str]) -> DocumentsSplit:
         """Store in parts every analysis and report snapshot in the scopes named that was stored whole and exceeds one
         stored row's bound, leaving every other document as it is.
 
@@ -4521,43 +4521,48 @@ class EvalStorage:
         the one-time step that shrinks the rows written whole before parts existed: each such document is read raw,
         one at a time, its parts are written, and its head replaces the whole row only if nothing wrote it since the
         read (``if_match``), so it is safe while the engine runs. One written meanwhile is read and split again; one
-        written again every time is left whole and named in a warning, for the next run. A document already in parts,
+        written again every time is left whole, handed back and named in a warning, for the next run. One already in parts,
         one that fits a row, and one written under another regenerable version (refused on read; :meth:`drop_derived`
         clears it) are left as they are. Running it again splits nothing it split before, and two may run at
         once.
 
         :param scopes: The scopes whose documents to split.
-        :return: How many documents of each type were split, summed over the scopes.
+        :return: How many documents of each type were split, summed over the scopes, and each document left whole
+            because another writer changed it every time it was read.
         :raises StorageError: A write failed; the documents split before it stay split, and running it again resumes.
         """
         counts: dict[str, int] = dict.fromkeys(_STORED_IN_PARTS, 0)
+        left_whole: list[DocumentLeftWhole] = []
         for scope_id in scopes:
             for doc_type in _STORED_IN_PARTS:
-                split = sum(
-                    1
-                    for doc_id in list(self._store.iter_by_doc_type(doc_type, scope_id))
-                    if self._split_whole(doc_type, doc_id, scope_id)
-                )
+                split = 0
+                for doc_id in list(self._store.iter_by_doc_type(doc_type, scope_id)):
+                    outcome = self._split_whole(doc_type, doc_id, scope_id)
+                    if outcome == "split":
+                        split += 1
+                    elif outcome == "left_whole":
+                        left_whole.append(DocumentLeftWhole(scope_id=scope_id, doc_type=doc_type, doc_id=doc_id))
                 counts[doc_type] += split
                 if split:
                     log.warning(
                         "split_stored_documents: stored %d %s docs in parts in scope=%s", split, doc_type, scope_id
                     )
-        return counts
+        return DocumentsSplit(counts=counts, left_whole=left_whole)
 
-    def _split_whole(self, doc_type: str, doc_id: str, scope_id: str) -> bool:
-        """Store one document written whole in parts when it exceeds a row's bound; whether it was."""
+    def _split_whole(self, doc_type: str, doc_id: str, scope_id: str) -> Literal["split", "nothing", "left_whole"]:
+        """Store one document written whole in parts when it exceeds a row's bound: whether it was, had nothing to split,
+        or was left whole because another writer changed it every time it was read."""
         for _ in range(_SPLIT_ATTEMPTS):
             row, etag = self._store.get_with_etag(doc_id, scope_id)
             if row is None or row.get("doc_type") != doc_type or MANIFEST_FIELD in row:
-                return False
+                return "nothing"
             if row.get("schema_version") != REGENERABLE_SCHEMA_VERSION:
-                return False
+                return "nothing"
             head, parts = split_document(
                 row, part_doc_type=_part_type(doc_type), head_fields=_STORED_IN_PARTS[doc_type][1]
             )
             if not parts:
-                return False
+                return "nothing"
             written = self._write_parts(doc_type, parts, scope_id)
             try:
                 self._save(head, if_match=etag)
@@ -4569,7 +4574,7 @@ class EvalStorage:
                 continue
             # Another split of the same content may have taken these parts back before the head that names them landed.
             self._put_back_parts(doc_type, doc_id, scope_id, parts)
-            return True
+            return "split"
         log.warning(
             "split_stored_documents: %s %s in scope=%s was written each of the %d times it was read, so it is still "
             "stored whole; run the split again",
@@ -4578,7 +4583,7 @@ class EvalStorage:
             scope_id,
             _SPLIT_ATTEMPTS,
         )
-        return False
+        return "left_whole"
 
     def drop_derived(self, scopes: Iterable[str]) -> DerivedDropped:
         """Delete every derived document in the scopes named — analyses, insights, report plans, snapshots, the parts
@@ -4665,6 +4670,25 @@ class EvalStorage:
 
 
 @dataclass(frozen=True)
+class DocumentLeftWhole:
+    """A document :meth:`EvalStorage.split_stored_documents` left whole: another writer changed it each time it was read,
+    so the split is to be run again."""
+
+    scope_id: str
+    doc_type: str
+    doc_id: str
+
+
+@dataclass(frozen=True)
+class DocumentsSplit:
+    """What :meth:`EvalStorage.split_stored_documents` did: a count of the documents split per type, a type with none at 0,
+    and each document it left whole."""
+
+    counts: dict[str, int]
+    left_whole: list[DocumentLeftWhole]
+
+
+@dataclass(frozen=True)
 class DroppedJudgeProfile:
     """A judge profile :meth:`EvalStorage.drop_derived` deleted, with the runs to record it again from.
 
@@ -4722,6 +4746,8 @@ __all__ = [
     "CassetteStore",
     "DefinitionStore",
     "DerivedDropped",
+    "DocumentLeftWhole",
+    "DocumentsSplit",
     "DroppedJudgeProfile",
     "EvalRunScan",
     "EvalStorage",

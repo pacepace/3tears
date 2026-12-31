@@ -55,7 +55,7 @@ from threetears.evals.kernel.arguments import normalize_blank
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 from threetears.evals.kernel.host.sweepables import CORE_SWEEPABLES
 from threetears.evals.kernel.metrics import RUN_MARGIN_MEASURES, declaration_of, run_margin_refusal
-from threetears.evals.kernel.numbers import format_number, round_half_even, spell_declared
+from threetears.evals.kernel.numbers import cents_up, format_number, round_half_even, spell_declared
 from threetears.evals.kernel.identity import derive_context_identity, variant_levers_of_run
 from threetears.evals.schema.models import (
     DEFAULT_JUDGE_TEMPERATURE,
@@ -443,6 +443,12 @@ class ArmPlan:
     :ivar served_checks: What each provider's model list said of the arm's candidate, judge and simulator models
         (:class:`ServedCheck`), which the engine sets once the plan is made; empty when the host's clients read no
         model list for any of them.
+    :ivar overlays: The arm's overlays with what its launch left open settled, for a kind whose plan settles some of
+        them; the arm is priced, launched and recorded with these in place of the launch's. ``None`` keeps the
+        launch's own.
+    :ivar pinned_overlays: The same as a later launch names them, so that it settles nothing afresh and runs exactly
+        this arm: what a sweep records its arm launches with, since a sequential one's later arms launch hours after
+        they were announced. ``None`` where the launch's own overlays already say it.
     """
 
     case_count: int
@@ -452,6 +458,8 @@ class ArmPlan:
     call_ceiling: CallCeiling | None = None
     call_unpriced: UnpricedCall | None = None
     served_checks: tuple[ServedCheck, ...] = ()
+    overlays: BaseModel | None = None
+    pinned_overlays: BaseModel | None = None
 
     def __post_init__(self) -> None:
         """Refuse a plan of no cases, or one naming no model.
@@ -535,6 +543,10 @@ class ArmPrice:
         range pricer whose upper end is the prediction itself.
     :ivar method_id: The estimator, so two predictions by different methods are never silently compared;
         ``None`` for a pricer that names none.
+    :ivar judging_hold_usd: The largest price ceiling a judge phase asked its run's cap to hold, over the runs the
+        prediction is drawn from (``EvalRun.largest_judging_hold_usd``): what an arm's cap needs beside its spend for
+        its last trial to be judged. It moves no price and no refusal; an estimate names a cap from it. ``None`` where
+        no run says.
     """
 
     predicted_usd: float | None
@@ -543,6 +555,7 @@ class ArmPrice:
     low_usd: float | None = None
     band_high_usd: float | None = None
     method_id: str | None = None
+    judging_hold_usd: float | None = None
 
     def __post_init__(self) -> None:
         """Refuse a negative or non-finite figure, a range out of order, and a blank basis.
@@ -551,7 +564,7 @@ class ArmPrice:
             given without a prediction or out of order (``low <= central <= band high <= predicted``); or ``basis`` is
             blank.
         """
-        for name in ("predicted_usd", "central_usd", "low_usd", "band_high_usd"):
+        for name in ("predicted_usd", "central_usd", "low_usd", "band_high_usd", "judging_hold_usd"):
             value = getattr(self, name)
             if value is not None and not (math.isfinite(value) and value >= 0):
                 raise ValueError(f"a predicted cost is a finite amount, 0 or more; got {name}={value!r}")
@@ -2995,10 +3008,17 @@ async def _planned(
     price_largest_call = launchable.price_largest_call
     if price_largest_call is None:
         return plan
-    priced = await price_largest_call(replace(request, arm_plan=plan))
+    priced = await price_largest_call(_as_planned(request, plan))
     if isinstance(priced, UnpricedCall):
         return replace(plan, call_unpriced=priced)
     return replace(plan, call_ceiling=priced)
+
+
+def _as_planned(request: LaunchRequest, plan: ArmPlan | None) -> LaunchRequest:
+    """The arm carrying its plan, with the overlays the plan settled (:attr:`ArmPlan.overlays`) in place of its own."""
+    if plan is None or plan.overlays is None:
+        return replace(request, arm_plan=plan)
+    return replace(request, arm_plan=plan, overlays=plan.overlays)
 
 
 async def _served_checks(host: LaunchHost, launchable: LaunchableKind, plan: ArmPlan) -> tuple[ServedCheck, ...]:
@@ -3193,6 +3213,7 @@ class ArmVerdict:
     :ivar outcome: What the rule made of it (:data:`ArmOutcome`).
     :ivar refusal: The refusal the launch makes of it, word for word; ``None`` unless ``outcome`` is ``refused``.
     :ivar remedy: What brings the arm under its cap, or names one; set exactly when ``refusal`` is.
+    :ivar host_ceiling_usd: The largest cap a launch may name, the host's own; ``None`` when the host enforces no cap.
     """
 
     described: str
@@ -3204,6 +3225,35 @@ class ArmVerdict:
     outcome: ArmOutcome
     refusal: str | None
     remedy: str | None = None
+    host_ceiling_usd: float | None = None
+
+    @property
+    def judged(self) -> bool:
+        """Whether a judge scores the arm; true for a kind that plans nothing, which does not say."""
+        return self.plan is None or self.plan.judge is not None
+
+    @property
+    def finishing_cap_usd(self) -> float | None:
+        """The smallest cap a run that spends its cap figure is launched under and finishes under, which may be above
+        :attr:`host_ceiling_usd`, the most a launch may name.
+
+        A judged arm's cap must hold, beside that spend, the most one trial's judging could be billed
+        (:attr:`ArmPrice.judging_hold_usd`), and no arm launches under a cap below its largest call's ceiling. ``None``
+        with no prediction, and where no cap would launch the arm: a call nothing can price, or a model its provider
+        does not serve.
+        """
+        plan, predicted = self.plan, self.price.predicted_usd
+        if predicted is None:
+            return None
+        if plan is not None and (
+            plan.call_unpriced is not None or any(check.listed is False for check in plan.served_checks)
+        ):
+            return None
+        held = self.price.judging_hold_usd if self.judged else None
+        needed = predicted if held is None else cents_up(predicted + held)
+        if plan is not None and plan.call_ceiling is not None and plan.call_ceiling.usd > needed:
+            return cents_up(plan.call_ceiling.usd)
+        return needed
 
 
 def _cap_of(request: LaunchRequest) -> tuple[float | None, Literal["chosen", "inherited"] | None]:
@@ -3224,11 +3274,6 @@ def _cap_of(request: LaunchRequest) -> tuple[float | None, Literal["chosen", "in
     if cap is None or origin == "uncapped":
         return None, None
     return cap, origin
-
-
-def _cents_up(usd: float) -> float:
-    """``usd`` rounded up to the next whole cent, so a cap named at it is never below it."""
-    return math.ceil(usd * 100 - 1e-9) / 100
 
 
 #: Why an arm whose one call is priced above its whole cap is refused, as the refusal states it. A run's cap refuses no
@@ -3256,7 +3301,7 @@ def _largest_call_over_cap(
     :param refused: When the refusal is made, in words.
     :return: The refusal and the remedy.
     """
-    needed = _cents_up(ceiling.usd)
+    needed = cents_up(ceiling.usd)
     host_ceiling = request.settings.max_cost_usd
     if ceiling.lower_bound:
         # A floor: the real call carries its transcript on top, so the cap it needs is MORE than this, by an amount
@@ -3285,7 +3330,7 @@ def _largest_call_over_cap(
         f"past it. {_ONE_CALL_PAST_THE_CAP} {refused}"
     )
     room = (
-        f" (${round_half_even(_cents_up(ceiling.usd + price.predicted_usd), 2)} also leaves room for the arm's "
+        f" (${round_half_even(cents_up(ceiling.usd + price.predicted_usd), 2)} also leaves room for the arm's "
         f"{format_number(price.predicted_usd, prefix='$')} cap figure around it)"
         if price.predicted_usd is not None
         else ""
@@ -3338,6 +3383,7 @@ def _judged(request: LaunchRequest, price: ArmPrice) -> ArmVerdict:
             outcome=outcome,
             refusal=refusal,
             remedy=remedy,
+            host_ceiling_usd=None if cap is None else request.settings.max_cost_usd,
         )
 
     if (unserved := _unserved(request)) is not None:
@@ -3422,8 +3468,7 @@ async def _planned_arms(
     :raises ValueError: A plan contradicts what its arm named.
     """
     return [
-        replace(request, arm_plan=await _planned(host, launchable, request, case_count=case_count))
-        for request in requests
+        _as_planned(request, await _planned(host, launchable, request, case_count=case_count)) for request in requests
     ]
 
 
