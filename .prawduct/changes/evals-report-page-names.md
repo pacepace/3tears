@@ -17,7 +17,8 @@ which the example names ("World state: music") and does not print. State is only
 near to it, so a question after it, or a line that opens on a bracket, stays the case's words. JSON cut short inside a nested value reads in words too.
 
 `split_stored_documents` counted a document that another writer changed meanwhile as one with nothing to split. It is read
-again and split, one written every time is named in a warning, and splits and saves of one document may run at once. A `drop_derived` that failed part-way lost which judge
+again and split, one written every time is named in a warning, and splits may run at once, with each other
+and with a save. A `drop_derived` that failed part-way lost which judge
 profiles it had dropped, which nothing makes again but their runs: profiles go last, and each one's runs are logged first.
 
 ## Consumer note

@@ -25,8 +25,9 @@ it cut short is marked.
 **Fixed.** `EvalStorage.split_stored_documents` counted a document that another writer changed meanwhile as one with nothing to
 split, and left it whole. It is read again and split; one written each time it is read is named in a warning. A split that loses
 a race deletes only the parts it wrote and no stored document names, where it could delete those another writer had stored and
-not yet named. Every write of a document in parts looks for them once more after its head is stored, one read of their ids, so
-splits and saves may run at once.
+not yet named. Every write of a document in parts looks for them once more after its head is stored, two small reads. Splits
+may run at once, with each other and with a save of the document. Two saves of different content, or a save and a delete, of one
+document at the same moment may still leave it unreadable, as before; nothing in the engine does either.
 
 **Fixed.** An `EvalStorage.drop_derived` that failed part-way did not say which judge profiles it had deleted, and nothing makes
 one again but the runs it was recorded from. Profiles are deleted last, and each one's runs are logged first.

@@ -234,30 +234,32 @@ def _readable_fields(term: str, text: str) -> list[ExampleField]:
 def _input_fields(text: str) -> list[ExampleField]:
     """What a case asked, as fields in its own order: its words, part by part (a part under a heading by its name, a
     heading with nothing under it as the words it is), and the world state it came with, named by its parts and never
-    printed. An input that is all state or none of it reads as any text does (:func:`_readable_fields`)."""
+    printed. An input with no state, or that is whole and nothing else, reads as any text does
+    (:func:`_readable_fields`)."""
     parts = asked_parts(text)
     if not any(part.state for part in parts):
         return _readable_fields(INPUT_TERM, text)
-    if all(part.state for part in parts):
-        # A case that is nothing but JSON under headings asked in it, so its fields are what there is to read; one that
-        # reads as no field comes back as it is, and is named with the others.
-        bodies = [(part.name, part.body.strip()) for part in parts]
-        read = [
-            field
-            for name, body in bodies
-            for field in _readable_fields(f"{INPUT_TERM} · {name}", body)
-            if field.text != body
-        ]
-        return read or [ExampleField(term=WORLD_STATE_TERM, text=", ".join(name for name, _ in bodies))]
+    # A case that is JSON under headings and nothing else asked in it, so its fields are what there is to read. Cut
+    # short, it may have asked in words the cut took, so its state is named and never passed off as the question.
+    asked_in_json = all(part.state and not part.cut for part in parts)
     fields: list[ExampleField] = []
     named: list[str] = []
     for part, after in zip(parts, [*parts[1:], None], strict=True):
+        said = part.body.strip()
         if part.state:
-            named.append(part.name)
-            if after is None or not after.state:
+            # A part that reads as no field comes back as it is.
+            read = [
+                field
+                for field in _readable_fields(f"{INPUT_TERM} · {part.name}", said if asked_in_json else "")
+                if field.text != said
+            ]
+            fields += read
+            if not read:
+                named.append(part.name)
+            if named and (after is None or not after.state):
                 fields.append(ExampleField(term=WORLD_STATE_TERM, text=", ".join(named)))
                 named = []
-        elif said := part.body.strip():
+        elif said:
             fields += _readable_fields(f"{INPUT_TERM} · {part.name}" if part.name else INPUT_TERM, said)
         elif part.name:
             fields.append(ExampleField(term=INPUT_TERM, text=part.name))

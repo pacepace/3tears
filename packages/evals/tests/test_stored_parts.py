@@ -385,6 +385,36 @@ def test_a_write_whose_parts_are_taken_back_before_its_head_lands_writes_them_ag
     assert same(EvalStorage(store).load_analysis(analysis.id, "uni-1"), analysis)
 
 
+@pytest.mark.parametrize("write", ["split", "save"])
+def test_a_document_deleted_as_its_head_lands_is_not_stored_again(store: DocumentStore, write: str) -> None:
+    """A write looks for its parts once more after its head is stored: with the document deleted meanwhile no head names
+    them, and its text stays gone."""
+    analysis = large_analysis()
+    store.upsert(analysis.to_dict())
+
+    class AfterTheHead:
+        def __getattr__(self, name: str) -> Any:
+            held = getattr(store, name)
+            if name != "upsert":
+                return held
+
+            @wraps(held)
+            def upsert(document: dict[str, Any], **kwargs: Any) -> Any:
+                answer = held(document, **kwargs)
+                if MANIFEST_FIELD in document:
+                    assert EvalStorage(store).delete_analysis(analysis.id, "uni-1")
+                return answer
+
+            return upsert
+
+    storage = EvalStorage(cast(DocumentStore, AfterTheHead()))
+    if write == "split":
+        storage.split_stored_documents(["uni-1"])
+    else:
+        storage.save_analysis(analysis)
+    assert rows(store, "uni-1", "eval_analysis") == [] and rows(store, "uni-1", "eval_analysis_part") == []
+
+
 # --- deletes ---------------------------------------------------------------------------------------------------------
 
 

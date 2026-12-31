@@ -2011,7 +2011,7 @@ class EvalStorage:
         holds the same text), and the head last, so a stored head never names a part that was not written. Then every
         part of the head that the stored head does not name is deleted: the parts of the content it held before, or,
         when the head was not written because one is already stored (``create_only``), the parts this write added. The
-        head's own parts are looked for once more, and any that is gone is written again. A
+        parts the stored head names are looked for once more, and any that is gone is written again. A
         write that fails part way leaves parts no head names, which the next write of the same content reuses and
         :meth:`drop_derived` sweeps.
 
@@ -2033,7 +2033,7 @@ class EvalStorage:
             raise
         self._drop_unnamed_parts(doc_type, head_id, scope_id)
         # A split of the same content that lost its race may have taken these parts back before this head landed.
-        self._write_parts(doc_type, parts, scope_id)
+        self._put_back_parts(doc_type, head_id, scope_id, parts)
 
     def _write_parts(self, doc_type: str, parts: list[dict[str, Any]], scope_id: str) -> list[dict[str, Any]]:
         """Write each of a document's parts that is not already stored, each read through its part model first.
@@ -2093,9 +2093,14 @@ class EvalStorage:
         gone = [part for part in written if part["id"] not in named]
         for part in gone:
             self._store.delete(str(part["id"]), scope_id)
-        if gone:
+        self._put_back_parts(doc_type, head_id, scope_id, gone)
+
+    def _put_back_parts(self, doc_type: str, head_id: str, scope_id: str, parts: list[dict[str, Any]]) -> None:
+        """Write again each of ``parts`` that the head stored under ``head_id`` names and the store no longer holds; none
+        where the document was deleted or replaced meanwhile, whose parts no head would name."""
+        if parts:
             named = self._named_parts(doc_type, head_id, scope_id)
-            self._write_parts(doc_type, [part for part in gone if part["id"] in named], scope_id)
+            self._write_parts(doc_type, [part for part in parts if part["id"] in named], scope_id)
 
     def _named_parts(self, doc_type: str, head_id: str, scope_id: str) -> set[str]:
         """The ids of the parts the head stored under ``head_id`` names; none when no head is stored, or it is whole."""
@@ -4518,7 +4523,8 @@ class EvalStorage:
         read (``if_match``), so it is safe while the engine runs. One written meanwhile is read and split again; one
         written again every time is left whole and named in a warning, for the next run. A document already in parts,
         one that fits a row, and one written under another regenerable version (refused on read; :meth:`drop_derived`
-        clears it) are left as they are. Running it again splits nothing it split before, and two may run at once.
+        clears it) are left as they are. Running it again splits nothing it split before, and two may run at
+        once.
 
         :param scopes: The scopes whose documents to split.
         :return: How many documents of each type were split, summed over the scopes.
@@ -4562,7 +4568,7 @@ class EvalStorage:
                 self._take_back_parts(doc_type, doc_id, scope_id, written)
                 continue
             # Another split of the same content may have taken these parts back before the head that names them landed.
-            self._write_parts(doc_type, parts, scope_id)
+            self._put_back_parts(doc_type, doc_id, scope_id, parts)
             return True
         log.warning(
             "split_stored_documents: %s %s in scope=%s was written each of the %d times it was read, so it is still "

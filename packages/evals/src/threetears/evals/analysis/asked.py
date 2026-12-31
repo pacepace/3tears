@@ -72,12 +72,14 @@ class _AskedPart:
     :ivar text: Its whole text, its heading's line included.
     :ivar body: Its text without its heading's line.
     :ivar json: Whether its body is JSON, whole or cut short, with nothing else in it.
+    :ivar cut: Whether that JSON stops at the mark of a cut, which may have taken words after it too.
     """
 
     name: str
     text: str
     body: str
     json: bool
+    cut: bool
 
     @property
     def state(self) -> bool:
@@ -151,7 +153,9 @@ def asked_parts(text: str) -> list[_AskedPart]:
             following = _HEADING.search(text, body)
             end = following.start() if following is not None else len(text)
         name = heading["name"].strip() if heading is not None else ""
-        parts.append(_AskedPart(name=name, text=text[at:end], body=text[body:end], json=holds_json))
+        marked = bisect_left(cuts, (end, 0)) - 1
+        cut = holds_json and marked >= 0 and cuts[marked][1] > opens and not text[cuts[marked][1] : end].strip()
+        parts.append(_AskedPart(name=name, text=text[at:end], body=text[body:end], json=holds_json, cut=cut))
         at = end
     return parts
 

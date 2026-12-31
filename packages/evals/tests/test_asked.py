@@ -80,6 +80,20 @@ def test_state_is_only_what_reads_as_json(text: str, read: list[tuple[str, bool]
     assert "".join(part.text for part in parts) == text
 
 
+@pytest.mark.parametrize(
+    ("text", "cut"),
+    [
+        ('## room\n{"open": true}\n\n', [False]),
+        ('## room\n{"open": tr…', [True]),
+        ('## room\n{"open": true}…', [True]),
+        ('## room\n{"by": "wait…"}\n\n## log\n{"a...\n\n', [False, True]),
+        ('## room\n{"open": true}\n\nWho shut it…', [False, False]),
+    ],
+)
+def test_a_part_says_whether_its_json_stops_at_a_cut(text: str, cut: list[bool]) -> None:
+    assert [part.cut for part in asked_parts(text)] == cut
+
+
 def test_an_empty_case_has_no_part() -> None:
     assert asked_parts("") == []
 
