@@ -13,8 +13,9 @@ this stupid chicken and egg problem with this test and I'm pretty tired of it bl
 done. We need a better way of doing this so this problem stops without us losing the version protection, let's fix
 the catch22 so this isn't always happening and holding things as red." Landed in
 `packages/enforcement/src/threetears/enforcement/release/growth.py` and
-`.prawduct/changes/growth-gate-bites-at-the-cut.md`: growth under the latest tag's own version is the next bump's to
-answer, and a patch cut over it is still refused. BLD-7QM3's rule (new API ships in a minor) is unchanged.
+`.github/workflows/release.yml` and `.prawduct/changes/growth-gate-bites-at-the-cut.md`: growth under the latest tag's own
+version is the next bump's to answer, a patch cut over it is still refused, and a republish of the tagged version
+refuses it. BLD-7QM3's rule (new API ships in a minor) is unchanged.
 
 **2026-12-31 (the startup loader leaves the root import; testament's path limit).** Asked two numbered questions. (1)
 Build the fix that stops `load_declared_collections` and `declared_collections_loaded` being re-exported from

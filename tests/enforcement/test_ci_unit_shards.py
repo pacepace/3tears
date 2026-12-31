@@ -26,10 +26,12 @@ tests/test_ci_unit_pool_script.py pins the script's own decisions.
 
 from __future__ import annotations
 
+import importlib.util
 import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -875,3 +877,39 @@ def test_a_release_needs_a_verdict_from_both_suites(unit: str, timing: str, gree
 def test_the_release_build_waits_for_check() -> None:
     """``build`` publishes nothing until ``check`` -- and through it every shard -- passed."""
     assert "check" in _needs(_jobs("release.yml")["build"])
+
+
+#: the API-growth gate's test module, whose ``REPUBLISH_ENV`` names the variable a republish sets
+_GROWTH_GATE = "tests/enforcement/test_api_growth_requires_a_minor_bump.py"
+
+
+def test_a_republish_judges_the_released_version_before_it_builds() -> None:
+    """``build`` runs the API-growth gate with the republish variable on a dispatch, before ``uv build``.
+
+    A dispatch publishes an already-tagged version again from main's tree, and only this step judges growth under that
+    version (owner ruling 2026-12-31): fails if the step goes, runs on another event, sets another variable, runs
+    another file, comes after the build, or if the checkout cannot see the tag it compares against.
+    """
+    spec = importlib.util.spec_from_file_location("growth_gate", _REPO_ROOT / _GROWTH_GATE)
+    assert spec is not None and spec.loader is not None
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    steps: list[dict[str, Any]] = _jobs("release.yml")["build"]["steps"]  # type: ignore[assignment]
+    (checkout,) = [step for step in steps if str(step.get("uses", "")).startswith("actions/checkout@")]
+    assert checkout["with"]["fetch-depth"] == 0, "the gate compares against the tag: the checkout needs the history"
+    (judge,) = [step for step in steps if gate.REPUBLISH_ENV in step.get("env", {})]
+    assert judge["if"] == "github.event_name == 'workflow_dispatch'"
+    assert judge["env"][gate.REPUBLISH_ENV] == "1"
+    assert judge["run"].split() == [
+        "uv",
+        "run",
+        "--frozen",
+        "pytest",
+        "-p",
+        "no:cacheprovider",
+        "-m",
+        "release_tags",
+        _GROWTH_GATE,
+    ]
+    (build,) = [step for step in steps if str(step.get("run", "")).startswith("uv build")]
+    assert steps.index(checkout) < steps.index(judge) < steps.index(build)

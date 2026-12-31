@@ -30,10 +30,11 @@ version is bumped, that test names every bound to move. Consumers pin the whole 
 exact version too -- see the matching warning in `14-eng-ai-bot/CLAUDE.md`.
 
 An intra-family API addition ships in a MINOR bump
-(`tests/enforcement/test_api_growth_requires_a_minor_bump.py`). The gate judges the version a tree
-would ship as. Between releases `develop` declares the latest tag's own version, which has shipped
-and cannot ship again, so new API there passes: it is what the next bump must answer. Cutting a
-patch over it is refused on the release branch, naming `minor`.
+(`tests/enforcement/test_api_growth_requires_a_minor_bump.py`). New API under the latest tag's own
+version, as `develop` declares it between releases, passes: it is what the next bump must answer,
+and a patch cut over it is refused on the release branch, naming `minor`. The one run that ships a
+tagged version again, a republish (`release.yml` by dispatch), judges it: its build job refuses a
+tree carrying public API the tag lacks.
 
 So does removing or moving a public name. A sibling already released on the same minor may
 import it, and its bound accepts the patch that dropped it, so pip can pair the two and the

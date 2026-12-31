@@ -11,15 +11,15 @@ at the highest ``vX.Y.Z`` tag against the WORKING TREE. Growth under a declared
 patch on that tag's minor line is a finding. A minor or major bump moves the line,
 so growth there is what the bump is for.
 
-**It judges the version a tree would ship as, never the one already shipped.**
-A tree that still declares the latest tag's own version is between releases: that
-version is on the index and its tag exists, so this tree cannot ship under it
-(``threetears-release release`` refuses a tagged version). Growth there is not a
-finding; it is what the next bump must answer, and the gate judges that bump the
-moment it is declared. A patch declared over growth is refused, so the release
-branch's run refuses a patch cut and names ``minor``. Holding the tagged version
-to its own line instead turned every branch red from the first new name until
-the release was cut, which no branch but the release could fix.
+**The latest release's own version, between releases** (``judge_released_version``).
+A tree that still declares the latest tag's own version is between releases on an
+integration branch, and judging it there turned every branch red from the first
+new name until the release was cut, which no branch but the release could fix. A
+repo that sets ``judge_released_version=False`` for those runs leaves that growth
+to the next bump, which is judged the moment it is declared: a patch declared over
+growth is refused and names ``minor``. The one run that ships a tagged version
+again, a republish, must judge it: there the tree publishes under the tag's
+version, and growth is exactly the v0.24.7 failure. The default judges it.
 
 **The baseline is never optional.** With no tag visible, the gate passes in ONE
 state only: the declared version IS the repo's first release, so nothing was ever
@@ -90,6 +90,9 @@ class ApiGrowthConfig:
     :ptype extractors: Sequence[SurfaceExtractor]
     :param remedy: the command a finding tells the developer to run
     :ptype remedy: str
+    :param judge_released_version: whether growth under the latest tag's own version (no local label) is a finding:
+        True for a run that may publish that version again, False for an integration branch between releases
+    :ptype judge_released_version: bool
     """
 
     repo_root: Path
@@ -99,6 +102,7 @@ class ApiGrowthConfig:
     version_file: str = "pyproject.toml"
     extractors: Sequence[SurfaceExtractor] = field(default_factory=tuple)
     remedy: str = "./scripts/bump-version.sh minor"
+    judge_released_version: bool = True
 
 
 def _working_tree(config: ApiGrowthConfig) -> tuple[dict[str, TreeSurface], list[str]]:
@@ -147,7 +151,8 @@ def _growth_since(
     :ptype now: dict[str, TreeSurface]
     :param shown: the declared version, for the message
     :ptype shown: str
-    :param judged: whether growth is a finding: False for the latest release's own version, which cannot ship again
+    :param judged: whether growth is a finding: False for the latest release's own version on a run that does not
+        publish it again
     :ptype judged: bool
     :return: findings; empty when nothing grew
     :rtype: list[str]
@@ -229,8 +234,8 @@ def api_growth_findings(config: ApiGrowthConfig) -> list[str]:
         if current < tag_version:
             findings.append(f"the version {shown} is BELOW the latest release {tag_name}; versions only move forward.")
         elif current[:2] == tag_version[:2]:
-            # the latest release itself (no label) shipped and cannot ship again: its growth is the next bump's to
-            # answer, though its baseline is still read
-            judged = current != tag_version or labelled
+            # the latest release itself (no label), on a run that will not publish it again: its growth is the next
+            # bump's to answer, though its baseline is still read
+            judged = current != tag_version or labelled or config.judge_released_version
             findings.extend(_growth_since(config, tag_name, now, shown, judged=judged))
     return findings
