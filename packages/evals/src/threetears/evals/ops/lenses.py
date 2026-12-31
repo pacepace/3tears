@@ -558,6 +558,8 @@ class ArmEstimate(EvalBaseModel):
         cent; an arm with no judge needs its cap figure alone. It is never below ``call_ceiling_usd``, under which the
         launch refuses the arm. ``None`` with no prediction, and where no cap would launch the arm. The launch does not
         otherwise hold a cap to it: a smaller one is admitted, and its run may stop before its last trials.
+    :ivar host_ceiling_usd: The largest cap a launch may name, the host's own; ``None`` when the host enforces no cap. An
+        arm whose ``finishing_cap_usd`` is above it is one no launch can name a finishing cap for.
     :ivar finishing_cap_lower_bound: Whether the arm may need more than ``finishing_cap_usd``, by an amount nothing
         says: it is judged, and no run it is priced from recorded what its judging was held at.
     :ivar served_check_skipped: Each served-model check of the arm's candidate, judge or simulator model that could
@@ -585,6 +587,7 @@ class ArmEstimate(EvalBaseModel):
     call_ceiling_estimate: bool = Field(default=False, exclude_if=lambda value: value is False)
     judging_hold_usd: float | None = None
     finishing_cap_usd: float | None = None
+    host_ceiling_usd: float | None = None
     finishing_cap_lower_bound: bool = False
     served_check_skipped: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
 
@@ -1296,6 +1299,7 @@ def _arm_estimate(arm: ArmVerdict, k_runs: int, n_variations: int) -> ArmEstimat
         call_ceiling_estimate=plan is not None and plan.call_ceiling is not None and plan.call_ceiling.estimate,
         judging_hold_usd=held,
         finishing_cap_usd=arm.finishing_cap_usd,
+        host_ceiling_usd=arm.host_ceiling_usd,
         finishing_cap_lower_bound=arm.finishing_cap_usd is not None and arm.judged and held is None,
         served_check_skipped=[
             notice for check in (plan.served_checks if plan is not None else ()) if (notice := check.skipped_notice())
@@ -2140,6 +2144,8 @@ def _finishing_cap_lines(forms: PageForms, arm: ArmEstimate, cap_usd: float | No
     if arm.call_ceiling_usd is not None and arm.call_ceiling_usd > arm.predicted_usd + arm.judging_hold_usd:
         needs = f"the most one of its calls is reserved at, which is more than {needs}"
     line = f"a cap of {figure} lets it finish: {needs}"
+    if arm.host_ceiling_usd is not None and arm.finishing_cap_usd > arm.host_ceiling_usd:
+        line += f"; the host's ceiling is {forms.money_limit(arm.host_ceiling_usd).text}, and a launch cannot name a cap above it"
     if cap_usd is not None and cap_usd < arm.finishing_cap_usd and arm.outcome != "refused":
         line += f"; under its {forms.money_limit(cap_usd).text} cap it may stop before its last trials"
     return under(line, "  ")

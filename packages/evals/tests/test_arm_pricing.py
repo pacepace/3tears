@@ -665,6 +665,16 @@ def test_an_arm_price_refuses_a_range_out_of_order(bad: dict[str, Any], said: st
             id="its largest call needs more than both",
         ),
         pytest.param(
+            3.95,
+            0.05,
+            4.0,
+            (4.03, False),
+            "  a cap of $4.03 lets it finish: the cap figure, and $3.95 for the most one trial's judging was reserved at "
+            "in the runs it is priced from; the host's ceiling is $4.00, and a launch cannot name a cap above it; under "
+            "its $4.00 cap it may stop before its last trials",
+            id="the host's ceiling is below it",
+        ),
+        pytest.param(
             None,
             0.05,
             0.1,

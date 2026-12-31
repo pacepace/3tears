@@ -40,7 +40,7 @@ Decided here, each the builder's inference for the review to show the owner:
 - **The most a phase held is recorded on the run**, since a phase's price needs its transcript, which no estimate has. An estimate reads
   it off the runs it prices from; where none recorded it, the figure is a floor and says so.
 - **A cap the estimate names is one the launch takes**: never below the most one call is reserved at, and none for an arm no cap would
-  launch (from the review).
+  launch (from the review). Above the host's own ceiling, which no launch may pass, it is still named, and the estimate says so.
 - **A sweep records each arm's prompts as it announced them**, so an arm launched hours later asks those, though another config was
   approved meanwhile, and its notices say which arm each is of (from the review).
 

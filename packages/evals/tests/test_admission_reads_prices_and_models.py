@@ -334,6 +334,10 @@ async def test_a_model_the_provider_no_longer_lists_is_refused_by_the_estimate_a
     ) in arm.refusal
     assert "Every call to it would fail" in arm.refusal
     assert "name a model the provider lists" in arm.remedy
+    # No cap launches it, so none is named that would finish it, a call something else could price included.
+    assert arm.plan is not None and arm.price.predicted_usd is not None
+    priced = dataclasses.replace(arm, plan=dataclasses.replace(arm.plan, call_unpriced=None))
+    assert arm.finishing_cap_usd is None and priced.finishing_cap_usd is None
 
     with pytest.raises(ValidationFailedError) as refused:
         await start_run(process.host, **process.arguments(cap), scope_id=TOYHOST_SCOPE)

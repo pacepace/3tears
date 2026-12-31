@@ -3213,6 +3213,7 @@ class ArmVerdict:
     :ivar outcome: What the rule made of it (:data:`ArmOutcome`).
     :ivar refusal: The refusal the launch makes of it, word for word; ``None`` unless ``outcome`` is ``refused``.
     :ivar remedy: What brings the arm under its cap, or names one; set exactly when ``refusal`` is.
+    :ivar host_ceiling_usd: The largest cap a launch may name, the host's own; ``None`` when the host enforces no cap.
     """
 
     described: str
@@ -3224,6 +3225,7 @@ class ArmVerdict:
     outcome: ArmOutcome
     refusal: str | None
     remedy: str | None = None
+    host_ceiling_usd: float | None = None
 
     @property
     def judged(self) -> bool:
@@ -3232,7 +3234,8 @@ class ArmVerdict:
 
     @property
     def finishing_cap_usd(self) -> float | None:
-        """The smallest cap a run that spends its cap figure is launched under and finishes under.
+        """The smallest cap a run that spends its cap figure is launched under and finishes under, which may be above
+        :attr:`host_ceiling_usd`, the most a launch may name.
 
         A judged arm's cap must hold, beside that spend, the most one trial's judging could be billed
         (:attr:`ArmPrice.judging_hold_usd`), and no arm launches under a cap below its largest call's ceiling. ``None``
@@ -3380,6 +3383,7 @@ def _judged(request: LaunchRequest, price: ArmPrice) -> ArmVerdict:
             outcome=outcome,
             refusal=refusal,
             remedy=remedy,
+            host_ceiling_usd=None if cap is None else request.settings.max_cost_usd,
         )
 
     if (unserved := _unserved(request)) is not None:

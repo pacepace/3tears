@@ -33,7 +33,16 @@ from threetears.evals.kernel import (
     ValidationFailedError,
     judge_case_payload,
 )
-from threetears.evals.ops import LaunchArguments, OpsHost, SweepArguments, SweepArm, launch_estimate, sweep_launch
+from threetears.evals.ops import (
+    LaunchArguments,
+    OpsHost,
+    SweepArguments,
+    SweepArm,
+    job_cancel,
+    job_resume,
+    launch_estimate,
+    sweep_launch,
+)
 from threetears.evals.ops.lenses import estimate_text
 from threetears.evals.run import (
     ArmPrice,
@@ -80,6 +89,8 @@ class _RecordingJudge(BoundClientDouble):
     def __init__(self) -> None:
         self.asked: list[tuple[str, str]] = []
         self.on_first_call: Callable[[], None] | None = None
+        #: When set, every call waits here until it is set, so a test can hold a run part-way.
+        self.held: asyncio.Event | None = None
 
     def price_ceiling(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> float | None:
         del system, user, response_format
@@ -93,6 +104,8 @@ class _RecordingJudge(BoundClientDouble):
         if self.on_first_call is not None:
             first, self.on_first_call = self.on_first_call, None
             first()
+        if self.held is not None:
+            await self.held.wait()
         return ToyJudgeCompletion(
             content=json.dumps({"reasoning": "read it", "criteria_scores": {match.group(1): 3}}),
             input_tokens=100,
@@ -416,3 +429,43 @@ async def test_a_sweeps_later_arm_asks_the_prompts_it_was_announced_with_whateve
     assert [run.overlays for run in runs] == [
         {"config_ids": {TRANSCRIPT_DIM_ID: ours.id}, "temperature": temperature} for temperature in (0.0, 1.0)
     ]
+
+
+async def test_a_sweep_taken_up_again_names_the_arm_and_asks_the_prompts_it_was_announced_with() -> None:
+    """Cancelled while its first arm runs, with another config approved before it is taken up: the arm that never
+    launched still asks what the sweep announced, and the take-up says so of that arm."""
+    campaign = off_loop(_Campaign)
+    ours = off_loop(campaign.approve)
+    campaign.judge.held = asyncio.Event()
+    host = OpsHost(launch=campaign.host)
+    (job,) = (
+        await sweep_launch(
+            host,
+            _sweep(
+                SweepArm(model=_MODEL, label="cool", overlays={"temperature": 0.0}),
+                SweepArm(model=_MODEL, label="warm", overlays={"temperature": 1.0}),
+            ),
+            TOYHOST_SCOPE,
+            created_by="agent:test",
+        )
+    ).jobs
+    async with asyncio.timeout(10):
+        while not campaign.judge.asked:
+            await asyncio.sleep(0.01)
+    # The first cancel lets the cells in flight finish: held, they keep the arm running. The second cuts them.
+    await job_cancel(host, job.job_id, TOYHOST_SCOPE)
+    await asyncio.sleep(0.05)
+    await job_cancel(host, job.job_id, TOYHOST_SCOPE)
+    assert (await settled(host, job.job_id)).state == "cancelled"
+    campaign.judge.held.set()
+    async with asyncio.timeout(10):
+        while campaign.host.job_manager.is_task_active(job.job_id.removeprefix("sweep:")):
+            await asyncio.sleep(0.01)
+    off_loop(campaign.approve)
+
+    started = await job_resume(host, job.job_id, TOYHOST_SCOPE)
+
+    (told,) = started.notices
+    assert told.startswith("arm 'warm': The judge is asked with ") and f"{TRANSCRIPT_DIM_ID} ('{ours.id}')" in told
+    runs = await _swept(campaign, job.job_id, job.target_id)
+    assert [run.overlays["config_ids"] for run in runs] == [{TRANSCRIPT_DIM_ID: ours.id}] * 2

@@ -440,7 +440,8 @@ unspent. Each run records the largest hold its judging asked for (`EvalRun.large
 estimate adds the largest of the runs it is priced from to the cap figure: `finishing_cap_usd`. It says so, and says
 when the launch's own cap is below it: `a cap of $0.31 lets it finish: ...`. The figure is never below the most one
 call is reserved at, since a launch refuses a smaller cap than that, and it is left out for an arm no cap would launch
-(a call nothing can price). Where no run it is priced from recorded a hold (runs stored before this was recorded, run
+(a call nothing can price). It can be above the host's own ceiling (`host_ceiling_usd`), which a launch cannot raise, and
+the estimate says so. Where no run it is priced from recorded a hold (runs stored before this was recorded, run
 uncapped or lost), the figure leaves judging out and `finishing_cap_lower_bound` is true: the arm may need more, by an
 amount nothing says yet. The launch refuses nothing on it: a smaller cap is admitted, and bounds the run as any cap
 does.
