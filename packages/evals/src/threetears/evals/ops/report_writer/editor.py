@@ -218,7 +218,8 @@ class Review:
         ``must_fix`` that a review carries at ``should_fix``, since downgraded is not resolved. Any other
         ``should_fix`` blocks nothing, a round-1 one included: it sends the report back while revisions remain
         (:attr:`settles`), and then it is stored listed open, never a draft. Nor does a finding that reverses one of
-        the editor's own (``ReportFinding.reverses``), at either severity: the analyst did what the editor asked."""
+        the editor's own (``ReportFinding.reverses``), at either severity (owner ruling 2026-12-31): the analyst did
+        what the editor asked."""
         return tuple(
             finding
             for finding in self.findings
