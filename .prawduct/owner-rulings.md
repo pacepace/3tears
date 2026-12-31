@@ -6,6 +6,12 @@
      earlier one is a new entry naming the one it replaces, by its date and subject, never by
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
+**2026-12-31 (#1447's branch is brought up to evals/main).** Told that the branch of #1447 was 9 commits behind `evals/main`
+(`fbb572ad4`), so that its maintainer would review it without the day's fixes, and asked "May I bring #1447, the PR that takes
+evals into `develop`, up to date with this push?", with yes recommended and the note that it is a plain push that merges
+nothing: "Yes". The question's wording is the session's. Not covered: a merge of #1447 or any other pull request, a push to
+`develop` or `main`, a version bump, or a tag.
+
 **2026-12-31 (a finding that reverses the editor's own earlier one keeps blocking nothing).** Told that the 2026-11-09 ruling
 says every `must_fix` blocks, that the code on `evals/main` excepts one that reverses advice the writer had followed (the
 report is stored finished, with that finding listed open), and that the alternative is one more revision and a fourth paid
