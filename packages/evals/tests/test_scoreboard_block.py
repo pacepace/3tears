@@ -8,6 +8,7 @@ reads per the count its row names, saying so where only part of an arm's calls w
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pytest
@@ -62,10 +63,9 @@ def _first_arm(block: RenderedBlock) -> dict[str, str]:
     return {str(row.cells[1]): str(row.cells[2]) for row in block.rows if str(row.cells[0]) == first}
 
 
-def _chart(held: ReportInput, kind: str, measures: list[str]) -> Any:
-    planned = PlannedChart.model_validate(
-        {"kind": kind, "title": "", "query": _query(measures=measures), "reference": [], "emphasis": ""}
-    )
+def _chart(held: ReportInput, kind: str, measures: list[str], aspect: str = "") -> Any:
+    query = _query(measures=measures, aspect=aspect)
+    planned = PlannedChart.model_validate({"kind": kind, "title": "", "query": query, "reference": [], "emphasis": ""})
     spec, faults = complete_chart(planned, held, "block", forms=PageForms.of(held))
     assert not faults, faults
     drawn = resolve_chart(
@@ -107,6 +107,36 @@ def test_a_cost_priced_on_part_of_an_arm_s_calls_says_so() -> None:
     said = [" ".join(str(cell) for cell in row.cells) for row in block.rows]
     assert "85 of 90 calls priced" in said[0]
     assert not any("calls priced" in line for line in said[1:])
+
+
+def _priced_said(held: ReportInput, aspect: str) -> dict[str, set[str]]:
+    """What each surface of one query over the scoreboard's cost says of the calls it priced."""
+    surfaces = {
+        "table": str(_table(held, measures=["reply_cost_usd"], aspect=aspect).rows),
+        "bars": str(_chart(held, "bars", ["reply_cost_usd"], aspect).rows),
+        "scatter": str(_chart(held, "scatter_frontier", ["reply_cost_usd", "passed"], aspect).points),
+    }
+    return {surface: set(re.findall(r"\d+ of \d+ calls priced", said)) for surface, said in surfaces.items()}
+
+
+def test_every_surface_counts_the_priced_calls_of_the_row_it_draws() -> None:
+    """An aspect's own scoreboard has its own pricing, and one with none is drawn off the input's: the count beside a
+    cost is that row's, so a table and a chart of one query cannot contradict each other."""
+    lead = _held(priced=85)
+    bare = fixture_inputs()["r5"].aspects[0]
+    own = bare.model_copy(update={"scoreboard": dict(_held(priced=40).scoreboard)})
+    assert _priced_said(lead.model_copy(update={"aspects": [own]}), own.id) == dict.fromkeys(
+        ("table", "bars", "scatter"), {"40 of 90 calls priced"}
+    )
+    other = bare.model_copy(update={"id": "manners"})
+    assert _priced_said(lead.model_copy(update={"aspects": [bare, other]}), other.id) == dict.fromkeys(
+        ("table", "bars", "scatter"), {"85 of 90 calls priced"}
+    )
+
+
+def test_a_cost_cents_say_too_little_of_per_thousand_reads_per_million() -> None:
+    block = _table(_held(replies=(0.0000004, 0.0000009)), measures=["reply_cost_usd"])
+    assert {str(row.cells[1]) for row in block.rows} == {"Cost per 1,000,000 replies"}
 
 
 @pytest.mark.parametrize("measures", [["ran", "passed"], ["passed", "failed"]])

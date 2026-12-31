@@ -37,7 +37,7 @@ from typing import NamedTuple
 
 from threetears.evals.kernel.numbers import CENT, TEN_CENTS, format_number, group_thousands, spell_dollars
 from threetears.evals.analysis.costs import COUNT_SPELLINGS, REPLIES, per_noun
-from threetears.evals.analysis.report_input import ReportInput
+from threetears.evals.analysis.report_input import ReportInput, ScoreboardRow
 from threetears.evals.analysis.report_margins import aspect_board
 
 __all__ = [
@@ -52,6 +52,7 @@ __all__ = [
     "per_noun",
     "per_one",
     "priced_in_part",
+    "priced_words",
     "typed_after",
     "typed_counts",
 ]
@@ -99,7 +100,16 @@ def priced_in_part(report_input: ReportInput, arm: str, aspect: str | None = Non
         None for the lead aspect's, the input's own.
     :return: The words, or None.
     """
-    row = aspect_board(report_input, aspect).get(arm)
+    return priced_words(aspect_board(report_input, aspect).get(arm))
+
+
+def priced_words(row: ScoreboardRow | None) -> str | None:
+    """What a scoreboard row says of a cost that counts only part of its arm's calls (:func:`priced_in_part`), for a
+    surface that holds the row the cost is read off.
+
+    :param row: The row; None for an arm with none.
+    :return: The words, or None.
+    """
     pricing = row.pricing if row is not None else None
     if (
         pricing is None

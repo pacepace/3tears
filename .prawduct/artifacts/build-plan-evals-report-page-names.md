@@ -28,7 +28,10 @@ Not here: LangChain refusing a setting before the negotiation runs is #965; one 
 Decided here, each the builder's inference for the review to show the owner:
 
 - **No new name a host reads and no new field.** The two functions of `analysis/asked.py` serve this package alone. Both sweeps keep their signatures and results; what a caller cannot be handed is logged.
-- **The state is recognised by the rule the trial records already use** (a `## <name>` part whose body opens on JSON), now in one module.
+- **State is only what reads as JSON under a heading**, whole or as far as a cut left it, in one module the trial records use too.
+  Their old rule (a part whose body opens on a bracket) folded a part and lost nothing; a card leaves state out, so the rule must
+  not take a speaker's line (`[User] …`), a question after the JSON, or a heading inside a string for it. Everything else is
+  printed, the line that introduces a state among it.
 - **A stored analysis is not changed.** One frozen before this holds no more of its case than it did: its card names the state's parts
   and drops the JSON; the case's words show once it is generated again. No fingerprint in use reads the kept text.
 - **A cut number is left out of a card**, never printed short: `165…` is no figure of the case.

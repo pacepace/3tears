@@ -721,6 +721,26 @@ def test_a_drop_that_fails_before_the_profiles_leaves_every_profile_for_the_next
     assert dropped.judge_profiles == [DroppedJudgeProfile(scope_id="a-scope", profile_id="jp-1", run_ids=["run-a"])]
 
 
+def test_a_profile_recorded_while_a_drop_runs_is_not_deleted_unsaid() -> None:
+    storage, store = memory_storage()
+    store.upsert(_profile_row("jp-1", "uni-1", ["run-a"]))
+
+    class Recording:
+        """The store, with a profile recorded as the drop reads the ones it found."""
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(store, name)
+
+        def get(self, doc_id: str, scope_id: str) -> dict[str, Any] | None:
+            store.upsert(_profile_row("jp-2", "uni-1", ["run-b"]))
+            return store.get(doc_id, scope_id)
+
+    dropped = EvalStorage(cast(DocumentStore, Recording())).drop_derived(["uni-1"])
+    assert [profile.profile_id for profile in dropped.judge_profiles] == ["jp-1"]
+    assert dropped.counts["eval_judge_profile"] == 1
+    assert store.get("jp-1", "uni-1") is None and store.get("jp-2", "uni-1") is not None
+
+
 def test_a_drop_that_fails_among_the_profiles_has_logged_the_runs_of_each_one_gone(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

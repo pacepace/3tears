@@ -119,18 +119,26 @@ def test_the_examples_table_details_column_holds_no_json() -> None:
     [
         (
             '{"world": {"place": "Kairo", "weather": {"sky": "clear", "temp": 18}, "notes": "the listener has be…',
-            [("Input · world", "place Kairo; weather sky clear; temp 18; notes the listener has be")],
+            [("Input · world", "place Kairo; weather sky clear; temp 18; notes the listener has be…")],
         ),
         (
             '[{"role": "user", "content": "Something softer?"}, {"role": "assis…',
-            [("Input", "role user; content Something softer?, role assis")],
+            [("Input", "role user; content Something softer?, role assis…")],
         ),
         (
             '{"world": "{\\"place\\": \\"Kairo\\"}", "asked": "Something softer?"}',
             [("Input · world", "place Kairo"), ("Input · asked", "Something softer?")],
         ),
         ('{"city": "Oslo", "guests": 16…', [("Input · city", "Oslo")]),
+        ('{"city": "Oslo", "lat": 59.…', [("Input · city", "Oslo")]),
+        ('{"city": "Oslo", "size": 1e…', [("Input · city", "Oslo")]),
         ('{"city": "Oslo", "open": tr…', [("Input · city", "Oslo")]),
+        ('{"city": "Oslo", "sign": "No parking \\u201', [("Input · city", "Oslo"), ("Input · sign", "No parking …")]),
+        ('{"city": "Oslo", "sign": "Go \\ud83d\\ude…', [("Input · city", "Oslo"), ("Input · sign", "Go …")]),
+        (
+            '{"city": "Oslo", "tree": [[[[[[[[[1]]]]]]]]], "asked": "Where can I park?"}',
+            [("Input · city", "Oslo"), ("Input · asked", "Where can I park?")],
+        ),
         ('{"city": "Oslo"}\nWhere can I park?', [("Input", "Where can I park?"), ("Input · city", "Oslo")]),
         ("[1] says parking is free. Is it?", [("Input", "[1] says parking is free. Is it?")]),
         ("[User] Where can I park?", [("Input", "[User] Where can I park?")]),
@@ -140,7 +148,12 @@ def test_the_examples_table_details_column_holds_no_json() -> None:
         "a-list-cut-short",
         "json-held-as-a-string",
         "a-cut-number-is-no-figure",
+        "a-number-cut-at-its-point",
+        "a-number-cut-at-its-exponent",
         "a-cut-word-is-no-value",
+        "a-string-cut-inside-an-escape",
+        "a-string-cut-inside-a-pair-of-escapes",
+        "a-value-nested-past-what-is-read",
         "words-after-an-object",
         "a-numbered-note",
         "a-named-speaker",
@@ -168,14 +181,45 @@ _CASE = (
 
 def test_an_example_shows_what_its_case_asked_and_names_the_world_it_came_with() -> None:
     assert [(field.term, field.text) for field in _input_fields(_CASE)] == [
-        ("Input · Jules", "what time is it?"),
+        ("Input", "The world as it stood before the persona's first turn:"),
         ("World state", "music"),
+        ("Input · Jules", "what time is it?"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("text", "read"),
+    [
+        (
+            '## room\n{"open": true}\n\n## Talk\n[User] Where can I park?',
+            [("World state", "room"), ("Input · Talk", "[User] Where can I park?")],
+        ),
+        (
+            '## Store\n{"hours": "9-5"}\n\nAre you open on Sunday?',
+            [("World state", "Store"), ("Input", "Are you open on Sunday?")],
+        ),
+        (
+            'Are you open on Sunday? Answer from the hours:\n\n## Store\n{"hours": "9-5"}',
+            [("Input", "Are you open on Sunday? Answer from the hours:"), ("World state", "Store")],
+        ),
+        (
+            '## Store\n{"hours": "9-5"}\n\n## room\n{"open": true}\n\n## What time is it?',
+            [("World state", "Store, room"), ("Input", "What time is it?")],
+        ),
+        ("## Jules\n[sighs] what time is it?", [("Input", "## Jules\n[sighs] what time is it?")]),
+    ],
+    ids=["a-named-speaker", "after-the-state", "a-question-that-introduces-it", "a-heading-alone", "no-state-at-all"],
+)
+def test_an_example_leaves_out_nothing_its_case_asked(text: str, read: list[tuple[str, str]]) -> None:
+    assert [(field.term, field.text) for field in _input_fields(text)] == read
 
 
 def test_an_example_frozen_with_its_words_cut_off_names_its_world_and_prints_no_json() -> None:
     """What a snapshot froze before a case's words were kept first: the world alone, cut inside it."""
-    assert [(field.term, field.text) for field in _input_fields(_CASE[:100] + "…")] == [("World state", "music")]
+    assert [(field.term, field.text) for field in _input_fields(_CASE[:100] + "…")] == [
+        ("Input", "The world as it stood before the persona's first turn:"),
+        ("World state", "music"),
+    ]
 
 
 def _plans_with_examples() -> list[tuple[str, str, str]]:

@@ -50,7 +50,6 @@ from typing import Literal, NamedTuple
 
 from threetears.evals.analysis.quantities import MONEY
 from threetears.evals.analysis.report.keys.names import arms_shown
-from threetears.evals.analysis.report.cost_unit import priced_in_part
 from threetears.evals.analysis.report.blocks import ChartBlock
 from threetears.evals.analysis.report.charts import (
     BarsChart,
@@ -85,6 +84,7 @@ from threetears.evals.analysis.report.parts.charting import (
     figure_kind,
     floor_rate,
     money_words,
+    priced_share,
     scoreboard_words,
     misses_line,
     missing_note,
@@ -199,7 +199,7 @@ def _declared_level(context: ChartContext, keys: Iterable[str]) -> str:
 def _priced_part(context: ChartContext, arm: str, drawn: Quantity) -> str:
     """What a money figure of an arm whose cost counts only part of its calls says beside it: `` (850 of 897 calls
     priced)``; empty for any other figure."""
-    share = priced_in_part(context.report_input, arm) if drawn.unit == MONEY and arm else None
+    share = priced_share(context, arm) if drawn.unit == MONEY and arm else None
     return f" ({share})" if share is not None else ""
 
 
@@ -222,7 +222,7 @@ def _dot(
     tip = [label, said.text]
     if interval is not None:
         tip[1] += f", {forms.chart_interval(*interval, drawn, measure=measure, kind=kind).beside}"
-    share = priced_in_part(context.report_input, arm) if drawn.unit == MONEY and arm else None
+    share = priced_share(context, arm) if drawn.unit == MONEY and arm else None
     if share is not None:
         # A cost over part of the arm's calls is a smaller total, never stated bare.
         tip[1] += f" ({share})"

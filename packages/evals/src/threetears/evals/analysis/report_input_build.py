@@ -61,7 +61,7 @@ from typing import Any, Literal
 
 from threetears.evals.analysis.also_graded import also_graded
 from threetears.evals.analysis.arms import writer_arms
-from threetears.evals.analysis.asked import cut_asked
+from threetears.evals.analysis.asked import asked_parts, cut_asked
 from threetears.evals.analysis.bundle.caps import capped_text
 from threetears.evals.analysis.bundle.comparisons import described_measures, unread_ends
 from threetears.evals.analysis.bundle.schema import (
@@ -1478,7 +1478,7 @@ class _Builder:
         reason = _reason(trial, primary, aspect)
         text = _unescaped(trial.excerpt)
         cut = text[:EXAMPLE_EXCERPT_CHARS] if at == "start" else _failure_excerpt(text, reason, EXAMPLE_EXCERPT_CHARS)
-        asked = _unescaped(trial.first_input) if inputs else ""
+        asked = _asked_unescaped(trial.first_input) if inputs else ""
         return Example(
             trial=self.trial_ids.get((aspect.aspect, trial.trial_id), trial.trial_id),
             case=trial.case_label,
@@ -2009,6 +2009,12 @@ def _unescaped(text: str) -> str:
         return match.group(0) if any(0xD800 <= ord(char) <= 0xDFFF for char in decoded) else decoded
 
     return _ESCAPE.sub(one, text)
+
+
+def _asked_unescaped(text: str) -> str:
+    """What a case asked with the escapes in its own words read (:func:`_unescaped`), and any JSON in it as written: an
+    escape there is the JSON's own, and read early it breaks the JSON and turns a line of a string into a heading."""
+    return "".join(part.text if part.json else _unescaped(part.text) for part in asked_parts(text))
 
 
 def _distinct_cases_first[T: tuple[AnalysisContextBundle, TrialRow]](held: Sequence[T]) -> list[T]:

@@ -9,17 +9,21 @@ packages (bumped in lock-step).
 ### evals: a report's scoreboard table and examples read in words
 
 **Fixed.** A report's scoreboard table named its rows by the fields they are held in and printed its cost per reply ("Reply
-cost usd 0.003693", "Unread pass checks 0"). Its rows are named in words, and its cost reads per 1,000 replies wherever cents
-say too little of one reply, as in the page's other tables. A cost read off part of an arm's calls says so. Bars and scatters
-over the scoreboard use the same names.
+cost usd 0.003693", "Unread pass checks 0"). Its rows are named in words, and its cost reads per 1,000 replies, or per
+1,000,000 where cents say too little even there, as in the page's other tables. A cost read off part of an arm's calls says so.
+Bars and scatters over the scoreboard use the same names, and count the priced calls of the aspect they draw, where they
+counted the lead aspect's.
 
 **Fixed.** An example opened on the world state its host had written into the case, as raw JSON, and left out what the case
 asked. A bundle keeps the first 500 characters of a case, and the state came first. The case's own words are now kept before the
-state, and the example prints them and names the state's parts ("World state: music"). An input that is JSON cut short inside a
-nested value reads in words too, and a number the cut may have shortened is left out.
+state, and the example prints them and names the state's parts ("World state: music"). State is only what reads as JSON under a
+heading: a question after it, or a line that opens on a bracket (`[User] …`), is the case's words, on a trial's record too. An
+input that is JSON cut short inside a nested value reads in words, a number the cut may have shortened is left out, and a string
+it cut short is marked.
 
 **Fixed.** `EvalStorage.split_stored_documents` counted a document that another writer changed meanwhile as one with nothing to
-split, and left it whole. It is read again and split; one written each time it is read is named in a warning.
+split, and left it whole. It is read again and split; one written each time it is read is named in a warning. A split that loses
+a race deletes only the parts it wrote, where it could delete those another writer had stored and not yet named.
 
 **Fixed.** An `EvalStorage.drop_derived` that failed part-way did not say which judge profiles it had deleted, and nothing makes
 one again but the runs it was recorded from. Profiles are deleted last, and each one's runs are logged first.

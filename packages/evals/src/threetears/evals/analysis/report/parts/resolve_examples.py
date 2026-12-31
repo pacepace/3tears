@@ -15,6 +15,7 @@ An input is what the case asked, in its own words. The world state a host wrote 
 from __future__ import annotations
 
 import json
+import re
 from typing import Final, NamedTuple
 
 from threetears.evals.analysis.asked import asked_parts
@@ -48,11 +49,20 @@ _VALUE_CHARS = 80
 #: The mark a cut value ends on.
 _CUT = "…"
 
-#: How deep a JSON value is read: past it a value says nothing a card has room for.
+#: How deep a JSON value is read: past it a value says nothing a card has room for, and is passed over.
 _DEPTH_READ = 8
 
 #: What stands between JSON's tokens.
 _BLANK = " \t\r\n"
+
+#: What of a number may be left behind where a cut ended it: ``59.…`` reads as 59 and may be 59.9139.
+_NUMBER_MARKS = "0123456789+-.eE" + _CUT
+
+#: Half of a character written as two escapes, which a cut can leave alone and no page can print.
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+#: The longest escape a cut can end inside: ``\\u201`` is five characters of six.
+_ESCAPE_CUT = 5
 
 #: JSON's words, any of which a cut can end inside.
 _LITERALS = ("true", "false", "null")
@@ -78,7 +88,9 @@ def _said(value: object) -> str:
     if isinstance(value, str):
         # A string holding JSON (a payload stored as text) reads as what it holds.
         opened = _opened(value)
-        return value if opened is None or opened.after or not opened.value else _said(opened.value)
+        if opened is None or opened.after or not opened.value:
+            return _LONE_SURROGATE.sub("", value)
+        return _said(opened.value)
     if value is None:
         return ""
     if isinstance(value, bool):
@@ -99,6 +111,19 @@ def _past(text: str, at: int, marks: str) -> int:
     return at
 
 
+def _partial(text: str) -> str:
+    """A JSON string the text ends inside, from after its quote: as far as it reads, its cut marked."""
+    kept = text.rstrip(_BLANK + _CUT)
+    for dropped in range(min(_ESCAPE_CUT, len(kept)) + 1):
+        try:
+            said, _ = _DECODER.raw_decode(f'"{kept[: len(kept) - dropped]}"')
+        except json.JSONDecodeError:
+            # NOSILENT: the cut ended inside an escape; one character less may read.
+            continue
+        return f"{said}{_CUT}"
+    return kept + _CUT
+
+
 def _scalar(text: str, at: int) -> tuple[object, int, bool]:
     """The JSON string, number or word at ``at``, where reading stopped, and whether it is whole. The text is an excerpt
     cut where the snapshot was frozen, so its last value may be partial: a string is kept as far as it goes, and a cut
@@ -108,10 +133,10 @@ def _scalar(text: str, at: int) -> tuple[object, int, bool]:
     except json.JSONDecodeError:
         # NOSILENT: a value cut short is what an excerpt ends on; what of it reads is returned as not whole.
         if text[at : at + 1] == '"':
-            return text[at + 1 :].rstrip(_CUT), len(text), False
+            return _partial(text[at + 1 :]), len(text), False
         left = text[at:].rstrip(_CUT)
         return _NOTHING, len(text) if any(word.startswith(left) for word in _LITERALS) else at, False
-    if isinstance(value, int | float) and not isinstance(value, bool) and not text[end:].rstrip(_CUT):
+    if isinstance(value, int | float) and not isinstance(value, bool) and not text[end:].strip(_NUMBER_MARKS):
         return _NOTHING, len(text), False
     return value, end, True
 
@@ -124,7 +149,12 @@ def _read(text: str, at: int, depth: int = 0) -> tuple[object, int, bool]:
     if opens not in ("{", "["):
         return _scalar(text, at)
     if depth == _DEPTH_READ:
-        return _NOTHING, at, False
+        try:
+            _, end = _DECODER.raw_decode(text, at)
+        except json.JSONDecodeError:
+            # NOSILENT: cut short this deep, so nothing after it reads either.
+            return _NOTHING, at, False
+        return _NOTHING, end, True
     pairs: dict[str, object] = {}
     items: list[object] = []
     held: object = pairs if opens == "{" else items
@@ -202,20 +232,25 @@ def _readable_fields(term: str, text: str) -> list[ExampleField]:
 
 
 def _input_fields(text: str) -> list[ExampleField]:
-    """What a case asked, as fields: its own words, part by part (a part under a heading by its name), then the world
-    state it came with, named by its parts and never printed. Words that only introduce the state (``The world as it
-    stood:``) say nothing without it and are left out; an input with no state reads as any text does
-    (:func:`_readable_fields`)."""
+    """What a case asked, as fields in its own order: its words, part by part (a part under a heading by its name, a
+    heading with nothing under it as the words it is), and the world state it came with, named by its parts and never
+    printed. An input with no state reads as any text does (:func:`_readable_fields`)."""
     parts = asked_parts(text)
     if not any(part.state for part in parts):
         return _readable_fields(INPUT_TERM, text)
     fields: list[ExampleField] = []
+    named: list[str] = []
     for part, after in zip(parts, [*parts[1:], None], strict=True):
-        said = part.body.strip()
-        if part.state or (said.endswith(":") and after is not None and after.state):
-            continue
-        fields += _readable_fields(f"{INPUT_TERM} · {part.name}" if part.name else INPUT_TERM, said)
-    return [*fields, ExampleField(term=WORLD_STATE_TERM, text=", ".join(part.name for part in parts if part.state))]
+        if part.state:
+            named.append(part.name)
+            if after is None or not after.state:
+                fields.append(ExampleField(term=WORLD_STATE_TERM, text=", ".join(named)))
+                named = []
+        elif said := part.body.strip():
+            fields += _readable_fields(f"{INPUT_TERM} · {part.name}" if part.name else INPUT_TERM, said)
+        elif part.name:
+            fields.append(ExampleField(term=INPUT_TERM, text=part.name))
+    return fields
 
 
 def _place(context: ChartContext, stratum: str, aspect: str | None) -> str:

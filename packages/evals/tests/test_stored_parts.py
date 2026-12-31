@@ -264,6 +264,34 @@ def test_a_split_that_loses_one_race_splits_what_the_winner_wrote(
     assert not [record for record in caplog.records if "still stored whole" in record.getMessage()]
 
 
+def test_a_split_that_loses_a_race_leaves_the_parts_another_writer_has_not_named_yet(store: DocumentStore) -> None:
+    """A writer stores its parts first and the head that names them last: a split whose own write is refused between
+    the two deletes what it wrote and nothing of the other's, or that document would never read again."""
+    analysis = large_analysis()
+    store.upsert(analysis.to_dict())
+    other = analysis.model_copy(update={"created_by": "test:another-writer"})
+    aside = InMemoryDocumentStore()
+    EvalStorage(aside).save_analysis(other)
+    (head,) = rows(aside, "uni-1", "eval_analysis")
+    others = rows(aside, "uni-1", "eval_analysis_part")
+    assert MANIFEST_FIELD in head and others
+
+    class PartsFirst(_Racing):
+        """Another writer's parts stored in the first race, its head still to come."""
+
+        def get_with_etag(self, doc_id: str, scope_id: str) -> tuple[dict[str, Any] | None, str | None]:
+            if self.left:
+                for part in others:
+                    self.inner.upsert(part)
+            return super().get_with_etag(doc_id, scope_id)
+
+    racing = EvalStorage(cast(DocumentStore, PartsFirst(store, times=1000)))
+    assert racing.split_stored_documents(["uni-1"])["eval_analysis"] == 0
+    assert {part["id"] for part in rows(store, "uni-1", "eval_analysis_part")} == {part["id"] for part in others}
+    store.upsert(head)
+    assert same(EvalStorage(store).load_analysis(analysis.id, "uni-1"), other)
+
+
 # --- deletes ---------------------------------------------------------------------------------------------------------
 
 

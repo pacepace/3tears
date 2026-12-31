@@ -2032,22 +2032,23 @@ class EvalStorage:
             raise
         self._drop_unnamed_parts(doc_type, head_id, scope_id)
 
-    def _write_parts(self, doc_type: str, parts: list[dict[str, Any]], scope_id: str) -> None:
+    def _write_parts(self, doc_type: str, parts: list[dict[str, Any]], scope_id: str) -> list[str]:
         """Write each of a document's parts that is not already stored, each read through its part model first.
 
         A part's id names its head, its content's digest and its place, so a part stored under the id holds the same
         text: rewriting an unchanged document writes no part, and a write retried after a failure part way writes only
-        the parts it did not reach.
+        the parts it did not reach. Returns the ids of the parts it wrote.
         """
         if not parts:
-            return
+            return []
         part_type = _part_type(doc_type)
         wanted = [str(part["id"]) for part in parts]
         held = {str(row["id"]) for row in self._store.get_many(part_type, wanted, scope_id, keep=("id",))}
         part_model = _STORED_IN_PARTS[doc_type][0]
-        for part in parts:
-            if part["id"] not in held:
-                self._save(part_model.model_validate(part).to_dict())
+        unheld = [part for part in parts if part["id"] not in held]
+        for part in unheld:
+            self._save(part_model.model_validate(part).to_dict())
+        return [str(part["id"]) for part in unheld]
 
     def _joined(self, row: dict[str, Any], scope_id: str) -> dict[str, Any]:
         """A stored row of a type stored in parts, as the whole document its model reads: itself when stored whole, else
@@ -4498,7 +4499,8 @@ class EvalStorage:
         read (``if_match``), so it is safe while the engine runs. One written meanwhile is read and split again; one
         written again every time is left whole and named in a warning, for the next run. A document already in parts,
         one that fits a row, and one written under another regenerable version (refused on read; :meth:`drop_derived`
-        clears it) are left as they are. Running it again splits nothing it split before.
+        clears it) are left as they are. Running it again splits nothing it split before. Run one at a time: two at
+        once write the same parts, and one that loses a race would delete them under the other.
 
         :param scopes: The scopes whose documents to split.
         :return: How many documents of each type were split, summed over the scopes.
@@ -4532,13 +4534,15 @@ class EvalStorage:
             )
             if not parts:
                 return False
-            self._write_parts(doc_type, parts, scope_id)
+            written = self._write_parts(doc_type, parts, scope_id)
             try:
                 self._save(head, if_match=etag)
             except ConflictError:
-                # Written since the read: the document stored now names its own parts, and the ones written here go. It
-                # may still be whole (archiving one rewrites a field), so it is read again.
-                self._drop_unnamed_parts(doc_type, doc_id, scope_id)
+                # Written since the read, so the parts written here go, and only those: another writer may have stored
+                # its own and not yet the head that names them. The document may still be whole (archiving one rewrites
+                # a field), so it is read again.
+                for part_id in written:
+                    self._store.delete(part_id, scope_id)
                 continue
             return True
         log.warning(
@@ -4596,7 +4600,10 @@ class EvalStorage:
                             profile.run_ids,
                         )
                     profiles += held
-                dropped = self._delete_every(doc_type, scope_id)
+                    # Those read here and no other: one recorded since is of this build, and nobody was told its runs.
+                    dropped = sum(1 for profile in held if self._store.delete(profile.profile_id, scope_id))
+                else:
+                    dropped = self._delete_every(doc_type, scope_id)
                 counts[doc_type] += dropped
                 if dropped:
                     log.warning("drop_derived: dropped %d %s docs from scope=%s", dropped, doc_type, scope_id)
