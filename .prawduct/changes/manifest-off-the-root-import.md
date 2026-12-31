@@ -17,4 +17,6 @@ A lazy re-export was not taken: from reading testament's recorder, the edge it w
 ## Consumer note
 
 Breaking. Import both names from `threetears.core.collections.manifest`. The path exists in the releases consumers pin
-now, so the change can land there first. Known users of the old path: the 14-eng-ai-bot hub and scriob.
+now, so the change can land there first. To change: the 14-eng-ai-bot hub, the SDK (14-eng-ai-bot-agents) and scriob.
+It ships in a minor: the released registry and agent-tools import the old path, and their bound accepts any patch of
+their own minor.

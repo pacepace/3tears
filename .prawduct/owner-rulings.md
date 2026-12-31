@@ -15,6 +15,11 @@ Build the fix that stops `load_declared_collections` and `declared_collections_l
 the session's; only the quoted words are the owner's. Landed in `CHANGELOG.md` (Unreleased) and
 `.prawduct/changes/manifest-off-the-root-import.md`. Not covered: a merge, or a change in a consumer's repository.
 
+**2026-12-31 (a change to the README or the rules is its own pull request).** During that build, when its review asked
+for a line in `docs/releasing.md` on removed names: "Please make any changes to readme/rules as a separate pr for the
+maintainer to review". So that pull request carries no rule change; `docs/releasing.md` and the bump rule in
+`.prawduct/artifacts/api-contract.md` change in one of their own, opened for the maintainer and not merged.
+
 **2026-12-28 (v0.102.0's two late pull requests, the red tests, and monad-1).** Shown that v0.102.0 was in develop
 without #1695 (security) and #1702, that develop was red, and that #1689, #1692 and #1447 conflicted with it, and asked
 three numbered questions. (1) Comment on #1695 and #1702 asking the maintainer to merge them before v0.102.0 goes to

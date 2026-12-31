@@ -19,8 +19,13 @@ What they do is unchanged. That module has exported both since they were added, 
 on the release it pins today, before it takes this one. An import left on the old path raises `ImportError` when its
 module loads.
 
-**Consumers known to use the old path:** the 14-eng-ai-bot hub (`src/aibots/hub/app.py`, and each of its serving
-processes that runs the loader) and scriob (`server/src/scriob_server/startup.py` and two test modules).
+This ships in a minor release, never a patch: the v0.102.0 registry server and tool-pod bootstrap import the loader
+from the old path, and their bound accepts any 0.102 core.
+
+**Consumers to change:** the 14-eng-ai-bot hub (`src/aibots/hub/app.py`, and each of its serving processes that runs
+the loader), the SDK (14-eng-ai-bot-agents, its runtime bootstrap) and scriob
+(`server/src/scriob_server/startup.py` and two test modules). scriob was read and uses the old path; the hub and the
+SDK are known to call these functions, and which path each imports from was not read.
 
 **Why:** the root `conftest.py` imports `threetears.core.collections`, and the loader's module imports every package's
 collection modules by name, so the test pool counted all of them, and what they import, as inputs of every unit test.
