@@ -16,7 +16,8 @@ than the arm's refuses the launch before anything is spent. Runs already stored 
 what it recorded.
 
 **Changed.** `EvalStorage.split_stored_documents` returns its counts and each document it left whole because another writer
-changed it every time it was read (`DocumentsSplit`). It returned the counts and named those documents only in a log.
+changed it every time it was read (`DocumentsSplit`, whose `left_whole` holds a `DocumentLeftWhole` for each). It returned the
+counts and named those documents only in a log.
 
 **Added.** An estimate names the cap a judged run finishes under (`finishing_cap_usd`): its cap must hold, beside what it spends,
 the most one trial's judging could be billed, so a cap set just over the estimate could stop a run with most of it unspent. A run
