@@ -14,6 +14,7 @@ does) and keeps the versions copied; the restore half reads them through ``test_
 
 from __future__ import annotations
 
+import asyncio
 import io
 import time
 from collections.abc import AsyncIterator
@@ -21,7 +22,9 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
+import asyncpg
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import pytest
@@ -51,6 +54,7 @@ from threetears.core.ddl.row_epoch import (
     restore_declaration,
     restore_floor,
 )
+from threetears.core.exceptions import DataLayerUnavailableError
 
 
 class _L3:
@@ -126,7 +130,10 @@ async def test_a_writer_that_touches_no_scope_still_has_every_scope_its_rows_nam
 
     # a restore of a lost log hears both states' versions, through last_epoch alone
     _bus, source, lost = await _lost_log()
-    now = datetime.now(UTC)
+    # the restore runs a second after the write by the write's own stamp, never by this test's clock: the process's epoch
+    # clock never goes back, so an earlier test that ran on a later clock, or observed a later stamp, leaves it ahead
+    written = datetime.fromtimestamp(epoch_wall_ms(epoch) / 1000, UTC)
+    now = written + timedelta(seconds=1)
     mark_at = now - timedelta(minutes=1)
     pool = _Pool(lost, now, [{"log_incarnation": lost, "seq": 0, "at": mark_at, "id": 1}])
     pool.scopes = sorted(l3.last_epoch.items())
@@ -143,7 +150,6 @@ async def test_a_writer_that_touches_no_scope_still_has_every_scope_its_rows_nam
     [record] = records
     assert record.keys_unknown and record.restored and record.noted_between is not None, record
     since, until = record.noted_between
-    written = datetime.fromtimestamp(epoch_wall_ms(epoch) / 1000, UTC)
     assert since <= written <= until, "its bracket holds the write's stamp, so a follower pages the write's keys"
     assert l3.last_epoch == {"state:CA": epoch, "state:NV": epoch}, "every scope the rows name, at the highest stamp"
     assert l3.commits == [["rows", "touch"]], "touched in the rows' own transaction, before its COMMIT"
@@ -248,6 +254,92 @@ async def test_a_direct_loads_files_that_fit_one_transaction_commit_in_it_with_o
     assert [file.rows_loaded for file in result.files] == [2, 2, 2] and len(l3.rows) == 6
     assert l3.commits == [["rows", "touch"]], l3.commits
     assert l3.last_epoch == {"state:AZ": epoch, "state:NV": epoch, "state:TX": epoch}
+
+
+class _RefusingL3(_L3):
+    """:class:`_L3` whose first ``refusals`` touches are refused as YugabyteDB refuses one that lost every re-run of its
+    own, the transaction's rows gone with it; ``later``, the copies after the first commit are refused instead."""
+
+    def __init__(self, refusals: int, *, later: bool = False) -> None:
+        super().__init__()
+        self.refusals = refusals
+        self.later = later
+
+    @asynccontextmanager
+    async def transaction(self, **options: Any) -> AsyncIterator[None]:
+        held = len(self.rows)
+        try:
+            async with super().transaction(**options):
+                yield
+        except BaseException:
+            del self.rows[held:]
+            raise
+
+    async def execute(self, query: str, *args: Any) -> str:
+        if "SET last_epoch" in query and not self.later:
+            self._refuse()
+        return await super().execute(query, *args)
+
+    async def copy_records_to_table(self, table_name: str, *, records: Any, columns: Any, **options: Any) -> str:
+        if self.later and self.commits:
+            self._refuse()
+        return await super().copy_records_to_table(table_name, records=records, columns=columns, **options)
+
+    def _refuse(self) -> None:
+        if self.refusals > 0:
+            self.refusals -= 1
+            raise asyncpg.SerializationError(
+                "could not serialize access due to concurrent update (yb_max_query_layer_retries set to 60 are exhausted)"
+            )
+
+
+async def _load_two_transactions(l3: _L3, tmp_path: Path, epoch: int) -> int:
+    """load one file of three rows, two a transaction; the rows it says it loaded."""
+    sink = io.BytesIO()
+    rows = [{_SCOPE: "TX", "run_id": "r1", "candidate": f"c{number}", "votes": 1} for number in range(3)]
+    pq.write_table(pa.Table.from_pylist(rows), sink)
+    path = tmp_path / "file.parquet"
+    path.write_bytes(sink.getvalue())
+    result = await _store(l3).load_files(
+        _TABLE,
+        [LoadFile(url=path.as_uri(), rows=3)],
+        columns=[_SCOPE, "run_id", "candidate", "votes"],
+        constants={EPOCH_COLUMN: epoch},
+        rows_per_transaction=2,
+        timeout_ms=10_000,
+    )
+    return result.row_count
+
+
+async def test_a_load_whose_touch_yugabytedb_refuses_with_a_conflict_runs_that_transaction_again_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a load on a direct pool raises the conflict YugabyteDB asks its client to retry (a scope every writer
+    stamps at once: 40001 once its own re-runs are spent), or runs anything but the refused transaction again: its rows
+    are committed once each, beside their touch. The old code raised the first refusal, the load stopped."""
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    l3 = _RefusingL3(refusals=2)
+    epoch = next_epoch()
+    assert await _load_two_transactions(l3, tmp_path, epoch) == 3
+    assert l3.commits == [["rows", "touch"], ["rows"]], l3.commits
+    assert sorted(row["candidate"] for row in l3.rows) == ["c0", "c1", "c2"], "each row committed once"
+    assert l3.last_epoch == {"state:TX": epoch}
+
+
+@pytest.mark.parametrize(
+    ("later", "committed"), [(False, []), (True, [["rows", "touch"]])], ids=["its_first_transaction", "a_later_one"]
+)
+async def test_a_load_refused_every_time_is_no_error_that_asks_to_run_the_load_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, later: bool, committed: list[list[str]]
+) -> None:
+    """Flips if a load whose every run is refused answers as though it loaded, keeps running it, or raises the conflict
+    itself: a load commits as it goes, so its caller must not take the refusal of one transaction for the load's."""
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    l3 = _RefusingL3(refusals=100, later=later)
+    with pytest.raises(DataLayerUnavailableError, match="could not serialize access .*40001"):
+        await _load_two_transactions(l3, tmp_path, next_epoch())
+    assert (l3.commits, len(l3.rows)) == (committed, 2 * len(committed)), (l3.commits, l3.rows)
+    assert l3.refusals == 95, "five runs of the one transaction, then the refusal"
 
 
 def test_a_versioned_tables_declaration_reads_back_from_its_index_comment() -> None:

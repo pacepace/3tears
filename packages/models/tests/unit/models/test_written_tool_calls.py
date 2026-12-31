@@ -397,6 +397,20 @@ class TestPromotion:
         ]
         assert [call["name"] for call in message.tool_calls] == ["web_search"]
 
+    def test_a_call_written_in_a_bare_string_item_is_read_as_the_reply_reads(self) -> None:
+        """Flips if a content list's bare-string item is left out of the text a written call is found in: the reply
+        reads it (message_text), so the call there must be promoted and cut like one in a text block."""
+        message = AIMessage(
+            content=[
+                {"type": "thinking", "thinking": "hm", "signature": "s"},
+                "Checking.\n\n",
+                _ONE_OF_EACH[r"invoke\b"],
+            ]
+        )
+        promote_written_tool_calls(message, ["web_search"])
+        assert [call["name"] for call in message.tool_calls] == ["web_search"]
+        assert message.content == [{"type": "thinking", "thinking": "hm", "signature": "s"}, "Checking."]
+
     def test_a_chunk_gets_matching_fragments(self) -> None:
         message = AIMessageChunk(content=_ONE_OF_EACH[r"invoke\b"])
         promote_written_tool_calls(message, ["web_search"])

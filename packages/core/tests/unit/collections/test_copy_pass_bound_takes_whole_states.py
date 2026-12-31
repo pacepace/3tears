@@ -427,6 +427,8 @@ async def test_a_state_left_in_its_file_keeps_its_keys_heard_untaken_never_read_
     assert world.copy(SNAPS) == sorted(geos("IL", 100, 4, 10)), "the first pass applies IL alone"
     world.write(VOTES, geos("AK", 300, 4, 10))
     world.write(SNAPS, geos("TX", 200, 4, 50))
+    # the lines of the pass below alone, whatever level the process's logging was at before it
+    caplog.clear()
     caplog.set_level(logging.INFO, logger=copy_follower.log.name)
 
     await world.follower.catch_up()

@@ -60,7 +60,7 @@ from threetears.registry.client import ToolCallClient, ToolCallError
 from threetears.registry.proxy import CallProxy, ProxyCallAccepted, ProxyCallResponse
 
 from .copy_entries import uniform_entry
-from .dispatch_auth import DEFAULT_AGENT_ID, make_authed_request, make_proxy
+from .dispatch_auth import DEFAULT_AGENT_ID, DELEGATED_SIGNER, make_authed_request, make_proxy
 
 _NS = "test"
 _SERVING_POD = "serving-pod"
@@ -436,6 +436,7 @@ async def _mesh(
         namespace=_NS,
         jwks_provider=lambda: {"keys": build_jwks({"kid-1": hub_pub})["keys"]},
         proxy_signer=proxy_signer,
+        delegated_signer=DELEGATED_SIGNER,
     )
     proxy_nats = _ProxyNats(server, pod_nats, bus)
     await proxy.start(proxy_nats)  # type: ignore[arg-type]

@@ -8,8 +8,10 @@ under one byte budget:
 
 - ``KEEP`` tables (complete copies, rows a write in flight or a settle needs, state a reader treats as complete) are
   never evicted. They count first; when they alone pass the budget it is a sizing failure (counted and logged),
-  never an eviction. The L1 does not refuse a ``KEEP`` write: those rows are correctness, and the volume's size and
-  autosize are what make room.
+  never an eviction. The budget does not refuse a ``KEEP`` write: those rows are correctness, and the volume's size
+  and autosize are what make room. The volume itself does, as it always did at 0 bytes free, and from 0.102.0 while a
+  reserve of it is still free (:meth:`~threetears.core.cache.sqlite.SQLiteBackend.hold_reserve`): at 0 free a delete
+  is refused too, and an L1 that can delete nothing never has room again.
 - ``EVICTABLE`` tables (rows cached on a read; a miss reads through to L2/L3 and refills) share what is left, least
   recently used first across every such table of the process. An eviction is a cache miss, never a wrong answer:
   a row evicted is a row the next read refills, and invalidation by epochs is unchanged (no TTLs).
@@ -234,6 +236,15 @@ class _Store(Protocol):
 
     def file_bytes(self) -> int:
         """the bytes of the store's files (the database, its WAL and the WAL's index)."""
+        ...
+
+    @property
+    def file_path(self) -> Path | None:
+        """the store's database file; ``None`` when it holds none."""
+        ...
+
+    def hold_reserve(self, free: int | None = None) -> None:
+        """bound the store's growth to what its volume, with ``free`` bytes free, has beyond its reserve."""
         ...
 
 
@@ -477,6 +488,8 @@ class L1Ledger:
         self._thread: threading.Thread | None = None
         #: per (store, table), replaced whole
         self._counters: Mapping[tuple[int, str], TableCounters] = MappingProxyType({})
+        #: each L1 directory's free bytes as last read; replaced whole under the lock
+        self._volume_free: Mapping[Path, int] = MappingProxyType({})
 
     # --- joining ---
 
@@ -498,6 +511,44 @@ class L1Ledger:
             if self._threaded and (self._thread is None or not self._thread.is_alive()):
                 self._thread = threading.Thread(target=self._run, name="threetears-l1-ledger", daemon=True)
                 self._thread.start()
+
+    def volume_free(self, store: Any, directory: Path) -> int:
+        """the free bytes of the volume a store's file is on, for its first page limit
+        (:meth:`~threetears.core.cache.sqlite.SQLiteBackend.hold_reserve`); every measure reads them again.
+
+        Read from the file system when the directory was not read yet, or when another store has a file there: its
+        growth since the last reading is this store's to leave alone. Otherwise the last reading stands. The stores
+        that had files there have given them back, so it is no more than the volume has, and a process that opens
+        one L1 after another reads its volume once (as it reads its budget once), not once a store.
+
+        :param store: the store asking
+        :ptype store: Any
+        :param directory: where its file is
+        :ptype directory: Path
+        :return: bytes
+        :rtype: int
+        """
+        known = self._volume_free.get(directory)
+        if known is not None and not any(
+            other is not store and other.file_path is not None and other.file_path.parent == directory
+            for other in list(self._stores.values())
+        ):
+            return known
+        return self._read_volume_free(directory)
+
+    def _read_volume_free(self, directory: Path) -> int:
+        """read a directory's free bytes from its file system, and keep the reading; blocking (a ``statvfs``).
+
+        :param directory: an L1 directory
+        :ptype directory: Path
+        :return: bytes
+        :rtype: int
+        """
+        stat = os.statvfs(directory)
+        free = stat.f_bavail * stat.f_frsize
+        with self._lock:
+            self._volume_free = MappingProxyType({**self._volume_free, directory: free})
+        return free
 
     def leave(self, store: Any) -> None:
         """a backend resets: its recency goes.
@@ -957,6 +1008,16 @@ class L1Ledger:
         self._sizing_failed = failed
         if victims:
             self._evict(victims)
+        # last, so an eviction's freed pages are counted: each store's page limit moves to what its volume has now,
+        # read once a directory
+        read: dict[Path, int] = {}
+        for store in list(self._stores.values()):
+            path = store.file_path
+            if path is None:
+                continue
+            if path.parent not in read:
+                read[path.parent] = self._read_volume_free(path.parent)
+            store.hold_reserve(read[path.parent])
         return {"keep": kept, "evictable": evictable, "overhead": overhead}
 
     def status(self) -> dict[str, int]:

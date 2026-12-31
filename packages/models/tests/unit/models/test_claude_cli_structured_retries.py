@@ -383,6 +383,22 @@ async def test_a_streamed_call_that_fails_on_its_schema_carries_what_the_schema_
     assert raised.value.rejection == _MISMATCH
 
 
+async def test_a_rejection_holding_an_image_says_the_image_is_not_attached() -> None:
+    """the rejection is text an error carries, with no image behind it, so it never names one by a label."""
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+    rejected = UserMessage(
+        content=[
+            ToolResultBlock(tool_use_id="toolu_1", content=[{"type": "text", "text": _MISMATCH}, image], is_error=True)
+        ]
+    )
+    with _fake_cli(_placeholder_call(), rejected, _out_of_attempts()[-1]):
+        model = create_subscription_chat(DEFAULT_CHAT_MODEL, TOKEN)
+        with pytest.raises(ModelProviderError) as raised:
+            await _structured(model).ainvoke([HumanMessage(content="check the draft")])
+
+    assert raised.value.rejection == f"{_MISMATCH}\n\n[an image, not attached]"
+
+
 async def test_an_attempt_the_cli_accepted_is_never_reported_as_rejected() -> None:
     accepted_then_failed = (
         _structured_call("toolu_1", _ANSWER),

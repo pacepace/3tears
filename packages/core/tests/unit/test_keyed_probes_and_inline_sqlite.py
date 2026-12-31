@@ -8,8 +8,10 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
+import pyarrow as pa  # type: ignore[import-untyped]
 import pytest
 
+from threetears.core.backends.arrow_reply import l3_fetch_arrow
 from threetears.core.keyed import (
     InlineSQLite,
     access_probe_sql,
@@ -142,3 +144,14 @@ def test_a_synchronous_l1_trims_exactly_its_oldest_rows_by_an_age_many_share() -
     assert left == ["a", "d", "e"]
     assert run_inline(delete_oldest(InlineSQLite(conn), "turn_dedup", count=0, key="key", order="date_updated")) == 0
     assert run_inline(delete_oldest(InlineSQLite(conn), "turn_dedup", count=9, key="key", order="date_updated")) == 3
+
+
+def test_an_arrow_read_of_an_inline_sqlite_makes_its_table_there() -> None:
+    """Flips if a reader with no Arrow of its own has its rows made a table on a thread while ``run_inline`` drives it:
+    with no loop it raised "no running event loop"."""
+    read = l3_fetch_arrow(
+        InlineSQLite(_cache()),
+        "SELECT key FROM turn_dedup WHERE key IN ('a', 'b') ORDER BY key",
+        types={"key": pa.string()},
+    )
+    assert run_inline(read).to_pylist() == [{"key": "a"}, {"key": "b"}]

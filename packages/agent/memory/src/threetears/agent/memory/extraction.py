@@ -30,6 +30,7 @@ from uuid import UUID
 from langchain_core.messages import HumanMessage, SystemMessage
 from threetears.langgraph.embeddings import EmbeddingUnavailableError, embed_query
 from threetears.langgraph.fence import mint_nonce, untrusted_fence, with_fence_rules
+from threetears.interfaces.message_text import message_text
 from threetears.observe.text_block import one_line, under
 from uuid_utils import uuid7
 
@@ -914,11 +915,7 @@ class MemoryExtractor:
             )
         except Exception as exc:
             raise ExtractionModelFailedError(f"the worthiness model call failed: {type(exc).__name__}: {exc}") from exc
-        content = self._get_response_content(response)
-        try:
-            result = json.loads(self._strip_code_block(content))
-        except json.JSONDecodeError as exc:
-            raise ExtractionModelFailedError(f"the worthiness model's reply was not valid JSON: {exc}") from exc
+        result = self._reply_json(response, stage="worthiness")
         if not isinstance(result, dict):
             raise ExtractionModelFailedError(f"the worthiness model's reply was {type(result).__name__}, not an object")
         return bool(result.get("worthy", False)), str(result.get("reason", "no_reason"))
@@ -1000,11 +997,7 @@ class MemoryExtractor:
             )
         except Exception as exc:
             raise ExtractionModelFailedError(f"the extraction model call failed: {type(exc).__name__}: {exc}") from exc
-        content = self._get_response_content(response)
-        try:
-            memories = json.loads(self._strip_code_block(content))
-        except json.JSONDecodeError as exc:
-            raise ExtractionModelFailedError(f"the extraction model's reply was not valid JSON: {exc}") from exc
+        memories = self._reply_json(response, stage="extraction")
         if not isinstance(memories, list):
             raise ExtractionModelFailedError(f"the extraction model's reply was {type(memories).__name__}, not a list")
         valid: list[dict[str, str]] = []
@@ -1119,11 +1112,7 @@ class MemoryExtractor:
             )
         except Exception as exc:
             raise ExtractionModelFailedError(f"the resolution model call failed: {type(exc).__name__}: {exc}") from exc
-        content = self._get_response_content(response)
-        try:
-            actions = json.loads(self._strip_code_block(content))
-        except json.JSONDecodeError as exc:
-            raise ExtractionModelFailedError(f"the resolution model's reply was not valid JSON: {exc}") from exc
+        actions = self._reply_json(response, stage="resolution")
         if not isinstance(actions, list):
             raise ExtractionModelFailedError(f"the resolution model's reply was {type(actions).__name__}, not a list")
 
@@ -1497,17 +1486,29 @@ class MemoryExtractor:
                 )
         return None
 
-    @staticmethod
-    def _get_response_content(response: Any) -> str:
-        """Extract string content from an LLM response.
+    @classmethod
+    def _reply_json(cls, response: Any, *, stage: str) -> Any:  # noqa: ANN401 -- a chat reply, and the JSON it holds
+        """the JSON a stage's model answered with, read from the reply's text blocks only.
 
-        :param response: raw LLM response object
+        a model that thinks first answers with a list of blocks; its thinking is not the answer,
+        and str() of the list is no JSON. a reply that holds no text block answered nothing,
+        so it is a failed call, never a reply that found nothing worth keeping.
+
+        :param response: the model's reply
         :ptype response: Any
-        :return: stripped content string
-        :rtype: str
+        :param stage: the stage that called, named in the error
+        :ptype stage: str
+        :return: the parsed JSON value
+        :rtype: Any
+        :raises ExtractionModelFailedError: when the reply holds no text, or its text is not JSON
         """
-        raw = response.content if hasattr(response, "content") else str(response)
-        return (raw if isinstance(raw, str) else str(raw)).strip()
+        content = message_text(response).strip()
+        if not content:
+            raise ExtractionModelFailedError(f"the {stage} model's reply held no text")
+        try:
+            return json.loads(cls._strip_code_block(content))
+        except json.JSONDecodeError as exc:
+            raise ExtractionModelFailedError(f"the {stage} model's reply was not valid JSON: {exc}") from exc
 
     @staticmethod
     def _strip_code_block(content: str) -> str:

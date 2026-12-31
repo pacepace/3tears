@@ -30,6 +30,7 @@ from threetears.core.backends.git.errors import (
     HandEditPendingError,
     NewerLayoutFormatError,
     NotTheWriterError,
+    TakeoverDeferredError,
 )
 from threetears.core.backends.git.git import Author, CommitEntry, GitError
 from threetears.core.backends.git.layout import FormatMigration, FormatVersioned, Layout, TableLayout, TemplateLayout
@@ -44,7 +45,13 @@ from threetears.core.backends.git.repo import (
 )
 from threetears.core.backends.git.repos import GitRepos, RoutedGitStore
 from threetears.core.backends.git.store import GitDurableStore
-from threetears.core.backends.git.tail import OpLogLike, OpLogTail, PendingTail, committed_seq_from
+from threetears.core.backends.git.tail import (
+    OpLogLike,
+    OpLogTail,
+    PendingTail,
+    PushedTail,
+    committed_seq_from,
+)
 
 __all__ = [
     "AdvancedListener",
@@ -78,12 +85,14 @@ __all__ = [
     "OpLogTail",
     "PendingTail",
     "PendingWrite",
+    "PushedTail",
     "RepoAdvanced",
     "RepoStatus",
     "RoutedGitStore",
     "RowChange",
     "RowCodec",
     "TableLayout",
+    "TakeoverDeferredError",
     "TemplateLayout",
     "bind_collections",
     "committed_seq_from",

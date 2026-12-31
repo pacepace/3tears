@@ -33,6 +33,7 @@ __all__ = [
     "ObjectStoreNotFoundError",
     "OpLogError",
     "OpLogSequenceConflict",
+    "OpLogTrimmedError",
     "PayloadTooLargeError",
     "PublishError",
     "PublishTimeoutError",
@@ -114,9 +115,9 @@ class PublishTimeoutError(PublishError):
 class PayloadTooLargeError(PublishError):
     """raised when a publish is bigger than the broker will accept.
 
-    ``nats-py`` refuses an oversized publish **client-side**, before anything
-    leaves the process, by comparing the payload against the ``max_payload`` the
-    server advertised in its INFO -- 1 MB on an untuned broker. That refusal
+    An oversized publish is refused **client-side**, before anything leaves the
+    process, by comparing the payload and its headers against the ``max_payload``
+    the server advertised in its INFO -- 1 MB on an untuned broker. That refusal
     arrived here as a generic :class:`PublishError` carrying a stringified
     cause, which is the one classification a caller most needs to tell apart:
     "the frame we built is too big" is a bug in what we built, and "the broker
@@ -159,6 +160,8 @@ class PayloadTooLargeError(PublishError):
         :rtype: None
         """
         limit = f"{max_payload} bytes" if max_payload is not None else "unknown (not connected)"
+        if max_payload is not None and size_bytes <= max_payload:
+            limit += ", which the message's headers count toward"
         super().__init__(
             f"publish refused as too large: subject={subject}: "
             f"payload is {size_bytes} bytes, broker max_payload is {limit}"
@@ -708,6 +711,37 @@ class OpLogSequenceConflict(OpLogError):
     :class:`threetears.nats.AppendResult` with ``deduplicated=True``
     rather than raising.
     """
+
+
+class OpLogTrimmedError(OpLogError):
+    """raised when an op-log replay asks for ops the stream no longer holds: purged or trimmed below ``from_seq``.
+
+    The stream still numbers on (its ``last_seq`` is where it was), so the gap is not an empty log: a reader
+    that wanted the ops from ``from_seq`` cannot be told what they were.
+
+    :ivar from_seq: the first sequence the replay asked for
+    :ivar first_seq: the first sequence the stream still holds
+    :ivar last_seq: the stream's last sequence
+    """
+
+    def __init__(self, message: str, *, from_seq: int, first_seq: int, last_seq: int) -> None:
+        """describe the refusal.
+
+        :param message: the error text
+        :ptype message: str
+        :param from_seq: the first sequence the replay asked for
+        :ptype from_seq: int
+        :param first_seq: the first sequence the stream still holds
+        :ptype first_seq: int
+        :param last_seq: the stream's last sequence
+        :ptype last_seq: int
+        :return: None
+        :rtype: None
+        """
+        super().__init__(message)
+        self.from_seq = from_seq
+        self.first_seq = first_seq
+        self.last_seq = last_seq
 
 
 class LockLossReason(StrEnum):

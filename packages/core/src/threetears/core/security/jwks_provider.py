@@ -88,8 +88,8 @@ class CachedHubJwksProvider:
         Hub re-key still self-heals on the first failed-but-valid token within seconds.
     :ptype reactive_min_interval_seconds: float
     :param root_public_key: the hub's pinned JWKS root key, delivered by deployment configuration;
-        read from the pod environment when not given, and when the environment has none either,
-        no statement can be verified
+        read from the pod environment when not given, which refuses to be without one
+        (:func:`~threetears.core.security.jwks_trust.hub_jwks_root_public_key_from_env`)
     :ptype root_public_key: Ed25519PublicKey | None
     :param statement_switch: the hub JWKS statement door's switch; the process registry's
         (:func:`~threetears.core.security.door_proof.process_door_proofs`) when not given

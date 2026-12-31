@@ -730,7 +730,9 @@ def delete_where_writes(
     """the deletes of the rows some filters name: one statement for as many filters as a job's parameters hold.
 
     A statement here is a job of about a second, so the filters are alternatives of one ``WHERE`` and not a
-    statement each. A row several of them name is deleted, and counted, once.
+    statement each. A row several of them name is deleted, and counted, once. One statement judges every row as it
+    was before it ran; filters past one job's parameters are a later statement, which reads what the earlier ones
+    left, so a filter there that names rows by a membership in the table itself is refused.
 
     :param schema: the table's schema
     :ptype schema: TableSchema
@@ -740,7 +742,8 @@ def delete_where_writes(
     :ptype where: RowFilter | Sequence[RowFilter]
     :return: the writes, in order; none for no filters
     :rtype: list[Write]
-    :raises ValueError: when a filter is refused or holds no condition
+    :raises ValueError: when a filter is refused or holds no condition, or a filter past the first statement names
+        rows by a membership in the table deleted from
     """
     writes: list[Write] = []
     binder = _Binder()
@@ -761,6 +764,15 @@ def delete_where_writes(
             binder = _Binder()
             alternatives = []
             named = "(" + " AND ".join(conditions(one, schema, schema_of, _FilterSpelling(binder))) + ")"
+        if writes and any(membership.table == schema.name for membership in one.within):
+            # a job after the first reads the table after the jobs before it deleted from it, so its membership
+            # would judge what they left, not the rows as they were when the delete began
+            raise ValueError(
+                f"a delete from {schema.name!r} by filters binding more than {_MOST_JOB_PARAMETERS} values is "
+                f"several statements, and a filter past the first names rows by a membership in {schema.name!r} "
+                "itself, which the statements before it change; give the filters with such a membership first, so "
+                "the first statement judges them"
+            )
         alternatives.append(named)
     if alternatives:
         flush()

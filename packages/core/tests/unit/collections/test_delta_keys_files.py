@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -152,7 +153,7 @@ async def test_a_durable_list_entry_keeps_the_keys_only_mark_and_an_older_entry_
     change = EpochChange(
         table="results", token="inc:4", keys_unknown=True, delta_file="results/v7-lost.arrow", delta_file_keys_only=True
     )
-    stored = list_alone(tmp_path, change)
+    stored = await asyncio.to_thread(list_alone, tmp_path, change)
     # read back whole: every fact the entry keeps, the mark among them
     assert await read_back(tmp_path, change, workers) == DeltaFileRecord(
         token="inc:4",
@@ -165,5 +166,7 @@ async def test_a_durable_list_entry_keeps_the_keys_only_mark_and_an_older_entry_
         position=1,
         keys_only=True,
     )
-    store_as_older(tmp_path, "results", {key: value for key, value in stored.items() if key != "keys_only"})
+    await asyncio.to_thread(
+        store_as_older, tmp_path, "results", {key: value for key, value in stored.items() if key != "keys_only"}
+    )
     assert not (await read_back(tmp_path, change, workers)).keys_only

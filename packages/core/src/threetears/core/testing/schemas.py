@@ -39,4 +39,6 @@ async def drop_schema(conn: Any, schema: str, *, attempts: int = _ATTEMPTS, firs
     async def drop() -> None:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
 
-    await retry_serialization_conflicts(drop, attempts=attempts, first_wait=first_wait)
+    await retry_serialization_conflicts(
+        drop, attempts=attempts, first_wait=first_wait, what="a test schema's drop", extra={"schema": schema}
+    )

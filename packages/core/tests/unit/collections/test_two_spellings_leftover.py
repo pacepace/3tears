@@ -11,6 +11,7 @@ says nothing of which was written last: the row epoch chooses (``shared_copy._ne
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -102,7 +103,7 @@ async def test_a_whole_load_of_one_instant_twice_keeps_the_newest_by_epoch(
         else [ChangePage(ROWS, "snaps", one) for one in ordered]
     )
     await backend.apply(pages, whole={"snaps"})
-    held = _held(store)
+    held = await asyncio.to_thread(_held, store)
     assert len(held) == 1, held
     assert held[0]["source_timestamp"] == _OLD_ZONED
     assert (held[0]["votes"], held[0][COPY_STAMP_COLUMN]) == (winner["votes"][0].as_py(), 9)
@@ -117,7 +118,7 @@ async def test_a_row_of_unknown_epoch_is_settled_by_its_order_as_any_is(
     known, unknown = _row(_OLD_NAIVE, 10, False, 9), _row(_OLD_ZONED, 11, True, None)
     ordered = [known, unknown] if unknown_last else [unknown, known]
     await backend.apply([ChangePage(ROWS, "snaps", pa.concat_tables(ordered))], whole={"snaps"})
-    held = _held(store)
+    held = await asyncio.to_thread(_held, store)
     assert len(held) == 1, held
     assert held[0]["votes"] == ordered[-1]["votes"][0].as_py()
 
@@ -133,6 +134,6 @@ async def test_a_change_that_is_not_whole_keeps_its_pages_order(
             ChangePage(ROWS, "snaps", _row(_OLD_ZONED, 12, True, 7)),
         ]
     )
-    held = _held(store)
+    held = await asyncio.to_thread(_held, store)
     assert len(held) == 1, held
     assert (held[0]["votes"], held[0]["is_deleted"]) == (12, True)

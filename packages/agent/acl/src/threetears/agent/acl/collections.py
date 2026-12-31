@@ -2232,6 +2232,7 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
             lambda: self._insert_grant(row_scope, group_id, role_id, scope_type, scope_id, managed_by, customer_id),
             attempts=_ENSURE_ATTEMPTS,
             first_wait=_ENSURE_FIRST_WAIT,
+            what="a role assignment's ensure",
         )
         if not created:
             log.info(
@@ -3217,7 +3218,10 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
             # or conflict, which YugabyteDB asks the client to retry (_ENSURE_ATTEMPTS). The aborted attempt wrote
             # nothing and the winner has committed, so the next is absorbed by the row's key
             await retry_serialization_conflicts(
-                insert_if_absent, attempts=_ENSURE_ATTEMPTS, first_wait=_ENSURE_FIRST_WAIT
+                insert_if_absent,
+                attempts=_ENSURE_ATTEMPTS,
+                first_wait=_ENSURE_FIRST_WAIT,
+                what="a namespace's ensure",
             )
             # announced whether or not a conflict absorbed it: through the L3 broker the INSERT
             # advanced the table's write generation either way, and an advance no row is heard for
@@ -3243,6 +3247,7 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
                     ),
                     attempts=_ENSURE_ATTEMPTS,
                     first_wait=_ENSURE_FIRST_WAIT,
+                    what="a gone namespace's revive",
                 )
                 # a revive that wrote announced its row (_revive_gone_namespace); the winner's announced its own
                 existing = await self.find_by_id(namespace_id)

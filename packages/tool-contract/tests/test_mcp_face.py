@@ -18,7 +18,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from threetears.mcp import ERROR_META_KEY, CallContext, ErrorCode, ErrorCodes, Identity, McpServer, ToolRegistry
 from threetears.mcp.errors import BUILTIN_ERROR_CODES
-from threetears.tool_contract import TOOL_RESULT_ERROR_CODES, MCPToolDefinition, TearsTool, ToolResult
+from threetears.tool_contract import TOOL_RESULT_ERROR_CODES, MCPToolDefinition, TearsTool, ToolResult, never_together
 from threetears.tool_contract.mcp_face import mcp_tool
 
 TAINTED = ErrorCode("tainted", "the session is tainted")
@@ -308,3 +308,24 @@ async def test_the_face_passes_its_argument_hook_to_the_tool() -> None:
     result = await _call(server, {"session": "s1", "options": "none"})
     assert result.is_error is False
     assert tool.calls == [{"session": "s1", "options": {}}]
+
+
+class _RuledSend(_Send):
+    """a session send that takes a session or options, never both: the rule declared, the schema written plainly."""
+
+    argument_rules = (never_together("session", "options"),)
+
+
+@pytest.mark.asyncio
+async def test_the_listing_says_a_rule_the_tool_declares_without_stating_it() -> None:
+    """Flips if the MCP client is shown a schema that does not say a rule run holds, for a tool that only declares it."""
+    tool = _RuledSend(ToolResult(success=True, content="sent"))
+
+    async def action(session: ClientSession) -> mcp_types.ListToolsResult:
+        return await session.list_tools()
+
+    listing: mcp_types.ListToolsResult = await _session_do(_server(tool), action)
+    (listed,) = listing.tools
+    properties = listed.input_schema["properties"]
+    assert properties["session"]["description"] == "Give session or options, never both."
+    assert properties["options"]["description"] == "Give session or options, never both."

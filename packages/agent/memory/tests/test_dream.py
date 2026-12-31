@@ -10,12 +10,16 @@ end-to-end merge is in ``tests/integration/test_dream_consolidation.py``.
 from __future__ import annotations
 
 from langchain_core.embeddings import Embeddings
+from langchain_core.messages import AIMessage
 import json
+import logging
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 
 from threetears.agent.memory.dream import (
@@ -493,3 +497,66 @@ class TestConsolidatedEvent:
         ):
             result = await service.run_consolidation(_AID, customer_id=_CUID, user_id=_UID)
         assert result.gists_created == 1
+
+
+class _AIMessageReflector:
+    """a reflector answering one fixed ``AIMessage``."""
+
+    def __init__(self, reply: AIMessage) -> None:
+        self._reply = reply
+
+    async def ainvoke(self, messages: list[Any], **kwargs: Any) -> AIMessage:
+        _ = messages, kwargs
+        return self._reply
+
+
+class _AIMessageReflectorFactory(StubReflectorFactory):
+    """a reflector factory whose model answers one fixed ``AIMessage``."""
+
+    def __init__(self, reply: AIMessage) -> None:
+        super().__init__()
+        self._reply = reply
+
+    async def create_chat_model(self, purpose: str = "consolidation") -> Any:
+        _ = purpose
+        return _AIMessageReflector(self._reply)
+
+
+class TestAThinkingReflectorsReplyIsReadByItsTextBlocks:
+    """a reflector that thinks first answers with a list of blocks; str() of that list is no
+    JSON, so every such cluster was skipped as an unparseable reply."""
+
+    _SOURCES = (("prefers postgres", [1.0, 0.0]), ("picked postgres", [0.99, 0.02]))
+
+    async def _consolidate(self, reply: AIMessage) -> tuple[ConsolidationResult, MagicMock]:
+        sources = [_candidate(content=c, embedding=e) for c, e in self._SOURCES]
+        service, memories, _edges = _make_service(candidates=sources, reflector=_AIMessageReflectorFactory(reply))
+        return await service.run_consolidation(_AID, customer_id=_CUID, user_id=_UID), memories
+
+    async def test_a_thinking_then_text_reply_consolidates_the_cluster(self) -> None:
+        reply = AIMessage(
+            content=[
+                {"type": "thinking", "thinking": "both say postgres", "signature": "abc"},
+                {"type": "text", "text": '{"gist": "uses postgres", "rationale": "same choice"}'},
+            ]
+        )
+        result, memories = await self._consolidate(reply)
+        assert result.gists_created == 1
+        assert memories.create.call_args.args[0]["content"] == "uses postgres"
+
+    async def test_a_plain_string_reply_consolidates_as_before(self) -> None:
+        result, memories = await self._consolidate(AIMessage(content='{"gist": "uses postgres", "rationale": "x"}'))
+        assert result.gists_created == 1
+        assert memories.create.call_args.args[0]["content"] == "uses postgres"
+
+    async def test_a_reply_with_no_text_block_is_a_failed_call_and_skips_the_cluster(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        reply = AIMessage(content=[{"type": "thinking", "thinking": "hmm", "signature": "abc"}])
+        with caplog.at_level(logging.WARNING, logger="threetears.agent.memory.dream"):
+            result, memories = await self._consolidate(reply)
+        assert (result.clusters_formed, result.gists_created) == (1, 0)
+        memories.create.assert_not_called()
+        assert "Dream reflector call answered with no text; skipping cluster" in [
+            r.getMessage() for r in caplog.records
+        ]

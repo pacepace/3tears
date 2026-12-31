@@ -155,6 +155,26 @@ class _Plan:
     left_out: list[str] = field(default_factory=list)
 
 
+def refuse_a_recheck_not_over_one_source(
+    campaign_id: str | None, run_ids: Sequence[str] | None, *, aspect: str | None
+) -> None:
+    """Refuse a re-check naming neither or both of its sources, or an aspect without its campaign:
+    :func:`claim_recheck`'s rule over its arguments, which ``claim_recheck``'s parameters hold too.
+
+    :raises ValidationFailedError: Neither or both of ``campaign_id`` and ``run_ids``; an aspect without a campaign.
+    """
+    if (campaign_id is None) == (run_ids is None):
+        raise ValidationFailedError(
+            "a claims re-check is over a campaign (campaign_id) or over runs (run_ids), one of the two",
+            remedy="name the campaign, and an aspect to re-check one of its aspects; or the runs",
+        )
+    if campaign_id is None and aspect is not None:
+        raise ValidationFailedError(
+            "an aspect is part of a campaign, and the re-check names none",
+            remedy="name the campaign (campaign_id) with the aspect, or the runs alone",
+        )
+
+
 def _plan(
     host: EvalHost,
     scope_id: str,
@@ -169,16 +189,7 @@ def _plan(
     :raises ValidationFailedError: Neither or both of a campaign and runs; an aspect without a campaign.
     :raises NotFoundError: The campaign or a run named is not stored.
     """
-    if (campaign_id is None) == (run_ids is None):
-        raise ValidationFailedError(
-            "a claims re-check is over a campaign (campaign_id) or over runs (run_ids), one of the two",
-            remedy="name the campaign, and an aspect to re-check one of its aspects; or the runs",
-        )
-    if campaign_id is None and aspect is not None:
-        raise ValidationFailedError(
-            "an aspect is part of a campaign, and the re-check names none",
-            remedy="name the campaign (campaign_id) with the aspect, or the runs alone",
-        )
+    refuse_a_recheck_not_over_one_source(campaign_id, run_ids, aspect=aspect)
     if campaign_id is not None:
         campaign = host.storage.load_campaign(campaign_id, scope_id)
         if campaign is None:

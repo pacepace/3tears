@@ -2021,13 +2021,8 @@ async def _dispatch(
         _refuse_a_corpus_that_cannot_serve(corpus_run, cassette_corpus_id, template=template, scope_id=scope_id)
     _refuse_repeated_models(models)
     resolved_set: tuple[CaseSet, tuple[EvalTestCase, ...]] | None = None
+    refuse_a_case_set_beside_variations(case_set, n_variations)
     if case_set is not None:
-        if n_variations > 0:
-            raise ValidationFailedError(
-                f"case_set={case_set.label!r} names the cases to run and n_variations={n_variations} asks for new "
-                "ones; a launch runs one or the other",
-                remedy="drop case_set to generate new cases, or n_variations to run the set",
-            )
         stored, cases = await run_blocking(
             eval_host.blocking_executor,
             partial(resolve_case_set, eval_host.storage, case_set, template=template, scope_id=scope_id),
@@ -2541,6 +2536,20 @@ def _refuse_launch_arguments(
     mode = _normalized_cassette_mode(cassette_mode)
     _refuse_a_corpus_the_mode_cannot_use(mode, cassette_corpus_id)
     return mode
+
+
+def refuse_a_case_set_beside_variations(case_set: CaseSetRef | None, n_variations: int) -> None:
+    """Refuse a launch that names the cases to run and asks for new ones: the launch's rule over its arguments, which
+    ``run_launch``'s and ``launch_estimate``'s parameters hold too.
+
+    :raises ValidationFailedError: ``case_set`` named with ``n_variations`` above zero.
+    """
+    if case_set is not None and n_variations > 0:
+        raise ValidationFailedError(
+            f"case_set={case_set.label!r} names the cases to run and n_variations={n_variations} asks for new "
+            "ones; a launch runs one or the other",
+            remedy="drop case_set to generate new cases, or n_variations to run the set",
+        )
 
 
 def refuse_monitoring_without_a_schedule(spend_mode: SpendMode, schedule: ScheduleStamp | None) -> None:

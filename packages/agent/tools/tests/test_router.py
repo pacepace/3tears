@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+from langchain_core.messages import AIMessage
+
 
 from threetears.agent.tools.router import (
     ToolRouter,
@@ -87,6 +89,32 @@ async def test_an_unreadable_answer_routes_to_no_tool() -> None:
     assert decision.tool_name is None
     assert decision.tool_type is None
     assert decision.reasoning == "parse error"
+
+
+class _AIMessageFactory:
+    """a routing model that answers one fixed ``AIMessage``."""
+
+    def __init__(self, reply: AIMessage) -> None:
+        self._reply = reply
+
+    async def create_chat_model(self, purpose: str = "routing") -> Any:
+        _ = purpose
+        model = AsyncMock()
+        model.ainvoke = AsyncMock(return_value=self._reply)
+        return model
+
+
+async def test_a_thinking_models_answer_is_read_from_its_text_block() -> None:
+    """a model that thinks first answers with a list of blocks; only the text block is the answer."""
+    reply = AIMessage(
+        content=[
+            {"type": "thinking", "thinking": "the user wants the weather", "signature": "abc"},
+            {"type": "text", "text": '{"tool_name": "web_search", "reasoning": "needs search"}'},
+        ]
+    )
+    router = ToolRouter(chat_model_factory=_AIMessageFactory(reply))
+    decision = await router.route("what is the weather in tokyo", available_tool_llms=_SEARCH_TOOL)
+    assert (decision.tool_name, decision.reasoning) == ("web_search", "needs search")
 
 
 # ---------------------------------------------------------------------------
