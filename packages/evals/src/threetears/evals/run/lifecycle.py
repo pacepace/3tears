@@ -1160,6 +1160,10 @@ def record_completeness(
             data["metered_calls_refused"] = metered.refused
         if results_priced is not None:
             data["results_priced"] = results_priced
+        # The run's own largest, an earlier holding's kept: a take-up judges only the cells left to it.
+        holds = [current.largest_judging_hold_usd, *(cell.largest_judging_hold_usd for cell in cells)]
+        if asked := [hold for hold in holds if hold is not None]:
+            data["largest_judging_hold_usd"] = max(asked)
         return data
 
     try:

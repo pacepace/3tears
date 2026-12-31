@@ -38,7 +38,7 @@ import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from pydantic import ValidationError
 
@@ -122,6 +122,10 @@ if TYPE_CHECKING:
     from threetears.evals.schema.models import CalibrationRating, EvalResult, EvalRun, EvalTemplate, JudgeConfig
 
 log = get_logger(__name__)
+
+#: What a launch's ``config_ids`` gives a criterion in place of a judge config's id for the engine's built-in prompt to
+#: ask it. A run never records it: a criterion absent from a run's overlays was asked with the built-in prompt.
+_BUILTIN: Final = "builtin"
 
 __all__ = [
     "FrozenJudgeCase",
@@ -1296,7 +1300,9 @@ def judge_kind(
     :param scope_id: The scope the configs live in.
     :param failure_describer: The host's reading of what a judge client raises.
     :param overlays: The arm's overlays — its prompt per criterion and its temperature; ``None`` for the built-in
-        prompt on every criterion at each prompt's own temperature.
+        prompt on every criterion at each prompt's own temperature. Asked exactly as given: a criterion left out is
+        asked with the built-in prompt, whatever the scope's active config, since the run the caller records says so.
+        A launch settles what it leaves out before this is built (:func:`launchable_judge_kind`).
     :return: The kind, owning the clients it builds.
     :raises NotFoundError: A config the overlays name does not load.
     :raises ValidationFailedError: A config asks another criterion than it is named for, or pins another model.
@@ -1361,6 +1367,69 @@ def _refuse_unaskable(template: EvalTemplate, cases: list[EvalTestCase]) -> None
         )
 
 
+def _settled_overlays(
+    storage: EvalStorage, request: LaunchRequest, cases: Sequence[EvalTestCase]
+) -> tuple[JudgeKindOverlays, list[str]]:
+    """The overlays a fresh launch's arm runs with, each criterion its cases ask given its prompt, and what to say of it.
+
+    A criterion the launch leaves out is asked with the scope's active judge config, by id, as any judged run asks it.
+    One the launch names :data:`_BUILTIN`, or the scope has no config for, is asked with the built-in prompt, which the
+    settled overlays say by leaving it out, as every stored run does.
+
+    :param storage: The store the configs live in.
+    :param request: The arm.
+    :param cases: The cases it runs, each carrying a readable judge case.
+    :return: The settled overlays, and a sentence naming the prompt each criterion is asked with, then one naming any
+        config the launch gives a criterion no case asks.
+    :raises ValidationFailedError: The active config of a criterion the launch leaves out pins another model than the
+        arm's.
+    """
+    overlays = request.overlays_as(JudgeKindOverlays) if request.overlays is not None else JudgeKindOverlays()
+    model = require_candidate_model(request, None)
+    config_ids = {dim: config_id for dim, config_id in overlays.config_ids.items() if config_id != _BUILTIN}
+    asked = sorted({judge.dim for case in cases if (judge := judge_case_of(case)) is not None})
+    active: list[str] = []
+    named: list[str] = []
+    builtin: list[str] = []
+    without: list[str] = []
+    for dim in asked:
+        if dim in config_ids:
+            named.append(f"{dim} ({config_ids[dim]!r})")
+        elif dim in overlays.config_ids:
+            builtin.append(dim)
+        elif (config := storage.load_active_judge_config(dim, request.scope_id)) is None:
+            without.append(dim)
+        elif config.model and config.model != model:
+            raise ValidationFailedError(
+                f"this scope's active judge config for {dim!r}, {config.id!r} ({config.name!r}), pins model "
+                f"{config.model!r}, and this arm's judge is {model!r}, so the arm cannot ask {dim!r} with it",
+                remedy=(
+                    f"launch the arm on {config.model!r}, or name in the overlays' config_ids what asks {dim!r}: another "
+                    f"judge config's id, or {_BUILTIN!r} for the engine's built-in prompt. {FIND_JUDGE_CONFIG}"
+                ),
+            )
+        else:
+            config_ids[dim] = config.id
+            active.append(f"{dim} ({config.id!r}, {config.name!r})")
+    said = [
+        f"{prompt} {', '.join(dims)}{why}"
+        for prompt, dims, why in (
+            ("this scope's active judge config for", active, ""),
+            ("the judge config the launch names for", named, ""),
+            ("the engine's built-in prompt for", builtin, ", as the launch names"),
+            ("the engine's built-in prompt for", without, ", which this scope has no judge config for"),
+        )
+        if dims
+    ]
+    notices = [f"The judge is asked with {'; with '.join(said)}"]
+    if idle := sorted(set(overlays.config_ids) - set(asked)):
+        notices.append(
+            f"config_ids names {', '.join(map(repr, idle))}, which no case of this launch asks, so nothing is asked "
+            f"with it; the cases ask {', '.join(map(repr, asked))}"
+        )
+    return overlays.model_copy(update={"config_ids": config_ids}), notices
+
+
 def _judge_subject(subject_id: str, _scope_id: str) -> UnknownSubject | None:
     """The judge kind's subject resolver: any non-blank label names the judge an arm measures.
 
@@ -1381,8 +1450,10 @@ def launchable_judge_kind(launch_host: Callable[[], LaunchHost]) -> LaunchableKi
 
     A host launching judge campaigns through :func:`~threetears.evals.run.start_run` registers this under
     :data:`~threetears.evals.kernel.JUDGE_KIND` and declares :data:`~threetears.evals.kernel.JUDGE_KIND_CONTRACT`
-    on its profile, so each arm's prompt per criterion and temperature arrive as its overlays. An arm's model is
-    its candidate model. The arm runs its launch's case set when it names one, else every live judge case of the
+    on its profile, so each arm's prompt per criterion and temperature arrive as its overlays. A criterion the overlays
+    name no config for is asked with the scope's active one, as any judged run asks it, and the run records its id;
+    ``"builtin"`` in place of an id asks the engine's built-in prompt. The launch and its estimate say which prompt asks
+    each criterion. A run taken up again asks what it recorded. An arm's model is its candidate model. The arm runs its launch's case set when it names one, else every live judge case of the
     template. No simulator, no judge of its own (the judge is the candidate), no cassette, and no generated case.
 
     :param launch_host: Returns the launch host the entry is registered on, which the launcher hands the launch tail;
@@ -1399,11 +1470,18 @@ def launchable_judge_kind(launch_host: Callable[[], LaunchHost]) -> LaunchableKi
                 remedy="freeze some with judge_cases_freeze",
             )
         _refuse_unaskable(request.template, cases)
+        overlays = None
+        # A run taken up again asks what it recorded, whatever the scope's active configs are now.
+        if request.resuming is None:
+            overlays, notices = _settled_overlays(host.storage, request, cases)
+            for notice in notices:
+                request.launch_group.disclose(notice)
         return ArmPlan(
             case_count=len(cases),
             candidate_model=require_candidate_model(request, None),
             judge=None,
             simulator_model=None,
+            overlays=overlays,
         )
 
     def built(request: LaunchRequest) -> tuple[JudgeKind, list[EvalTestCase]]:
@@ -1462,6 +1540,9 @@ def launchable_judge_kind(launch_host: Callable[[], LaunchHost]) -> LaunchableKi
         launching = launch_host()
         host = launching.eval_host
         model = require_candidate_model(request, None)
+        if request.arm_plan is None:
+            # A host that launches without planning its arms (no cap is enforced) has its overlays settled here.
+            request = replace(request, overlays=(await run_blocking(host.blocking_executor, plan, request)).overlays)
         overlays = request.overlays_as(JudgeKindOverlays) if request.overlays is not None else JudgeKindOverlays()
         # Building the kind reads each overlaid judge config from the store, so it is built off the loop.
         kind = await run_blocking(

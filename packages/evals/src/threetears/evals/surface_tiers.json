@@ -477,6 +477,8 @@
 "threetears.evals.kernel.DerivedVariantIdentity": "provisional",
 "threetears.evals.kernel.DIFFERENTIAL_EXCLUSION_SHARE": "provisional",
 "threetears.evals.kernel.Disposition": "host-contract",
+"threetears.evals.kernel.DocumentLeftWhole": "provisional",
+"threetears.evals.kernel.DocumentsSplit": "provisional",
 "threetears.evals.kernel.DriftState": "provisional",
 "threetears.evals.kernel.DroppedJudgeProfile": "provisional",
 "threetears.evals.kernel.EarlierControl": "provisional",

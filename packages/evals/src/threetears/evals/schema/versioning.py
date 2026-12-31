@@ -799,7 +799,12 @@ CORE_SCHEMA_VERSION: int = 15
 #:   stored before it and on a silent cell. A v15.42 build keeps the field opaquely and reads such a cell's false-claims
 #:   figure as it did before. In no identity, key or digest.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 43
+#: - **v15.44** — a run says the most one trial's judging could have been billed: ``EvalRun.largest_judging_hold_usd``
+#:   (default None, left out while None), the largest price ceiling a judge phase asked the run's cost cap to hold,
+#:   written with ``completeness`` as its loop ends. None is not recorded. It is read only by a launch estimate, to name
+#:   a cap a run like it finishes under, and moves no price and no refusal. In no identity, key or digest.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 44
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When

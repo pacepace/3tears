@@ -941,8 +941,24 @@ Judge(client, [GROUNDED], case_material=...,
 
 Run one arm per judge. Through a launch, a host registers `launchable_judge_kind` for `JUDGE_KIND` and declares
 `JUDGE_KIND_CONTRACT` (and `JUDGE_KIND_MEASURES`) on its profile. Then each arm is a `run_launch` of the judge
-template, with the judge's model and its `config_ids` and `temperature` overlays. A host driving the runner
-directly builds each arm's kind with `judge_kind(...)`. Read the campaign out per judge and criterion:
+template, with the judge's model and its `config_ids` and `temperature` overlays.
+
+**An arm asks the prompts your scope uses, unless it says otherwise.** Each criterion of its cases is asked with:
+
+| `config_ids` gives the criterion | It is asked with |
+|---|---|
+| nothing | your scope's active `JudgeConfig` for it, as every judged run asks it; the built-in prompt where there is none |
+| a config's id | that config |
+| `"builtin"` | the engine's built-in prompt |
+
+The launch and `launch_estimate` name the prompt of every criterion in their `notices`, and the run records the id of
+each config it was asked with (`run_get` prints them). A criterion the run's record leaves out was asked with the
+built-in prompt, in this release and every one before it. So to compare your prompt with the engine's, launch one arm
+with no `config_ids` and one with `{"config_ids": {"<criterion>": "builtin"}}`. An active config that pins another
+model than the arm's refuses the launch: name another config, or `"builtin"`.
+
+A host driving the runner directly builds each arm's kind with `judge_kind(...)`, which asks exactly the overlays it is
+given: a criterion they leave out is asked with the built-in prompt. Read the campaign out per judge and criterion:
 
 ```python
 from threetears.evals.analysis import judge_kind_readings

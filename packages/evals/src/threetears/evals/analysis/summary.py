@@ -86,7 +86,7 @@ from threetears.evals.analysis.reporting import (
 from threetears.evals.analysis.stats import INTERVAL_LEVEL
 from threetears.evals.analysis.report.figures import NO_SUCCESSFUL_RESULTS
 from threetears.evals.analysis.quantities import display_scale
-from threetears.evals.kernel import NotFoundError, CONFUSION_CELL_MEASURE, MATCH_MEASURE, ResultOutcome
+from threetears.evals.kernel import NotFoundError, CONFUSION_CELL_MEASURE, JUDGE_KIND, MATCH_MEASURE, ResultOutcome
 from threetears.evals.kernel.result_condition import JUDGE_CANNOT_TELL_OUTCOME
 from threetears.evals.kernel.result_condition import classify_result
 from threetears.evals.kernel.result_condition import counted_goal_verdicts
@@ -987,6 +987,9 @@ class EvalSummary(BaseModel):
         the run), or ``None`` for a run whose writer recorded none.
     :ivar cap_checked_on_estimates: ``True`` when that ceiling was checked against estimates (the run records it:
         ``EvalRun.cap_checked_on_estimates``), ``None`` otherwise; left out of the JSON when unset.
+    :ivar judge_config_ids: For a run of a judge campaign, the judge config that asked each criterion, as the run
+        records it (its ``config_ids`` overlay): a criterion it does not name was asked with the engine's built-in
+        prompt. ``None``, and left out of the JSON, for every other run.
     :ivar judge_shares_candidate_model: Each model that both judged the run's answers and produced them — the
         judge's model (as requested, or as a score says it was served) matching the run's candidate model or
         a model the candidate's usage rows name — sorted; empty when they share none, or for an unjudged run.
@@ -1047,6 +1050,7 @@ class EvalSummary(BaseModel):
     max_cost_usd: float | None = None
     max_cost_usd_origin: CostCapOrigin | None = None
     cap_checked_on_estimates: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    judge_config_ids: dict[str, str] | None = Field(default=None, exclude_if=lambda value: value is None)
     judge_shares_candidate_model: list[str] = []
     unconfirmed_models: list[UnconfirmedModelIdentity] = []
     request_settings: list[RequestSettingsReading] = []
@@ -1290,6 +1294,22 @@ class EvalSummary(BaseModel):
         return f"intent{source}: {' '.join(self.intent.split())}"
 
     @computed_field(  # type: ignore[prop-decorator]  # pydantic's documented form; mypy cannot type a decorator above @property
+        description="For a run of a judge campaign, what asked each criterion: the judge config the run records for it, "
+        "or the engine's built-in prompt; null for every other run."
+    )
+    @property
+    def judge_prompts_text(self) -> str | None:
+        """What asked each criterion of a judge campaign's run, or None."""
+        if self.judge_config_ids is None:
+            return None
+        if not self.judge_config_ids:
+            return "asked with the engine's built-in prompt on every criterion"
+        configs = ", ".join(
+            f"{dim} with judge config {self.judge_config_ids[dim]!r}" for dim in sorted(self.judge_config_ids)
+        )
+        return f"asked {configs}; any other criterion with the engine's built-in prompt"
+
+    @computed_field(  # type: ignore[prop-decorator]  # pydantic's documented form; mypy cannot type a decorator above @property
         description="Each judged dimension: its scale, mean and range, and how often the judge could not tell; then "
         "each unit dimension, saying it counts units: the share of a result's units that pass, the units read, and the "
         "results left out."
@@ -1402,6 +1422,8 @@ class EvalSummary(BaseModel):
         lines = [self.headline, f"  {self.results_text}"]  # one line: the results line is counts
         # an operator's reason for a cancel is their own words, and can run over lines
         lines += [f"  {one_line(line)}" for line in (self.stopped_text, self.spend_cap_text) if line is not None]
+        if self.judge_prompts_text is not None:
+            lines.append(f"  {one_line(self.judge_prompts_text)}")
         # a run that did not finish read only the cells it finished: the lines below say so, once, in the one wording
         if (short := stopped_short([self.ending])) is not None:
             covers = short.covers(self.n_results)
@@ -1757,6 +1779,7 @@ def _summary(
         max_cost_usd=run.max_cost_usd,
         max_cost_usd_origin=run.max_cost_usd_origin,
         cap_checked_on_estimates=run.cap_checked_on_estimates,
+        judge_config_ids=dict(run.overlays.get("config_ids") or {}) if run.candidate_kind == JUDGE_KIND else None,
         judge_shares_candidate_model=tally.self_judging.models(),
         unconfirmed_models=tally.identities.identities(),
         request_settings=tally.settings.readings(),

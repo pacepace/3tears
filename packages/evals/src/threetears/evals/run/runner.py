@@ -1207,6 +1207,8 @@ class _JudgingGate:
         # The cap itself, read off the breach any amount past it gives: a gate is built only where one does.
         reading = budget_gate(math.inf)
         self.ceiling = reading.max_cost_usd if reading is not None else math.inf
+        # The largest ceiling any phase asked to hold, refused ones included: what a cap needs beside the run's spend.
+        self.largest_hold_usd: float | None = None
         # Replaced, never cleared, on each release: a waiter holds the event it waits on, so a release wakes every
         # waiter at once and none can miss it.
         self._released = asyncio.Event()
@@ -1232,6 +1234,8 @@ class _JudgingGate:
         :return: The hold to release once the phase ends, or ``None``: the cell is set aside.
         """
         refused = _RefusedHold(ceiling_usd, criterion, counted=ceiling_usd is not None)
+        if ceiling_usd is not None:
+            self.largest_hold_usd = max(self.largest_hold_usd or 0.0, ceiling_usd)
         while True:
             released = self._released
             running = self.running()
@@ -1253,18 +1257,29 @@ class _JudgingGate:
                     return None
             await released.wait()
 
-    def no_room(self) -> tuple[CapBreach, float | None] | None:
-        """Whether the cap has nothing left for another cell's judging: what has landed, what the running cells have
-        spent and the judging the admitted phases hold reach it, reaching it exactly included.
+    async def no_room(self) -> tuple[CapBreach, float | None] | None:
+        """Whether the cap has nothing left for another cell's judging, once no phase holds what would leave it some.
 
-        Asked before a cell of a judged run starts. A cell started then would pay for its candidate and have its
-        judging set aside, so it is not started.
+        Asked before a cell of a judged run starts. What has landed and what the running cells have spent only grow, so
+        once they reach the cap, reaching it exactly included, a cell started would pay for its candidate and have its
+        judging set aside, and is not started. What an admitted phase holds beside them is its price ceiling, most of
+        which it is seldom billed, so while that alone fills the cap the cell waits for a phase to end and reads again.
 
-        :return: The cap's reading of that sum and the amount it counted beside what had landed (``None`` when the
-            running cells' spend could not be priced), or ``None`` while room is left.
+        :return: The cap's reading of what is spent and the amount it counted beside what had landed (``None`` when the
+            running cells' spend could not be priced), or ``None`` once room is left.
         """
-        running = self.running()
-        pending = None if running is None else running + math.fsum(hold.outstanding() for hold in self._holds)
+        while True:
+            released = self._released
+            running = self.running()
+            if (full := self._filled_by(running)) is not None:
+                return full
+            assert running is not None
+            if self._filled_by(running + math.fsum(hold.outstanding() for hold in self._holds)) is None:
+                return None
+            await released.wait()
+
+    def _filled_by(self, pending: float | None) -> tuple[CapBreach, float | None] | None:
+        """The cap's reading when ``pending`` beside what has landed reaches it, exactly included; ``None`` under it."""
         if (breach := self.budget_gate(pending)) is not None:
             return breach, pending
         assert pending is not None
@@ -5449,9 +5464,14 @@ async def execute_run(
         # judging admitted only as the cost cap has room for it (``judging_gate``). Results already saved are
         # preserved; the stop becomes a ``budget_stopped`` run.
         if not (reached := ceilings_reached()) and judge_service is not None and judging_gate is not None:
-            # A judged run also stops once the running cells' spend and the judging already admitted leave the cap
-            # nothing: a cell started then would pay for its candidate and have its judging set aside.
-            if (full := judging_gate.no_room()) is not None:
+            # A judged run also stops once the running cells' spend leaves the cap nothing: a cell started then would
+            # pay for its candidate and have its judging set aside. Where it is the judging already admitted that fills
+            # the cap, the cell waits for it to end instead: it is billed less than it holds.
+            full = await judging_gate.no_room()
+            # It may have waited for a phase to end, and the run been stopped, drained or landed on a ceiling meanwhile.
+            if stop.decided or draining():
+                return
+            if not (reached := ceilings_reached()) and full is not None:
                 breach, pending = full
                 reached = [
                     _CeilingReached(
@@ -5775,7 +5795,12 @@ async def execute_run(
                     model,
                     k,
                 )
-            summaries.append(CellSummary.from_result(result, persisted=persisted))
+            summaries.append(
+                replace(
+                    CellSummary.from_result(result, persisted=persisted),
+                    largest_judging_hold_usd=judging_gate.largest_hold_usd if judging_gate is not None else None,
+                )
+            )
             done += 1
             # Accumulate this cell's spend into the per-run cost cap so the
             # run trips its own cap on the next cell once it's over.

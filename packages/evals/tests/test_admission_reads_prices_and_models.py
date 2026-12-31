@@ -91,6 +91,12 @@ _OTHER_ROW = {"id": "vendor/other", "pricing": {"prompt": "0.000001", "completio
 #: A model the judge role sends to Anthropic directly, shaped like a router id so only the role keeps it off the list.
 _DIRECT_MODEL = "vendor/direct-model"
 
+#: What every launch of the judge kind says first: what asks each criterion its cases ask.
+_PROMPTS = (
+    f"The judge is asked with the engine's built-in prompt for {TRANSCRIPT_DIM_ID}, which this scope has no judge "
+    "config for"
+)
+
 #: What OpenRouter reports each judge call cost: enough that one call passes the small cap a run is stopped by.
 _REPORTED_CALL_USD = 0.3
 
@@ -287,24 +293,24 @@ async def test_with_no_cap_an_unreadable_list_admits_the_arm_and_the_estimate_an
     assert f"  {notice}" in estimate_text(estimate), "the estimate's text says it too"
 
     admitted = await admit_launch(process.host, **process.arguments(None), scope_id=TOYHOST_SCOPE)
-    assert admitted.notices == (notice,)
+    assert admitted.notices == (_PROMPTS, notice)
     await admitted.discard()
 
     host = OpsHost(launch=process.host)
     started = await run_launch(host, LaunchArguments(**process.arguments(None)), TOYHOST_SCOPE)
-    assert started.notices == [notice], "the launch's caller is told, not only the log"
+    assert started.notices == [_PROMPTS, notice], "the launch's caller is told, not only the log"
     (job,) = started.jobs
     assert (await settled(host, job.job_id)).state == "completed"
 
 
-async def test_a_listed_and_priced_launch_carries_no_notice() -> None:
+async def test_a_listed_and_priced_launch_carries_no_notice_of_a_skipped_check() -> None:
     process = off_loop(_Process, _FakeOpenRouter([_FLASH_ROW]))
 
     reported = await process.ops_estimate(1.0)
     assert reported.served_check_skipped == []
     assert "served_check_skipped" not in reported.model_dump(mode="json")
     admitted = await admit_launch(process.host, **process.arguments(1.0), scope_id=TOYHOST_SCOPE)
-    assert admitted.notices == ()
+    assert admitted.notices == (_PROMPTS,), "what asks each criterion, and nothing of a check"
     await admitted.discard()
 
 
@@ -364,7 +370,7 @@ async def test_a_host_routed_candidate_off_the_list_is_admitted_and_its_check_re
     reported = await process.ops_estimate(None)
     assert reported.served_check_skipped == [notice]
     admitted = await admit_launch(process.host, **process.arguments(None), scope_id=TOYHOST_SCOPE)
-    assert admitted.notices == (notice,)
+    assert admitted.notices == (_PROMPTS, notice)
     await admitted.discard()
 
 
@@ -530,7 +536,7 @@ async def test_a_sweep_whose_list_cannot_be_read_is_launched_and_its_result_says
 
     started = await sweep_launch(host, _sweep_arguments(), TOYHOST_SCOPE, created_by="agent:test")
 
-    assert started.notices == [notice], "the sweep's caller is told, not only the log"
+    assert started.notices == [_PROMPTS, notice], "the sweep's caller is told, not only the log"
     (job,) = started.jobs
     assert (await settled(host, job.job_id)).state == "completed"
 

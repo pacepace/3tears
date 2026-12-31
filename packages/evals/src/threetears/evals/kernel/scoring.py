@@ -134,6 +134,9 @@ class CellSummary:
     #: own price (:func:`~threetears.evals.kernel.usage_capture.maybe_billed_usd`): no row's cost holds it, and every
     #: cost cap and every stop total counts it beside ``cost_usd``.
     maybe_billed_usd: float = 0.0
+    #: The largest price ceiling any judge phase of the run had asked its cost cap to hold by the time the cell was
+    #: recorded, dollars; ``None`` where no cap was asked, and for a cell read back from its stored result.
+    largest_judging_hold_usd: float | None = None
 
     @classmethod
     def from_result(cls, result: EvalResult, *, persisted: bool) -> CellSummary:

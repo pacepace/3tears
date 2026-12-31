@@ -13,6 +13,7 @@ import asyncio
 import gzip
 import logging
 import os
+import socket
 import threading
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -517,3 +518,19 @@ async def test_a_page_whose_json_ld_cannot_be_read_keeps_its_text_title_and_date
     assert EXTRACTION_NOTES_FACET not in result.facets
     [record] = contained_records(caplog)
     assert record.getMessage() == "a page's JSON-LD could not be read; its title is read from its other markup"
+
+
+async def test_reading_a_page_asks_the_host_for_no_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The name is read once, as the reader's module loads: a test runner that keeps a result only while what it read
+    holds could keep none that read a page, since each read asked the host who it is."""
+
+    def asked() -> str:
+        raise AssertionError("a page read asked the host for its name")
+
+    monkeypatch.setattr(socket, "gethostname", asked)
+    page = f"{SITE}/article/42"
+    transport = RecordedFetchTransport({ROBOTS: ALLOW, page: RecordedPage(body=ARTICLE)})
+
+    result = await extract(candidate(page), transport=transport)
+
+    assert result.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_COMPLETE

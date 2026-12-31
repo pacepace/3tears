@@ -82,8 +82,6 @@ Rulings taken in this module, recorded here per the Gate A precedent:
 from __future__ import annotations
 
 import builtins
-import os
-import socket
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures.process import BrokenProcessPool
@@ -132,6 +130,7 @@ from threetears.search.page_read import (
     page_article,
     page_pointer,
     page_written,
+    this_process,
 )
 
 _logger = get_logger(__name__)
@@ -1143,7 +1142,7 @@ def _record_from_elsewhere(absorbed: tuple[tuple[str, str, str, str, str], ...],
     :return: nothing
     :rtype: None
     """
-    if read_in == (socket.gethostname(), os.getpid()):
+    if read_in == this_process():
         return
     for what, module, name, message, trace in absorbed:
         contain(

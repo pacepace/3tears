@@ -62,6 +62,7 @@ from threetears.evals.kernel.result_condition import (
     resolve_result_condition,
     trial_exclusion,
 )
+from threetears.evals.kernel.scoring import CellSummary
 from threetears.evals.kernel.usage_capture import RoleUsageLedger, maybe_billed_usd
 from threetears.evals.ops import run_get
 from threetears.evals.run import runner as runner_module
@@ -83,6 +84,7 @@ from threetears.evals.run.budget import (
 )
 from threetears.evals.run.judge import JUDGE_REQUEST_SETTINGS
 from threetears.evals.run.launch import build_judge_service
+from threetears.evals.run.lifecycle import record_completeness
 from threetears.evals.run.simulator import CandidateTurn, SimulatorTurn, TurnDriver
 from threetears.evals.schema import CompletionProtocolDefect, EvalResult, EvalRun
 from threetears.evals.schema.models import (
@@ -693,9 +695,10 @@ async def _judged_run_kept(
     client: ScriptedExtractionClient | None = None,
     cell_timeout_s: float | None = None,
     template: EvalTemplate | None = None,
+    cells: list[CellSummary] | None = None,
 ) -> tuple[EvalHost, EvalRun, list[EvalResult], BudgetStoppedError | None]:
     """``k`` judged toy cells of one case under ``cap_usd``, ``width`` at once: the host, the run, its stored results
-    and the stop, if one."""
+    and the stop, if one. ``cells`` collects what the loop kept of each cell."""
     host, run, results, stopped = await _judged_run_ended(
         judge,
         cap_usd=cap_usd,
@@ -704,6 +707,7 @@ async def _judged_run_kept(
         client=client,
         cell_timeout_s=cell_timeout_s,
         template=template,
+        cells=cells,
     )
     assert stopped is None or isinstance(stopped, BudgetStoppedError), stopped
     return host, run, results, stopped
@@ -719,6 +723,7 @@ async def _judged_run_ended(
     cell_timeout_s: float | None = None,
     template: EvalTemplate | None = None,
     kind_type: type[ToyExtractorKind] = ToyExtractorKind,
+    cells: list[CellSummary] | None = None,
 ) -> tuple[EvalHost, EvalRun, list[EvalResult], BudgetStoppedError | AccountExhaustedError | ModelUnservedError | None]:
     """As :func:`_judged_run_kept`, its cells run by a kind of ``kind_type``, and ended by whichever stop ended it."""
     host = toyhost_host(clients=lambda _role, _model, *, temperature=None: judge)
@@ -761,6 +766,7 @@ async def _judged_run_ended(
             ),
             budget_gate=cap.check,
             on_cost=cap.record,
+            cell_sink=cells,
         )
     except (BudgetStoppedError, AccountExhaustedError, ModelUnservedError) as error:
         stopped = error
@@ -989,6 +995,40 @@ async def test_two_cells_side_by_side_leave_the_third_unstarted_once_their_judgi
     (stop,) = stopped.stops
     assert (stop.cells_not_started, stop.cells_not_judged) == (1, 0)
     assert stop.landed_final == 1.5
+
+
+class _FirstAnswersAtOnce(_PricedJudge):
+    """A judge whose first call answers at once and every later one a little after, so later phases still hold their
+    room when the first cell's slot frees."""
+
+    async def generate(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> Any:
+        self.call_s = 0.1 if self.calls else 0.0
+        return await super().generate(system=system, user=user, response_format=response_format)
+
+
+async def test_a_cell_waits_while_only_held_judging_fills_the_cap_so_spend_and_one_hold_is_cap_enough() -> None:
+    """Four cells, three at once, each $0.25 of candidate and $0.03125 of judging: $1.125 in all. The phases hold up to
+    $0.0625, $0.50, $0.34375 and $0.0625, so the cap is $1.625: the run's spend and its largest hold. Once the first cell
+    ends, the $0.78125 spent and the $0.84375 the other two phases hold fill the cap to the cent. The run used to stop
+    there, its fourth cell never started with $0.84375 unspent; the cell now waits for a phase to end, and is judged."""
+    judge = _FirstAnswersAtOnce(cost_usd=0.03125, ceiling_usd=None, ceilings_in_turn=(0.03125, 0.25, 0.171875, 0.03125))
+    cells: list[CellSummary] = []
+
+    host, run, results, stopped = await _judged_run_kept(
+        judge, cap_usd=1.625, k=4, width=3, client=_QuarterDollarClient(), cells=cells
+    )
+
+    assert stopped is None and len(results) == 4
+    assert all(result.judge_error is None and result.rubric_scores for result in results)
+    # What the loop kept of its cells says the largest hold, which the run records as it ends.
+    off_loop(record_completeness, host.storage, run.id, run.scope_id, cells)
+    recorded = off_loop(host.storage.load_eval_run, run.id, run.scope_id)
+    assert recorded is not None and recorded.largest_judging_hold_usd == 0.5
+    # A run taken up again keeps the larger: what the next holding judges may be held at less.
+    later = [replace(cell, largest_judging_hold_usd=0.0625) for cell in cells]
+    off_loop(record_completeness, host.storage, run.id, run.scope_id, later)
+    recorded = off_loop(host.storage.load_eval_run, run.id, run.scope_id)
+    assert recorded is not None and recorded.largest_judging_hold_usd == 0.5
 
 
 #: The second dim of the two-dim template, which the phase's hanging call asks.

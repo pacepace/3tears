@@ -683,8 +683,10 @@ class JudgeKindOverlays(BaseModel):
         default_factory=dict,
         title="judge config",
         description=(
-            "criterion -> the versioned JudgeConfig whose prompt asks it; a criterion absent from the map is asked "
-            "with the built-in prompt"
+            "criterion -> the versioned JudgeConfig whose prompt asks it. A launch asks a criterion left out with the "
+            "scope's active config for it, as every judged run does, or with the built-in prompt where the scope has "
+            "none; `builtin` in place of an id asks the built-in prompt. A run records the ids it was launched with: "
+            "a criterion absent from its record was asked with the built-in prompt"
         ),
     )
     temperature: float | None = Field(

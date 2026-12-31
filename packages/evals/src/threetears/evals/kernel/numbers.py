@@ -209,6 +209,15 @@ def spell_limit_dollars(amount: float) -> str:
     return f"{'-' if amount < 0 else ''}${whole}.{decimals.rstrip('0').ljust(2, '0')}"
 
 
+def cents_up(usd: float) -> float:
+    """``usd`` rounded up to the next whole cent, so a cap named at it is never below it.
+
+    :param usd: Dollars.
+    :return: Dollars, in whole cents.
+    """
+    return math.ceil(usd * 100 - 1e-9) / 100
+
+
 #: What an amount no client could price reads as. Never ``$0``: an unpriced call may have been billed.
 UNPRICED = "unpriced"
 
@@ -457,6 +466,7 @@ def format_signed(value: float | None) -> str:
 __all__ = [
     "ABSENT",
     "UNPRICED",
+    "cents_up",
     "format_number",
     "format_signed",
     "spell_count",

@@ -93,6 +93,7 @@ from threetears.evals.kernel.host import DEFAULT_PASS_THRESHOLD, EvalHost, HostP
 from threetears.evals.kernel.host.bars import pass_threshold_label
 
 from threetears.evals.kernel.metrics import describe_reported_measure, holds_host_measure, measure_title, reads_as_rate
+from threetears.evals.kernel.numbers import cents_up
 
 from threetears.evals.schema.models import EvalRun, EvalTemplate, RubricScale, SpendMode, first_setup_settings
 from threetears.evals.schema.store_port import GroupMeasure
@@ -549,6 +550,15 @@ class ArmEstimate(EvalBaseModel):
     :ivar call_ceiling_estimate: Whether ``call_ceiling_usd`` is built on rates the host's pricer does not guarantee
         (:attr:`~threetears.evals.run.CallCeiling.estimate`): the arm's cap is checked against an estimate. Left out
         of the JSON while false.
+    :ivar judging_hold_usd: The most one judge phase asked its run's cap to hold, over the runs the arm is priced from
+        (:attr:`~threetears.evals.run.ArmPrice.judging_hold_usd`); ``None`` when none recorded it.
+    :ivar finishing_cap_usd: The smallest cap a run that spends its cap figure finishes under. A judged arm's cap must
+        hold, beside that spend, the most one trial's judging could be billed, so it is ``predicted_usd`` and
+        ``judging_hold_usd``, to the next cent; an arm with no judge needs its cap figure alone. ``None`` with no
+        prediction. The launch does not hold a cap to it: a smaller one is admitted, and its run may stop before its
+        last trials.
+    :ivar finishing_cap_lower_bound: Whether the arm needs more than ``finishing_cap_usd`` by an amount nothing says: it
+        is judged, and no run it is priced from recorded what its judging was held at.
     :ivar served_check_skipped: Each served-model check of the arm's candidate, judge or simulator model that could
         not be made, and why (its provider's model list could not be read now): the launch would go ahead without
         knowing whether the provider still serves that model. A model the list does not name refuses the arm instead.
@@ -572,6 +582,9 @@ class ArmEstimate(EvalBaseModel):
     call_ceiling_usd: float | None = None
     call_ceiling_lower_bound: bool = False
     call_ceiling_estimate: bool = Field(default=False, exclude_if=lambda value: value is False)
+    judging_hold_usd: float | None = None
+    finishing_cap_usd: float | None = None
+    finishing_cap_lower_bound: bool = False
     served_check_skipped: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
 
 
@@ -1261,6 +1274,9 @@ def _arm_estimate(arm: ArmVerdict, k_runs: int, n_variations: int) -> ArmEstimat
     """
     plan = arm.plan
     price = arm.price
+    # An arm whose kind plans nothing does not say whether it is judged, so it is read as one that is.
+    judged = plan is None or plan.judge is not None
+    held = price.judging_hold_usd if judged else None
     return ArmEstimate(
         described=arm.described,
         candidate_model=arm.candidate_model,
@@ -1279,6 +1295,11 @@ def _arm_estimate(arm: ArmVerdict, k_runs: int, n_variations: int) -> ArmEstimat
         call_ceiling_usd=plan.call_ceiling.usd if plan is not None and plan.call_ceiling is not None else None,
         call_ceiling_lower_bound=plan is not None and plan.call_ceiling is not None and plan.call_ceiling.lower_bound,
         call_ceiling_estimate=plan is not None and plan.call_ceiling is not None and plan.call_ceiling.estimate,
+        judging_hold_usd=held,
+        finishing_cap_usd=price.predicted_usd
+        if price.predicted_usd is None or held is None
+        else cents_up(price.predicted_usd + held),
+        finishing_cap_lower_bound=price.predicted_usd is not None and judged and held is None,
         served_check_skipped=[
             notice for check in (plan.served_checks if plan is not None else ()) if (notice := check.skipped_notice())
         ],
@@ -1367,9 +1388,11 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
     :return: The pricer.
     """
 
-    def priced_history(quote: ArmQuote, template_id: str, scope_runs: Sequence[EvalRun]) -> CostEstimateCell:
-        """What the priced results of the runs of ``template_id`` launched as the arm will be predict for it, among
-        ``scope_runs`` (the scope's runs, archived ones included, listed once for the arm)."""
+    def priced_history(
+        quote: ArmQuote, template_id: str, scope_runs: Sequence[EvalRun]
+    ) -> tuple[CostEstimateCell, list[EvalRun]]:
+        """What the priced results of the runs of ``template_id`` launched as the arm will be predict for it, and those
+        runs, among ``scope_runs`` (the scope's runs, archived ones included, listed once for the arm)."""
         runs = [run for run in scope_runs if run.template_id == template_id and not _launch_differences(run, quote)]
         # Each run read a page at a time, and of each of the arm's model's results only what the estimate reads: a
         # template's history is every result of every run of it, which no launch, nor a take-up's replay, holds whole.
@@ -1391,11 +1414,17 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
             profile=host.profile,
         )
         [cell] = estimate.cells
-        return cell
+        return cell, runs
 
-    def priced(cell: CostEstimateCell, predicted: PredictedValue, condition: str, drawn_on: str = "") -> ArmPrice:
-        """The arm's price from a cell holding priced results (``predicted``, its prediction), or why they bound
-        nothing."""
+    def priced(
+        cell: CostEstimateCell,
+        predicted: PredictedValue,
+        condition: str,
+        runs: Sequence[EvalRun],
+        drawn_on: str = "",
+    ) -> ArmPrice:
+        """The arm's price from a cell holding priced results (``predicted``, its prediction) of ``runs``, or why they
+        bound nothing."""
         forms = PageForms.off_page()
         if predicted.interval_high is None:
             return ArmPrice(
@@ -1431,6 +1460,7 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
                 f"{drawn_on}{held}, method {predicted.method_id}, from {cell.n_historical} priced past result(s) of "
                 f"{condition}" + (f" ({cell.band_basis})" if cell.band_basis else "")
             ),
+            judging_hold_usd=_largest_judging_hold(runs),
         )
 
     def borrowed(
@@ -1471,6 +1501,7 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
         reasons: list[tuple[int, str]] = []
         observations: list[CostObservation] = []
         drawn_on: list[str] = []
+        drawn_from: list[EvalRun] = []
         for place, (sibling, _unmatched, matching) in enumerate(siblings):
             named = f"template {sibling.name!r} ({sibling.id!r})"
             if not matching:
@@ -1494,6 +1525,7 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
             n_priced = sum(1 for observation in its_own if observation.cost_usd is not None)
             if n_priced:
                 observations += its_own
+                drawn_from += matching
                 drawn_on.append(f"{named}, {n_priced} result(s)")
         borrowing: BorrowedCost | None = compute_borrowed_cost(
             observations, n_cases=quote.case_count, k_runs=quote.k_runs
@@ -1548,6 +1580,7 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
             cell,
             predicted,
             f"sibling templates on subject {quote.subject_id!r} {launched}",
+            drawn_from,
             drawn_on=f"borrowed from {sources}: template {template.name!r} has no priced result of its own; the "
             f"same candidate kind, subject, overlays, kind spec, {_PRICING_UNCHANGED}; a budgeting figure only, never "
             "a reading; ",
@@ -1593,9 +1626,9 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
         # Listed once for the arm: every step below reads its runs from this one listing (its own history, each earlier
         # revision's, its siblings'), so no step's read of the scope grows with how many steps the arm takes.
         scope_runs = list_runs(host, quote.scope_id, include_archived=True)
-        cell = priced_history(quote, quote.template_id, scope_runs)
+        cell, runs = priced_history(quote, quote.template_id, scope_runs)
         if cell.predicted is not None:
-            return priced(cell, cell.predicted, condition)
+            return priced(cell, cell.predicted, condition, runs)
         unpriced = (
             f"; {cell.n_unpriced_historical} past result(s) ran unpriced and cannot be drawn on"
             if cell.n_unpriced_historical
@@ -1620,12 +1653,13 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
                     scope_runs,
                     walked,
                 )
-            earlier_cell = priced_history(quote, earlier.id, scope_runs)
+            earlier_cell, earlier_runs = priced_history(quote, earlier.id, scope_runs)
             if earlier_cell.predicted is not None:
                 return priced(
                     earlier_cell,
                     earlier_cell.predicted,
                     f"revision {earlier.revision} ({earlier.id!r}) {launched}",
+                    earlier_runs,
                     drawn_on=f"priced from revision {earlier.revision} of {template.name!r}: this revision has no "
                     f"priced result yet; {_PRICING_UNCHANGED}; ",
                 )
@@ -1654,6 +1688,21 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
         )
 
     return price
+
+
+def _largest_judging_hold(runs: Iterable[EvalRun]) -> float | None:
+    """The most one judge phase of any of ``runs`` asked its run's cap to hold: what each recorded, or, for a run stored
+    before runs did, the hold its cap refused; ``None`` where none says."""
+    holds = [
+        hold
+        for run in runs
+        for hold in (
+            run.largest_judging_hold_usd,
+            *(stop.refusal.hold for stop in run.budget_stops or () if stop.refusal is not None),
+        )
+        if hold is not None
+    ]
+    return max(holds, default=None)
 
 
 #: What a revision step must leave equal for an earlier revision's priced results to price a later revision's arm,
@@ -2059,6 +2108,7 @@ def estimate_text(estimate: LaunchEstimate) -> str:
                 "  its cap is checked against estimated rates: its largest call is bounded on rates the host's "
                 "pricer does not guarantee"
             )
+        lines += _finishing_cap_lines(forms, arm, estimate.cap_usd)
         lines += [f"  {notice}" for notice in arm.served_check_skipped]
         if arm.refusal is not None:
             lines.append(f"  refused: {arm.refusal}")
@@ -2071,6 +2121,28 @@ def estimate_text(estimate: LaunchEstimate) -> str:
     if estimate.detectable_effect is not None:
         lines += detectable_effect_lines(estimate.detectable_effect)
     return "\n".join(lines)
+
+
+def _finishing_cap_lines(forms: PageForms, arm: ArmEstimate, cap_usd: float | None) -> list[str]:
+    """What cap a judged arm's run finishes under, and whether the launch's is below it; nothing for an arm with no judge,
+    whose cap figure says it, or with no prediction."""
+    if arm.finishing_cap_usd is None or arm.predicted_usd is None:
+        return []
+    figure = forms.money_limit(arm.finishing_cap_usd).text
+    if arm.finishing_cap_lower_bound:
+        return [
+            "  to finish it needs a cap above its cap figure, by the most one trial's judging could be billed, which no run "
+            "it is priced from recorded"
+        ]
+    if arm.judging_hold_usd is None:
+        return []
+    line = (
+        f"  a cap of {figure} lets it finish: the cap figure, and {forms.money_limit(arm.judging_hold_usd).text} for the "
+        "most one trial's judging was reserved at in the runs it is priced from"
+    )
+    if cap_usd is not None and cap_usd < arm.finishing_cap_usd:
+        line += f"; under its {forms.money_limit(cap_usd).text} cap it may stop before its last trials"
+    return [line]
 
 
 def detectable_effect_lines(block: DetectableEffects) -> list[str]:

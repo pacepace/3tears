@@ -29,7 +29,7 @@ from threetears.evals.analysis.lenses.cost_estimate import (
 from threetears.evals.kernel import EvalStorage
 from threetears.evals.ops import LaunchArguments, history_launch_pricer, launch_estimate, run_job_id, run_launch
 from threetears.evals.run import ArmPrice, ArmQuote
-from threetears.evals.schema.models import EvalTemplate
+from threetears.evals.schema.models import BudgetStop, EvalTemplate, HoldRefusal
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import DEFAULT_SUBJECT, make_eval_result, make_eval_run
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE, TOYHOST_SUBJECT
@@ -745,3 +745,37 @@ def test_only_the_runs_that_recorded_nothing_are_counted_and_only_those_nearer_t
 
     assert _probes(counting) == [[nearer]]
     assert "template 'persona_priced' ('persona_priced')'s priced runs differ in" in basis, basis
+
+
+# =============================================================================
+# What a cap must hold beside the spend for the last trial to be judged
+# =============================================================================
+
+
+def test_a_price_carries_the_most_one_judge_phase_held_over_the_runs_it_is_drawn_from() -> None:
+    """Read off what each run recorded, and off the hold a cap refused in a run stored before runs recorded one; from
+    the arm's own runs, and from a sibling's when it borrows. A run launched otherwise says nothing of it."""
+    host, storage = _priced_host()
+    own, new = _template(storage, "own"), _template(storage, "new")
+    pricer = history_launch_pricer(host)
+    _ran(storage, own.id, SIBLING_CASES)
+    assert pricer(_quote(own.id)).judging_hold_usd is None, "no run says"
+
+    refused = BudgetStop(
+        currency="cost_usd",
+        ceiling=0.1,
+        landed_at_stop=0.03,
+        landed_final=0.03,
+        cells_in_flight=1,
+        cells_not_started=9,
+        cells_not_judged=1,
+        refusal=HoldRefusal(phase="rubric_dims", cause="short", hold=0.23, left=0.07),
+    )
+    _ran(storage, own.id, SIBLING_CASES, status="budget_stopped", budget_stops=[refused])
+    assert pricer(_quote(own.id)).judging_hold_usd == 0.23
+
+    _ran(storage, own.id, SIBLING_CASES, largest_judging_hold_usd=0.31)
+    _ran(storage, own.id, SIBLING_CASES, largest_judging_hold_usd=0.9, cassette_mode="replay")
+    assert pricer(_quote(own.id)).judging_hold_usd == 0.31
+    borrowed = pricer(_quote(new.id))
+    assert borrowed.method_id == BORROWED_PREDICTION_METHOD and borrowed.judging_hold_usd == 0.31

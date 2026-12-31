@@ -31,7 +31,7 @@ from packages.evals.tests.factories import make_analysis
 from packages.evals.tests.fixtures.writer_cases.export_held_out_cases import held_out_path
 from packages.evals.tests.ops_support import TOYHOST_SCOPE, ops_fixture
 from threetears.evals.harness.writer_cases import WriterCaseFile
-from threetears.evals.kernel import ConflictError, UnreadableRecordError
+from threetears.evals.kernel import ConflictError, DocumentLeftWhole, UnreadableRecordError
 from threetears.evals.kernel.campaign import EvalAnalysis
 from threetears.evals.kernel.report_snapshot import EvalReportSnapshot
 from threetears.evals.kernel.storage import EvalStorage
@@ -197,14 +197,14 @@ def test_a_large_document_stored_whole_still_reads_and_is_split_once(store: Docu
     assert same(storage.load_reported_analysis("campaign-1", "uni-1"), analysis)
     assert same(storage.load_report_snapshot(snapshot.id, "uni-1"), snapshot)
 
-    assert storage.split_stored_documents(["uni-1", "uni-2"]) == {"eval_analysis": 1, "eval_report_snapshot": 1}
+    assert storage.split_stored_documents(["uni-1", "uni-2"]).counts == {"eval_analysis": 1, "eval_report_snapshot": 1}
     for doc_type in ("eval_analysis", "eval_report_snapshot", *PART_TYPES):
         for row in rows(store, "uni-1", doc_type):
             assert len(canonical_json(row)) <= STORED_PART_BYTES, row["id"]
     assert same(storage.load_analysis(analysis.id, "uni-1"), analysis)
     assert same(storage.load_analysis(small.id, "uni-1"), small)
     assert same(storage.load_report_snapshot(snapshot.id, "uni-1"), snapshot)
-    assert storage.split_stored_documents(["uni-1"]) == {"eval_analysis": 0, "eval_report_snapshot": 0}
+    assert storage.split_stored_documents(["uni-1"]).counts == {"eval_analysis": 0, "eval_report_snapshot": 0}
 
 
 class _Racing:
@@ -234,7 +234,9 @@ def test_a_split_that_loses_every_race_leaves_the_winner_whole_and_no_part_and_s
     storage = EvalStorage(store)
     racing = EvalStorage(cast(DocumentStore, _Racing(store, times=1000)))
     with caplog.at_level(logging.WARNING):
-        assert racing.split_stored_documents(["uni-1"]) == {"eval_analysis": 0, "eval_report_snapshot": 0}
+        split = racing.split_stored_documents(["uni-1"])
+    assert split.counts == {"eval_analysis": 0, "eval_report_snapshot": 0}
+    assert split.left_whole == [DocumentLeftWhole(scope_id="uni-1", doc_type="eval_analysis", doc_id=analysis.id)]
     assert rows(store, "uni-1", "eval_analysis_part") == []
     loaded = storage.load_analysis(analysis.id, "uni-1")
     assert loaded is not None and loaded.archived
@@ -251,7 +253,8 @@ def test_a_split_that_loses_one_race_splits_what_the_winner_wrote(
     store.upsert(analysis.to_dict())
     racing = EvalStorage(cast(DocumentStore, _Racing(store, times=1)))
     with caplog.at_level(logging.WARNING):
-        assert racing.split_stored_documents(["uni-1"]) == {"eval_analysis": 1, "eval_report_snapshot": 0}
+        split = racing.split_stored_documents(["uni-1"])
+    assert split.counts == {"eval_analysis": 1, "eval_report_snapshot": 0} and split.left_whole == []
     (head,) = rows(store, "uni-1", "eval_analysis")
     assert MANIFEST_FIELD in head and len(canonical_json(head)) <= STORED_PART_BYTES
     assert {part["head_id"] for part in rows(store, "uni-1", "eval_analysis_part")} == {analysis.id}
@@ -286,7 +289,7 @@ def test_a_split_that_loses_a_race_leaves_the_parts_another_writer_has_not_named
             return super().get_with_etag(doc_id, scope_id)
 
     racing = EvalStorage(cast(DocumentStore, PartsFirst(store, times=1000)))
-    assert racing.split_stored_documents(["uni-1"])["eval_analysis"] == 0
+    assert racing.split_stored_documents(["uni-1"]).counts["eval_analysis"] == 0
     assert {part["id"] for part in rows(store, "uni-1", "eval_analysis_part")} == {part["id"] for part in others}
     store.upsert(head)
     assert same(EvalStorage(store).load_analysis(analysis.id, "uni-1"), other)
@@ -379,7 +382,7 @@ def test_a_write_whose_parts_are_taken_back_before_its_head_lands_writes_them_ag
 
     storage = EvalStorage(cast(DocumentStore, BeforeTheHead()))
     if write == "split":
-        assert storage.split_stored_documents(["uni-1"])["eval_analysis"] == 1
+        assert storage.split_stored_documents(["uni-1"]).counts["eval_analysis"] == 1
     else:
         storage.save_analysis(analysis)
     assert same(EvalStorage(store).load_analysis(analysis.id, "uni-1"), analysis)

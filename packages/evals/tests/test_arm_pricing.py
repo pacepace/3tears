@@ -32,6 +32,8 @@ from typing import Any
 import pytest
 from threetears.evals.kernel import EvalStorage, ValidationFailedError
 from threetears.evals.kernel.numbers import format_number
+from threetears.evals.ops import LaunchArguments, OpsHost, launch_estimate
+from threetears.evals.ops.lenses import estimate_text
 from threetears.evals.run import (
     SIMULATOR_REQUEST_SETTINGS,
     ArmPlan,
@@ -623,6 +625,76 @@ def test_an_arm_price_refuses_a_range_out_of_order(bad: dict[str, Any], said: st
     with pytest.raises(ValueError, match=said):
         ArmPrice(**bad)
     assert ArmPrice(predicted_usd=2.0, central_usd=1.0, low_usd=0.5, basis="b").central_usd == 1.0
+
+
+@pytest.mark.parametrize(
+    ("held", "cap_usd", "figures", "said"),
+    [
+        pytest.param(
+            0.2254,
+            0.1,
+            (0.31, False),
+            "  a cap of $0.31 lets it finish: the cap figure, and $0.23 for the most one trial's judging was reserved at "
+            "in the runs it is priced from; under its $0.10 cap it may stop before its last trials",
+            id="the launch's cap is below it",
+        ),
+        pytest.param(
+            0.2254,
+            0.31,
+            (0.31, False),
+            "  a cap of $0.31 lets it finish: the cap figure, and $0.23 for the most one trial's judging was reserved at "
+            "in the runs it is priced from",
+            id="the launch's cap is enough",
+        ),
+        pytest.param(
+            None,
+            0.1,
+            (0.08, True),
+            "  to finish it needs a cap above its cap figure, by the most one trial's judging could be billed, which no "
+            "run it is priced from recorded",
+            id="no run says what judging was held at",
+        ),
+    ],
+)
+async def test_an_estimate_names_the_cap_a_judged_arm_finishes_under(
+    held: float | None, cap_usd: float, figures: tuple[float, bool], said: str
+) -> None:
+    """A cap just above the estimate stopped a judged run after $0.03 of $0.08: beside its spend the cap must hold the
+    most one trial's judging could be billed, which the estimate did not say. It is said, and refuses nothing."""
+    judged = off_loop(_Judged)
+
+    def priced(_quote: ArmQuote) -> ArmPrice:
+        return ArmPrice(predicted_usd=0.08, basis="from 6 priced past results", judging_hold_usd=held)
+
+    estimate = await launch_estimate(
+        OpsHost(launch=replace(judged.host, launch_pricer=priced)),
+        LaunchArguments(
+            template_id=judged.template.id,
+            subject_id=TOYHOST_SUBJECT.subject_id,
+            models=[RUN_MODELS[0]],
+            max_cost_usd=cap_usd,
+        ),
+        TOYHOST_SCOPE,
+    )
+
+    (arm,) = estimate.arms
+    assert (arm.finishing_cap_usd, arm.finishing_cap_lower_bound) == figures and arm.outcome == "admitted"
+    assert said in estimate_text(estimate).splitlines()
+
+
+async def test_an_estimate_names_no_cap_past_the_figure_for_an_arm_no_judge_scores() -> None:
+    unjudged = off_loop(_Launched)
+    estimate = await launch_estimate(
+        OpsHost(launch=unjudged.host),
+        LaunchArguments(
+            template_id=toyhost_template().id, subject_id=TOYHOST_SUBJECT.subject_id, models=[RUN_MODELS[0]]
+        ),
+        TOYHOST_SCOPE,
+    )
+
+    (arm,) = estimate.arms
+    assert arm.finishing_cap_usd == arm.predicted_usd and not arm.finishing_cap_lower_bound
+    assert "finish" not in estimate_text(estimate)
 
 
 # =============================================================================

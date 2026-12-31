@@ -81,6 +81,7 @@ __all__ = [
     "page_article",
     "page_pointer",
     "page_written",
+    "this_process",
 ]
 
 #: The schemes a frame or a pointer can be read at; any other is not an article's address.
@@ -115,6 +116,9 @@ ARTICLE_OPTIONS: Final[Mapping[str, Any]] = MappingProxyType({})
 
 #: The indent :func:`page_written` shows JSON that parses with, recorded as that converter's setting.
 JSON_INDENT: Final[int] = 2
+
+#: The host this process runs on (:func:`this_process`).
+_HOST_NAME: Final[str] = socket.gethostname()
 
 #: This package's installed version: what versions :func:`page_written`, the one converter 3tears-search owns.
 SEARCH_VERSION: Final[str] = version("3tears-search")
@@ -176,14 +180,14 @@ def page_article(
     # trafilatura extracts from a copy of a tree it is handed, so the tree is still whole for the title and day
     text = (trafilatura.extract(tree, **ARTICLE_OPTIONS) or "") if tree is not None else ""
     if not text or tree is None:
-        return text, charset, source, None, None, None, (), _this_process(), digest
+        return text, charset, source, None, None, None, (), this_process(), digest
     absorbed: list[_Absorbed] = []
     try:
         title, day = _page_facts(tree, url, absorbed)
     except Exception as exc:  # noqa: BLE001 -- metadata is extra: the page is still read, and says it was read without it
         contain(exc, log=_logger, what=_METADATA_UNREAD)
         absorbed.append(_carried(exc, _METADATA_UNREAD))
-        return text, charset, source, None, None, type(exc).__name__, tuple(absorbed), _this_process(), digest
+        return text, charset, source, None, None, type(exc).__name__, tuple(absorbed), this_process(), digest
     return (
         text,
         charset,
@@ -192,7 +196,7 @@ def page_article(
         None if day is None else day.isoformat(),
         None,
         tuple(absorbed),
-        _this_process(),
+        this_process(),
         digest,
     )
 
@@ -250,13 +254,16 @@ def _carried(exc: Exception, what: str) -> _Absorbed:
     return what, kind.__module__, kind.__qualname__, str(exc), "".join(traceback.format_exception(exc))
 
 
-def _this_process() -> tuple[str, int]:
-    """The host and process a job runs in: a process id alone repeats across containers.
+def this_process() -> tuple[str, int]:
+    """The host and process this runs in: a process id alone repeats across containers.
+
+    The name is read once, as this module loads: a page read asks the host nothing, so a test that reads one depends
+    on no host. The process id is asked each time, since a forked worker holds its parent's module.
 
     :return: the host name and the process id
     :rtype: tuple[str, int]
     """
-    return socket.gethostname(), os.getpid()
+    return _HOST_NAME, os.getpid()
 
 
 def page_pointer(body: bytes, content_type: str, base: str) -> tuple[str | None, int, bool]:
