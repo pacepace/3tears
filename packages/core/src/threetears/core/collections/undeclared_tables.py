@@ -79,7 +79,7 @@ def _report(table: str, lookup: str, loaded: bool) -> bool:
         f"collection registry lookup for an undeclared table {table!r} ({lookup}): {why}; answering with the "
         "fallback this release, refused from the next. List the module defining its collection class in its "
         'package\'s pyproject [project.entry-points."threetears.collections"], and call '
-        "threetears.core.collections.load_declared_collections() where the process starts.",
+        "threetears.core.collections.manifest.load_declared_collections() where the process starts.",
         extra={"extra_data": {"table": table, "lookup": lookup, "loader_ran": loaded}},
     )
     _UNDECLARED.labels(table=table, lookup=lookup).inc()

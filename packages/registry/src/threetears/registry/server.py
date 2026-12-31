@@ -19,11 +19,11 @@ import time
 from collections.abc import Awaitable, Callable
 
 from threetears.core.arrow_pool import use_system_pool_if_installed
-from threetears.core.collections import load_declared_collections
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections.bucket import (
     bind_collections_bucket,
 )
+from threetears.core.collections.manifest import load_declared_collections
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.coordination.replay_anchor import CollectionReplayAnchor
 from threetears.core.coordination.replay_guard import ReplayGuard

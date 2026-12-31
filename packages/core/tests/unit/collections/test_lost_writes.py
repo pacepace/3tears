@@ -39,7 +39,7 @@ from packages.core.tests.unit.collections.epoch_range_db import (
     VERSIONED,
     RangeDb,
 )
-from threetears.core.collections import load_declared_collections
+from threetears.core.collections.manifest import load_declared_collections
 from threetears.core.collections.change_notes import PoolNotedKeysReader
 from threetears.core.collections.copy_follower import FollowedTable
 from threetears.core.collections.delta_files import read_delta_key_rows
