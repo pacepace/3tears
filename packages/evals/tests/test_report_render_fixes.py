@@ -114,6 +114,130 @@ def test_the_examples_table_details_column_holds_no_json() -> None:
             assert not any("{" in text or '"' in text for text in details)
 
 
+@pytest.mark.parametrize(
+    ("text", "read"),
+    [
+        (
+            '{"world": {"place": "Kairo", "weather": {"sky": "clear", "temp": 18}, "notes": "the listener has be…',
+            [("Input · world", "place Kairo; weather sky clear; temp 18; notes the listener has be…")],
+        ),
+        (
+            '[{"role": "user", "content": "Something softer?"}, {"role": "assis…',
+            [("Input", "role user; content Something softer?, role assis…")],
+        ),
+        (
+            '{"world": "{\\"place\\": \\"Kairo\\"}", "asked": "Something softer?"}',
+            [("Input · world", "place Kairo"), ("Input · asked", "Something softer?")],
+        ),
+        ('{"city": "Oslo", "guests": 16…', [("Input · city", "Oslo")]),
+        ('{"city": "Oslo", "lat": 59.…', [("Input · city", "Oslo")]),
+        ('{"city": "Oslo", "size": 1e…', [("Input · city", "Oslo")]),
+        ('{"city": "Oslo", "open": tr…', [("Input · city", "Oslo")]),
+        ('{"city": "Oslo", "sign": "No parking \\u201', [("Input · city", "Oslo"), ("Input · sign", "No parking …")]),
+        ('{"city": "Oslo", "sign": "Go \\ud83d\\ude…', [("Input · city", "Oslo"), ("Input · sign", "Go …")]),
+        (
+            '{"city": "Oslo", "tree": [[[[[[[[[1]]]]]]]]], "asked": "Where can I park?"}',
+            [("Input · city", "Oslo"), ("Input · tree", "…"), ("Input · asked", "Where can I park?")],
+        ),
+        ('{"city": "Oslo", "low": -Infin…', [("Input · city", "Oslo")]),
+        (
+            '## Request\n{"question": "Where can I park?"}',
+            [("Input · Request · question", "Where can I park?")],
+        ),
+        ('## room\n{"op…', [("World state", "room")]),
+        ('## room\n{"open": true, "by": "Two Sh…', [("World state", "room")]),
+        (
+            '## Request\n{"question": "Where can I park?"}\n\n## log\n[{}]',
+            [("Input · Request · question", "Where can I park?"), ("World state", "log")],
+        ),
+        ('{"city": "Oslo"}\nWhere can I park?', [("Input", "Where can I park?"), ("Input · city", "Oslo")]),
+        ("[1] says parking is free. Is it?", [("Input", "[1] says parking is free. Is it?")]),
+        ("[User] Where can I park?", [("Input", "[User] Where can I park?")]),
+    ],
+    ids=[
+        "an-object-cut-inside-its-first-value",
+        "a-list-cut-short",
+        "json-held-as-a-string",
+        "a-cut-number-is-no-figure",
+        "a-number-cut-at-its-point",
+        "a-number-cut-at-its-exponent",
+        "a-cut-word-is-no-value",
+        "a-string-cut-inside-an-escape",
+        "a-string-cut-inside-a-pair-of-escapes",
+        "a-value-nested-past-what-is-read",
+        "a-cut-word-json-has-no-name-for",
+        "a-case-that-is-all-json-under-a-heading",
+        "all-json-cut-before-it-says-anything",
+        "all-json-cut-so-its-question-may-be-gone",
+        "all-json-with-a-part-that-says-nothing",
+        "words-after-an-object",
+        "a-numbered-note",
+        "a-named-speaker",
+    ],
+)
+def test_an_input_that_opens_on_json_reads_in_words_and_prose_stays_as_written(
+    text: str, read: list[tuple[str, str]]
+) -> None:
+    assert [(field.term, field.text) for field in _input_fields(text)] == read
+
+
+def test_json_nested_past_what_a_card_reads_still_draws_its_card() -> None:
+    for text, read in (("[" * 400, "[" * 400), ('{"a":' * 80, '{"a":' * 80), ("[" * 200 + "]" * 200, "…")):
+        (field,) = _input_fields(text)
+        assert (field.term, field.text) == ("Input", read)
+
+
+#: A case as a host hands it to a judge: the world it ran in, then what was asked in it.
+_CASE = (
+    "The world as it stood before the persona's first turn:\n\n"
+    '## music\n{\n  "catalog": [\n    {\n      "artist": "Two Shell"\n    }\n  ]\n}\n\n'
+    "## Jules\nwhat time is it?"
+)
+
+
+def test_an_example_shows_what_its_case_asked_and_names_the_world_it_came_with() -> None:
+    assert [(field.term, field.text) for field in _input_fields(_CASE)] == [
+        ("Input", "The world as it stood before the persona's first turn:"),
+        ("World state", "music"),
+        ("Input · Jules", "what time is it?"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "read"),
+    [
+        (
+            '## room\n{"open": true}\n\n## Talk\n[User] Where can I park?',
+            [("World state", "room"), ("Input · Talk", "[User] Where can I park?")],
+        ),
+        (
+            '## Store\n{"hours": "9-5"}\n\nAre you open on Sunday?',
+            [("World state", "Store"), ("Input", "Are you open on Sunday?")],
+        ),
+        (
+            'Are you open on Sunday? Answer from the hours:\n\n## Store\n{"hours": "9-5"}',
+            [("Input", "Are you open on Sunday? Answer from the hours:"), ("World state", "Store")],
+        ),
+        (
+            '## Store\n{"hours": "9-5"}\n\n## room\n{"open": true}\n\n## What time is it?',
+            [("World state", "Store, room"), ("Input", "What time is it?")],
+        ),
+        ("## Jules\n[sighs] what time is it?", [("Input", "## Jules\n[sighs] what time is it?")]),
+    ],
+    ids=["a-named-speaker", "after-the-state", "a-question-that-introduces-it", "a-heading-alone", "no-state-at-all"],
+)
+def test_an_example_leaves_out_nothing_its_case_asked(text: str, read: list[tuple[str, str]]) -> None:
+    assert [(field.term, field.text) for field in _input_fields(text)] == read
+
+
+def test_an_example_frozen_with_its_words_cut_off_names_its_world_and_prints_no_json() -> None:
+    """What a snapshot froze before a case's words were kept first: the world alone, cut inside it."""
+    assert [(field.term, field.text) for field in _input_fields(_CASE[:100] + "…")] == [
+        ("Input", "The world as it stood before the persona's first turn:"),
+        ("World state", "music"),
+    ]
+
+
 def _plans_with_examples() -> list[tuple[str, str, str]]:
     found: list[tuple[str, str, str]] = []
     for name in ("r1", "r2", "r3", "r4", "r5"):

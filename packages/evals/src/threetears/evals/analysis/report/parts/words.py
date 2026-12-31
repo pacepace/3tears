@@ -170,6 +170,8 @@ __all__ = [
     "INTERVAL_HEADER",
     "CELL_TEMPLATE",
     "TABLE_ORDER",
+    "WORLD_STATE_TERM",
+    "SCOREBOARD_NAMES",
 ]
 
 #: What a cell says for an arm that ran no trial on its aspect: nothing of it is missing or unpriced there.
@@ -218,6 +220,20 @@ MONEY_UNIT = "$ {per}"
 
 #: The uplift beside an arm's cost where the control's cost counts only part of its calls: no ratio to a smaller total.
 UPLIFT_NOT_COMPARABLE = "no uplift: the control has {share}"
+
+#: What a reader calls each figure of an arm's scoreboard, wherever a block names one, in the order a table that names
+#: none lists them. A field of the row with no name here is no line of its table: it says how a figure was read.
+SCOREBOARD_NAMES: dict[str, str] = {
+    "ran": "Trials run",
+    "lost": "Trials lost",
+    "usable": "Trials usable",
+    "passed": "Trials passed",
+    "failed": "Trials failed",
+    "cases": "Cases",
+    "reply_cost_usd": "Cost per reply",
+    "test_cost_usd": "Cost of the trials",
+    "unanswered": "Unanswered",
+}
 
 #: An arm's role, as the arms key and the options table's control row say it.
 ARM_ROLE_WORDS: dict[str, str] = {"control": "Control", "challenger": "Candidate"}
@@ -344,6 +360,9 @@ NO_REASON = "No judge reason recorded."
 #: An example card's terms for what the case gave and what it expected.
 INPUT_TERM = "Input"
 EXPECTED_TERM = "Expected"
+
+#: An example card's term for the world state its case came with, whose parts it names and never prints.
+WORLD_STATE_TERM = "World state"
 
 #: An example card's repeat.
 REPEAT_TEMPLATE = "repeat {repeat}"

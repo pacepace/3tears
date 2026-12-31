@@ -62,6 +62,8 @@ from threetears.evals.analysis.report.parts.charting import (
     figure_kind,
     figure_stat,
     money_words,
+    priced_share,
+    scoreboard_words,
     missing_note,
     reference_line,
     slice_keys,
@@ -72,7 +74,7 @@ from threetears.evals.analysis.report.parts.charting import (
     unit_quantities,
     unit_refusal,
 )
-from threetears.evals.analysis.report.cost_unit import per_count, priced_in_part
+from threetears.evals.analysis.report.cost_unit import per_count
 from threetears.evals.analysis.quantities import MONEY
 from threetears.evals.analysis.report.keys.reads import cost_basis
 from threetears.evals.analysis.report.keys.resolve import figure_unit
@@ -257,7 +259,7 @@ def _scoreboard_bars(context: ChartContext) -> tuple[list[_Bar], Quantity, set[s
                 arm,
                 value * drawn.factor,
                 None,
-                group=money_words(context.report_input, key, drawn) if len(keys) > 1 else "",
+                group=scoreboard_words(context.report_input, key, drawn) if len(keys) > 1 else "",
             ),
             key=key,
         )
@@ -457,7 +459,7 @@ def _bar_row(context: ChartContext, bar: _Bar, drawn: Quantity) -> BarRow:
     elif open_from is not None:
         tip[1] += f", {OPEN_ABOVE.format(low=forms.chart_note(open_from, drawn, measure=measure, kind=kind).text)}"
     # A cost over part of the arm's calls is a smaller total, never stated bare.
-    share = priced_in_part(context.report_input, bar.arm) if drawn.unit == MONEY and bar.arm else None
+    share = priced_share(context, bar.arm) if drawn.unit == MONEY and bar.arm else None
     note = said + (f" ({share})" if share is not None else "")
     if share is not None:
         tip[1] += f" ({share})"

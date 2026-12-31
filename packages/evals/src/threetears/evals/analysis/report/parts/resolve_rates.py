@@ -50,7 +50,6 @@ from typing import Literal, NamedTuple
 
 from threetears.evals.analysis.quantities import MONEY
 from threetears.evals.analysis.report.keys.names import arms_shown
-from threetears.evals.analysis.report.cost_unit import priced_in_part
 from threetears.evals.analysis.report.blocks import ChartBlock
 from threetears.evals.analysis.report.charts import (
     BarsChart,
@@ -85,6 +84,8 @@ from threetears.evals.analysis.report.parts.charting import (
     figure_kind,
     floor_rate,
     money_words,
+    priced_share,
+    scoreboard_words,
     misses_line,
     missing_note,
     point_labels,
@@ -198,7 +199,7 @@ def _declared_level(context: ChartContext, keys: Iterable[str]) -> str:
 def _priced_part(context: ChartContext, arm: str, drawn: Quantity) -> str:
     """What a money figure of an arm whose cost counts only part of its calls says beside it: `` (850 of 897 calls
     priced)``; empty for any other figure."""
-    share = priced_in_part(context.report_input, arm) if drawn.unit == MONEY and arm else None
+    share = priced_share(context, arm) if drawn.unit == MONEY and arm else None
     return f" ({share})" if share is not None else ""
 
 
@@ -221,7 +222,7 @@ def _dot(
     tip = [label, said.text]
     if interval is not None:
         tip[1] += f", {forms.chart_interval(*interval, drawn, measure=measure, kind=kind).beside}"
-    share = priced_in_part(context.report_input, arm) if drawn.unit == MONEY and arm else None
+    share = priced_share(context, arm) if drawn.unit == MONEY and arm else None
     if share is not None:
         # A cost over part of the arm's calls is a smaller total, never stated bare.
         tip[1] += f" ({share})"
@@ -879,6 +880,7 @@ def _scatter(context: ChartContext) -> Drawn:
     ys = [point.y * y_drawn.factor for point in points]
     tasks = list(dict.fromkeys(point.task for point in points))
     scoreboard = context.query.source == "scoreboard"
+    named = scoreboard_words if scoreboard else money_words
 
     def lines(task: str | None) -> tuple[ChartReference | None, ChartReference | None]:
         if scoreboard:
@@ -925,9 +927,9 @@ def _scatter(context: ChartContext) -> Drawn:
                     tag=look.tag if look is not None else None,
                     tip=[
                         _arm_name(context, point.arm),
-                        f"{money_words(context.report_input, x_key, x_drawn)} {x_said}"
+                        f"{named(context.report_input, x_key, x_drawn)} {x_said}"
                         + _priced_part(context, point.arm, x_drawn),
-                        f"{money_words(context.report_input, y_key, y_drawn)} {y_said}"
+                        f"{named(context.report_input, y_key, y_drawn)} {y_said}"
                         + _priced_part(context, point.arm, y_drawn),
                     ],
                 )
@@ -949,12 +951,8 @@ def _scatter(context: ChartContext) -> Drawn:
                 "x_fmt": x_drawn.fmt,
                 "y_fmt": y_drawn.fmt,
                 "x_log": True if x_log else None,
-                "x_title": money_words(
-                    context.report_input, x_key, x_drawn, name=humanize("dimension", x_key) if scoreboard else ""
-                ),
-                "y_title": money_words(
-                    context.report_input, y_key, y_drawn, name=humanize("dimension", y_key) if scoreboard else ""
-                ),
+                "x_title": named(context.report_input, x_key, x_drawn),
+                "y_title": named(context.report_input, y_key, y_drawn),
                 "frontier": True,
                 "emphasis": context.emphasis,
                 **part,

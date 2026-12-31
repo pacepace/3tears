@@ -19,8 +19,9 @@ Contracts held here, on the in-memory store and the SQLite store alike:
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Iterator
-from functools import cache
+from functools import cache, wraps
 from pathlib import Path
 from typing import Any, cast
 
@@ -206,30 +207,212 @@ def test_a_large_document_stored_whole_still_reads_and_is_split_once(store: Docu
     assert storage.split_stored_documents(["uni-1"]) == {"eval_analysis": 0, "eval_report_snapshot": 0}
 
 
-def test_a_split_that_loses_its_race_leaves_the_winner_whole_and_no_part(store: DocumentStore) -> None:
+class _Racing:
+    """The store, with another writer rewriting the document between a split's read and its write, the first ``times``
+    reads."""
+
+    def __init__(self, inner: DocumentStore, times: int) -> None:
+        self.inner = inner
+        self.left = times
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    def get_with_etag(self, doc_id: str, scope_id: str) -> tuple[dict[str, Any] | None, str | None]:
+        read = self.inner.get_with_etag(doc_id, scope_id)
+        if self.left:
+            self.left -= 1
+            self.inner.merge_fields(doc_id, scope_id, {"archived": True, "archived_reason": f"race {self.left}"})
+        return read
+
+
+def test_a_split_that_loses_every_race_leaves_the_winner_whole_and_no_part_and_says_so(
+    store: DocumentStore, caplog: pytest.LogCaptureFixture
+) -> None:
     analysis = large_analysis()
     store.upsert(analysis.to_dict())
-
-    class Racing:
-        """The store, with another writer rewriting the analysis between the split's read and its write."""
-
-        def __init__(self, inner: DocumentStore) -> None:
-            self.inner = inner
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(self.inner, name)
-
-        def get_with_etag(self, doc_id: str, scope_id: str) -> tuple[dict[str, Any] | None, str | None]:
-            read = self.inner.get_with_etag(doc_id, scope_id)
-            self.inner.merge_fields(doc_id, scope_id, {"archived": True})
-            return read
-
     storage = EvalStorage(store)
-    racing = EvalStorage(cast(DocumentStore, Racing(store)))
-    assert racing.split_stored_documents(["uni-1"]) == {"eval_analysis": 0, "eval_report_snapshot": 0}
+    racing = EvalStorage(cast(DocumentStore, _Racing(store, times=1000)))
+    with caplog.at_level(logging.WARNING):
+        assert racing.split_stored_documents(["uni-1"]) == {"eval_analysis": 0, "eval_report_snapshot": 0}
     assert rows(store, "uni-1", "eval_analysis_part") == []
     loaded = storage.load_analysis(analysis.id, "uni-1")
     assert loaded is not None and loaded.archived
+    (said,) = [record.getMessage() for record in caplog.records if "still stored whole" in record.getMessage()]
+    assert analysis.id in said and "uni-1" in said
+
+
+def test_a_split_that_loses_one_race_splits_what_the_winner_wrote(
+    store: DocumentStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Archiving an analysis rewrites one field and leaves it whole, so a split that gave up there left it whole too,
+    counted as one with nothing to split."""
+    analysis = large_analysis()
+    store.upsert(analysis.to_dict())
+    racing = EvalStorage(cast(DocumentStore, _Racing(store, times=1)))
+    with caplog.at_level(logging.WARNING):
+        assert racing.split_stored_documents(["uni-1"]) == {"eval_analysis": 1, "eval_report_snapshot": 0}
+    (head,) = rows(store, "uni-1", "eval_analysis")
+    assert MANIFEST_FIELD in head and len(canonical_json(head)) <= STORED_PART_BYTES
+    assert {part["head_id"] for part in rows(store, "uni-1", "eval_analysis_part")} == {analysis.id}
+    loaded = EvalStorage(store).load_analysis(analysis.id, "uni-1")
+    assert (
+        loaded is not None
+        and loaded.archived
+        and same(loaded.model_copy(update={"archived": False, "archived_reason": analysis.archived_reason}), analysis)
+    )
+    assert not [record for record in caplog.records if "still stored whole" in record.getMessage()]
+
+
+def test_a_split_that_loses_a_race_leaves_the_parts_another_writer_has_not_named_yet(store: DocumentStore) -> None:
+    """A writer stores its parts first and the head that names them last: a split whose own write is refused between
+    the two deletes what it wrote and nothing of the other's, or that document would never read again."""
+    analysis = large_analysis()
+    store.upsert(analysis.to_dict())
+    other = analysis.model_copy(update={"created_by": "test:another-writer"})
+    aside = InMemoryDocumentStore()
+    EvalStorage(aside).save_analysis(other)
+    (head,) = rows(aside, "uni-1", "eval_analysis")
+    others = rows(aside, "uni-1", "eval_analysis_part")
+    assert MANIFEST_FIELD in head and others
+
+    class PartsFirst(_Racing):
+        """Another writer's parts stored in the first race, its head still to come."""
+
+        def get_with_etag(self, doc_id: str, scope_id: str) -> tuple[dict[str, Any] | None, str | None]:
+            if self.left:
+                for part in others:
+                    self.inner.upsert(part)
+            return super().get_with_etag(doc_id, scope_id)
+
+    racing = EvalStorage(cast(DocumentStore, PartsFirst(store, times=1000)))
+    assert racing.split_stored_documents(["uni-1"])["eval_analysis"] == 0
+    assert {part["id"] for part in rows(store, "uni-1", "eval_analysis_part")} == {part["id"] for part in others}
+    store.upsert(head)
+    assert same(EvalStorage(store).load_analysis(analysis.id, "uni-1"), other)
+
+
+class _Between:
+    """The store, with ``then`` run once, right after its first call of ``method``."""
+
+    def __init__(self, inner: DocumentStore, method: str, then: Callable[[], object]) -> None:
+        self._inner = inner
+        self._method = method
+        self._then: Callable[[], object] | None = then
+
+    def __getattr__(self, name: str) -> Any:
+        held = getattr(self._inner, name)
+        if name != self._method:
+            return held
+
+        @wraps(held)
+        def called(*args: Any, **kwargs: Any) -> Any:
+            answer = held(*args, **kwargs)
+            if self._then is not None:
+                then, self._then = self._then, None
+                then()
+            return answer
+
+        return called
+
+
+def _storage_between(store: DocumentStore, method: str, then: Callable[[], object]) -> EvalStorage:
+    return EvalStorage(cast(DocumentStore, _Between(store, method, then)))
+
+
+@pytest.mark.parametrize("moment", ["get_with_etag", "upsert"])
+def test_a_split_that_loses_to_another_split_keeps_the_parts_the_winner_names(
+    store: DocumentStore, moment: str
+) -> None:
+    """Two splits of one document write parts of the same ids: the one that loses, whether the other finished before
+    its parts were written or after, takes back none the stored head names."""
+    analysis = large_analysis()
+    store.upsert(analysis.to_dict())
+    other = EvalStorage(store)
+    racing = _storage_between(store, moment, lambda: other.split_stored_documents(["uni-1"]))
+    racing.split_stored_documents(["uni-1"])
+    assert same(EvalStorage(store).load_analysis(analysis.id, "uni-1"), analysis)
+
+
+def test_a_head_that_lands_while_its_parts_are_taken_back_has_them_again(store: DocumentStore) -> None:
+    """The loser reads a head that names no part and deletes what it wrote; the winner's head, stored between the two,
+    names those parts."""
+    analysis = large_analysis()
+    store.upsert(analysis.to_dict())
+    aside = InMemoryDocumentStore()
+    EvalStorage(aside).save_analysis(analysis)
+    (head,) = rows(aside, "uni-1", "eval_analysis")
+    racing = EvalStorage(
+        cast(
+            DocumentStore, _Between(cast(DocumentStore, _Racing(store, times=1)), "delete", lambda: store.upsert(head))
+        )
+    )
+    racing.split_stored_documents(["uni-1"])
+    assert same(EvalStorage(store).load_analysis(analysis.id, "uni-1"), analysis)
+
+
+@pytest.mark.parametrize("write", ["split", "save"])
+def test_a_write_whose_parts_are_taken_back_before_its_head_lands_writes_them_again(
+    store: DocumentStore, write: str
+) -> None:
+    """The other side of the same race: every part goes between this write's own and its head."""
+    analysis = large_analysis()
+    store.upsert(analysis.to_dict())
+
+    def taken_back() -> None:
+        for part in rows(store, "uni-1", "eval_analysis_part"):
+            store.delete(part["id"], "uni-1")
+
+    class BeforeTheHead:
+        def __getattr__(self, name: str) -> Any:
+            held = getattr(store, name)
+            if name != "upsert":
+                return held
+
+            @wraps(held)
+            def upsert(document: dict[str, Any], **kwargs: Any) -> Any:
+                if MANIFEST_FIELD in document:
+                    taken_back()
+                return held(document, **kwargs)
+
+            return upsert
+
+    storage = EvalStorage(cast(DocumentStore, BeforeTheHead()))
+    if write == "split":
+        assert storage.split_stored_documents(["uni-1"])["eval_analysis"] == 1
+    else:
+        storage.save_analysis(analysis)
+    assert same(EvalStorage(store).load_analysis(analysis.id, "uni-1"), analysis)
+
+
+@pytest.mark.parametrize("write", ["split", "save"])
+def test_a_document_deleted_as_its_head_lands_is_not_stored_again(store: DocumentStore, write: str) -> None:
+    """A write looks for its parts once more after its head is stored: with the document deleted meanwhile no head names
+    them, and its text stays gone."""
+    analysis = large_analysis()
+    store.upsert(analysis.to_dict())
+
+    class AfterTheHead:
+        def __getattr__(self, name: str) -> Any:
+            held = getattr(store, name)
+            if name != "upsert":
+                return held
+
+            @wraps(held)
+            def upsert(document: dict[str, Any], **kwargs: Any) -> Any:
+                answer = held(document, **kwargs)
+                if MANIFEST_FIELD in document:
+                    assert EvalStorage(store).delete_analysis(analysis.id, "uni-1")
+                return answer
+
+            return upsert
+
+    storage = EvalStorage(cast(DocumentStore, AfterTheHead()))
+    if write == "split":
+        storage.split_stored_documents(["uni-1"])
+    else:
+        storage.save_analysis(analysis)
+    assert rows(store, "uni-1", "eval_analysis") == [] and rows(store, "uni-1", "eval_analysis_part") == []
 
 
 # --- deletes ---------------------------------------------------------------------------------------------------------

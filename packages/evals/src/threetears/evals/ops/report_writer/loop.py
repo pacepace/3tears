@@ -19,13 +19,14 @@
    in round 1 as a ``must_fix`` that a review carries at ``should_fix``; any other ``should_fix`` never does, a
    round-1 one included (owner rulings 2026-10-29, 2026-10-31 and 2026-11-09): it is given a revision while one
    remains, and alone it never makes the report a draft. Nor does a finding the editor names as reversing one of its
-   own that the analyst answered (``ReportFinding.reverses``), at either severity: the editor's change of mind is
-   sent back while a revision remains, and never makes a draft of a report that did what it was asked.
+   own that the analyst answered (``ReportFinding.reverses``), at either severity (owner ruling 2026-12-31): the
+   editor's change of mind is sent back while a revision remains, and never makes a draft of a report that did what it
+   was asked.
 
 **Endings**, each a value the caller stores or reports, so every way a write can end is named and none is silent:
 
-- ``stored``: a review cleared the document, which is stored finished, with any ``should_fix`` findings of its last
-  review that block nothing listed open;
+- ``stored``: a review cleared the document, which is stored finished, with the findings of its last review listed
+  open, none of which blocks;
 - ``stored_with_findings``: the revisions ran out; the last document is stored with its review's findings, a draft;
 - ``over_budget``: the report's budget refused a turn, or the analyst called a tool after it was told to
   submit. The last document a review was read for is stored with that review's findings, a draft; with none,

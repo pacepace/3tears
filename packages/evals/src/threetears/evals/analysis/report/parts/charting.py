@@ -87,7 +87,7 @@ from threetears.evals.analysis.report.charts import (
     LegendItem,
     ScatterPoint,
 )
-from threetears.evals.analysis.report.cost_unit import REPLIES, per_count, per_noun
+from threetears.evals.analysis.report.cost_unit import REPLIES, per_count, per_noun, priced_in_part, priced_words
 from threetears.evals.analysis.report.keys.figure import Figure
 from threetears.evals.analysis.report.keys.names import input_check_name, reader_name, known_capitals
 from threetears.evals.analysis.report.keys.resolve import figure_unit, held_kind, resolve
@@ -97,6 +97,7 @@ from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.style import judged_name
 from threetears.evals.analysis.report.parts.model import WRITER_SECTION
 from threetears.evals.analysis.report.parts.words import (
+    SCOREBOARD_NAMES,
     ASPECT_MEASURE_TEMPLATE,
     COMPUTED_NOTE,
     COMPUTED_REPEATS_NOTE,
@@ -114,6 +115,7 @@ from threetears.evals.analysis.report_input import (
     Criterion,
     FloorRead,
     ReportInput,
+    ScoreboardRow,
     Stat,
     Stratum,
     Task,
@@ -427,9 +429,6 @@ def money_words(
 #: The units a money measure declares, whose key's currency word no reader name keeps.
 _MONEY_UNITS = frozenset({"usd", "usd_per_1k", "usd_per_1m"})
 
-#: The reader's name for the scoreboard's money per reply, which its key names in code alone.
-_REPLY_COST_NAME = "Cost per reply"
-
 #: A money key's last word, which names the currency, never what the money is: ``cost usd`` reads ``cost``.
 _CURRENCY_WORD = re.compile(r"[\s_]+usd$", re.I)
 
@@ -439,8 +438,36 @@ def _money_name(report_input: ReportInput, key: str, *, kind: str | None = None,
     and a name made of its key without the currency its key ends on (``cost usd`` reads ``cost``), so no line under a
     chart names a code key or says ``usd`` beside ``dollars``."""
     if key == _SCOREBOARD_PER_REPLY:
-        return _REPLY_COST_NAME
+        return SCOREBOARD_NAMES[key]
     return measure_words(report_input, key, kind=kind, prose=prose)
+
+
+def priced_share(context: ChartContext, arm: str) -> str | None:
+    """What a chart says beside an arm's money where it counts only part of the arm's calls: off the row the cost is
+    drawn from where the chart reads the scoreboard, so every surface of one query says the same count; else the lead
+    aspect's (:func:`~threetears.evals.analysis.report.cost_unit.priced_in_part`).
+
+    :param context: The chart being drawn.
+    :param arm: The arm, by id.
+    :return: The words, or None.
+    """
+    if context.query.source != "scoreboard":
+        return priced_in_part(context.report_input, arm)
+    board = {row.arm: row.item for row in context.rows() if isinstance(row.item, ScoreboardRow)}
+    return priced_words(board.get(arm))
+
+
+def scoreboard_words(report_input: ReportInput, key: str, drawn: Quantity) -> str:
+    """What a reader calls a scoreboard figure (:data:`~threetears.evals.analysis.report.parts.words.SCOREBOARD_NAMES`),
+    with the count its money is drawn per in it (:func:`money_words`: ``Cost per 1,000 replies``): the one name a table,
+    a bar's group and a scatter's axis give it, so none prints the field it is held in.
+
+    :param report_input: The report input.
+    :param key: The scoreboard figure.
+    :param drawn: How its figures are drawn.
+    :return: The words.
+    """
+    return money_words(report_input, key, drawn, name=SCOREBOARD_NAMES.get(key, ""))
 
 
 def money_notes(report_input: ReportInput, drawn: Iterable[tuple[str, Quantity]]) -> list[str]:

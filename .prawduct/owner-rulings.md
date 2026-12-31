@@ -6,6 +6,30 @@
      earlier one is a new entry naming the one it replaces, by its date and subject, never by
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
+**2026-12-31 (a finding that reverses the editor's own earlier one keeps blocking nothing).** Told that the 2026-11-09 ruling
+says every `must_fix` blocks, that the code on `evals/main` excepts one that reverses advice the writer had followed (the
+report is stored finished, with that finding listed open), and that the alternative is one more revision and a fourth paid
+review, and asked "When the report's editor reverses its own earlier advice, should that block the report?", with keeping
+the exception recommended: "keep". This narrows the 2026-11-09 clearing rule ("Every `must_fix` still blocks") by that one
+case, and settles what the 2026-12-23 entry on #1675's limits recorded as not ruled. It lands in `Review.blocking`
+(`ops/report_writer/editor.py`) and the loop beside it. The question's wording is the session's.
+
+**2026-12-31 (page one's headings for several candidates and for no control stand).** Shown the words, with an offer to see
+them drawn first: "What switching from {control} would change" for several candidates against a control, and "How the
+options differ", with "In favour" and "Against", for no control; keeping them recommended: "yes those are good". They are
+`SWITCH_FROM`, `OPTIONS_DIFFER` and `SLOT_TITLES_NO_CONTROL` (`analysis/report/doc_page/words.py`), which the readability
+plan had promised to show.
+
+**2026-12-31 (four faults Discodon found are fixed, and go onto evals/main).** Told which of the findings from its paid
+report were confirmed (a scoreboard table of field names and unscaled money, an example that opens on raw JSON, a split that
+hides a lost race, a drop that loses the judge profiles' runs), and asked "Should I fix the four confirmed faults now, on one
+branch off `evals/main`?": "Yes fix". Then, told that they passed their suites and their review, and asked "Push this to
+`evals/main`?", with yes recommended and the note that the rollback note (`evals/rollback-note`) goes with it, that Discodon
+is then given the commit, and that two issues are filed (two saves of one analysis at once; stale descriptions of the report
+page): "yes". Landed by `build-plan-evals-report-page-names.md`. The questions' wording is the session's. Not covered: a
+merge of #1447 or any other pull request, a push to `develop` or `main`, Discodon's production release, a version bump, or a
+tag.
+
 **2026-12-30 (the listing fix goes onto evals/main, for Discodon to pin).** Told that the fix for Discodon's findings on
 `439b68085` (`build-plan-evals-listing-one-unreadable.md`) passed its suites and its review, what it leaves out (#1717,
 #1718), and that the version check stays red until the next minor, and asked "May I push this fix to `evals/main`?", with

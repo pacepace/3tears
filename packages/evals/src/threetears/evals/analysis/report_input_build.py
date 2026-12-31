@@ -61,6 +61,7 @@ from typing import Any, Literal
 
 from threetears.evals.analysis.also_graded import also_graded
 from threetears.evals.analysis.arms import writer_arms
+from threetears.evals.analysis.asked import asked_parts, cut_asked
 from threetears.evals.analysis.bundle.caps import capped_text
 from threetears.evals.analysis.bundle.comparisons import described_measures, unread_ends
 from threetears.evals.analysis.bundle.schema import (
@@ -1472,11 +1473,12 @@ class _Builder:
         self, aspect: AnalysisContextBundle, trial: TrialRow, primary: str | None, at: ExcerptAt, *, inputs: bool
     ) -> Example:
         """One failed trial as an example, its excerpt cut where ``at`` says; with ``inputs``, the start of what its
-        case asked and every judged dimension's reason."""
+        case asked (its own words before any world state: :func:`~threetears.evals.analysis.asked.cut_asked`) and every
+        judged dimension's reason."""
         reason = _reason(trial, primary, aspect)
         text = _unescaped(trial.excerpt)
         cut = text[:EXAMPLE_EXCERPT_CHARS] if at == "start" else _failure_excerpt(text, reason, EXAMPLE_EXCERPT_CHARS)
-        asked = _unescaped(trial.first_input) if inputs else ""
+        asked = _asked_unescaped(trial.first_input) if inputs else ""
         return Example(
             trial=self.trial_ids.get((aspect.aspect, trial.trial_id), trial.trial_id),
             case=trial.case_label,
@@ -1487,7 +1489,7 @@ class _Builder:
             reason=reason,
             excerpt=cut or None,
             outcome=trial.cause,
-            input=_started(asked, EXAMPLE_EXCERPT_CHARS) or None,
+            input=cut_asked(asked, EXAMPLE_EXCERPT_CHARS, _started) or None,
             # Every judged dimension's reason, the primary's among them, for an analyst; none where the trial was judged
             # on none, or for an uncounted input, which carries the primary's alone.
             reasons=_reasons(trial) if inputs else None,
@@ -2007,6 +2009,12 @@ def _unescaped(text: str) -> str:
         return match.group(0) if any(0xD800 <= ord(char) <= 0xDFFF for char in decoded) else decoded
 
     return _ESCAPE.sub(one, text)
+
+
+def _asked_unescaped(text: str) -> str:
+    """What a case asked with the escapes in its own words read (:func:`_unescaped`), and any JSON in it as written: an
+    escape there is the JSON's own, and read early it breaks the JSON and turns a line of a string into a heading."""
+    return "".join(part.text if part.json else _unescaped(part.text) for part in asked_parts(text))
 
 
 def _distinct_cases_first[T: tuple[AnalysisContextBundle, TrialRow]](held: Sequence[T]) -> list[T]:
