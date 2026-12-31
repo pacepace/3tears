@@ -1232,7 +1232,7 @@ on purpose, not overlooked.
   (`threetears.core.collections.write_marks`). Insert-only marks rather than a per-table counter
   row, because every write to a table would lock that one row. The age now covers only commits by
   writers that predate the marks. It goes, with this section, in the contract commit dated
-  2027-01-05; `tests/enforcement/test_recorded_absence_age_is_contracted_by_its_date.py` fails the
+  2027-02-01; `tests/enforcement/test_recorded_absence_age_is_contracted_by_its_date.py` fails the
   build from that date while it remains. The bound on recorded absences is built too: they live in
   each pod's L1 only, never in L2 (`collection_absent_markers`); a table holds at most
   `negative_cache_max_entries` of them per pod, the oldest dropped first; and every marker under a
