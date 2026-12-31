@@ -6,6 +6,16 @@
      earlier one is a new entry naming the one it replaces, by its date and subject, never by
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
+**2026-12-31 (Discodon's four asks are built, and a judge battery asks the approved prompts).** Told what Discodon asked at
+`fbb572ad4` and what the code does today, and asked two questions, each with yes recommended. (1) "Should I build all four on
+one branch off `evals/main`?": a judge battery's prompts, the host name read for every page (`packages/search`), the names of
+the documents a split left whole, and an estimate that names the smallest cap that does not stop a run early. (2) "Should a
+judge test use your approved prompts by default?", with the note that it records which prompt it used, that the built-in one
+is asked for by name, and that a setup leaving the prompt out to get the built-in one starts measuring the approved one: "Yes
+to all, and go ahead and Pr and merge to evals/main when satisfied". Landed by
+`build-plan-evals-judge-battery-live-prompts.md`. The questions' wording is the session's. Not covered: a merge of #1447 or
+any other pull request, a push to `develop` or `main`, a version bump, a tag, or a paid run.
+
 **2026-12-31 (#1447's branch is brought up to evals/main).** Told that the branch of #1447 was 9 commits behind `evals/main`
 (`fbb572ad4`), so that its maintainer would review it without the day's fixes, and asked "May I bring #1447, the PR that takes
 evals into `develop`, up to date with this push?", with yes recommended and the note that it is a plain push that merges
