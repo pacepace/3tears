@@ -450,9 +450,11 @@ def _scoreboard(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
     # Each figure drawn from every arm's, so an arm's cost reads per the count the others' do.
     held = {key: {arm: _board_value(context, arm, getattr(boards[arm], key, None)) for arm in boards} for key in keys}
     drawn = {
-        key: quantity_of(
+        key: context.forms.chart_quantity_of(
             figure_unit(report_input, key, source="scoreboard"),
             [float(value) for value in values.values() if isinstance(value, int | float)],
+            measure=key,
+            kind=figure_kind(context, key),
         )
         for key, values in held.items()
     }

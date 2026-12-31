@@ -207,6 +207,7 @@ _NUMBERS_MODULES = frozenset(
         "also_graded",
         "answer",
         "arms",
+        "asked",
         "blind_read",
         "claim_read",
         "aspects",

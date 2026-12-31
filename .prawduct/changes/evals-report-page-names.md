@@ -21,7 +21,7 @@ profiles it had dropped, which nothing makes again but their runs: profiles go l
 
 ## Consumer note
 
-No public name, field or stored shape changes. A stored report keeps the page it was written with; generate it again for an
+No existing name, field or stored shape changes. A stored report keeps the page it was written with; generate it again for an
 example's own words, which a snapshot frozen before this does not hold. A host that matches the scoreboard table's old row
 names must update: `Reply cost usd` reads `Cost per 1,000 replies` (`Cost per reply` where a reply costs enough to say in
 cents), `Test cost usd` reads `Cost of the trials`, and `Unread pass checks`, which only ever read 0, is gone.

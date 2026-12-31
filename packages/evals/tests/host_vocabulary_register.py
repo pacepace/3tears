@@ -38,6 +38,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "analysis/said.py": {},
     "analysis/kinds.py": {},
     "analysis/arms.py": {},
+    "analysis/asked.py": {},
     "analysis/analyst/__init__.py": {},
     "analysis/analyst/analyses.py": {},
     "analysis/analyst/blocks.py": {},

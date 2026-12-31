@@ -5,11 +5,11 @@ A host that shows a judge the world a case ran in writes it into the case's own 
 
     The world as it stood before the first turn:
 
-    ## music
-    {"catalog": [...]}
+    ## garden
+    {"beds": [...]}
 
-    ## Jules
-    what time is it?
+    ## visitor
+    what is in flower?
 
 Two readers need the difference. A page never prints a host's JSON open (:func:`asked_parts`), and a text kept to a
 length keeps what was asked before it keeps any state (:func:`cut_asked`): the state runs to thousands of characters and
@@ -22,7 +22,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
-__all__ = ["AskedPart", "asked_parts", "cut_asked"]
+__all__ = ["asked_parts", "cut_asked"]
 
 #: A heading in what a case asked: a ``## <name>`` line, which opens a part.
 _HEADING = re.compile(r"^## (?P<name>[^\n]+)$", re.MULTILINE)
@@ -35,25 +35,22 @@ _BREAK = "\n\n"
 
 
 @dataclass(frozen=True)
-class AskedPart:
+class _AskedPart:
     """One part of what a case asked, in the case's order; the parts' texts join to the whole text.
 
     :ivar name: Its heading; empty for the text before the first one.
     :ivar text: Its whole text, its heading's line included.
+    :ivar body: Its text without its heading's line.
     :ivar state: Whether it is world state: its body opens on JSON (``{`` or ``[``).
     """
 
     name: str
     text: str
+    body: str
     state: bool
 
-    @property
-    def body(self) -> str:
-        """Its text without its heading's line."""
-        return self.text.partition("\n")[2] if self.name else self.text
 
-
-def asked_parts(text: str) -> list[AskedPart]:
+def asked_parts(text: str) -> list[_AskedPart]:
     """The parts of what a case asked: the text before its first heading, where there is any, then a part per heading,
     each up to the next heading or the end.
 
@@ -63,19 +60,21 @@ def asked_parts(text: str) -> list[AskedPart]:
     found = list(_HEADING.finditer(text))
     starts = [*(match.start() for match in found), len(text)]
     lead = text[: starts[0]]
-    parts = [AskedPart(name="", text=lead, state=False)] if lead else []
+    parts = [_AskedPart(name="", text=lead, body=lead, state=False)] if lead else []
     for match, end in zip(found, starts[1:], strict=True):
+        body = text[match.end() + 1 : end]
         parts.append(
-            AskedPart(
+            _AskedPart(
                 name=match["name"].strip(),
                 text=text[match.start() : end],
-                state=text[match.end() : end].lstrip().startswith(_STATE_OPENS),
+                body=body,
+                state=body.lstrip().startswith(_STATE_OPENS),
             )
         )
     return parts
 
 
-def _least(part: AskedPart, cut: Callable[[str, int], str]) -> str:
+def _least(part: _AskedPart, cut: Callable[[str, int], str]) -> str:
     """The least of a state part that still reads as one: its heading and the character its JSON opens on, cut there."""
     opens = len(part.text) - len(part.body.lstrip()) + 1
     return cut(part.text, opens + 1)
