@@ -4521,7 +4521,7 @@ class EvalStorage:
         the one-time step that shrinks the rows written whole before parts existed: each such document is read raw,
         one at a time, its parts are written, and its head replaces the whole row only if nothing wrote it since the
         read (``if_match``), so it is safe while the engine runs. One written meanwhile is read and split again; one
-        written again every time is left whole, handed back and named in a warning, for the next run. A document already in parts,
+        written again every time is left whole, handed back and named in a warning, for the next run. One already in parts,
         one that fits a row, and one written under another regenerable version (refused on read; :meth:`drop_derived`
         clears it) are left as they are. Running it again splits nothing it split before, and two may run at
         once.

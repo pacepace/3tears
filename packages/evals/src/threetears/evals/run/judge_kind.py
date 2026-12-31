@@ -1453,8 +1453,9 @@ def launchable_judge_kind(launch_host: Callable[[], LaunchHost]) -> LaunchableKi
     on its profile, so each arm's prompt per criterion and temperature arrive as its overlays. A criterion the overlays
     name no config for is asked with the scope's active one, as any judged run asks it, and the run records its id;
     ``"builtin"`` in place of an id asks the engine's built-in prompt. The launch and its estimate say which prompt asks
-    each criterion. A run taken up again asks what it recorded. An arm's model is its candidate model. The arm runs its launch's case set when it names one, else every live judge case of the
-    template. No simulator, no judge of its own (the judge is the candidate), no cassette, and no generated case.
+    each criterion. A run taken up again asks what it recorded. An arm's model is its candidate model. The arm runs its
+    launch's case set when it names one, else every live judge case of the template. No simulator, no judge of its own
+    (the judge is the candidate), no cassette, and no generated case.
 
     :param launch_host: Returns the launch host the entry is registered on, which the launcher hands the launch tail;
         a callable because the host is built with its registry, this entry in it.
@@ -1540,7 +1541,7 @@ def launchable_judge_kind(launch_host: Callable[[], LaunchHost]) -> LaunchableKi
         launching = launch_host()
         host = launching.eval_host
         model = require_candidate_model(request, None)
-        if request.arm_plan is None:
+        if request.arm_plan is None and request.resuming is None:
             # A host that launches without planning its arms (no cap is enforced) has its overlays settled here.
             request = replace(request, overlays=(await run_blocking(host.blocking_executor, plan, request)).overlays)
         overlays = request.overlays_as(JudgeKindOverlays) if request.overlays is not None else JudgeKindOverlays()

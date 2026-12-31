@@ -5356,9 +5356,9 @@ class EvalRun(CoreDocumentModel):
         exclude_if=lambda value: value is None,
         description=(
             "The largest price ceiling one judge phase of this run asked its cost cap to hold, in dollars: a cell's "
-            "rubric dimensions, or one claim criterion, every attempt counted, whether the cap admitted it or not. A run's cap must hold that "
-            "beside what the run spends, so a launch estimate reads it to name a cap a run like this one finishes "
-            "under. Written with `completeness` as the run's loop ends; a run taken up again keeps the larger. None = "
+            "rubric dimensions, or one claim criterion, every attempt counted, whether the cap admitted it or not. A "
+            "run's cap must hold that beside what the run spends, so a launch estimate reads it to name a cap a run "
+            "like this one finishes under. Written with `completeness` as the run's loop ends; a run taken up again keeps the larger. None = "
             "not recorded: no cap was enforced, no phase could be priced, nothing was judged, or the run was stored "
             "before the field existed. Left out of the document when unset, and in no identity, key or digest."
         ),
