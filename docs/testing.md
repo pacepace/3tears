@@ -396,8 +396,9 @@ Each workflow runs `./scripts/ci-unit-pool.sh run integration_yugabyte` and then
 `run integration_yugabyte_timing` whatever the first ended: `testament run --suite <suite> --fresh
 --no-cache --no-fallback`, the suite's own expression over `packages/` and `tests/`, which selects what
 `test-integration.sh`'s paths do, every area of it (no `--changed-since`). Each run is the suites'
-whole cost: the manifest declares them uncacheable, since their services are outside the tree. Unlike the unit route, a run the pool gives no verdict (lost, or `runners_loaded` for the
-timing suite) is red, not measured, never a pass, since nothing falls back.
+whole cost: the manifest declares them uncacheable, since their services are outside the tree. Unlike
+the unit route, a run the pool gives no verdict (lost, or `runners_loaded` for the timing suite) is red,
+not measured, never a pass, since nothing falls back.
 
 ### The pinned clock
 
