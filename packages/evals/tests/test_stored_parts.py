@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Iterator
-from functools import cache
+from functools import cache, wraps
 from pathlib import Path
 from typing import Any, cast
 
@@ -290,6 +290,99 @@ def test_a_split_that_loses_a_race_leaves_the_parts_another_writer_has_not_named
     assert {part["id"] for part in rows(store, "uni-1", "eval_analysis_part")} == {part["id"] for part in others}
     store.upsert(head)
     assert same(EvalStorage(store).load_analysis(analysis.id, "uni-1"), other)
+
+
+class _Between:
+    """The store, with ``then`` run once, right after its first call of ``method``."""
+
+    def __init__(self, inner: DocumentStore, method: str, then: Callable[[], object]) -> None:
+        self._inner = inner
+        self._method = method
+        self._then: Callable[[], object] | None = then
+
+    def __getattr__(self, name: str) -> Any:
+        held = getattr(self._inner, name)
+        if name != self._method:
+            return held
+
+        @wraps(held)
+        def called(*args: Any, **kwargs: Any) -> Any:
+            answer = held(*args, **kwargs)
+            if self._then is not None:
+                then, self._then = self._then, None
+                then()
+            return answer
+
+        return called
+
+
+def _storage_between(store: DocumentStore, method: str, then: Callable[[], object]) -> EvalStorage:
+    return EvalStorage(cast(DocumentStore, _Between(store, method, then)))
+
+
+@pytest.mark.parametrize("moment", ["get_with_etag", "upsert"])
+def test_a_split_that_loses_to_another_split_keeps_the_parts_the_winner_names(
+    store: DocumentStore, moment: str
+) -> None:
+    """Two splits of one document write parts of the same ids: the one that loses, whether the other finished before
+    its parts were written or after, takes back none the stored head names."""
+    analysis = large_analysis()
+    store.upsert(analysis.to_dict())
+    other = EvalStorage(store)
+    racing = _storage_between(store, moment, lambda: other.split_stored_documents(["uni-1"]))
+    racing.split_stored_documents(["uni-1"])
+    assert same(EvalStorage(store).load_analysis(analysis.id, "uni-1"), analysis)
+
+
+def test_a_head_that_lands_while_its_parts_are_taken_back_has_them_again(store: DocumentStore) -> None:
+    """The loser reads a head that names no part and deletes what it wrote; the winner's head, stored between the two,
+    names those parts."""
+    analysis = large_analysis()
+    store.upsert(analysis.to_dict())
+    aside = InMemoryDocumentStore()
+    EvalStorage(aside).save_analysis(analysis)
+    (head,) = rows(aside, "uni-1", "eval_analysis")
+    racing = EvalStorage(
+        cast(
+            DocumentStore, _Between(cast(DocumentStore, _Racing(store, times=1)), "delete", lambda: store.upsert(head))
+        )
+    )
+    racing.split_stored_documents(["uni-1"])
+    assert same(EvalStorage(store).load_analysis(analysis.id, "uni-1"), analysis)
+
+
+@pytest.mark.parametrize("write", ["split", "save"])
+def test_a_write_whose_parts_are_taken_back_before_its_head_lands_writes_them_again(
+    store: DocumentStore, write: str
+) -> None:
+    """The other side of the same race: every part goes between this write's own and its head."""
+    analysis = large_analysis()
+    store.upsert(analysis.to_dict())
+
+    def taken_back() -> None:
+        for part in rows(store, "uni-1", "eval_analysis_part"):
+            store.delete(part["id"], "uni-1")
+
+    class BeforeTheHead:
+        def __getattr__(self, name: str) -> Any:
+            held = getattr(store, name)
+            if name != "upsert":
+                return held
+
+            @wraps(held)
+            def upsert(document: dict[str, Any], **kwargs: Any) -> Any:
+                if MANIFEST_FIELD in document:
+                    taken_back()
+                return held(document, **kwargs)
+
+            return upsert
+
+    storage = EvalStorage(cast(DocumentStore, BeforeTheHead()))
+    if write == "split":
+        assert storage.split_stored_documents(["uni-1"])["eval_analysis"] == 1
+    else:
+        storage.save_analysis(analysis)
+    assert same(EvalStorage(store).load_analysis(analysis.id, "uni-1"), analysis)
 
 
 # --- deletes ---------------------------------------------------------------------------------------------------------

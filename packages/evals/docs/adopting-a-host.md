@@ -1208,7 +1208,7 @@ parts, so a delete that fails part way leaves only parts no head names, which `d
 **A document stored whole before parts existed still reads**, so deploying needs no migration. To shrink the large rows
 already stored, split them once, with the engine running or stopped: each document is replaced only if nothing wrote
 it since it was read, and running it again splits nothing. One written meanwhile is read again and split; one that was
-written each time is left whole and named in a warning (`still stored whole`), for you to run it again. Run one split at a time.
+written each time is left whole and named in a warning (`still stored whole`), for you to run it again.
 
 ```python
 split = storage.split_stored_documents(["support"])  # {"eval_analysis": 12, "eval_report_snapshot": 9}

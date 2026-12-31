@@ -161,6 +161,20 @@ def test_json_held_as_a_string_reaches_its_card_whole() -> None:
     assert 'Input · asked: She said "closed" to me. Are you open?' in details
 
 
+def test_a_payload_with_words_beside_it_reaches_its_card_with_its_quotes_whole() -> None:
+    _, details = _asked_of(json.dumps({"asked": 'She said "closed" to me'}) + " Reply in one line.")
+    assert "Input: Reply in one line." in details and 'Input · asked: She said "closed" to me' in details
+
+
+def test_a_state_json_does_not_strictly_allow_never_pushes_out_what_was_asked() -> None:
+    """A gauge that reads NaN, and a list its host shortened: state all the same, cut or whole."""
+    gauges = json.dumps({"now": float("nan"), "past": list(range(300))})
+    for state in (gauges, '{"tracks": [' + '{"title": "Two Shell"}, ' * 40 + "..."):
+        held, details = _asked_of(f"## gauges\n{state}\n\n## Jules\nwhat time is it?")
+        assert held.endswith("## Jules\nwhat time is it?")
+        assert details == "World state: gauges; Input · Jules: what time is it?"
+
+
 def test_a_planners_input_carries_no_reasons_so_its_digest_is_as_it_was() -> None:
     held = report_input(kairo_bundle())
     assert held.examples and all(example.reasons is None for example in held.examples)

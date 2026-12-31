@@ -56,7 +56,8 @@ def test_a_case_with_no_state_is_all_its_own_words(text: str) -> None:
         ("## Talk\n[User] Where can I park?\n[Agent] Here.", [("Talk", False)]),
         ("## Jules\n[sighs] what time is it?", [("Jules", False)]),
         ("## Note\n[1] as the sign says", [("Note", False)]),
-        ('## Store\n{"hours": "9-5"} Are you open?', [("Store", False)]),
+        ('## Store\n{"hours": "9-5"} Are you open?', [("Store", True), ("", False)]),
+        ("## Sum\n{1, 2} is a set, what is its size?", [("Sum", False)]),
         ('## Store\n{"hours": "9-5"}\n\nAre you open?', [("Store", True), ("", False)]),
         ('## Store\n{"hours": "9-…\n\nAre you open?', [("Store", True), ("", False)]),
         ('## log\n{"a": 1}\n{"a": 2}\n\n## Jules\nhi', [("log", True), ("Jules", False)]),
@@ -66,6 +67,11 @@ def test_a_case_with_no_state_is_all_its_own_words(text: str) -> None:
         ('## room\n{"at": -59.…', [("room", True)]),
         ("## room\n{…", [("room", True)]),
         ("## room\n[1, 2, and then what…", [("room", False)]),
+        ('## room\n{"t": NaN, "low": -Infinity, "on": Na…\n\n## Jules\nhi', [("room", True), ("Jules", False)]),
+        ('## log\n{"kept": [{"a": 1}, ...]}\n\n## Jules\nhi', [("log", True), ("Jules", False)]),
+        ('## log\n{"kept": [{"a": 1}, {"a...\n\n## Jules\nhi', [("log", True), ("Jules", False)]),
+        ("## room\n{'open': True, 'by': None}\n\n## Jules\nhi", [("room", True), ("Jules", False)]),
+        ('## room\n{"open": true,}\n\n## Jules\nhi', [("room", True), ("Jules", False)]),
     ],
 )
 def test_state_is_only_what_reads_as_json(text: str, read: list[tuple[str, bool]]) -> None:

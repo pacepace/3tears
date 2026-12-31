@@ -137,8 +137,14 @@ def test_the_examples_table_details_column_holds_no_json() -> None:
         ('{"city": "Oslo", "sign": "Go \\ud83d\\ude…', [("Input · city", "Oslo"), ("Input · sign", "Go …")]),
         (
             '{"city": "Oslo", "tree": [[[[[[[[[1]]]]]]]]], "asked": "Where can I park?"}',
-            [("Input · city", "Oslo"), ("Input · asked", "Where can I park?")],
+            [("Input · city", "Oslo"), ("Input · tree", "…"), ("Input · asked", "Where can I park?")],
         ),
+        ('{"city": "Oslo", "low": -Infin…', [("Input · city", "Oslo")]),
+        (
+            '## Request\n{"question": "Where can I park?"}',
+            [("Input · Request · question", "Where can I park?")],
+        ),
+        ('## room\n{"op…', [("World state", "room")]),
         ('{"city": "Oslo"}\nWhere can I park?', [("Input", "Where can I park?"), ("Input · city", "Oslo")]),
         ("[1] says parking is free. Is it?", [("Input", "[1] says parking is free. Is it?")]),
         ("[User] Where can I park?", [("Input", "[User] Where can I park?")]),
@@ -154,6 +160,9 @@ def test_the_examples_table_details_column_holds_no_json() -> None:
         "a-string-cut-inside-an-escape",
         "a-string-cut-inside-a-pair-of-escapes",
         "a-value-nested-past-what-is-read",
+        "a-cut-word-json-has-no-name-for",
+        "a-case-that-is-all-json-under-a-heading",
+        "all-json-cut-before-it-says-anything",
         "words-after-an-object",
         "a-numbered-note",
         "a-named-speaker",
@@ -166,9 +175,9 @@ def test_an_input_that_opens_on_json_reads_in_words_and_prose_stays_as_written(
 
 
 def test_json_nested_past_what_a_card_reads_still_draws_its_card() -> None:
-    for text in ("[" * 400, '{"a":' * 80, "[" * 200 + "]" * 200):
+    for text, read in (("[" * 400, "[" * 400), ('{"a":' * 80, '{"a":' * 80), ("[" * 200 + "]" * 200, "…")):
         (field,) = _input_fields(text)
-        assert field.term == "Input" and field.text == text
+        assert (field.term, field.text) == ("Input", read)
 
 
 #: A case as a host hands it to a judge: the world it ran in, then what was asked in it.

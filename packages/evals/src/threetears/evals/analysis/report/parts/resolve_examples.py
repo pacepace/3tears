@@ -49,7 +49,7 @@ _VALUE_CHARS = 80
 #: The mark a cut value ends on.
 _CUT = "…"
 
-#: How deep a JSON value is read: past it a value says nothing a card has room for, and is passed over.
+#: How deep a JSON value is read: past it a value says nothing a card has room for, and reads as the mark of a cut.
 _DEPTH_READ = 8
 
 #: What stands between JSON's tokens.
@@ -65,7 +65,7 @@ _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 _ESCAPE_CUT = 5
 
 #: JSON's words, any of which a cut can end inside.
-_LITERALS = ("true", "false", "null")
+_LITERALS = ("true", "false", "null", "NaN", "Infinity", "-Infinity")
 
 #: Read where no JSON value stands.
 _NOTHING: Final = object()
@@ -154,7 +154,7 @@ def _read(text: str, at: int, depth: int = 0) -> tuple[object, int, bool]:
         except json.JSONDecodeError:
             # NOSILENT: cut short this deep, so nothing after it reads either.
             return _NOTHING, at, False
-        return _NOTHING, end, True
+        return _CUT, end, True
     pairs: dict[str, object] = {}
     items: list[object] = []
     held: object = pairs if opens == "{" else items
@@ -234,10 +234,21 @@ def _readable_fields(term: str, text: str) -> list[ExampleField]:
 def _input_fields(text: str) -> list[ExampleField]:
     """What a case asked, as fields in its own order: its words, part by part (a part under a heading by its name, a
     heading with nothing under it as the words it is), and the world state it came with, named by its parts and never
-    printed. An input with no state reads as any text does (:func:`_readable_fields`)."""
+    printed. An input that is all state or none of it reads as any text does (:func:`_readable_fields`)."""
     parts = asked_parts(text)
     if not any(part.state for part in parts):
         return _readable_fields(INPUT_TERM, text)
+    if all(part.state for part in parts):
+        # A case that is nothing but JSON under headings asked in it, so its fields are what there is to read; one that
+        # reads as no field comes back as it is, and is named with the others.
+        bodies = [(part.name, part.body.strip()) for part in parts]
+        read = [
+            field
+            for name, body in bodies
+            for field in _readable_fields(f"{INPUT_TERM} · {name}", body)
+            if field.text != body
+        ]
+        return read or [ExampleField(term=WORLD_STATE_TERM, text=", ".join(name for name, _ in bodies))]
     fields: list[ExampleField] = []
     named: list[str] = []
     for part, after in zip(parts, [*parts[1:], None], strict=True):
