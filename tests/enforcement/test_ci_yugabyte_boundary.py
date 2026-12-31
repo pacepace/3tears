@@ -86,8 +86,8 @@ def _note_step(job: dict[str, Any], commit: str) -> dict[str, Any]:
     assert steps.index(timing) < steps.index(note) < steps.index(save)
     # `unreachable`, and a step that ended before it wrote an outcome, are no verdict: the commit was not measured
     assert " ".join(note["if"].split()) == (
-        "!cancelled() && contains(fromJSON('[\"passed\",\"failed\"]'), steps.yugabyte.outputs.outcome)"
-        " && contains(fromJSON('[\"passed\",\"failed\"]'), steps.yugabyte_timing.outputs.outcome)"
+        '!cancelled() && contains(fromJSON(\'["passed","failed"]\'), steps.yugabyte.outputs.outcome)'
+        ' && contains(fromJSON(\'["passed","failed"]\'), steps.yugabyte_timing.outputs.outcome)'
     )
     assert note["env"]["SUITE"] == "${{ steps.yugabyte.outputs.outcome }}"
     assert note["env"]["TIMING"] == "${{ steps.yugabyte_timing.outputs.outcome }}"
