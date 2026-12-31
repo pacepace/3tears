@@ -18,8 +18,8 @@ from typing import Final
 
 _REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[2]
 
-#: the contract commit's date, the door windows' (Pace, 2026-10-15)
-CONTRACT_DATE: Final[date] = date(2027, 1, 5)
+#: the contract commit's date, the day the door windows' optional paths must be gone too
+CONTRACT_DATE: Final[date] = date(2027, 2, 1)
 
 
 def ages_set(source: str) -> list[str]:
@@ -90,4 +90,4 @@ def test_an_age_left_past_the_date_is_reported_and_one_before_it_is_not() -> Non
     )
     assert ages_set(source) == ["Revocations"]
     assert overdue(CONTRACT_DATE, {"m.py": source}) == ["m.py::Revocations"]
-    assert overdue(date(2027, 1, 4), {"m.py": source}) == []
+    assert overdue(date(2027, 1, 31), {"m.py": source}) == []
