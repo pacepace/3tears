@@ -39,6 +39,10 @@ Decided here, each the builder's inference for the review to show the owner:
   waits for a phase to end, and stops only on money spent. This is what makes one phase's ceiling the right figure.
 - **The most a phase held is recorded on the run**, since a phase's price needs its transcript, which no estimate has. An estimate reads
   it off the runs it prices from; where none recorded it, the figure is a floor and says so.
+- **A cap the estimate names is one the launch takes**: never below the most one call is reserved at, and none for an arm no cap would
+  launch (from the review).
+- **A sweep records each arm's prompts as it announced them**, so an arm launched hours later asks those, though another config was
+  approved meanwhile, and its notices say which arm each is of (from the review).
 
 ## Chunks
 

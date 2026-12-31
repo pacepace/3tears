@@ -604,7 +604,8 @@ def _served(tool: MountedTool) -> list[str]:
 #: The evals tool moved again when the ``aspects`` of campaign_create and campaign_update came to say what ``planned_looks``
 #: is, and analyses_undescribable's result gained ``unreadable``. Diffed against the text served before: nothing else moved.
 #: The evals tool moved again when a judge campaign came to ask the scope's prompts. Diffed against the text served before:
-#: judge_cases_freeze's detail alone, which says what asks a criterion the launch names no config for.
+#: judge_cases_freeze's detail, which says what asks a criterion the launch names no config for, and the fields run_get
+#: returns, which gained ``judge_config_ids`` and ``judge_prompts_text``.
 _EVALS_BYTES = "14ef216b4bfe54e0063337647f9cce6b37890a8dafdbbeb081b9174fd3da1ebd"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
