@@ -175,9 +175,9 @@ live services), so a declared area is the only change-based selection they can h
   suites get table-form areas, one per package that holds integration tests (plus the repo's own `tests/integration`).
   Each area's `inputs` is the package's own tree, plus every intra-family package it depends on transitively (read from
   each `pyproject.toml`'s `dependencies`), plus every package registering a `threetears.collections` entry point.
-  `threetears.core.collections.load_declared_collections()` imports those modules at runtime, with no edge in the
-  source. Each suite's `[selection] ignore` lists the paths no area's inputs reach: `packages/evals/**`, docs, and the
-  governance records. A shared harness path (`conftest.py`, `tests/pg_template.py`, `uv.lock`, `.testament.toml`) is
+  `threetears.core.collections.manifest.load_declared_collections()` imports those modules at runtime, with no edge in
+  the source. Each suite's `[selection] ignore` lists the paths no area's inputs reach: `packages/evals/**`, docs, and
+  the governance records. A shared harness path (`conftest.py`, `tests/pg_template.py`, `uv.lock`, `.testament.toml`) is
   deliberately left unclaimed, so changing it runs every area.
 - The areas are generated, never hand-edited: a script writes them from the pyproject files, and an enforcement test
   fails when `.testament.toml` and the dependency graph disagree. The suites' `time --by area` reports keep working.
