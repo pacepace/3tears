@@ -17,8 +17,9 @@ default, is 2026-12-31. The first gives a wrong number nobody is told about, so 
   prompt, where every other run asks the scope's approved one, and neither the launch nor the estimate said so. Discodon read 71 and
   72 of 75 as its own wording's agreement; its wording's was 75 of 75. An arm now asks each criterion's approved config, the run
   records which, and `"builtin"` asks for the engine's prompt by name.
-- **A page read asks the host for its name once a process**, not once a page: the read marks every test that reads a page as one whose
-  result cannot be kept (108 of Discodon's, by its count).
+- **A page read asks the host for its name only when it met a failure to report**, not once a page: the read marks every test that
+  reads a page as one whose result cannot be kept (108 of Discodon's, by its count). Asked once as the module loads, as first built, it
+  marked every test of the process: 27,814 of this repo's.
 - **A split hands back what it left whole**, by name, where it only logged it.
 - **An estimate names a cap that lets the run finish.** A run's cap must hold, beside its spend, the most one trial's judging could be
   billed; an estimate gave the spend alone, so a cap set just above it stopped a run after $0.03 of $0.08.

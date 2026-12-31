@@ -31,7 +31,8 @@ sweeps too. A caller of `split_stored_documents` reads `.counts`.
 ### search: reading a page asks the host nothing
 
 **Fixed.** Reading a page asked the machine for its host name each time, which a test runner that keeps results counts as a
-dependence on the machine, so no test that read a page could be kept. The name is read once, as the module loads.
+dependence on the machine, so no test that read a page could be kept. The name is asked only of a read that met a failure it
+must report, to say where it happened.
 
 ### evals: a report's scoreboard table and examples read in words
 

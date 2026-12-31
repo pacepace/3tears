@@ -15,4 +15,5 @@ An estimate names the cap a judged run finishes under: its spend, and the most o
 runs it prices from, which now record it. A run whose cap is filled by held judging alone waits for a phase to end, where it
 stopped.
 
-`split_stored_documents` hands back the documents it left whole. Reading a page asks the host for its name once a process.
+`split_stored_documents` hands back the documents it left whole. Reading a page asks the host for its name only when it met a
+failure to report.

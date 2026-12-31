@@ -1128,7 +1128,9 @@ def _unrecorded_why(arrival: _Arrival) -> str | None:
     return None
 
 
-def _record_from_elsewhere(absorbed: tuple[tuple[str, str, str, str, str], ...], read_in: tuple[str, int]) -> None:
+def _record_from_elsewhere(
+    absorbed: tuple[tuple[str, str, str, str, str], ...], read_in: tuple[str, int] | None
+) -> None:
     """Record, in this process, what a page read that ran in another one absorbed.
 
     The job recorded it where it ran, which in a worker process is the worker's log and counters, read by no operator.
@@ -1137,12 +1139,12 @@ def _record_from_elsewhere(absorbed: tuple[tuple[str, str, str, str, str], ...],
     :param absorbed: what the job absorbed, each as (what it recorded, its type's module, its type's qualified name,
         its message, its traceback)
     :ptype absorbed: tuple[tuple[str, str, str, str, str], ...]
-    :param read_in: the host name and process id the job ran in
-    :ptype read_in: tuple[str, int]
+    :param read_in: the host name and process id the job ran in, or None where it absorbed nothing
+    :ptype read_in: tuple[str, int] | None
     :return: nothing
     :rtype: None
     """
-    if read_in == this_process():
+    if read_in is None or read_in == this_process():
         return
     for what, module, name, message, trace in absorbed:
         contain(

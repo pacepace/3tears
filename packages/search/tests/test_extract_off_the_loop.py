@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import importlib.util
 import logging
 import os
 import socket
@@ -23,6 +24,7 @@ import pytest
 
 from threetears.core.process_workers import ProcessWorkers, require_plain
 from threetears.interfaces.media import EXTRACTION_STATUS_COMPLETE, EXTRACTION_STATUS_FAILED
+from threetears.search import page_read
 from threetears.search.contracts import TransportFailed
 from threetears.search.contracts.candidate import Candidate, Locator
 from threetears.search.extract import (
@@ -521,13 +523,17 @@ async def test_a_page_whose_json_ld_cannot_be_read_keeps_its_text_title_and_date
 
 
 async def test_reading_a_page_asks_the_host_for_no_name(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The name is read once, as the reader's module loads: a test runner that keeps a result only while what it read
-    holds could keep none that read a page, since each read asked the host who it is."""
+    """A test runner that keeps a result only while what it read holds could keep none that read a page, since each read
+    asked the host who it is. Asked as the module loads instead, it counted against every test of the process, so the
+    module loads without asking too."""
 
     def asked() -> str:
         raise AssertionError("a page read asked the host for its name")
 
     monkeypatch.setattr(socket, "gethostname", asked)
+    spec = importlib.util.spec_from_file_location("page_read_loaded_again", page_read.__file__)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(importlib.util.module_from_spec(spec))
     page = f"{SITE}/article/42"
     transport = RecordedFetchTransport({ROBOTS: ALLOW, page: RecordedPage(body=ARTICLE)})
 
