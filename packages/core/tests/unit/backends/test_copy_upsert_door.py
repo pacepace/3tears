@@ -28,14 +28,15 @@ from threetears.core.backends.arrow_copy import (
 )
 from threetears.core.backends.broker_generation import STAMP_S_MIN_FIELD, STAMPS_EPOCH_FIELD, stamping_write
 from threetears.core.backends.nats_proxy import CONSTRAINT_VIOLATION_ERROR_CODE, NatsProxyL3Backend
-from threetears.core.ddl.row_epoch import wall_clock_ms
 from threetears.nats import Subject
 
 _TX_ID = str(uuid.UUID("00000000-0000-4000-8000-000000000966"))
 _BEGIN = {"success": True, "tx_id": _TX_ID, COPY_ARROW_FIELD: True}
 _BEGIN_DOOR = {**_BEGIN, WRITE_ARROW_FIELD: True}
 _COMMIT = {"success": True}
-_STAMP = (wall_clock_ms() << 15) + 3
+#: a row epoch (``wall_ms << 15 | logical``), a constant: a clock read at import is outside any test, and testament then
+#: reuses no result of any test in the process
+_STAMP = (1_798_000_000_000 << 15) + 3
 
 
 class _Broker:

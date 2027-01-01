@@ -49,7 +49,7 @@ from threetears.core.collections.schema_backed import (
     SchemaBackedCollection,
     TableSchema,
 )
-from threetears.core.ddl.row_epoch import EPOCH_COLUMN, ROW_STAMPED, wall_clock_ms
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN, ROW_STAMPED
 from threetears.core.eviction import Declared, Policy
 from threetears.core.tenancy import tenant_column
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
@@ -57,7 +57,9 @@ from threetears.nats import Subject
 
 _TX_ID = str(uuid.UUID("00000000-0000-4000-8000-000000000967"))
 _WHEN = datetime(2026, 11, 4, 4, 41, 7, tzinfo=UTC)
-_LOW = (wall_clock_ms() << 15) + 11
+#: row epochs (``wall_ms << 15 | logical``), constants: a clock read at import is outside any test, and testament then
+#: reuses no result of any test in the process
+_LOW = (1_798_000_000_000 << 15) + 11
 _HIGH = _LOW + 40
 
 #: a page as wide as the widest statement the INSERT bound: 32 columns, the key and 31 more, one an instant
