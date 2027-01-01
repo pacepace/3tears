@@ -471,8 +471,8 @@ local protocol, and passes messages to the shared service.
 
 ## 14. Order of work
 
-1. **Requests across pods.** Delivery from any pod, confirmed by the receiver, in order; answers stored for the asker; the
-   recipient's customer. Useful to every consumer by itself. Plan: `.prawduct/artifacts/build-plan-requests-across-pods.md`.
+1. **Requests across pods.** Delivery from any pod, confirmed by the receiver, in order; answers stored for the asker.
+   Useful to every consumer by itself. Plan: `.prawduct/artifacts/build-plan-requests-across-pods.md`.
 2. **The service, the directory, grants and the connector**, with the two Claude Code adapters. Proved with three real
    agents.
 3. **The page**, and Slack or Discord for people.

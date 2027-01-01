@@ -10,8 +10,9 @@ last_validated: 2027-01-01
 
 # Build plan: requests delivered from any pod, confirmed, in order
 
-Step 1 of [agent messaging](../../docs/agent-messaging-design.md), section 14. **Nothing is built until the owner has
-agreed this plan.**
+Step 1 of [agent messaging](../../docs/agent-messaging-design.md), section 14. The owner approved building it on
+2027-01-01: NATS for live delivery, the database for storage, built on 3tears collections. Improve 3tears before writing
+code beside it. Nothing merges or is released until the owner says so.
 
 ## Goals
 
@@ -28,25 +29,36 @@ nothing stored is lost. It is useful to every app on requests, with or without t
 
 **Level:** High on the problem, which was read in the code. Medium on the query cost on YugabyteDB, which chunk 01 measures.
 
-## What I would do differently from the design's first draft
+## What 3tears already gives
 
-- **Move a nudge between pods, not the message.** The pod that records a request says only "something is waiting for this
-  address". The pod holding that agent's stream then runs the sweep it already has (`DeliverySender.sweep(recipient=)`).
-  The words never cross NATS, and a lost nudge costs only time.
-- **The decision field is not work.** `answer()` already takes `decisions` and `value`. Cut.
-- **Splitting the body from the payload waits for encryption.** It is an added column then, as cheap as now, and today
-  nothing would use it. What is done now is a test that routing, ordering and audit never read the words, so nothing
-  grows a dependence on them.
+- **Storage.** Requests, answers and deliveries are three collections: a read by key is answered from memory, a write goes
+  to the database first.
+- **The wake-up.** Every write of a collection row already tells every pod which row changed, over NATS, and a delivery's
+  key names its recipient. `CollectionRegistry.register_derived_cache` hears it. So there is no new subject and no new
+  message: a pod holding that recipient's stream looks in the database. The words never cross NATS.
+- **Not used: `StandingRows`.** It keeps a set of rows in memory on every pod. It needs each row stamped with its write's
+  epoch and a change-log keeper in every install, on a table written four times a message, to save one small indexed read.
+  The sweep covers a missed message instead.
+
+## What is cut from the design's first draft
+
+- **The decision field.** `answer()` already takes `decisions` and `value`.
+- **Splitting the body from the payload.** It waits for encryption and costs the same then. A test that routing, ordering
+  and audit never read the words keeps it possible.
+- **`recipient_customer_id`.** Added later, an empty value means "the request's own customer", which is true of every row
+  written until then. Nothing is lost by waiting.
 
 ## How it works after
 
-1. A request and its delivery rows are written together, as today. Then a nudge is published for each recipient.
-2. A pod holding a stream for that address claims the next row in order. A pod without one leaves it alone. Today it claims
-   and releases, which moves the row to the back of the queue.
+1. A request and its delivery rows are written together, as today, and the collection tells every pod.
+2. A pod holding a stream for that recipient claims the next row in order. A pod without one leaves it alone. Today it
+   claims and releases, which moves the row to the back of the queue.
 3. The row stays `claimed` until the receiver confirms, and then becomes `sent`. Each claim raises the row's hand-over
    number, and a confirmation with an old number is refused.
-4. A claim not confirmed in 30 seconds goes back to `pending`, whoever held it. No pod has to be declared dead.
-5. When one is confirmed, the next for that address is handed over.
+4. A claim not confirmed in 30 seconds may be claimed again by any pod. No pod has to be declared dead.
+5. When one is confirmed, the next in that conversation is handed over.
+
+Only the built-in stream works this way. An app's own channel keeps today's path, listing and index, unchanged.
 
 ## Chunks
 
@@ -54,22 +66,16 @@ nothing stored is lost. It is useful to every app on requests, with or without t
 
 **Type:** code
 
-**Deliverables:** migration v006 in `packages/conversations/src/threetears/conversations/requests/migrations.py`, additive:
+**Deliverables:**
 
-- on deliveries: `recipient_customer_id` (filled from `customer_id`), `conversation_id` (filled from the request),
-  `handover` (0), `confirm_by` (null);
-- a pending index that follows `date_created`, and one for overdue `confirm_by`. The old pending index is dropped after
-  the new one is built, as v005 did;
-- table `conversation_request_notices`, for chunk 03: one row per request for its asker, with a delivery's states.
-
-Both stores (memory and collection) read pending rows in recorded order, and hold a row back while an earlier one for the
-same recipient and conversation is `pending` or `claimed`.
-
-**This fixes a stored format.** Columns are named for what they hold, and nothing is added for later steps except
-`recipient_customer_id`, which cannot be filled in reliably afterwards.
+- Migration v006, additive, on deliveries: `conversation_id` (filled from the request for rows still waiting), `handover`
+  (0), `confirm_by` (null), and a partial index over waiting rows by recipient and recorded time.
+- Both stores (memory and collection) gain `ready_deliveries`: one recipient's rows that may be handed over now, in
+  recorded order, holding a row back while an earlier one in the same conversation waits or is out.
+- The broker claims with a confirmation time, takes over a lapsed claim, and records a confirmation.
 
 **Done when:** both stores pass one shared set of tests; the migration runs over a populated v005 schema, and twice; the
-index-plan tests pass on PostgreSQL and YugabyteDB; a released row keeps its place.
+index-plan test passes on PostgreSQL and YugabyteDB; a released row keeps its place.
 
 ### Chunk 02: delivery from any pod, confirmed
 
@@ -77,17 +83,14 @@ index-plan tests pass on PostgreSQL and YugabyteDB; a released row keeps its pla
 
 **Deliverables:**
 
-- `DeliverySender` and `StreamChannel` as in "How it works after". A channel says whether its receiver confirms. One that
-  does not (an app's own channel) behaves exactly as today.
-- The nudge as a small interface with two forms: NATS, and one process (the default, for an install without NATS). A
-  subject in `packages/nats/src/threetears/nats/subjects.py`, one per recipient, subscribed while a stream is open as
-  `RoomFanout` does for rooms. It carries no words.
+- `DeliverySender` and `StreamChannel` as in "How it works after". Each open stream looks when it opens, when a row for it
+  changes, and every 30 seconds.
+- The deliveries collection tells its listeners a changed row's `status`, so a pod does not look for its own claim.
 - The stream door: `POST .../received` with the request id and hand-over number. A receiver says it confirms when it opens
   the stream. One that does not say so is marked `sent` on push, as today, because a receiver already installed on
   someone's machine is updated on its own schedule.
 - `packages/mcp/src/threetears/mcp/channel.py` confirms after handing a message to its client, and drops a repeat it has
   already handed over.
-- A sweep on every open stream's address every 30 seconds, so nothing depends on NATS.
 
 **Done when:** two pods in one test deliver across; a claim lapses and is delivered again; an old confirmation is refused;
 NATS stopped and started loses nothing; a full queue drops nothing, because an unconfirmed row comes back.
@@ -98,14 +101,15 @@ NATS stopped and started loses nothing; a full queue drops nothing, because an u
 
 **Deliverables:**
 
+- Table `conversation_request_notices`, a collection: one row per request for its asker, with a delivery's states.
 - When a request an agent asked is answered, settles, expires or is withdrawn, its notice row is set to `pending` in the
   same transaction as that change, including inside a caller's own (`within=`).
-- It is delivered like a request: nudge, claim, confirm, lapse. Its words are built from the request and its answers when it
+- It is delivered like a request: wake, claim, confirm, lapse. Its words are built from the request and its answers when it
   is sent, so a second answer before the first was confirmed is carried too and never lost.
 - The app says which askers this is for. The default is none, so an app whose own channel carries answers sees no change.
 
 **Done when:** an answer given while the asker is away arrives on its return; a rolled-back caller transaction leaves no
-notice; two quick answers both reach the asker; a crash between the answer and the nudge loses nothing.
+notice; two quick answers both reach the asker; a crash right after the answer is stored loses nothing.
 
 ### Chunk 04: proof, docs, review
 
@@ -122,8 +126,8 @@ notice; two quick answers both reach the asker; a crash between the answer and t
 
 ## Who is affected
 
-- **An app that uses the stream** gets cross-pod delivery by passing in its NATS client, and stored answers by naming the
-  askers. Until it does, nothing changes for it but order.
+- **An app that uses the stream** gets ordered, confirmed delivery at once, cross-pod delivery by handing the sender its
+  collection registry, and stored answers by naming the askers.
 - **An app that implements `RequestStore` itself** has new methods to write. None is known.
 - **The family version** takes a minor bump. The release itself is the owner's call.
 
