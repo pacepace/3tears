@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Protocol
 from uuid import UUID
@@ -52,6 +52,7 @@ __all__ = [
     "MemoryRequestStore",
     "RequestStore",
     "StaleRequestError",
+    "StoredNotice",
 ]
 
 
@@ -105,6 +106,18 @@ def duplicate_pending(dedupe_key: str, holder: UUID | None) -> DuplicatePendingE
     return DuplicatePendingError(f"dedupe key {dedupe_key!r} is held by {held}", existing_request_id=holder)
 
 
+@dataclass(frozen=True)
+class StoredNotice:
+    """what an asker is told of its request, as the message it is stored as.
+
+    :ivar request: the message, addressed to the asker
+    :ivar deliveries: its delivery row
+    """
+
+    request: ConversationRequest
+    deliveries: tuple[Delivery, ...]
+
+
 class RequestStore(Protocol):
     """the operations the broker needs, each one atomic on its own row.
 
@@ -145,7 +158,12 @@ class RequestStore(Protocol):
         ...
 
     async def replace(
-        self, request: ConversationRequest, *, expected: datetime, conn: Any = None
+        self,
+        request: ConversationRequest,
+        *,
+        expected: datetime,
+        conn: Any = None,
+        notice: StoredNotice | None = None,
     ) -> ConversationRequest:
         """
         write a changed request if its stored version is still ``expected``.
@@ -156,6 +174,8 @@ class RequestStore(Protocol):
         :ptype expected: datetime
         :param conn: the caller's transaction's connection, or ``None`` for the store's own
         :ptype conn: Any
+        :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
+        :ptype notice: StoredNotice | None
         :return: the request as stored, with its new version
         :rtype: ConversationRequest
         :raises DuplicatePendingError: when it leaves the request pending while another pending request holds its
@@ -164,7 +184,7 @@ class RequestStore(Protocol):
         """
         ...
 
-    async def add_answer(self, answer: Answer, *, conn: Any = None) -> bool:
+    async def add_answer(self, answer: Answer, *, conn: Any = None, notice: StoredNotice | None = None) -> bool:
         """
         store an answer unless its answerer already answered this revision of the request.
 
@@ -174,6 +194,8 @@ class RequestStore(Protocol):
         :ptype answer: Answer
         :param conn: the caller's transaction's connection, or ``None`` for the store's own
         :ptype conn: Any
+        :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
+        :ptype notice: StoredNotice | None
         :return: ``True`` when stored, ``False`` when the answerer had answered this revision already
         :rtype: bool
         """
@@ -281,7 +303,12 @@ class RequestStore(Protocol):
         ...
 
     async def pending_deliveries(
-        self, *, limit: int, recipient: Address | None = None, routed: Collection[str] | None = None
+        self,
+        *,
+        limit: int,
+        recipient: Address | None = None,
+        routed: Collection[str] | None = None,
+        besides: Collection[str] = (),
     ) -> list[Delivery]:
         """
         delivery rows no sender has taken yet, every tenant, oldest first: a sender's sweep.
@@ -294,7 +321,32 @@ class RequestStore(Protocol):
             kinds (``"agent"``, ``"user"``), or ``None`` for any: a sweep reads only what it can send, so rows
             nobody sends (a person's, read on a page) never fill its ``limit``
         :ptype routed: Collection[str] | None
+        :param besides: addresses left out of ``routed``: another path sends theirs
+        :ptype besides: Collection[str]
         :return: the pending rows
+        :rtype: list[Delivery]
+        """
+        ...
+
+    async def ready_deliveries(
+        self, recipient: Address, *, now: datetime, limit: int, customer_id: UUID | None = None
+    ) -> list[Delivery]:
+        """
+        one recipient's rows that may be handed over now, in the order they were recorded.
+
+        a row may go when it is pending, or when it was claimed for a receiver that confirms and the confirmation
+        is overdue. within a conversation only the earliest waiting row may go, so a later one waits until the one
+        before it went or failed; rows of no conversation wait for nobody. ``limit`` counts rows that may go.
+
+        :param recipient: whose rows
+        :ptype recipient: Address
+        :param now: the instant a claim's confirmation time is compared against
+        :ptype now: datetime
+        :param limit: the most to return
+        :ptype limit: int
+        :param customer_id: only this tenant's rows, or ``None`` for every tenant's
+        :ptype customer_id: UUID | None
+        :return: the rows, at most one of a conversation
         :rtype: list[Delivery]
         """
         ...
@@ -313,6 +365,75 @@ class RequestStore(Protocol):
         :rtype: list[Delivery]
         """
         ...
+
+
+def may_be_claimed(row: Delivery, now: datetime) -> bool:
+    """
+    whether a delivery may be claimed for a receiver that confirms: nobody has it, or whoever had it never confirmed.
+
+    a claim that asked for no confirmation has no time to lapse; ``reopen_claims_of`` gives those back.
+
+    :param row: the delivery
+    :ptype row: Delivery
+    :param now: the instant its confirmation time is compared against
+    :ptype now: datetime
+    :return: whether
+    :rtype: bool
+    """
+    lapsed = row.status is DeliveryStatus.CLAIMED and row.confirm_by is not None and row.confirm_by <= now
+    return row.status is DeliveryStatus.PENDING or lapsed
+
+
+class ConversationGate:
+    """lets one recipient's waiting rows through in order: the first of each conversation, when it may be claimed.
+
+    both stores pass their rows through one of these, in recorded order, so they hold the same rows back. a claim that
+    waits for no confirmation is not handed over and holds nothing back.
+
+    :param now: the instant a claim's confirmation time is compared against
+    :ptype now: datetime
+    """
+
+    def __init__(self, now: datetime) -> None:
+        """
+        start with no conversation seen.
+
+        :param now: the instant a claim's confirmation time is compared against
+        :ptype now: datetime
+        """
+        self._now = now
+        self._seen: set[UUID] = set()
+
+    @property
+    def holding(self) -> tuple[UUID, ...]:
+        """the conversations whose first row was asked about: none of their later rows passes, so none need be read.
+
+        :return: the conversations
+        :rtype: tuple[UUID, ...]
+        """
+        return tuple(self._seen)
+
+    def passes(self, row: Delivery, conversation_id: UUID | str | None) -> bool:
+        """
+        whether the next waiting row may be handed over.
+
+        :param row: the row, the earliest not yet asked about
+        :ptype row: Delivery
+        :param conversation_id: its request's conversation, or ``None`` for none
+        :ptype conversation_id: UUID | str | None
+        :return: whether
+        :rtype: bool
+        """
+        if row.status is DeliveryStatus.CLAIMED and row.confirm_by is None:
+            # nothing says when this claim ends (made before confirmations, or for a channel without them): if its
+            # sender died, a conversation waiting for it would wait for ever
+            return False
+        if conversation_id is not None:
+            conversation = UUID(str(conversation_id))
+            if conversation in self._seen:
+                return False
+            self._seen.add(conversation)
+        return may_be_claimed(row, self._now)
 
 
 def next_version(previous: datetime, now: datetime) -> datetime:
@@ -389,11 +510,23 @@ class MemoryRequestStore:
             if key in self._requests:
                 raise StaleRequestError(f"request {request.request_id} exists")
             self._refuse_a_held_key(request)
-            self._requests = with_entry(self._requests, key, request)
-            self._answers = with_entry(self._answers, key, ())
-            self._deliveries = with_entry(
-                self._deliveries, key, frozen((str(item.recipient), item) for item in deliveries)
-            )
+            self._keep(request, deliveries)
+
+    def _keep(self, request: ConversationRequest, deliveries: Sequence[Delivery]) -> None:
+        """
+        hold a new request and its delivery rows. called under the lock.
+
+        :param request: the request
+        :ptype request: ConversationRequest
+        :param deliveries: one row per recipient
+        :ptype deliveries: Sequence[Delivery]
+        :return: nothing
+        :rtype: None
+        """
+        key = (request.customer_id, request.request_id)
+        self._requests = with_entry(self._requests, key, request)
+        self._answers = with_entry(self._answers, key, ())
+        self._deliveries = with_entry(self._deliveries, key, frozen((str(item.recipient), item) for item in deliveries))
 
     async def get(self, customer_id: UUID, request_id: UUID, *, conn: Any = None) -> ConversationRequest | None:
         """
@@ -413,7 +546,12 @@ class MemoryRequestStore:
         return self._requests.get((customer_id, request_id))
 
     async def replace(
-        self, request: ConversationRequest, *, expected: datetime, conn: Any = None
+        self,
+        request: ConversationRequest,
+        *,
+        expected: datetime,
+        conn: Any = None,
+        notice: StoredNotice | None = None,
     ) -> ConversationRequest:
         """
         compare-and-set one request.
@@ -424,6 +562,8 @@ class MemoryRequestStore:
         :ptype expected: datetime
         :param conn: must be ``None``
         :ptype conn: Any
+        :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
+        :ptype notice: StoredNotice | None
         :return: the stored request
         :rtype: ConversationRequest
         :raises DuplicatePendingError: when it leaves the request pending while another pending request holds its
@@ -440,6 +580,8 @@ class MemoryRequestStore:
             self._refuse_a_held_key(request)
             stored = replace(request, version=next_version(current.version, request.version))
             self._requests = with_entry(self._requests, key, stored)
+            if notice is not None:
+                self._keep(notice.request, notice.deliveries)
         return stored
 
     def _refuse_a_held_key(self, request: ConversationRequest) -> None:
@@ -467,7 +609,7 @@ class MemoryRequestStore:
             ):
                 raise duplicate_pending(request.dedupe_key, held.request_id)
 
-    async def add_answer(self, answer: Answer, *, conn: Any = None) -> bool:
+    async def add_answer(self, answer: Answer, *, conn: Any = None, notice: StoredNotice | None = None) -> bool:
         """
         store an answer once per answerer per revision.
 
@@ -475,6 +617,8 @@ class MemoryRequestStore:
         :ptype answer: Answer
         :param conn: must be ``None``
         :ptype conn: Any
+        :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
+        :ptype notice: StoredNotice | None
         :return: whether it was stored
         :rtype: bool
         :raises ValueError: when handed a ``conn``
@@ -486,6 +630,8 @@ class MemoryRequestStore:
             stored = all(item.answerer != answer.answerer or item.revision != answer.revision for item in answers)
             if stored:
                 self._answers = with_entry(self._answers, key, (*answers, answer))
+                if notice is not None:
+                    self._keep(notice.request, notice.deliveries)
         return stored
 
     async def answers(self, customer_id: UUID, request_id: UUID, *, conn: Any = None) -> list[Answer]:
@@ -628,7 +774,12 @@ class MemoryRequestStore:
         ]
 
     async def pending_deliveries(
-        self, *, limit: int, recipient: Address | None = None, routed: Collection[str] | None = None
+        self,
+        *,
+        limit: int,
+        recipient: Address | None = None,
+        routed: Collection[str] | None = None,
+        besides: Collection[str] = (),
     ) -> list[Delivery]:
         """
         rows no sender has taken yet, oldest first.
@@ -639,6 +790,8 @@ class MemoryRequestStore:
         :ptype recipient: Address | None
         :param routed: only rows for these addresses or address kinds, or ``None`` for any
         :ptype routed: Collection[str] | None
+        :param besides: addresses left out of ``routed``: another path sends theirs
+        :ptype besides: Collection[str]
         :return: the pending rows
         :rtype: list[Delivery]
         """
@@ -649,9 +802,39 @@ class MemoryRequestStore:
             if row.status is DeliveryStatus.PENDING
             and (recipient is None or row.recipient == recipient)
             and (routed is None or str(row.recipient) in routed or row.recipient.kind.value in routed)
+            and (routed is None or str(row.recipient) not in besides)
         ]
         found.sort(key=lambda row: row.version)
         return found[:limit]
+
+    async def ready_deliveries(
+        self, recipient: Address, *, now: datetime, limit: int, customer_id: UUID | None = None
+    ) -> list[Delivery]:
+        """
+        one recipient's rows that may be handed over now, in the order they were recorded.
+
+        :param recipient: whose rows
+        :ptype recipient: Address
+        :param now: the instant a claim's confirmation time is compared against
+        :ptype now: datetime
+        :param limit: the most to return
+        :ptype limit: int
+        :param customer_id: only this tenant's rows, or ``None`` for every tenant's
+        :ptype customer_id: UUID | None
+        :return: the rows, at most one of a conversation
+        :rtype: list[Delivery]
+        """
+        waiting = [
+            (self._requests[key], row)
+            for key, rows in self._deliveries.items()
+            for row in rows.values()
+            if row.recipient == recipient
+            and customer_id in (None, row.customer_id)
+            and row.status in (DeliveryStatus.PENDING, DeliveryStatus.CLAIMED)
+        ]
+        waiting.sort(key=lambda pair: (pair[0].date_created, pair[1].customer_id, pair[1].request_id))
+        gate = ConversationGate(now)
+        return [row for request, row in waiting if gate.passes(row, request.conversation_id)][:limit]
 
     async def unread_deliveries(self, customer_id: UUID, recipient: Address, *, limit: int) -> list[Delivery]:
         """

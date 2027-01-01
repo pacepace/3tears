@@ -45,7 +45,7 @@ class TestRequestTablesMigration:
         assert agent.depends_on == ()
         platform = register_requests(MigrationRunner(), scope=MigrationScope.PLATFORM)
         assert platform.scope is MigrationScope.PLATFORM
-        assert set(platform.versions) == {1, 2, 3, 4, 5}
+        assert set(platform.versions) == {1, 2, 3, 4, 5, 6}
 
     @pytest.mark.asyncio
     async def test_v002_adds_the_life_columns_idempotently(self) -> None:

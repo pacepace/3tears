@@ -109,6 +109,44 @@ async def test_each_event_becomes_one_notification_with_identifier_meta() -> Non
     assert all(k.replace("_", "").isalnum() for k in third["meta"])
 
 
+async def test_a_delivery_is_written_once_and_confirmed_each_time_it_comes() -> None:
+    """the app sends again what it was not told arrived: the repeat is confirmed by its own number, never written."""
+    out: list[dict[str, Any]] = []
+    confirmed: list[Any] = []
+    enough = asyncio.Event()
+
+    async def write(message: dict[str, Any]) -> None:
+        out.append(message)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == "Bearer k"
+        if request.method == "POST":
+            assert request.url == "http://app/stream/received?team=x"
+            confirmed.append((json.loads(request.content), len(out)))
+            if len(confirmed) == 2:
+                enough.set()
+                return httpx.Response(409)
+            raise httpx.ConnectError("the app went away", request=request)
+        assert request.headers["x-confirm-receipt"] == "yes"
+        events = [
+            {**_DELIVERY, "delivery_id": "d-1", "handover": 1},
+            {**_DELIVERY, "delivery_id": "d-1", "handover": 2},
+        ]
+        text = "".join(f"event: delivery\ndata: {json.dumps(event)}\n\n" for event in events)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=text.encode())
+
+    bridge = ChannelBridge(url="http://app/stream/?team=x", key="k", name="app-requests", max_backoff=60)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = asyncio.create_task(bridge.follow(write, client=client))
+        await asyncio.wait_for(enough.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert len(out) == 1
+    # each said only after the client had it
+    assert confirmed == [({"delivery_id": "d-1", "handover": 1}, 1), ({"delivery_id": "d-1", "handover": 2}, 1)]
+
+
 async def test_initialize_ping_tools_and_the_modern_envelope() -> None:
     bridge = ChannelBridge(url="http://x", key="secret-key", name="app-requests")
     out: list[dict[str, Any]] = []

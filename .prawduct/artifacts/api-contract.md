@@ -86,6 +86,16 @@ Safety: reads are safe. `save()` is guarded by optimistic locking and raises on 
 | epoch subjects | `EpochBumpMessage` (`subject_path`, `epoch`, `payload`), broadcast | yes; monotonic | `packages/epoch/README.md` |
 | `<ns>.l3.query`, `l3.batch`, `l3.tx.*`, `l3.truncate`, `l3.load_files` | SQL request → rows or row count plus `generations` | per subject | `docs/integration-guide.md` §3 |
 
+### HTTP operations
+
+The conversation request stream, `threetears.conversations.requests.stream_app`, mounted by an app behind its own key check.
+
+| Operation | Request → reply | Idempotency | Source |
+|---|---|---|---|
+| `GET <mount>` | server-sent events `delivery` and `notice`, the caller's own tenant's; `X-Confirm-Receipt: yes` says the caller confirms | reconnect freely; an unconfirmed event comes again | `packages/conversations/src/threetears/conversations/requests/stream.py` |
+| `POST <mount>/received` | `{"delivery_id", "handover"}` → `{"status"}` | yes, by `delivery_id` and `handover` | same |
+| `POST <mount>/read` | `{"request_id"}` → `{"status"}` | yes | same |
+
 ### CLIs
 
 | Command | Contract | Source |
@@ -117,6 +127,7 @@ Safety: reads are safe. `save()` is guarded by optimistic locking and raises on 
 | Call path | `ProxyCallResponse.error_code`; `ToolCallError.error_code` on the client | codes such as `TOOL_TIMEOUT`, `TOOL_UNAVAILABLE`, `TOOL_NOT_AUTHORIZED`, `TOOL_AUTHORIZATION_UNAVAILABLE`, `REGISTRY_INTERNAL_ERROR` | `packages/registry/src/threetears/registry/proxy.py`; `packages/registry/README.md` |
 | WebSocket | `{"type": "error", "code": ..., "message": ...}` | e.g. `UNAUTHENTICATED`, closed 1008 | `packages/channels/README.md` |
 | Sidecar HTTP | `{"error": {"code", "message"}}`; FastAPI `{"detail": ...}` on 422 | open; an unknown code falls back on the status | `docs/sidecar-http-contract.md` §2 |
+| Request stream HTTP | `{"detail": ...}` | the status alone: 401 no key, 404 nothing sent to you, 405, 409 not the hand-over now waiting, 422 body | `packages/conversations/src/threetears/conversations/requests/stream.py` |
 
 Security checks fail closed: an input they cannot classify is refused (`docs/exceptions.md`).
 
@@ -197,6 +208,7 @@ Tier meanings here: `stable` means no breaking change inside one minor line, and
 - `@3tears/web-pwa` exports (`.`, `./worker`, `./workbox`, `./react`, `./vite`, `./shell-worker.js`, `./safe-area.css`) — stable
 - `@3tears/web-suggest` exports (`./contract`, `./session`, `./picker`, `./picker.bundle.js`) and suggestion contract 1, its versions and failure codes in `web/packages/suggest/spec/spec.txt` — experimental (a pre-release)
 - sidecar `/v1/*` HTTP — stable
+- conversation request stream HTTP (`stream_app`) — stable
 
 ## Conventions
 

@@ -17,20 +17,28 @@ quiet. :func:`degrade_l2` is the one place every such site sends its failure, an
   other line in the log;
 - raises instead, where L2 is the collection's only store (``l2_is_the_store``): nothing stands behind
   it to fall through to, and a fall-through there would answer "absent" for a row that exists.
+
+While the client knows its connection is down (:func:`out_of_reach`), a collection with a durable tier does not wait to
+be told so again by every operation: its reads go to L3 at once, and its deletes are left with the client to send on its
+return (:func:`delete_when_back`).
 """
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, Protocol, runtime_checkable
 
 from threetears.core.eviction import REFUSALS, Tier
 from threetears.nats.errors import KvError, KvFullError, KvStoreExhaustedError, KvValueTooLargeError
 from threetears.observe import BuildOnce, get_logger
 from threetears.observe.metrics import counter
 
-__all__ = ["degrade_l2"]
+if TYPE_CHECKING:
+    from threetears.nats.kv import KvBucketLike
+
+__all__ = ["degrade_l2", "delete_when_back", "out_of_reach"]
 
 log = get_logger(__name__)
 
@@ -159,3 +167,70 @@ def degrade_l2(
             }
         },
     )
+
+
+@runtime_checkable
+class _TellsOfItsConnection(Protocol):
+    """a bucket that knows whether its connection is down: :attr:`threetears.nats.NatsKvBucket.connection_lost`."""
+
+    @property
+    def connection_lost(self) -> bool:
+        """whether the connection is down and the client is reconnecting.
+
+        :return: ``True`` while a reconnect is awaited
+        :rtype: bool
+        """
+        ...
+
+
+def out_of_reach(kv: KvBucketLike) -> bool:
+    """whether the client already knows its connection is down and is reconnecting.
+
+    :param kv: the bucket
+    :ptype kv: KvBucketLike
+    :return: ``True`` while a reconnect is awaited; ``False`` for a bucket that does not tell
+    :rtype: bool
+    """
+    return isinstance(kv, _TellsOfItsConnection) and kv.connection_lost
+
+
+#: the deletes waiting for an answer, held so none is collected before it ends; replaced whole
+_unanswered: frozenset[asyncio.Task[None]] = frozenset()
+
+
+def _forget(task: asyncio.Task[None]) -> None:
+    global _unanswered
+    _unanswered = _unanswered - {task}
+
+
+def delete_when_back(kv: KvBucketLike, *, key: str, table: str, entity_id: object) -> None:
+    """delete a key without waiting for the answer: the client buffers it and sends it on its reconnect.
+
+    :param kv: the bucket, its connection down
+    :ptype kv: KvBucketLike
+    :param key: the key to delete
+    :ptype key: str
+    :param table: the collection's table, for the count and the log
+    :ptype table: str
+    :param entity_id: the row's key, for the log
+    :ptype entity_id: object
+    :return: nothing
+    :rtype: None
+    """
+    global _unanswered
+
+    async def delete() -> None:
+        try:
+            await kv.delete(key=key)
+        except KvError as exc:
+            degrade_l2(
+                exc,
+                table=table,
+                op="delete",
+                what="L2 cache delete went unanswered with the connection down; the client sends it on its reconnect",
+                entity_id=entity_id,
+            )
+
+    task = asyncio.get_running_loop().create_task(delete())
+    _unanswered = _unanswered | {task}
+    task.add_done_callback(_forget)

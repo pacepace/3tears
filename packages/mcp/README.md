@@ -502,7 +502,8 @@ Claude Code loads as a [channel](https://code.claude.com/docs/en/channels-refere
 `notifications/claude/channel` per delivery or notice, with `request_id`, `kind` and `from` as tag
 attributes. It answers the `initialize` handshake at 2025-11-25 or older and refuses the 2026-07-28 envelope
 (Claude Code's MCP client runtime does not register a channel at that revision), reconnects when the stream
-drops, and never logs the key. In `.mcp.json`:
+drops, and never logs the key. It confirms each delivery to the app once its client has it, and drops one the app
+sends again. In `.mcp.json`:
 
 ```json
 {"mcpServers": {"app-requests": {"command": "threetears-mcp",

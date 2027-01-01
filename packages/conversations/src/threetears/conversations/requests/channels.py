@@ -10,6 +10,7 @@ given a channel's name instead of an instance makes one from the registry (:func
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
@@ -139,9 +140,19 @@ def _words(request: ConversationRequest) -> str:
     return f"may I run {', '.join(names)}?" if names else ""
 
 
+def _answered(answer: Answer) -> str:
+    """an answer in words: what was typed, or the value given without any."""
+    if answer.text or answer.value is None:
+        return answer.text or ""
+    return answer.value if isinstance(answer.value, str) else json.dumps(answer.value, ensure_ascii=False, default=str)
+
+
 def delivery_body(request: ConversationRequest, delivery: Delivery) -> dict[str, Any]:
     """
     a delivery as JSON for a channel: what was asked, by whom, of whom, and how to answer.
+
+    a notice stored for an asker is the notice's own body. a copy claimed for a receiver that confirms carries its
+    ``delivery_id`` and ``handover`` number, which the confirmation names.
 
     :param request: the request
     :ptype request: ConversationRequest
@@ -151,19 +162,27 @@ def delivery_body(request: ConversationRequest, delivery: Delivery) -> dict[str,
     :rtype: dict[str, Any]
     """
     block = request.payload.get("request") or {}
-    return {
-        "type": "delivery",
-        "request_id": str(request.request_id),
-        "kind": request.kind.value,
-        "from": str(request.asker),
-        "to": str(delivery.recipient),
-        "text": _words(request),
-        "conversation_id": str(request.conversation_id) if request.conversation_id else None,
-        "answer_shape": block.get("answer_shape") if isinstance(block, Mapping) else None,
-        "expects_answer": request.kind is not RequestKind.MESSAGE,
-        "expires_at": request.expires_at.isoformat() if request.expires_at else None,
-        "details": dict(request.details),
-    }
+    notice = block.get("notice") if isinstance(block, Mapping) else None
+    body: dict[str, Any] = (
+        dict(notice)
+        if isinstance(notice, Mapping)
+        else {
+            "type": "delivery",
+            "request_id": str(request.request_id),
+            "kind": request.kind.value,
+            "from": str(request.asker),
+            "to": str(delivery.recipient),
+            "text": _words(request),
+            "conversation_id": str(request.conversation_id) if request.conversation_id else None,
+            "answer_shape": block.get("answer_shape") if isinstance(block, Mapping) else None,
+            "expects_answer": request.kind is not RequestKind.MESSAGE,
+            "expires_at": request.expires_at.isoformat() if request.expires_at else None,
+            "details": dict(request.details),
+        }
+    )
+    if delivery.confirm_by is not None:
+        body |= {"delivery_id": str(request.request_id), "handover": delivery.handover}
+    return body
 
 
 def notice_body(notice: Notice) -> dict[str, Any]:
@@ -185,7 +204,7 @@ def notice_body(notice: Notice) -> dict[str, Any]:
         "to": str(notice.to),
         "by": str(notice.by) if notice.by is not None else None,
         "text": _words(notice.request),
-        "answer": (answer.text or "") if answer is not None else None,
+        "answer": _answered(answer) if answer is not None else None,
         "outcome": notice.request.outcome,
         "conversation_id": str(notice.request.conversation_id) if notice.request.conversation_id else None,
     }

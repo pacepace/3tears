@@ -82,6 +82,7 @@ from threetears.conversations.requests.store import (
     MemoryRequestStore,
     RequestStore,
     StaleRequestError,
+    StoredNotice,
 )
 from threetears.conversations.requests.stream import Authenticate, stream_app
 from threetears.conversations.requests.words import read_yes_no
@@ -143,6 +144,7 @@ __all__ = [
     "SessionVerifier",
     "SkippedCall",
     "StaleRequestError",
+    "StoredNotice",
     "StreamChannel",
     "Verdict",
     "YoloLedger",
