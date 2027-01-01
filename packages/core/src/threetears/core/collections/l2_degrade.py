@@ -174,7 +174,13 @@ class _TellsOfItsConnection(Protocol):
     """a bucket that knows whether its connection is down: :attr:`threetears.nats.NatsKvBucket.connection_lost`."""
 
     @property
-    def connection_lost(self) -> bool: ...
+    def connection_lost(self) -> bool:
+        """whether the connection is down and the client is reconnecting.
+
+        :return: ``True`` while a reconnect is awaited
+        :rtype: bool
+        """
+        ...
 
 
 def out_of_reach(kv: KvBucketLike) -> bool:

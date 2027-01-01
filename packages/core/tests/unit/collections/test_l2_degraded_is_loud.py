@@ -236,6 +236,7 @@ class TestAConnectionThatIsDown:
         monkeypatch.setattr(bucket, "get_latest", looked)
         monkeypatch.setattr(bucket, "delete", wait)
         l3_rows = {"e1": {"id": "e1", "score": 1}}
+        registry.configure(l3_pool=AsyncMock())  # a durable tier: what makes a save look at L2 before it writes
         coll = _Rows(registry, nats, l3_rows=l3_rows)
         before = _degraded("get", "transport")
 
