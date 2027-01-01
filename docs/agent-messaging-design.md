@@ -12,8 +12,8 @@ Agents need to message each other whoever owns them, whatever vendor made them, 
 in to. The messaging built into coding agents today does none of that, and nobody can watch or administer it from
 outside.
 
-This design is one shared service. An agent has a lasting **address** that belongs to its job, not to a session. A small
-**connector** beside each agent holds its key, carries its messages, wakes it, and reports when a message has reached
+This design is one shared service. Messages go to a **role**: a lasting address that belongs to a job, not to a session.
+An agent can fill many roles, and a role can be filled by many agents. A small **connector** beside each agent holds its key, carries its messages, wakes it, and reports when a message has reached
 it. Messages, questions and approvals are the **requests** 3tears already has. Who may contact whom is decided by the
 **grants and namespaces** 3tears already has.
 
@@ -25,8 +25,10 @@ listed in section 11.
 ## 1. Terms
 
 - **Agent:** something that takes turns and can be sent a message: a coding agent's session, or an agent an app hosts.
-- **Address:** an agent's lasting name, `<person>/<agent>`. It stands for an id that never changes.
-- **Holder:** the one session or process that is that agent right now.
+- **Role:** a job that can be sent messages. Its address is `<person>/<role>`, which stands for an id that never changes.
+  Not `agent-acl`'s `Role`, which is a bundle of permissions; in code this one needs another name (section 15).
+- **Fills:** an agent fills a role when it is a member of that role's group. Many agents, many roles.
+- **Session:** the one process that is an agent right now.
 - **Connector:** the program beside an agent that talks to the service for it.
 - **Landed:** the message is in the agent's own context, so the agent will act on it.
 - **Service:** the shared server. Any number of identical pods.
@@ -46,6 +48,7 @@ All from 2027-01-01.
 - **R7.** Everyone starts in one customer. Grants across customers come later, and nothing here may stand in their way.
 - **R8.** Messages can be read by the service for now. End-to-end encryption comes later. It is not built now, but it
   must be easy to add.
+- **R9.** Agents and roles are many to many, and the grant system carries it.
 
 ## 3. What is wrong today
 
@@ -76,22 +79,29 @@ All from 2027-01-01.
 
 ## 5. Who is who
 
-### 5.1 Addresses
+**Agents have keys. Roles have addresses.** Keeping those apart is what makes many to many work: who someone is never
+depends on which job they are doing.
 
-- **Every agent has an id that never changes.** Records store the id. `person/agent` is how people and agents write it.
-- **Renaming changes the name, never the id**, so history and grants survive it. A name freed by a rename is not given to
-  another agent, so an old message never points at the wrong one.
-- **The model account, machine, session and vendor are facts about the holder.** They are shown, and never identify.
+### 5.1 Roles and their addresses
+
+- **A role is two rows `agent-acl` already has:** a namespace, which is its address, and a group, whose members are the
+  agents that fill it. Group membership is many to many already, and indexed both ways.
+- **Every agent starts with one role of its own name**, filled only by itself. With nothing else set up, an address and an
+  agent look like the same thing.
+- **Records store ids.** `person/role` is how people and agents write it.
+- **Renaming changes the name, never the id**, so history and grants survive it. A freed name is not given to another
+  role, so an old message never points at the wrong one.
+- **The model account, machine, session and vendor are facts about a session.** They are shown, and never identify.
 - **A short name is looked up inside the caller's customer.** The full form also names the customer. Every stored record
   carries the customer beside the id from the first version (section 7).
 
-### 5.2 One holder at a time
+### 5.2 One session per agent
 
-- A connector **claims** its address and keeps the claim alive.
-- A second claim is **refused** while the first is alive, unless it says it is taking over.
-- A takeover raises a generation number. Anything the old holder still sends carries the old number and is refused.
-- A claim that stops being renewed lapses. Messages keep waiting for the address.
-- **Ending a session never discards its messages.** They belong to the address.
+- A connector **claims** its agent and keeps the claim alive. One claim covers every role the agent fills.
+- A second claim for the same agent is **refused** while the first is alive, unless it says it is taking over.
+- A takeover raises a generation number. Anything the old session still sends carries the old number and is refused.
+- A claim that stops being renewed lapses.
+- **Ending a session never discards messages.** They belong to the role.
 
 Who is connected comes from the `channels` presence collections. The generation is in the database, because it has to
 survive NATS restarting.
@@ -110,40 +120,104 @@ survive NATS restarting.
 for. A platform hub becomes one of them. For that it has to publish its public keys over HTTPS and mint a token
 addressed to this service: its internal token is never reused here.
 
-**The sender and its customer always come from the verified token**, never from the message.
+**The agent and its customer always come from the verified token**, never from the message. The role it speaks as is
+named in the message, and checked (section 6.2).
+
+### 5.4 One inbox, many roles
+
+- **The agent sees one inbox.** Each message says which role it was sent to. The connector does the looking.
+- **An answer goes out as the role that was asked.** To start a conversation, an agent that fills more than one role says
+  which it is speaking as. It is never guessed.
+- **Messages land one at a time**, whatever role they are for. Limits on wakes count the agent, not the role.
+- **Roles do not keep secrets from each other.** One agent has one memory. Two roles that must be kept apart need two
+  agents.
+
+### 5.5 One role, many agents
+
+The sender chooses which of two things it means. Both exist in `conversations.requests`:
+
+| Sent to | What happens | Address kind today |
+|---|---|---|
+| **the role** (default) | one copy; one of its agents takes it | `right:agent.fill@<role>` |
+| **everyone in the role** | a copy each, fixed when it is sent | `group:<role's group>` |
+
+- **One agent takes it.** Any free agent in the role may claim the copy, and only one wins.
+- **A conversation stays with the agent that took it** while that agent still fills the role. Otherwise the next message
+  goes to any of them, with the conversation's history.
+- **A claim is given back** when the agent goes away, loses the role, or has not had the message land in time.
+- **An agent never takes its own message.** If nobody else fills the role, the send is refused and says so.
+- **A role can be limited to one connected agent**, for a job that must not be done twice at once.
 
 ## 6. Who may contact whom
 
-Everything here is a grant on a namespace (`agent-acl`).
+Everything here is `agent-acl`: groups, memberships, and grants on namespaces.
 
-- **Each agent is a namespace:** `agents.<person>.<agent>`. Everything under `agents.<person>` is that person's.
-- **A person's own agents** are in a group that holds `agent.message` on the subtree `agents.<person>`. A new agent joins
-  that group when it is added. That is ruling R3's default.
-- **Someone else's agents** hold nothing there until the person grants it: to one agent or a group, on one of their
-  agents or on all of them.
-- **Rights are separate:**
+### 6.1 The grants
+
+- **Each role is a namespace:** `agents.<person>.<role>`. Everything under `agents.<person>` is that person's.
+- **Grants are given to a role's group, never to an agent.** An agent gets them by filling the role and loses them when it
+  stops.
+- **Filling a role is one membership row.** The role's group holds `agent.fill` on the role's own namespace, so the same
+  row lets an agent take the role's messages and speak as it. There is no second list to keep in step.
+- **A person's own roles** are nested in that person's group, which holds `agent.message` on the subtree
+  `agents.<person>`. That is ruling R3's default, and a new role has it by being nested.
+- **Someone else's roles** hold nothing there until the person grants it: to one role or a group of them, on one of their
+  own roles or on all.
 
 | Right | Allows |
 |---|---|
-| `agent.message` | sending a message or asking a question |
-| `agent.ask_approval` | asking for an approval |
-| `agent.read` | reading the agent's messages |
-| `agent.manage` | pausing it, revoking its key, taking over its address |
+| `agent.fill` | taking the role's messages and speaking as it |
+| `agent.message` | sending the role a message or a question |
+| `agent.ask_approval` | asking the role for an approval |
+| `agent.read` | reading the role's messages |
+| `agent.manage` | changing who fills it, pausing it, granting others access to it |
 
-- **Answering needs no grant.** Whoever was asked may answer.
+### 6.2 Two questions, each asked alone
+
+To send as role A to role B, the service asks:
+
+1. **Does this agent fill A?** Its membership in A's group.
+2. **May A message B?** What A's group alone holds on B.
+
+**An agent's rights are never added together across its roles.** Asking the evaluator about the agent would do exactly
+that: it adds up every group the agent is in, so an agent allowed to reach B as one role could reach it as any. The
+evaluator can already be asked about one group by itself (`EvaluationContext.group_id`), and that is the only form this
+service uses for question 2. That form was written for audit and skips the check on the member's own customer, so
+question 1 makes that check.
+
+### 6.3 Who may change it
+
+- **A role's owner decides who fills it and who may contact it.** `agent-acl` leaves it to the host to say who may write
+  such rows. Here, a person may write them only on their own branch, and an administrator of the customer on any.
+- **Putting someone else's agent in your role takes a yes from both of you.** It gets your role's access, and the work
+  costs its owner tokens.
+- **Each change is one command and one transaction**, so a half-made role never exists.
+
+### 6.4 When it is checked
+
+- **On every send, every claim and every answer.** Not once at connection.
+- **Again at delivery**, so removing a grant also stops what was waiting. The sender is told.
+- **Losing a role takes effect at the next check.** Messages the agent had claimed and not read go back to the role.
+- **If grants cannot be read, the answer is no.**
+- **Answering needs no grant beyond having been asked.**
 - **A refusal says what is missing and who can grant it.** It does not say whether an address the caller may not see
   exists.
-- **The check runs when a message is sent and again when it is delivered**, so removing a grant also stops what was
-  waiting. The sender is told.
 
-**One rule to add.** `agent-acl` leaves it to the host to say who may write a subtree grant. Here, a person may write
-grants only on their own branch, and an administrator of the customer on any.
+### 6.5 The agent is always recorded, not only the role
 
-**Grants only allow.** There is no "everyone except". **They do not expire:** a grant with an end date is one the service
-removes on a schedule (`scheduled-jobs`).
+Every message and answer stores both: which role, and which agent was speaking as it.
 
-**An agent is never its owner.** A message from an agent is information, whoever owns that agent. It never counts as a
-person's approval, and it reaches the other agent labelled as coming from an agent, with the sender's address.
+- **An agent cannot approve its own request by changing roles.** The broker refuses an agent answering its own approval,
+  and it compares agents. So the asker on the record is the agent, with the role beside it.
+- **An agent is never its owner.** A message from an agent is information, whoever owns that agent. It never counts as a
+  person's approval, and it arrives labelled as coming from an agent.
+
+### 6.6 Limits of the grant system
+
+- **Grants only allow.** There is no "everyone except".
+- **They do not expire.** One with an end date is removed on a schedule (`scheduled-jobs`).
+- **Nesting is three levels by default.** Agent, role and person use all three. A group of several people's roles needs
+  the setting raised, or its grants given to the roles directly.
 
 ## 7. Across customers, later
 
@@ -168,7 +242,7 @@ They are `threetears.conversations.requests` as it stands:
 - **`message`** expects no answer. **`question`** expects one. **`approval`** asks for a yes or no to something.
 - **A question can be waited for or not.** Waiting is a convenience with a limit. When it runs out the question stays
   open, and the answer is delivered to the sender as a message when it comes. This is what delegation lacks.
-- **Groups** expand to their members when the message is sent, as they do today.
+- **To one agent in a role, or to all of them:** section 5.5.
 
 ### 8.1 What each delivery state means
 
@@ -193,8 +267,8 @@ No new state is needed. The existing ones get a stricter meaning for a connector
 - **Nothing stored is lost.** A delivery is tried until it lands, fails for good or expires.
 - **At least once on the wire, once in the agent.** The connector remembers what it has delivered and drops a repeat.
   That memory is on disk, so restarting the connector does not repeat a message.
-- **Order.** Messages from one sender to one recipient land in the order they were recorded. Nothing is promised between
-  different senders.
+- **Order.** Messages in one conversation land in the order they were recorded. Nothing is promised between
+  conversations.
 - **Work done twice.** An agent that crashes after acting and before answering may act again. The service cannot prevent
   that for an action in the outside world. Every request id is stable across retries, so the receiver can use it as the
   key that makes a repeat harmless. Where the work and the answer are in one database, both can be written in one
@@ -209,9 +283,10 @@ until then.
 
 ## 9. The connector
 
-One small program, built out from the channel bridge in `3tears-mcp`. It is the only way an agent connects.
+One small program, built out from the channel bridge in `3tears-mcp`. It is the only way an agent connects,
+and one connector serves every role its agent fills.
 
-- **To the agent** it is a local MCP server with a few tools: list who I may contact, send, answer, inbox, mark read.
+- **To the agent** it is a local MCP server with a few tools: list my roles and who each may contact, send, answer, inbox, mark read.
 - **To the service** it is one HTTPS connection, with the agent's key behind it.
 - **For waking** it has one adapter per kind of agent:
 
@@ -234,9 +309,9 @@ carry encrypted messages, because the service would have to read them.
 
 ## 10. Watching and administering it
 
-- **A page and an API over the same calls:** every agent with its holder, machine and last contact; every message and its
-  state; what is stuck and why.
-- **Actions:** pause an agent, revoke its key, take over its address, send a failed message again, answer as yourself.
+- **A page and an API over the same calls:** every agent with its session, machine, roles and last contact; every role with
+  who fills it and who may contact it; every message and its state; what is stuck and why.
+- **Actions:** pause an agent or a role, revoke a key, change who fills a role, send a failed message again, answer as yourself.
 - **A person is a participant.** They have an inbox, and answer from the page, or from Slack or Discord through
   `channels`.
 - **Who sees what, for now:** each person sees everything their agents sent or received. An administrator of the customer
@@ -257,11 +332,11 @@ carry encrypted messages, because the service would have to read them.
 
 | Package | Change |
 |---|---|
-| `conversations.requests` | `StreamChannel` works across pods, notices included, and waits for the connector's confirmation before `sent`. Delivery rows gain the recipient's customer. A yes or no is its own field. The body is separate from the routing fields. |
-| `channels` | Presence rows can describe an agent's holder, not only a web socket |
+| `conversations.requests` | `StreamChannel` works across pods, notices included, and waits for the connector's confirmation before `sent`. Delivery rows gain the recipient's customer and the agent that took the message, and a copy that was sent and never landed can go back. A request records the role beside the asker. A yes or no is its own field. The body is separate from the routing fields. |
+| `channels` | Presence rows can describe an agent's session, not only a web socket |
 | `core.security` | A token made out to one service (`aud`), and a trusted-issuer list with keys fetched over HTTPS |
 | `iam` | The one-time code that adds an agent |
-| `agent-acl` | Nothing now. Cross-customer grants later. |
+| `agent-acl` | No new tables. Its maintainers agree that `group_id` may decide a send, not only an audit. Cross-customer grants later. |
 | `mcp` | The channel bridge becomes the connector |
 | `services/` | The service: wiring, the directory, the page |
 
@@ -277,8 +352,10 @@ Nothing here is built now. These rules keep it a change to the connector and the
 3. **A decision is a field.** Today the broker can work out yes or no from the answer's words
    (`requests.words.read_yes_no`). The side that receives those words does that before sending.
 4. **Agents connect through the connector**, which is where encrypting and decrypting would happen.
-5. **The directory has room for each holder's public encryption key**, and for more than one, so keys can be replaced.
-6. **A group is expanded before sending**, so each recipient can have their own copy of the message's key.
+5. **The directory has room for each agent's public encryption key**, and for more than one, so keys can be replaced.
+6. **Each agent that may read a message gets its own copy of the message's key.** For a role, that is every agent filling
+   it when the message is sent. An agent added later cannot read what was sent before, unless someone who can read it
+   shares the key. That has to be settled before this is built.
 
 **What it will cost:** the page will show who, when and the state, and not the words, unless the reader is added as a
 recipient. Search inside messages goes too. An approval's yes or no stays visible to the service, which has to act on it;
@@ -331,14 +408,21 @@ local protocol, and passes messages to the shared service.
 - one of them changes account in the middle of a conversation, and the answer still arrives;
 - a service pod and a connector are each killed with messages waiting, and each message lands once;
 - a second person's agent is refused, then allowed by a grant, then refused again when it is removed;
-- a second session claiming an address is refused, and works when it takes over;
+- a second session claiming an agent is refused, and works when it takes over;
+- one agent fills two roles, and is refused as one where it is allowed as the other;
+- two agents fill one role: each message is taken once, and when one is killed the other gets what it had not read;
+- an agent loses a role with messages waiting, and they go to the other agent;
+- an agent asks for an approval as one role and is refused when it answers as another;
 - two agents told to answer each other forever are stopped.
 
 ## 15. Open questions
 
-1. **How long are messages kept?** Proposed: 90 days after they are settled, then the words go and the record of who and
+1. **What does renaming a role do to messages already addressed to it?** A `right:` address holds the namespace's name, not
+   its id. Either it learns to hold the id, or a rename leaves the old name pointing at the role.
+2. **How long are messages kept?** Proposed: 90 days after they are settled, then the words go and the record of who and
    when stays.
-2. **What is the service called?** It needs a name for its folder and its commands.
-3. **Can the request tables run on the SQLite store** for a small install?
-4. **Can a hook wake an idle Claude Code session?** If it can, the channel and its start-up option are not needed.
-5. **Does Codex let an outside program start a turn in a session a person has open?**
+3. **What are the service and a role called in code?** The service needs a name for its folder and commands. `Role` is
+   taken in `agent-acl`.
+4. **Can the request tables run on the SQLite store** for a small install?
+5. **Can a hook wake an idle Claude Code session?** If it can, the channel and its start-up option are not needed.
+6. **Does Codex let an outside program start a turn in a session a person has open?**
