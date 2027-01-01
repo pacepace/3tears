@@ -1627,6 +1627,8 @@ class RequestBroker:
         request = await self._require(customer_id, request_id)
         if not request.is_open or request.is_closed:
             by = await self._check_reopener(request, proof, handover)
+            if request.expires_at is not None and request.expires_at <= self._clock():
+                raise RequestRefused("not_pending", "the request's time is over; its answer stands")
             _, ambiguous = _answer_to(request, value, text, details)
             if ambiguous:
                 return AnswerResult(request=request, settled=not request.is_open, ambiguous=True)

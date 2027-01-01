@@ -20,8 +20,8 @@ packages (bumped in lock-step).
   `POST .../read`). An old one is refused. For an inbox's message it is required, and `reopen` takes it too.
 - `NewRequest(asker_inbox=...)` records the inbox an agent asks as, and refuses one it does not work.
 
-**Fixed:** `RequestBroker.revise` checks who answers and what with before it reopens the question. One refused, or too
-ambiguous to take, used to clear the old answer first.
+**Fixed:** `RequestBroker.revise` checks who answers and what with before it reopens the question. One refused, too
+ambiguous to take, or given after the question's deadline used to clear the old answer first.
 
 **Consumers:**
 
@@ -36,6 +36,7 @@ ambiguous to take, used to clear the old answer first.
   `add_answer`: the message's delivery marked read, to store in the answer's transaction if its stored version is still
   `read.version`, else raise `StaleRequestError` and store nothing. All are used only when inboxes are
   named. Store `Delivery.taken_by` and `recipient_customer_id`, and `ConversationRequest.asker_inbox`.
+- `ConversationRequestsCollection` has a new nullable column, `asker_inbox`, which v007 adds. Nothing else to do.
 - `threetears-mcp channel` confirms what came through an inbox, and passes on its `inbox`, `to` and `handover`. Nothing to do.
 
 ### conversations: requests are delivered from any pod, confirmed by the receiver and in order

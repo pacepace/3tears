@@ -238,8 +238,8 @@ would make every reader follow `reopens` to find the live one. So a request carr
 the current revision's answers. Answers are still never rewritten: an answer names the revision it
 answers, the one-answer-per-answerer key is per revision (`answer_id_for(request, answerer,
 revision)`, unchanged for revision 0), and the old answers stay readable as history.
-`broker.revise(...)` is an answerer replacing their answer: reopen if settled, then answer. Who answers and what
-with are checked before the reopen, so a refused or ambiguous revision leaves the old answer standing.
+`broker.revise(...)` is an answerer replacing their answer: reopen if settled, then answer. Who answers, what
+with and the deadline are checked before the reopen, so a refused, ambiguous or late revision leaves the old answer standing.
 Who: an addressee (it fills an address), never the asker; for questions only. A question that came to an inbox is
 reopened by the agent that has it, naming its hand-over number (section 6.2): working the inbox is not enough. An approval is
 final: its decision may already have run a tool, and a held call ran once. A message takes no
