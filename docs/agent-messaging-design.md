@@ -56,6 +56,8 @@ All from 2027-01-01.
   use. (A job is a mailbox here.)
 - **R10.** Each consuming app chooses its own namespaces. The shared packages fix none. The ones in this document are what
   this service uses.
+- **R11.** A mailbox works both as a queue and as a topic: sometimes one agent takes a message, sometimes every agent sees
+  it.
 
 ## 3. What is wrong today
 
@@ -148,10 +150,24 @@ The mailbox it speaks as is named in the message, and checked (section 6.2).
 
 ### 5.5 One mailbox, many agents
 
-| Sent to | What happens | Address |
-|---|---|---|
-| **the mailbox** (default) | one copy; one agent takes it | `right:mailbox.work@<mailbox>` |
-| **every agent working it** | a copy each, fixed when it is sent, the sender left out | one `agent:` for each |
+A message goes to a mailbox in one of two ways:
+
+| Sent as | What happens | Good for | Address |
+|---|---|---|---|
+| **queue** | one copy; one agent takes it | work to be done once | `right:mailbox.work@<mailbox>` |
+| **topic** | a copy for every agent working it, the sender left out | news all of them need | one `agent:` for each |
+
+- **Each mailbox has a default**, queue unless its managers choose topic. A sender may pick the other for one message.
+- **A topic message goes to the agents working the mailbox when it is sent.** One added later does not get it, and can
+  read it in the mailbox's history. Each copy is delivered, retried and marked read by itself, so one agent being away
+  holds up no other.
+- **A question sent as a topic is settled by the first answer**, unless the sender asks for one from everyone or from a
+  set number. Those are the policies requests have today.
+- **A topic wakes nobody unless the sender asks**, like any plain message. When it does, each agent woken counts towards
+  the limits in section 10.
+- **An approval is neither.** It goes to the people who may approve (section 6.2).
+
+For a queue:
 
 - **One agent takes it.** Any free agent may claim the copy, and only one wins.
 - **A conversation stays with the agent that took it** while that agent still works the mailbox. Otherwise the next
@@ -295,11 +311,11 @@ They are `threetears.conversations.requests` as it stands:
 - **`message`** expects no answer. **`question`** expects one. **`approval`** asks for a yes or no to something.
 - **A question can be waited for or not.** Waiting is a convenience with a limit. When it runs out the question stays
   open, and the answer is delivered when it comes. This is what delegation lacks.
-- **An answer is delivered like a message.** It gets its own delivery row, written in the same transaction as the answer.
+- **An answer is delivered like a message.** It gets its own stored row, written in the same transaction as the answer.
   Today the asker gets only a notice, which is lost if they are not connected.
 - **The answer goes to the agent that asked.** If that agent no longer works the mailbox it asked from, it goes to one
   that does.
-- **To one agent or to all of them:** section 5.5.
+- **As a queue or as a topic:** section 5.5.
 
 ### 8.1 What each delivery state means
 
@@ -315,7 +331,7 @@ No new state is needed. The existing ones get a stricter meaning for a connector
 
 - A delivery that is `claimed` and never confirmed goes back to `pending`.
 - A delivery that is `sent` and not `read` after a while is stuck. The sender and the mailbox's managers are told, once
-  each. A manager may hand it to another agent.
+  each. A manager may hand it, with the rest of its conversation, to another agent.
 - A delivery that is `sent` goes back to `pending` by itself only in the cases in section 5.5.
 - A connector that cannot see inside its agent says so. Its deliveries stop at `sent` until the agent answers or marks
   the message read. The page shows the difference.
@@ -328,7 +344,7 @@ No new state is needed. The existing ones get a stricter meaning for a connector
 - **A message can reach two agents in one case:** the first received it, and went away before it was marked read. The
   second copy says it may have been started.
 - **Order.** Messages in one conversation land in a mailbox in the order they were recorded. The next is not handed over
-  until the one before has landed, failed or been marked stuck. Nothing is promised between conversations.
+  until a connector has confirmed the one before, or it has failed. Nothing is promised between conversations.
 - **Work done twice.** An agent that crashes after acting and before answering may act again. The service cannot prevent
   that for an action in the outside world. Every request id is stable across retries, so the receiver can use it as the
   key that makes a repeat harmless. Where the work and the answer are in one database, both can be written in one
@@ -393,9 +409,9 @@ carry encrypted messages, because the service would have to read them.
 
 | Package | Change |
 |---|---|
-| `conversations.requests`: delivery | `StreamChannel` works across pods and waits for the connector's confirmation before `sent`. An answer gets a delivery row, in the answer's transaction. Each hand-over has a number. A `sent` copy can go back. The queue follows the order messages were recorded, one at a time per conversation and mailbox; today it follows each row's last change. |
+| `conversations.requests`: delivery | `StreamChannel` works across pods and waits for the connector's confirmation before `sent`. An answer gets a stored row for the asker, in the answer's transaction. Each hand-over has a number. A `sent` copy can go back. The queue follows the order messages were recorded, one at a time per conversation and mailbox; today it follows each row's last change. |
 | `conversations.requests`: who | An agent's inbox, sweep and "read" find what was sent to the mailboxes it works; today they find only its own address. Deciding who may take or answer checks the agent's owner as well, and rechecks a copy sent to one agent. That changes the `AddressResolver` and `Answerer` interfaces. |
-| `conversations.requests`: records | The recipient's customer and the agent that took it are on the delivery. The mailbox is beside the asker. Yes or no is its own field. The body is separate from the routing fields. |
+| `conversations.requests`: records | The recipient's customer and the agent that took it are on the delivery. The mailbox is beside the asker. |
 | `channels` | Presence rows can describe an agent's session, not only a web socket |
 | `iam` | The one-time code that adds an agent, and a list of trusted issuers whose keys are fetched over HTTPS. Key proof and tokens made out to one service are there already. |
 | `agent-acl` | Nothing now. The service declares its own namespace type, actions and roles. Cross-customer grants later. |
@@ -412,8 +428,8 @@ Nothing here is built now. These rules keep it a change to the connector and the
 1. **The service routes, limits and audits from the routing fields alone.** It never needs the body.
 2. **The body is opaque, with a label for its format.** Plain text is the first format. Encrypted is another. Answers and
    the note on a closed request are bodies too; today an answer's words are also copied into the outcome.
-3. **A decision is a field.** Today the broker can work out yes or no from the answer's words
-   (`requests.words.read_yes_no`). The side that receives those words does that before sending.
+3. **A decision is a field.** The broker takes one today (`decisions`, `value`). It can also work out yes or no from the
+   answer's words (`requests.words.read_yes_no`). A connector or page does that before sending, and sends the field.
 4. **Agents connect through the connector**, which is where encrypting and decrypting would happen.
 5. **The directory has room for each agent's public encryption key**, and for more than one, so keys can be replaced.
 6. **Each agent that may read a message gets its own copy of the message's key.** For a mailbox, that is every
@@ -455,8 +471,8 @@ local protocol, and passes messages to the shared service.
 
 ## 14. Order of work
 
-1. **Requests across pods.** `StreamChannel` with confirmation, the recipient's customer, the decision field, the body
-   kept apart. Useful to every consumer by itself.
+1. **Requests across pods.** Delivery from any pod, confirmed by the receiver, in order; answers stored for the asker; the
+   recipient's customer. Useful to every consumer by itself. Plan: `.prawduct/artifacts/build-plan-requests-across-pods.md`.
 2. **The service, the directory, grants and the connector**, with the two Claude Code adapters. Proved with three real
    agents.
 3. **The page**, and Slack or Discord for people.
@@ -479,7 +495,8 @@ local protocol, and passes messages to the shared service.
 - a system agent reaches only what it was granted, and a personal agent cannot pass as one;
 - one person puts their agent to work on another's mailbox only after being added to it, and neither can then approve for
   it;
-- two agents work one mailbox: each message is taken once, and when one is killed the other gets what it had not read;
+- a topic message reaches every agent working the mailbox once each, including one that was offline;
+- two agents work one mailbox as a queue: each message is taken once, and when one is killed the other gets what it had not read;
 - a slow agent's message is marked stuck and is not given to another;
 - an agent leaves a mailbox with messages waiting, and they go to the other agent;
 - a mailbox is renamed with messages waiting, and they still arrive;
