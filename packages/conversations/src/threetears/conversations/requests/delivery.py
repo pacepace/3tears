@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -436,7 +435,7 @@ class _Subscriber:
     """
 
     confirms: bool
-    held: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=_STREAM_HOLDS))
+    held: tuple[dict[str, Any], ...] = ()
     stirred: asyncio.Event = field(default_factory=asyncio.Event)
     look: bool = True
 
@@ -539,7 +538,7 @@ class StreamChannel:
     def _push(self, address: Address, body: dict[str, Any]) -> bool:
         subs = self._subscribers.get(str(address), frozenset())
         for sub in subs:
-            sub.held.append(body)
+            sub.held = (*sub.held, body)[-_STREAM_HOLDS:]
             sub.stirred.set()
         return bool(subs)
 
@@ -611,7 +610,8 @@ class StreamChannel:
                         )
                     next_look = clock() + self._look_every
                 if sub.held:
-                    yield sub.held.popleft()
+                    first, sub.held = sub.held[0], sub.held[1:]
+                    yield first
                     next_beat = clock() + self._heartbeat
                     continue
                 if clock() >= next_beat:
@@ -626,7 +626,7 @@ class StreamChannel:
                     async with asyncio.timeout_at(until):
                         await sub.stirred.wait()
                 except TimeoutError:
-                    pass
+                    pass  # NOSILENT: a beat or a look fell due, which the loop's next turn sees to
 
 
 register_channel(StreamChannel.name, StreamChannel)

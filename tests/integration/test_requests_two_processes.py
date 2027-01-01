@@ -3,7 +3,7 @@ two processes, a real NATS and a real database: nothing recorded is lost, whoeve
 
 each pod is ``request_pod`` in a process of its own; the receiver is the real channel bridge, over HTTP. what is
 pinned: a message recorded in one process is delivered by the other in under a second, told by NATS alone; with NATS
-gone it is delivered at the next look; a process killed without warning, holding the receiver's stream or having
+gone it is delivered at the next look, and once NATS is back it is told by NATS again, with nothing stale cached; a process killed without warning, holding the receiver's stream or having
 just recorded, loses nothing, repeats nothing to a receiver that stayed up, and keeps each conversation's order; a
 receiver killed before it confirmed is given the message again; an answer waits for an asker who was away.
 """
@@ -15,6 +15,7 @@ import json
 import signal
 import sys
 import time
+from urllib.parse import urlsplit
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from threetears.core.data.migrations import MigrationRunner
 from threetears.core.testing.fixtures import NATS_TEST_IMAGE
 from threetears.core.testing.services import running_nats
 from threetears.mcp.channel import ChannelBridge
+from threetears.nats import NatsClient
 
 pytestmark = pytest.mark.integration
 
@@ -55,8 +57,9 @@ class _Store:
 class _Pod:
     """a running pod process."""
 
-    def __init__(self, process: asyncio.subprocess.Process, port: int, http: httpx.AsyncClient) -> None:
+    def __init__(self, process: asyncio.subprocess.Process, port: int, http: httpx.AsyncClient, namespace: str) -> None:
         self.process = process
+        self.namespace = namespace
         self.base = f"http://127.0.0.1:{port}"
         self._http = http
 
@@ -103,6 +106,52 @@ class _Receiver:
         await asyncio.gather(self._task, return_exceptions=True)
 
 
+class _Wire:
+    """the connection to NATS, which a test cuts and mends, to the same server or another."""
+
+    def __init__(self, upstream: str) -> None:
+        self.upstream = upstream
+        self.up = True
+        self._open: set[asyncio.StreamWriter] = set()
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    async def __aenter__(self) -> _Wire:
+        self._server = await asyncio.start_server(self._join, "127.0.0.1", 0)
+        self.url = f"nats://127.0.0.1:{self._server.sockets[0].getsockname()[1]}"
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        self._server.close()
+        self.cut()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    def cut(self) -> None:
+        self.up = False
+        for writer in self._open:
+            writer.transport.abort()
+
+    async def _join(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if not self.up:
+            writer.transport.abort()
+            return
+        at = urlsplit(self.upstream)
+        far_reader, far_writer = await asyncio.open_connection(at.hostname, at.port)
+        for source, sink in ((reader, far_writer), (far_reader, writer)):
+            self._open.add(sink)
+            self._tasks.add(asyncio.create_task(self._carry(source, sink)))
+
+    async def _carry(self, source: asyncio.StreamReader, sink: asyncio.StreamWriter) -> None:
+        try:
+            while data := await source.read(65536):
+                sink.write(data)
+                await sink.drain()
+        except ConnectionError:
+            pass  # the cut, seen from this side
+        finally:
+            self._open.discard(sink)
+            sink.close()
+
+
 Start = Callable[..., Awaitable[_Pod]]
 
 
@@ -140,7 +189,7 @@ async def start(db_container: str, nats_container: str) -> AsyncIterator[Start]:
                 async with asyncio.timeout(60):
                     line = (await process.stdout.readline()).decode()
                 assert line.startswith("ready "), f"the pod did not start: {line!r}"
-                pods.append(_Pod(process, int(line.split()[1]), http))
+                pods.append(_Pod(process, int(line.split()[1]), http, f"rp{tag}"))
                 return pods[-1]
 
             yield begin
@@ -185,6 +234,58 @@ async def test_it_arrives_with_nats_gone(start: Start) -> None:
     await here.say("without it", talk)
     assert await receiver.until(2) == ["with it", "without it"]
     await receiver.leave()
+
+
+@pytest.mark.parametrize("back", ["the same server", "a new, empty server"])
+async def test_nats_cut_and_back_loses_nothing(start: Start, nats_container: str, back: str) -> None:
+    with running_nats("port: 4222\njetstream {}\n", image=NATS_TEST_IMAGE) as other:
+        async with _Wire(nats_container) as wire:
+            # a look this far apart delivers what the outage hid, and could not pass for NATS's own speed
+            here, there = await start(look_every=15, nats=wire.url), await start(look_every=15, nats=wire.url)
+            receiver = _Receiver(there)
+            talk = uuid7()
+            await here.say("a:0", talk)
+            await receiver.until(1)
+            wire.cut()
+            for n in range(1, 4):
+                await here.say(f"a:{n}", talk)
+            await receiver.until(4, within=60)
+            wire.upstream, wire.up = (other.uri if back.startswith("a new") else nats_container), True
+            took: list[float] = []
+            async with asyncio.timeout(120):  # the client's own pauses between tries to reconnect are up to 20 s
+                while sum(each < 1.0 for each in took[-5:]) < 5:
+                    began, count = time.monotonic(), len(receiver.got)
+                    await here.say(f"a:{count}", talk)
+                    await receiver.until(count + 1, within=60)
+                    took.append(time.monotonic() - began)
+            texts = [params["content"] for params in receiver.got]
+            assert texts == [f"a:{n}" for n in range(len(texts))]  # each once, in order, across the outage
+            await receiver.leave()
+
+
+async def test_a_row_cached_before_the_outage_does_not_outlive_it(start: Start, nats_container: str) -> None:
+    async with _Wire(nats_container) as wire:
+        pod = await start(nats=wire.url)
+        client = await NatsClient.connect(
+            nats_url=nats_container, nats_subject_namespace=pod.namespace, client_name="onlooker"
+        )
+        async with client:
+            l2 = await client.kv_bucket(name="collections")
+
+            async def held() -> bool:
+                return any("conversation_requests." in key and asked in key for key in await l2.list_keys())
+
+            said = {"from": _ASKER, "to": _ALICE, "text": "which tile?", "conversation": str(uuid7())}
+            asked = await pod.post("/ask", **said)
+            await pod.post("/look", request_id=asked)
+            assert await held()
+            wire.cut()
+            await pod.post("/answer", request_id=asked, by=_ALICE, text="tile 3")
+            assert await held()  # the old row: its delete waits in the pod's client
+            wire.up = True
+            async with asyncio.timeout(60):
+                while await held():
+                    await asyncio.sleep(0.2)
 
 
 @pytest.mark.parametrize("dies", ["the pod holding the stream", "the pod that recorded"])

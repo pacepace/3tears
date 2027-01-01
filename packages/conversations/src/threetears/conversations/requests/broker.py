@@ -947,7 +947,7 @@ class RequestBroker:
         what the asker is told of its request, as a message to store with the change it tells of.
 
         a message like any other: it waits for the asker, is delivered in its conversation's order and is confirmed.
-        its ``notice`` payload is the body a live notice carries.
+        the body a live notice carries is kept in the block of the payload only the broker writes, so no asker can send one.
 
         :param event: what happened
         :ptype event: EventKind
@@ -973,11 +973,12 @@ class RequestBroker:
                 asker=by or asker,
                 to=[asker],
                 text=str(body["answer"] or body["event"]),
-                payload={"notice": body},
                 conversation_id=request.conversation_id,
             ),
             now,
         )
+        block = {**message.payload["request"], "notice": body}
+        message = replace(message, payload={**message.payload, "request": block})
         return StoredNotice(request=message, deliveries=tuple(_delivery_rows(message, now)))
 
     async def _after_settled(

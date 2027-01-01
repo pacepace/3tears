@@ -383,7 +383,8 @@ def may_be_claimed(row: Delivery, now: datetime) -> bool:
 class ConversationGate:
     """lets one recipient's waiting rows through in order: the first of each conversation, when it may be claimed.
 
-    both stores pass their rows through one of these, in recorded order, so they hold the same rows back.
+    both stores pass their rows through one of these, in recorded order, so they hold the same rows back. a claim that
+    waits for no confirmation is not handed over and holds nothing back.
 
     :param now: the instant a claim's confirmation time is compared against
     :ptype now: datetime
@@ -410,6 +411,10 @@ class ConversationGate:
         :return: whether
         :rtype: bool
         """
+        if row.status is DeliveryStatus.CLAIMED and row.confirm_by is None:
+            # nothing says when this claim ends (made before confirmations, or for a channel without them): if its
+            # sender died, a conversation waiting for it would wait for ever
+            return False
         if conversation_id is not None:
             conversation = UUID(str(conversation_id))
             if conversation in self._seen:

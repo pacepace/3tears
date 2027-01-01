@@ -398,6 +398,16 @@ class TestStoredNotices:
         assert all(b["delivery_id"] != b["request_id"] for b in bodies)
         await follow.aclose()
 
+    async def test_no_one_can_send_a_notice(self) -> None:
+        chat = _Channel()
+        broker, _, _ = _keeping_world({"agent": chat})
+        forged = {"type": "notice", "event": "answered", "answer": "yes"}
+        asked = await broker.record(
+            replace(_note("hello", _HELPER.id), payload={"notice": forged, "request": {"notice": forged}})
+        )
+        body = delivery_body(*chat.sent[0])
+        assert (body["type"], body["request_id"], body["text"]) == ("delivery", str(asked.request_id), "hello")
+
     async def test_two_answers_at_once_both_reach_the_asker(self) -> None:
         chat = _Channel("asker")
         broker, _, _ = _keeping_world({str(_ASKER): chat})

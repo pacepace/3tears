@@ -213,8 +213,21 @@ async def test_a_claim_that_asks_no_confirmation_is_never_taken_over(store: Requ
     assert await world.ready() == [] and await world.claim(request_id) is None
 
 
-async def test_v006_gives_waiting_rows_their_conversation_and_reruns_as_a_no_op(pg_schema: tuple[str, str]) -> None:
-    """rows waiting when v006 runs are held in order too; a row that already went is left as it was."""
+async def test_a_claim_nothing_ends_holds_back_no_one_else(store: RequestStore) -> None:
+    """one left by a pod that died, or that ran before confirmations: its conversation goes on without it."""
+    world = _World(store)
+    talk = uuid7()
+    lost = await world.say(talk)
+    assert await world.broker.claim_delivery(_CUSTOMER, lost, _HELPER, worker="an-old-pod") is not None
+    second, third = await world.say(talk), await world.say(talk)
+    assert await world.ready() == [second]  # and still one at a time
+    assert await world.claim(second) is not None
+    assert await world.ready() == [] and third is not None
+
+
+async def test_v006_leaves_every_row_as_it_was_and_reruns_as_a_no_op(pg_schema: tuple[str, str]) -> None:
+    """a row written before v006, or by a pod still running the code before it, names no conversation: it is
+    delivered as it was then, held back by nothing and holding nothing back."""
     url, schema = pg_schema
     conn = await asyncpg.connect(url)
     try:
@@ -251,9 +264,8 @@ async def test_v006_gives_waiting_rows_their_conversation_and_reruns_as_a_no_op(
             rows = await conn.fetch(
                 "SELECT status, conversation_id, handover, confirm_by, date_updated FROM conversation_request_deliveries"
             )
-            found = {row["status"]: row for row in rows}
-            assert found["pending"]["conversation_id"] == talk and found["claimed"]["conversation_id"] == talk
-            assert found["sent"]["conversation_id"] is None
+            assert sorted(row["status"] for row in rows) == ["claimed", "pending", "sent"]
+            assert all(row["conversation_id"] is None for row in rows)
             assert all(r["handover"] == 0 and r["confirm_by"] is None and r["date_updated"] == now for r in rows)
     finally:
         await conn.close()

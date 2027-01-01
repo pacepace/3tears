@@ -161,8 +161,8 @@ def delivery_body(request: ConversationRequest, delivery: Delivery) -> dict[str,
     :return: the body
     :rtype: dict[str, Any]
     """
-    notice = request.payload.get("notice")
     block = request.payload.get("request") or {}
+    notice = block.get("notice") if isinstance(block, Mapping) else None
     body: dict[str, Any] = (
         dict(notice)
         if isinstance(notice, Mapping)

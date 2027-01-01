@@ -16,7 +16,8 @@ server-sent event stream, and marks one read.
   caller has it: 200, and again 200 when it is said twice; 409 when it was handed over
   again since. A delivery not confirmed in 30 seconds is sent again, so a caller drops one it already has, and
   confirms it. Any process may take the confirmation.
-- ``POST <mount>/read`` with ``{"request_id": "..."}`` marks that delivery read.
+- ``POST <mount>/read`` with ``{"request_id": "..."}`` marks that delivery read; for a stored notice, which
+  names the request it is about, that is its ``delivery_id``.
 
 ``authenticate`` is the app's own check of the caller's headers: it returns the tenant and the caller's
 address (``agent:<id>``), or ``None`` (401). The key never reaches this module's logs.

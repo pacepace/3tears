@@ -432,7 +432,8 @@ Any number of pods may serve the stream. What holds then:
   with an old number is refused (409). A receiver may so be given a message twice: it drops the repeat and confirms it.
   One that does not ask to confirm has each row marked `sent` as it is pushed.
 - **A conversation goes in order, one at a time.** The next message of a conversation waits until the one before it is
-  sent or has failed. Messages of different conversations, or of none, do not wait for each other. Order is by the time the
+  sent or has failed. A claim that waits for no confirmation, such as one left by a pod that died before it ran this
+  version, holds nothing back. Messages of different conversations, or of none, do not wait for each other. Order is by the time the
   recording pod stamped, so two pods' clocks decide between messages recorded at nearly the same moment.
 - **An app's own channel is not changed by any of this.** It is sent to, released and swept as above.
 

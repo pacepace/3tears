@@ -1,6 +1,6 @@
 ---
 schema: 1
-type: feat
+type: feature
 scope: requests-across-pods
 date: 2027-01-01
 title: Conversation requests are delivered from any pod, confirmed by the receiver and in order
@@ -17,7 +17,8 @@ title: Conversation requests are delivered from any pod, confirmed by the receiv
   is a message recorded in the answer's own transaction, so an asker who was away finds it on return.
 - **conversations:** a notice's `answer` carries a value given without words, which was an empty string.
 - **conversations:** migration v006 of `conversation_requests` adds `conversation_id`, `handover` and `confirm_by` to the
-  deliveries, and an index over waiting rows.
+  deliveries, and an index over waiting rows. Rows written before it, or by a pod not yet upgraded, name no conversation and
+  are delivered without waiting for each other, as before.
 - **core:** with the NATS connection down, a collection that has a durable tier reads it at once and leaves its L2
   deletes with the client, which sends them on its reconnect. Before, every L2 call waited out its timeouts, up to 15
   seconds for one row, so work the database could carry stopped. A collection whose store is L2 waits as before.
@@ -27,6 +28,8 @@ title: Conversation requests are delivered from any pod, confirmed by the receiv
 
 Run the `conversation_requests` migrations (v006, additive). Nothing else is required.
 
+- A delivery a pod claimed before the upgrade and never finished stays claimed, as before; it does not hold back the
+  messages after it. `broker.reopen_claims_of(workers)` gives such claims back.
 - To deliver across pods, call `sender.follow_rows(registry)` with the registry that holds the deliveries collection, after
   its invalidation listener starts.
 - To keep answers for askers who are away, pass `stores_notices_for` to the broker. Those askers then get the stored message

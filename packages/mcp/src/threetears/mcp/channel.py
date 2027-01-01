@@ -30,7 +30,6 @@ import asyncio
 import json
 import re
 import sys
-from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -202,7 +201,7 @@ class ChannelBridge:
     instructions: str = DEFAULT_INSTRUCTIONS
     version: str = "1"
     max_backoff: float = 30.0
-    _written: OrderedDict[str, None] = field(default_factory=OrderedDict, init=False, repr=False)
+    _written: tuple[str, ...] = field(default=(), init=False, repr=False)
 
     def __repr__(self) -> str:
         """the bridge, without its key."""
@@ -333,9 +332,7 @@ class ChannelBridge:
             return
         if delivery_id not in self._written:
             await write({"jsonrpc": "2.0", "method": _NOTIFICATION, "params": _channel_params(body)})
-            self._written[delivery_id] = None
-            if len(self._written) > _REMEMBERED:
-                self._written.popitem(last=False)
+            self._written = (*self._written, delivery_id)[-_REMEMBERED:]
         url = httpx.URL(self.url)
         try:
             response = await http.post(

@@ -3,7 +3,7 @@ one pod of an app on conversation requests, run as its own process by ``test_req
 
 it holds nothing the other pod can see but the database and NATS: a registry with its invalidation listener, the
 request collections, a broker, a sender and the stream's HTTP door, served by uvicorn. ``POST /say`` records a
-message and ``POST /ask`` a question; ``POST /answer`` answers one. it prints ``ready <port>`` once it serves.
+message and ``POST /ask`` a question; ``POST /answer`` answers one and ``POST /look`` reads one. it prints ``ready <port>`` once it serves.
 """
 
 from __future__ import annotations
@@ -110,6 +110,9 @@ async def serve(config: Mapping[str, Any]) -> None:
             answerer = Answerer(address=Address.parse(said["by"]), proved_by="session")
             await broker.answer(customer, UUID(said["request_id"]), answerer, text=said["text"])
             return str(said["request_id"])
+        if path == "/look":
+            found = await store.get(customer, UUID(said["request_id"]))
+            return found.status.value if found is not None else ""
         request = await broker.record(
             NewRequest(
                 customer_id=customer,

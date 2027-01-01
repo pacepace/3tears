@@ -39,8 +39,8 @@ version history:
   ``IF EXISTS``), so a second runner, or a rerun, changes nothing.
 - v006 -- deliveries handed over in order and confirmed. ``conversation_id`` is the
   request's, copied beside its deliveries so one recipient's waiting rows are read and
-  held in order without reading each request; rows already waiting are given theirs, and
-  a row that went is left empty (nothing orders it any more). ``handover`` counts a
+  held in order without reading each request; rows already there are left without one.
+  ``handover`` counts a
   row's claims for a receiver that confirms and ``confirm_by`` is when such a claim
   lapses. ``idx_conv_request_deliveries_waiting`` holds waiting rows alone, by recipient
   in recorded order. additive: an older pod's rows read as hand-over 0 with no
@@ -149,6 +149,7 @@ CREATE TABLE IF NOT EXISTS conversation_request_deliveries (
 _CREATE_DELIVERIES_CLAIMED_IDX_SQL = (
     "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.claims_of\n"
     "-- plan_test: tests/integration/test_index_plans_generated.py::test_idx_conv_request_deliveries_claimed\n"
+    "-- reason: the only index serving CollectionRequestStore.claims_of's read by (status, claimed_by)\n"
     "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_claimed "
     "ON conversation_request_deliveries (status, claimed_by)"
 )
@@ -189,10 +190,14 @@ _ADD_LISTING_INDEXES_SQL: tuple[str, ...] = (
     "ON conversation_requests (customer_id, status, date_created, request_id)",
     "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.pending_deliveries\n"
     "-- plan_test: tests/integration/test_index_plans_generated.py::test_idx_conv_request_deliveries_pending\n"
+    "-- reason: the only index serving CollectionRequestStore.pending_deliveries's read by (status) ordered by "
+    "date_updated, across every recipient\n"
     "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_pending "
     "ON conversation_request_deliveries (status, date_updated)",
     "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.unread_deliveries\n"
     "-- plan_test: tests/integration/test_index_plans_generated.py::test_idx_conv_request_deliveries_unread\n"
+    "-- reason: the only index serving CollectionRequestStore.unread_deliveries's read of one recipient's sent rows "
+    "ordered by date_sent\n"
     "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_unread "
     "ON conversation_request_deliveries (customer_id, recipient, status, date_sent)",
 )
@@ -271,10 +276,6 @@ _HAND_OVER_IN_ORDER_SQL: tuple[str, ...] = (
     "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS conversation_id UUID",
     "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS handover INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS confirm_by TIMESTAMPTZ",
-    "UPDATE conversation_request_deliveries AS d SET conversation_id = r.conversation_id "
-    "FROM conversation_requests AS r "
-    "WHERE d.status IN ('pending', 'claimed') AND d.conversation_id IS NULL AND r.conversation_id IS NOT NULL "
-    "AND r.customer_id = d.customer_id AND r.request_id = d.request_id",
     "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.ready_deliveries\n"
     "-- plan_test: packages/conversations/tests/integration/test_requests_ready_deliveries.py::test_idx_conv_request_deliveries_waiting\n"
     "-- reason: one recipient's waiting rows in recorded order, read each time its stream looks, without the rows "
