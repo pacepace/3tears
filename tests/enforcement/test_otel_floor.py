@@ -25,7 +25,8 @@ floors. What this module guards is everything around that run that can rot silen
   ``0.(N+21)b0`` ships with core ``1.N`` and pins its api to it, so any other pairing is
   unresolvable at the floor;
 - the repo's dev install never declares a lower floor than 3tears-observe itself;
-- CI's ``check`` job still runs the floor script, so the run cannot drop out of the gate.
+- CI's ``check`` job still runs the floor script, so the run cannot drop out of the gate;
+- the testament pool's ``otel_floor`` suite, where a developer's run goes, runs the files the script does.
 
 Static parsing only (no network, no install), consistent with the rest of ``tests/enforcement``.
 """
@@ -41,6 +42,7 @@ _PACKAGE_GLOBS = ("packages/*", "packages/agent/*")
 _OBSERVE_PYPROJECT = _REPO_ROOT / "packages" / "observe" / "pyproject.toml"
 _CI_WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "ci.yml"
 _FLOOR_SCRIPT = "scripts/test-otel-floor.sh"
+_MANIFEST = _REPO_ROOT / ".testament.toml"
 
 #: the release-train members 3tears declares; they version together.
 _LOCKSTEP = (
@@ -270,3 +272,15 @@ def test_ci_runs_the_floor_script() -> None:
         f"{_CI_WORKFLOW.relative_to(_REPO_ROOT)} no longer runs ./{_FLOOR_SCRIPT}; the workspace suite "
         "only sees the locked OpenTelemetry, so nothing else would notice a floor falling behind the code."
     )
+
+
+def test_the_pool_suite_runs_the_files_the_floor_script_runs() -> None:
+    """the script names its files for a run off the pool, the manifest for one on it: one list in two places."""
+    script = (_REPO_ROOT / _FLOOR_SCRIPT).read_text(encoding="utf-8")
+    named = [
+        f"packages/observe/{path}"
+        for path in re.findall(r'^ +"\$OBSERVE_DIR/(tests/test_\w+\.py)" \\$', script, re.MULTILINE)
+    ]
+    assert named, f"{_FLOOR_SCRIPT} names no test file this test reads"
+    selection = tomllib.loads(_MANIFEST.read_text(encoding="utf-8"))["suites"]["otel_floor"]["default_selection"]
+    assert selection == named, f"[suites.otel_floor] default_selection differs from {_FLOOR_SCRIPT}'s files: {named}"

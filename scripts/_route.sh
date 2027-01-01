@@ -1,6 +1,7 @@
-# Sourced by test.sh, test-integration.sh and check-all.sh; not run directly.
+# Sourced by test.sh, test-integration.sh, test-mcp-floor.sh, test-otel-floor.sh, test-sidecar.sh and check-all.sh; not
+# run directly.
 #
-# Where a suite runs: on the testament pool, or on this machine. test.sh and test-integration.sh route by these
+# Where a suite runs: on the testament pool, or on this machine. The test scripts route by these
 # functions, and check-all.sh reads the same ones to know, before it starts them, where each will run (its header says
 # why that matters), so the gate and the scripts it runs cannot disagree. tests/test_check_all_script.py holds check-all's
 # answer to where test.sh really ran.
@@ -35,4 +36,37 @@ unit_route_off() {
         why="an environment gate is set"
     fi
     printf '%s\n' "$why"
+}
+
+# off_by_choice: whether TESTAMENT=off alone keeps a run here, so that it owes a TESTAMENT_OFF_REASON. Not where
+# something else would have kept it here anyway: no testament, CI, or an environment gate, set beside it or not.
+# test.sh and send_suite ask by this.
+off_by_choice() {
+    [ "$(testament_route_off)" = "TESTAMENT=off" ] && ! env_gate_set
+}
+
+# send_suite <suite> [pytest options]: a script whose tests are a pool suite of their own (the two floors, the sidecar)
+# calls this first. On the pool route it runs that suite through test.sh and never returns, so test.sh's rules hold: its
+# exit 2 when the pool gives no verdict, and never a local run in its place. Off the pool route it returns, saying why
+# where testament is installed, and the script runs its tests here. TESTAMENT=off needs its reason as in test.sh.
+send_suite() {
+    local suite="$1" script why
+    script="$(basename "$0")"
+    shift
+    why="$(unit_route_off)"
+    if [ -z "$why" ]; then
+        exec "$REPO_ROOT/scripts/test.sh" --suite "$suite" "$@"
+    fi
+    if off_by_choice; then
+        if [ -z "${TESTAMENT_OFF_REASON:-}" ]; then
+            echo "${script}: TESTAMENT=off needs a reason: drop it to run on the pool, or say why with TESTAMENT_OFF_REASON=\"...\"" >&2
+            exit 2
+        fi
+        why="$TESTAMENT_OFF_REASON"
+    elif env_gate_set; then
+        why="an environment gate is set"
+    fi
+    if command -v testament >/dev/null 2>&1; then
+        echo "${script}: running locally, not via testament: ${why}" >&2
+    fi
 }

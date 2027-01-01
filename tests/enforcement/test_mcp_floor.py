@@ -13,7 +13,8 @@ around that run that can rot silently:
 - the evals ``fastmcp`` extra states one ``fastmcp>=F,<G`` and one ``fastmcp-slim`` with the same
   bounds, and the repo's dev install declares the same fastmcp bounds;
 - CI's ``check`` job still runs the floor script, so the run cannot drop out of the gate
-  (``test_check_all_runs_ci_suites.py`` then keeps check-all running it too).
+  (``test_check_all_runs_ci_suites.py`` then keeps check-all running it too);
+- the testament pool's ``mcp_floor`` suite, where a developer's run goes, runs the tests the script does.
 
 Static parsing only (no network, no install), consistent with the rest of ``tests/enforcement``.
 """
@@ -32,6 +33,7 @@ _EVALS_PYPROJECT = _REPO_ROOT / "packages" / "evals" / "pyproject.toml"
 _ROOT_PYPROJECT = _REPO_ROOT / "pyproject.toml"
 _CI_WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "ci.yml"
 _FLOOR_SCRIPT = "scripts/test-mcp-floor.sh"
+_MANIFEST = _REPO_ROOT / ".testament.toml"
 
 #: the shape ``scripts/test-mcp-floor.sh`` reads; keep the two in step.
 _MCP_REQUIREMENT = re.compile(r"^mcp>=(?P<floor>[0-9][0-9A-Za-z.]*),<(?P<ceiling>[0-9A-Za-z.]+)$")
@@ -109,4 +111,23 @@ def test_ci_runs_the_mcp_floor_script() -> None:
     assert f"./{_FLOOR_SCRIPT}" in workflow, (
         f"{_CI_WORKFLOW.relative_to(_REPO_ROOT)} no longer runs ./{_FLOOR_SCRIPT}; the workspace suite "
         "only sees the locked mcp, so nothing else would notice the floor falling behind the code."
+    )
+
+
+def test_the_pool_suite_runs_what_the_floor_script_runs() -> None:
+    """the script greps for the evals tests that touch an MCP SDK; the pool's suite lists them, and must list them all."""
+    script = (_REPO_ROOT / _FLOOR_SCRIPT).read_text(encoding="utf-8")
+    pattern = re.search(r"grep -rlE '([^']+)' packages/evals/tests --include='test_\*\.py'", script)
+    assert pattern is not None, f"{_FLOOR_SCRIPT} no longer finds its evals tests by a grep this test reads"
+    evals = sorted(
+        path.relative_to(_REPO_ROOT).as_posix()
+        for path in (_REPO_ROOT / "packages" / "evals" / "tests").rglob("test_*.py")
+        if re.search(pattern[1], path.read_text(encoding="utf-8"))
+    )
+    assert evals, "no evals test touches an MCP SDK; the grep or the tree changed"
+    assert "pytest packages/mcp packages/models ${EVALS_MCP_TESTS" in script
+    selection = tomllib.loads(_MANIFEST.read_text(encoding="utf-8"))["suites"]["mcp_floor"]["default_selection"]
+    assert selection == ["packages/mcp", "packages/models", *evals], (
+        f"[suites.mcp_floor] default_selection in .testament.toml differs from what {_FLOOR_SCRIPT} runs; make it "
+        f"{['packages/mcp', 'packages/models', *evals]}"
     )

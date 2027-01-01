@@ -100,8 +100,9 @@
 # the suites, where the per-merge gate (scripts/test-integration.sh) runs only those a change reaches. The timing
 # suite is `exclusive`, so no quiet runner ends it
 # `runners_loaded` (no verdict), as for loop_timing. Every run is the suites' whole cost (tens of thousands of
-# test-seconds), whether or not the ref moved: the manifest declares them uncacheable, their services being outside the
-# tree. One difference from the unit and loop_timing runs:
+# test-seconds): the manifest declares them uncacheable, their services being outside the tree. So the nightly does
+# not run a commit both suites already gave a verdict (yugabyte-nightly.yml). One difference from the unit and
+# loop_timing runs:
 # - `unreachable` exits 1, not 0: GitHub's runners have no YugabyteDB, so nothing falls back, and a job that took no
 #   verdict is red (not measured), never a pass.
 #

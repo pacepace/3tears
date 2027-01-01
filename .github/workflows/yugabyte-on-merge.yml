@@ -88,6 +88,29 @@ jobs:
           OUT: ${{ runner.temp }}/testament
         run: ./scripts/ci-unit-pool.sh run integration_yugabyte_timing
 
+      # For the nightly, which does not run a commit again once both suites gave it a verdict, passed or failed
+      # (yugabyte-nightly.yml). A cancelled run, or one the pool gave no verdict, leaves no note, so the nightly runs it.
+      # A note written on main is read by nothing: GitHub keeps a cache entry to its branch, and the nightly runs on
+      # develop.
+      - name: Note this commit's verdict
+        id: note
+        if: >-
+          !cancelled() && contains(fromJSON('["passed","failed"]'), steps.yugabyte.outputs.outcome)
+          && contains(fromJSON('["passed","failed"]'), steps.yugabyte_timing.outputs.outcome)
+        env:
+          SUITE: ${{ steps.yugabyte.outputs.outcome }}
+          TIMING: ${{ steps.yugabyte_timing.outputs.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/yugabyte-verdict"
+          printf '%s\n' "$SUITE" "$TIMING" "$RUN_URL" > "$RUNNER_TEMP/yugabyte-verdict/verdict"
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: "!cancelled() && steps.note.outcome == 'success'"
+        with:
+          path: ${{ runner.temp }}/yugabyte-verdict
+          key: yugabyte-verdict-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
       # the envelopes and JUnit reports, for reading a run after the fact; never the verdict
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

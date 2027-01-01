@@ -11,7 +11,8 @@ no later edit that lets one go empty turns into a red on a Mac alone. ``${#ARR[@
 element) are not array expansions and are fine bare.
 
 The scripts held (``_SCRIPTS``) are the ones a developer's machine runs a test suite through: ``test.sh``,
-``test-integration.sh``, ``check-all.sh`` that runs them, and ``ci-unit-pool.sh`` beside them.
+``test-integration.sh``, the two dependency-floor scripts, ``check-all.sh`` that runs them, and ``ci-unit-pool.sh``
+beside them.
 """
 
 from __future__ import annotations
@@ -22,7 +23,14 @@ from pathlib import Path
 _SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
 
 #: the scripts held to the guard
-_SCRIPTS = ("check-all.sh", "ci-unit-pool.sh", "test-integration.sh", "test.sh")
+_SCRIPTS = (
+    "check-all.sh",
+    "ci-unit-pool.sh",
+    "test-integration.sh",
+    "test-mcp-floor.sh",
+    "test-otel-floor.sh",
+    "test.sh",
+)
 
 #: an array expansion: ``${ARR[@]}``, ``${ARR[*]}`` or ``${!ARR[@]}``, with any slice after it
 _EXPANSION = re.compile(r"\$\{(?P<bang>!?)(?P<name>[A-Za-z_]\w*)\[[@*]\]")

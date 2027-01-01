@@ -36,7 +36,7 @@ from threetears.agent.acl import (
 )
 from threetears.agent.acl.visible_customers import visible_customers
 from threetears.core.backends.protocol import L3_RAIL_ROW_CAP, L3AnswerCutError
-from threetears.core.keyed import InlineDuckDB
+from threetears.core.keyed import ThreadedDuckDB
 
 from .collection_support import make_collection
 from .fake_loaders import FakeStore
@@ -337,7 +337,8 @@ class TestTheVisibleSet:
         answer alike."""
         db, caller, expected = nested_world
         assert _STATES * _GRANTS_A_STATE > L3_RAIL_ROW_CAP
-        proxy = _CutProxy(InlineDuckDB(db))
+        # each statement on a thread: the database is the test's own, and its work must not hold the loop's turn
+        proxy = _CutProxy(ThreadedDuckDB(db))
 
         paged = await visible_customers(proxy, user_id=caller, namespace_type="knowledge")
 
@@ -353,5 +354,5 @@ class TestTheVisibleSet:
         assert set(paged.customer_ids) == expected
         assert not paged.is_all
         # a direct pool (ids as UUIDs, no cap) gives the same set, and a listing of no one type the same customers
-        assert await visible_customers(InlineDuckDB(db), user_id=caller, namespace_type="knowledge") == paged
-        assert await visible_customers(_CutProxy(InlineDuckDB(db)), user_id=caller, namespace_type=None) == paged
+        assert await visible_customers(ThreadedDuckDB(db), user_id=caller, namespace_type="knowledge") == paged
+        assert await visible_customers(_CutProxy(ThreadedDuckDB(db)), user_id=caller, namespace_type=None) == paged

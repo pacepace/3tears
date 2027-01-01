@@ -624,14 +624,14 @@ class TestTestShRulesHold:
     """the pool call goes through test.sh, so its rules hold."""
 
     def test_a_local_only_flag_on_a_pool_directory_is_refused(self, repo: Path) -> None:
-        """``-x`` needs one local process, and a directory is wider than named files: test.sh refuses.
+        """``-s`` needs this terminal, and a directory is wider than named files: test.sh refuses.
 
         :param repo: the miniature repo root
         :ptype repo: Path
         :return: nothing
         :rtype: None
         """
-        run = _run(repo, ["scheduled-jobs", "-x"])
+        run = _run(repo, ["scheduled-jobs", "-s"])
         assert run.returncode == 2
         assert run.calls == []
 

@@ -26,5 +26,9 @@ def _page_reader_warmed() -> None:
     a load of 75 on 18 CPUs, past the loop gate (2026-12-16); a read after it costs 0.3 ms here, the start 64 ms."""
     if TRAFILATURA_INSTALLED:
         # trafilatura itself, never page_read's job, which a test calls only as the pool does
-        # (tests/enforcement/test_pool_jobs_called_as_the_pool.py)
-        import_module("trafilatura").extract("<html><body></body></html>")
+        # (tests/enforcement/test_pool_jobs_called_as_the_pool.py). The latest day a date is looked for is given: with
+        # none, trafilatura reads today's date, which testament counts against every test that shares this fixture
+        import_module("trafilatura").extract(
+            "<html><body></body></html>",
+            date_extraction_params={"original_date": True, "extensive_search": False, "max_date": "2026-01-01"},
+        )
