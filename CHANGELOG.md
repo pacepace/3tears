@@ -6,6 +6,44 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### conversations: requests are delivered from any pod, confirmed by the receiver and in order
+
+**New.** The built-in request stream works across pods, and a receiver can say it has a delivery.
+
+- The pod holding a recipient's stream claims its rows, and hears of a new one from the row message the deliveries
+  collection already sends. An open stream also looks every 30 seconds, so a lost message costs time, never a delivery.
+- A receiver that opens the stream with `X-Confirm-Receipt: yes` posts each event's `delivery_id` and `handover` to
+  `.../received` (`stream_app`). Its delivery is `sent` only then; one not confirmed in 30 seconds is handed over again,
+  by any pod, and that is logged.
+- One message of a conversation at a time, in the order they were recorded.
+- `RequestBroker(stores_notices_for=...)` names the askers whose answers are stored for them, in the answer's own
+  transaction, so one who was away finds its answer on return.
+
+**Fixed:** a key following the stream is given its own tenant's deliveries only. An address known in two tenants was given
+both. A notice's `answer` carries a value given without words, which was an empty string.
+
+**Consumers:**
+
+- Run the `conversation_requests` migrations (`register_requests`, v006): three columns on
+  `conversation_request_deliveries` and an index, nothing rewritten. A pod not yet upgraded goes on working beside it.
+- To deliver across pods, call `sender.follow_rows(registry)` with the registry that holds `RequestDeliveriesCollection`,
+  after its invalidation listener starts.
+- To keep answers for askers who are away, pass `stores_notices_for`. They get the stored message in place of the live
+  notice.
+- **Breaking**, for a `RequestStore` of your own: it needs `ready_deliveries`, `besides` on `pending_deliveries`, and
+  `notice` on `replace` and `add_answer`. `CollectionRequestStore` and `MemoryRequestStore` have them.
+- Opening a stream no longer moves rows of recipients connected elsewhere: they stay `pending`. An app's own channel, and
+  a receiver that does not confirm, are served as before.
+- `threetears-mcp channel` confirms each delivery once its client has it, and drops a repeat. Nothing to do.
+
+### core: with NATS down, a collection reads its durable tier at once
+
+**Fixed:** every L2 call waited out its timeouts while the NATS connection was down, up to 15 seconds for one row, so work
+the database could carry stopped. A collection with a durable tier now reads it at once, and its L2 deletes stay with the
+client, which sends them when it reconnects. A collection whose store is L2 waits as before.
+
+**Consumers:** nothing to do.
+
 ### core: the startup loader is imported from its own module
 
 **Breaking:** `load_declared_collections` and `declared_collections_loaded` are no longer exported from
