@@ -68,8 +68,10 @@ Only the built-in stream works this way. An app's own channel keeps today's path
 
 **Deliverables:**
 
-- Migration v006, additive, on deliveries: `conversation_id` (filled from the request for rows still waiting), `handover`
-  (0), `confirm_by` (null), and a partial index over waiting rows by recipient and recorded time.
+- Migration v006, additive, on deliveries: `conversation_id`, `handover` (0), `confirm_by` (null), and a partial index over
+  waiting rows by recipient and recorded time. Rows already there are left without a conversation, and go out in recorded
+  order without waiting for each other, as they did. Filling them was planned and dropped: pods not yet upgraded go on
+  writing such rows during the deploy, so the code has to deliver them anyway, and filling them is a join over the table.
 - Both stores (memory and collection) gain `ready_deliveries`: one recipient's rows that may be handed over now, in
   recorded order, holding a row back while an earlier one in the same conversation waits or is out.
 - The broker claims with a confirmation time, takes over a lapsed claim, and records a confirmation.
@@ -86,7 +88,7 @@ index-plan test passes on PostgreSQL and YugabyteDB; a released row keeps its pl
 - `DeliverySender` and `StreamChannel` as in "How it works after". Each open stream looks when it opens, when a row for it
   changes, and every 30 seconds.
 - The deliveries collection tells its listeners a changed row's `status`, so a pod does not look for its own claim.
-- The stream door: `POST .../received` with the request id and hand-over number. A receiver says it confirms when it opens
+- The stream door: `POST .../received` with the event's `delivery_id` and hand-over number. A receiver says it confirms when it opens
   the stream. One that does not say so is marked `sent` on push, as today, because a receiver already installed on
   someone's machine is updated on its own schedule.
 - `packages/mcp/src/threetears/mcp/channel.py` confirms after handing a message to its client, and drops a repeat it has
@@ -116,8 +118,8 @@ notice; two quick answers both reach the asker; a crash right after the answer i
 
 **Deliverables:**
 
-- One integration test with two real processes, NATS and a real database. It kills each side at each step of a delivery and
-  counts what arrived.
+- One integration test with two real processes, NATS and a real database. It kills the pod that recorded, the pod
+  holding the stream and the receiver before it confirms, cuts NATS and brings it back, and counts what arrived.
 - A test that routing, ordering and audit never read a request's words.
 - `docs/conversation-requests-design.md`, the package README, the changelog fragment and a consumer note.
 
