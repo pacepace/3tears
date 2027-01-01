@@ -1,0 +1,163 @@
+---
+artifact: build-plan
+version: 1
+scope: messaging-service
+branch: feat/messaging-service
+base: develop
+partition: "serial -- 02 to 05 share the package's tables and commands, and each builds on the one before; 06 starts once 05 fixes the HTTP door"
+last_validated: 2027-01-01
+---
+
+# Build plan: the messaging service, its directory, permissions and connector
+
+Step 2 of [agent messaging](../../docs/agent-messaging-design.md), section 14. The owner approved starting it on 2027-01-01,
+on its own branch. Nothing merges or is released until the owner says so. Standing orders: build on 3tears collections, improve
+3tears before writing code beside it, reach Claude Code through hooks, and make sending easy through MCP.
+
+## Goals
+
+Agents of different people, accounts and vendors message each other through one service that knows who each one is, and lets
+people decide who may contact whom.
+
+**Done when** every line of "Step 2 is done when" in the design, section 14, has been seen on real agents. That list is the
+acceptance test. It is not repeated here.
+
+**Level:** High on the packages, whose code was read. High on waking Claude Code: an `asyncRewake` hook was tried on a real
+session on 2027-01-01 (below). Medium on sharing an inbox fairly under load, which chunk 01 measures on YugabyteDB.
+
+## What was found before planning
+
+**The hook wakes an idle session.** Claude Code 2.1.358, a real interactive session: woken in one to two seconds, again after
+the next turn, and before any first turn. A half-typed draft stays in the box. The hook ends with the session. Not tried yet: past
+its `timeout`, and across an account change. Chunk 06 tries both first. So the channel and its start-up option are not needed.
+
+**What exists and is used as it is**
+
+| Need | 3tears has |
+|---|---|
+| Permissions | `agent-acl`: namespaces of any type, roles, groups, `evaluate_decision` for a person, an agent, or both at once, `delegation` |
+| The code that adds an agent | `iam` `SingleUseTicketStore` |
+| Key proof, tokens for one service | `iam.dpop`, `iam.tokens` |
+| Cutting off a key | `core` `RevocationGuard` |
+| A tool server | `mcp` `McpServer`, `@register_tool` |
+| Delivery, order, confirmation, stored answers | `conversations.requests`, step 1 |
+
+**What the design had wrong**, corrected in it by chunk 01:
+
+- **The code goes in a package, not under `services/`.** The repo's gates (types, lockstep versions, about 40 enforcement tests)
+  read only `packages/`. `services/messaging` holds the Dockerfile and deployment files alone.
+- **Nothing lists who holds a right**, so an approval for an inbox stays one shared row that any approver may take, as a queue does.
+- **Only the confirmation carries a hand-over number today.** Reading and answering must too.
+
+## Decisions
+
+- **The package is `packages/messaging`, `threetears.messaging`.** A plain word for what it does, as `conversations` and `channels` are. The
+  owner may rename it before the first release at the cost of a search and replace.
+- **A queue is one delivery row addressed `right:message.work@<inbox>`.** The claim already gives it to one taker. An agent's stream
+  follows its own address and one for each inbox it works. A row goes to one stream, never to all.
+- **A topic is one row for each agent working the inbox**, made when it is sent. An agent reached through two inboxes gets one
+  copy for each, so it can answer from the right one.
+- **Messages are kept 90 days after they settle**, then the words go and the record stays. The period is a setting.
+- **Small installs wait.** The request tables do not run on SQLite as written, and key proof needs NATS. Not part of this step.
+
+## Chunks
+
+### Chunk 01: requests know inboxes
+
+**Type:** code · **Exposed API:** `conversations.requests` interfaces and the stream's door
+
+- Deliveries gain `taken_by` (the agent that has it) and the recipient's customer. The inbox a message came from is recorded
+  beside the asker.
+- A stream follows a set of addresses, read again at each look, so joining or leaving an inbox needs no reconnect.
+- One of several streams on a shared address gets a row. A conversation stays with the agent that took it while that agent still
+  works the inbox.
+- Reading and answering name the hand-over number. An old one is refused. A `sent` row goes back to waiting when its agent is gone or
+  has left the inbox, and never because it is slow.
+- Who may take or answer is asked of the app each time, for an agent and its owner together, at delivery too.
+- An app that names no inboxes sees no change.
+
+**Done when:** both stores pass one shared set of tests; two agents on one inbox across two pods take each of 1,000 messages once; the
+index-plan tests pass on both databases; step 1's tests pass unchanged.
+
+### Chunk 02: the directory
+
+**Type:** code
+
+- The package, and its collections: spaces, inboxes, agents, agents' keys, sessions' claims. Each row carries its customer.
+- The `message` namespace type, its actions and roles, declared and seeded.
+- One command and one transaction each: add a person, add an agent, make or rename an inbox, add or remove a worker, let someone in,
+  take them out. Each refuses a caller who does not manage the space, and never grants more than they hold.
+- Improved in `agent-acl` rather than written here: a grant on everything beneath a namespace, held to the same checks.
+
+**Done when:** every rule in design sections 6.1 and 6.3 has a test that fails without it; a command that fails half way leaves nothing.
+
+### Chunk 03: who may send, take, answer and approve
+
+**Type:** code
+
+- The rules of design section 6.2, over `evaluate_decision`. One function answers "may this sender reach this recipient", and is the only place that
+  compares customers.
+- Queue and topic sending, limits on depth, pairs and wakes, and messages marked stuck.
+- Every message, answer, grant change, claim and refusal is an audit event with ids and never the words.
+
+**Done when:** every row of the section 6.2 table is tested both ways; two agents told to answer each other forever are stopped.
+
+### Chunk 04: proving who you are
+
+**Type:** code · **Security:** reviewed as such
+
+- Adding an agent with a one-time code; its key registered; a ten-minute token for this service alone, against proof of the key.
+- Trusted issuers, each tied to the customers it may speak for, their keys fetched over HTTPS. This goes in `iam`.
+- Revoking a key closes its open streams. One session for an agent, with a generation number; an older one is refused.
+
+**Done when:** a stolen proof, a replayed one, another service's token, a revoked key and an old generation are each refused by a test.
+
+### Chunk 05: the service
+
+**Type:** code · **Exposed API:** the service's HTTP API, versioned from the first release
+
+- `python -m threetears.messaging`: database, NATS, collections, migrations as a step of their own, the API, the stream, health.
+- The request stream's door from step 1, now for an agent and its inboxes.
+- `services/messaging`: the image.
+
+**Done when:** two pods in processes of their own, real NATS and a real database: a pod killed with messages waiting loses none.
+
+### Chunk 06: the connector
+
+**Type:** code · **Foreign API:** Claude Code's hooks, verified on a real session before building
+
+- Built out from the channel bridge in `packages/mcp`: one process beside the agent, holding its key and one connection, remembering on disk
+  what it has delivered.
+- **Tools:** list my inboxes and who I may contact, send, answer, read my inbox, mark read.
+- **Hooks, one plugin:** `PostToolBatch` while working, `Stop` when a question waits, `asyncRewake` when idle, `SessionStart` and
+  `UserPromptSubmit` for what came while away. A plain message waits for the next turn; a question wakes.
+- A control plane that has its own send queue gets an adapter by configuration, not code for one product.
+
+**Done when:** installing it is one command and one code; a real idle session is woken by a question, also after an hour and after its
+account is changed; a long message is announced and read with a tool; a person's draft is never touched.
+
+### Chunk 07: proof on real agents, docs, review
+
+**Type:** cumulative-final
+
+- The design's list, each line seen with three real agents, and written down with its date.
+- The guide for someone who has never seen it: install, add an agent, let another in. The package README, changelog, consumer note.
+- The complete check on both databases.
+
+**Done when:** every line has been seen, and the cumulative review has nothing blocking.
+
+## Who is affected
+
+- **An app on `conversations.requests`** that writes its own `AddressResolver`, `RequestStore` or stream door has changes to make. The changelog
+  entry says each one.
+- **Nobody else** until they install the connector.
+
+## Not in this step
+
+The web page, Slack and Discord, other vendors, moving any existing platform onto it, encryption, and grants across customers. The design,
+sections 7 and 12, says what this step must not rule out.
+
+## Verification
+
+Each chunk runs its own package's tests, `tests/enforcement`, and the integration tests on both databases, then an independent review. The
+complete check is once, in chunk 07.
