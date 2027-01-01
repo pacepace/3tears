@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable
 from pathlib import Path
 
@@ -66,7 +67,9 @@ def _release(root: Path, version: str, exported: list[str]) -> None:
     git(root, "tag", "-a", f"v{version}", "-m", version)
 
 
-def _findings(root: Path, roots: tuple[str, ...] = ("src/pkg",), anchor: str = "kept") -> list[str]:
+def _findings(
+    root: Path, roots: tuple[str, ...] = ("src/pkg",), anchor: str = "kept", *, judge_released: bool | None = None
+) -> list[str]:
     """the gate's findings for a scratch repository.
 
     :param root: scratch repository
@@ -75,6 +78,8 @@ def _findings(root: Path, roots: tuple[str, ...] = ("src/pkg",), anchor: str = "
     :ptype roots: tuple[str, ...]
     :param anchor: a name ``src/pkg/api.py`` must export
     :ptype anchor: str
+    :param judge_released: ``judge_released_version``, or None for the config's default (which judges it)
+    :ptype judge_released: bool | None
     :return: findings
     :rtype: list[str]
     """
@@ -85,6 +90,8 @@ def _findings(root: Path, roots: tuple[str, ...] = ("src/pkg",), anchor: str = "
         known_exports=(("src/pkg/api.py", anchor),),
         extractors=(http_routes,),
     )
+    if judge_released is not None:
+        config = dataclasses.replace(config, judge_released_version=judge_released)
     return api_growth_findings(config)
 
 
@@ -123,7 +130,8 @@ class TestTheGateCanFail:
 
     def test_growth_under_a_local_label_inside_a_patch(self, repo: Path) -> None:
         """
-        ``0.1.0+line.1`` is a build of 0.1.0, not a release past it: a name added under it is growth.
+        ``0.1.0+line.1`` is a build of 0.1.0, not a release past it: a name added under it is growth, even where the
+        released 0.1.0 itself is left to the next bump.
 
         :param repo: scratch repository
         :ptype repo: Path
@@ -132,7 +140,7 @@ class TestTheGateCanFail:
         """
         _release(repo, "0.1.0", ["kept"])
         _write(repo, "0.1.0+line.1", ["kept", "added"])
-        findings = _findings(repo)
+        findings = _findings(repo, judge_released=False)
         assert len(findings) == 1 and "src/pkg/api.py: added" in findings[0]
 
     def test_growth_in_a_module_without_all(self, repo: Path) -> None:
@@ -248,6 +256,67 @@ class TestTheGateCanFail:
         assert [f for f in findings if "src/pkg/computed.py" in f and "at v0.1.0" not in f]
         assert [f for f in findings if "src/pkg/computed.py" in f and "at v0.1.0" in f]
 
+    def test_a_patch_cut_over_growth_under_the_released_version(
+        self, repo: Path, make_repo: Callable[..., Path]
+    ) -> None:
+        """
+        growth that passed under the tagged 0.1.0 is refused the moment a patch is cut over it, naming ``minor``.
+
+        :param repo: scratch repository
+        :ptype repo: Path
+        :param make_repo: scratch repository factory (sets up the uvx stub)
+        :ptype make_repo: Callable[..., Path]
+        :return: nothing
+        :rtype: None
+        """
+        _release(repo, "0.1.0", ["kept"])
+        (repo / "CHANGELOG.md").write_text("# Changelog\n\n## [Unreleased]\n\n- new API\n")
+        (repo / "uv.lock").write_text('[[package]]\nname = "gated"\nversion = "0.1.0"\nsource = { editable = "." }\n')
+        _write(repo, "0.1.0", ["kept", "added"])
+        commit_all(repo, "new API on the released version")
+        assert _findings(repo, judge_released=False) == []
+        status, _, err = release(repo, "patch")
+        assert status == 0, err
+        findings = _findings(repo, judge_released=False)
+        assert len(findings) == 1
+        assert "the version 0.1.1 is on the same minor line" in findings[0]
+        assert "src/pkg/api.py: added" in findings[0]
+        assert "./scripts/bump-version.sh minor" in findings[0]
+
+    def test_growth_under_the_released_version_on_a_republish(self, repo: Path) -> None:
+        """
+        a run that may publish the tagged 0.1.0 again judges it, and that is the default: a name the tag lacks would
+        ship as a patch nobody cut.
+
+        :param repo: scratch repository
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        _release(repo, "0.1.0", ["kept"])
+        _write(repo, "0.1.0", ["kept", "added"])
+        findings = _findings(repo)
+        assert len(findings) == 1
+        assert "the version 0.1.0 is on the same minor line" in findings[0]
+        assert "src/pkg/api.py: added" in findings[0]
+
+    def test_a_module_unreadable_at_the_tag_under_the_released_version(self, repo: Path) -> None:
+        """
+        between releases the baseline is still read, so a module the tag holds unreadable is still named.
+
+        :param repo: scratch repository
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        _write(repo, "0.1.0", ["kept"])
+        (repo / "src/pkg/computed.py").write_text('from x import base\n__all__ = [*base.__all__, "y"]\n')
+        commit_all(repo, "release")
+        git(repo, "tag", "-a", "v0.1.0", "-m", "v0.1.0")
+        (repo / "src/pkg/computed.py").write_text('__all__ = ["y"]\ny = 1\n')
+        findings = _findings(repo, judge_released=False)
+        assert len(findings) == 1 and "at v0.1.0 of src/pkg/computed.py" in findings[0]
+
     def test_a_stale_anchor(self, repo: Path) -> None:
         """
         a reader that stops seeing a known export fails, rather than comparing empty sets.
@@ -291,6 +360,19 @@ class TestWhatTheGateAllows:
         _release(repo, "0.1.0", ["kept"])
         _write(repo, "0.2.0+line.1", ["kept", "added"])
         assert _findings(repo) == []
+
+    def test_growth_under_the_latest_release_itself(self, repo: Path) -> None:
+        """
+        between releases, a tree still declaring the tagged 0.1.0 leaves its growth to the next bump.
+
+        :param repo: scratch repository
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        _release(repo, "0.1.0", ["kept"])
+        _write(repo, "0.1.0", ["kept", "added"], route="/things")
+        assert _findings(repo, judge_released=False) == []
 
     def test_the_first_release_with_no_tag(self, repo: Path) -> None:
         """

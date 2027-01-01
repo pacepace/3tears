@@ -7,6 +7,16 @@
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
 
+**2026-12-31 (the API-growth gate stops holding develop red between releases).** Told that #1447's only red was the
+version check, which passes once the next minor is set, and advised against bumping develop early, the owner: "we have
+this stupid chicken and egg problem with this test and I'm pretty tired of it blocking things as red when this isn't
+done. We need a better way of doing this so this problem stops without us losing the version protection, let's fix
+the catch22 so this isn't always happening and holding things as red." Landed in
+`packages/enforcement/src/threetears/enforcement/release/growth.py` and
+`.github/workflows/release.yml` and `.prawduct/changes/growth-gate-bites-at-the-cut.md`: growth under the latest tag's own
+version is the next bump's to answer, a patch cut over it is still refused, and a republish of the tagged version
+refuses it. BLD-7QM3's rule (new API ships in a minor) is unchanged.
+
 **2026-12-31 (the YugabyteDB nightly: a tested commit is not run again, and brooks-nas is kept for `loop_timing`).**
 A pull request's `loop_timing` job took 72 minutes, 49 of them waiting for `brooks-nas`, the only runner that suite can
 use, while the nightly's two YugabyteDB speed runs held it. Shown that, and that the nightly repeats commits already

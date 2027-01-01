@@ -327,8 +327,10 @@ jobs:
     if: ${{ !cancelled() && needs.check.result == 'success' && needs.live-claude-cli.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
+      # fetch-depth 0: a republish compares the tree against its tag (below)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -362,6 +364,16 @@ jobs:
           # tags), as listed in [tool.threetears-release]. A bump writes the same
           # list, so extending coverage is one edit there; this step inherits it.
           ./scripts/bump-version.sh verify "$TAG"
+
+      # A republish publishes the tag's own version again from this tree, so the API-growth gate judges that version
+      # here: a name the tag lacks ships as a patch nobody cut, the v0.24.7 failure. Everywhere else the gate leaves
+      # growth under the released version to the next bump (owner ruling 2026-12-31). Here, not in the unit job, which
+      # a dispatch may waive.
+      - name: A republish carries no public API its tag lacks
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          THREETEARS_REPUBLISH: "1"
+        run: uv run --frozen pytest -p no:cacheprovider -m release_tags tests/enforcement/test_api_growth_requires_a_minor_bump.py
 
       - name: Build all workspace packages
         # Builds every workspace member's sdist + wheel into a single dist/.

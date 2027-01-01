@@ -25,6 +25,7 @@ recorded there.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -43,6 +44,12 @@ _SOURCE_ROOTS = tuple(
     )
 )
 
+#: set by release.yml's republish run (a dispatch of an already-tagged version), the one run that publishes the latest
+#: tag's own version again, so growth under it is refused there. Everywhere else develop declares that version between
+#: releases, and its growth is the next bump's to answer (owner ruling 2026-12-31).
+REPUBLISH_ENV = "THREETEARS_REPUBLISH"
+_REPUBLISH = os.environ.get(REPUBLISH_ENV) == "1"
+
 _CONFIG = ApiGrowthConfig(
     repo_root=_REPO_ROOT,
     source_roots=_SOURCE_ROOTS,
@@ -52,6 +59,7 @@ _CONFIG = ApiGrowthConfig(
         ("packages/enforcement/src/threetears/enforcement/release/__init__.py", "api_growth_findings"),
     ),
     version_file="packages/core/pyproject.toml",
+    judge_released_version=_REPUBLISH,
 )
 
 
