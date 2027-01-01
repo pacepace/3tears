@@ -18,6 +18,9 @@ title: Conversation requests are delivered from any pod, confirmed by the receiv
 - **conversations:** a notice's `answer` carries a value given without words, which was an empty string.
 - **conversations:** migration v006 of `conversation_requests` adds `conversation_id`, `handover` and `confirm_by` to the
   deliveries, and an index over waiting rows.
+- **core:** with the NATS connection down, a collection that has a durable tier reads it at once and leaves its L2
+  deletes with the client, which sends them on its reconnect. Before, every L2 call waited out its timeouts, up to 15
+  seconds for one row, so work the database could carry stopped. A collection whose store is L2 waits as before.
 - **mcp:** `threetears-mcp channel` confirms each delivery once its client has it, and drops a repeat.
 
 ## Consumer note

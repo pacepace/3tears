@@ -130,7 +130,8 @@ class _Receiver:
         self._task = asyncio.create_task(self._read(pod))
 
     async def _read(self, pod: _Pod) -> None:
-        async for body in pod.stream.follow(_HELPER, look=lambda: pod.sender.sweep(recipient=_HELPER), confirms=True):
+        me = self._address
+        async for body in pod.stream.follow(me, look=lambda: pod.sender.sweep(recipient=me), confirms=True):
             self._events.put_nowait(body)
 
     async def next(self, timeout: float = 5) -> dict[str, Any]:
@@ -253,7 +254,7 @@ def _question() -> NewRequest:
         customer_id=_CUSTOMER,
         kind=RequestKind.QUESTION,
         asker=_ASKER,
-        to=[_ALICE],
+        to=[_ALICE, Address.user(uuid7())],
         text="Which?",
         policy="n_of",
         policy_args={"n": 2},
@@ -263,7 +264,7 @@ def _question() -> NewRequest:
 async def _rows(pool: Any) -> int:
     count: int = await pool.fetchval("SELECT count(*) FROM conversation_requests")
     deliveries: int = await pool.fetchval("SELECT count(*) FROM conversation_request_deliveries")
-    assert count == deliveries  # every request here has one recipient
+    assert deliveries == count + 1  # the question went to two; every notice goes to one
     return count
 
 

@@ -16,6 +16,7 @@ from collections.abc import Iterator
 
 from typing import Any
 
+import asyncio
 import json
 import logging
 import uuid
@@ -36,6 +37,7 @@ from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
 from threetears.core.exceptions import L2WriteRefusedError
 from threetears.core.testing.bridge import drain_and_shutdown_bridge
+from threetears.core.testing.kv import FakeNatsClient
 from threetears.nats import KvError, KvFullError, KvStoreExhaustedError, KvValueTooLargeError
 from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
@@ -51,9 +53,7 @@ class _Row(BaseEntity):
 class _Rows(BaseCollection[_Row]):
     """a three-tier collection whose L3 is a dict."""
 
-    def __init__(
-        self, registry: CollectionRegistry, nats_client: AsyncMock, l3_rows: dict[str, dict[str, Any]]
-    ) -> None:
+    def __init__(self, registry: CollectionRegistry, nats_client: Any, l3_rows: dict[str, dict[str, Any]]) -> None:
         self._l3_rows = l3_rows
         super().__init__(
             registry, DefaultCoreConfig(collection_flush="ALWAYS", collection_flush_tables=""), nats_client
@@ -214,6 +214,54 @@ class TestATransportFailure:
 
         assert entity is not None and entity.score == 2
         assert _degraded("get", "transport") >= before + 1
+
+
+class TestAConnectionThatIsDown:
+    async def test_no_read_waits_and_each_delete_is_left_with_the_client(
+        self, registry: CollectionRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """every bucket call here would wait for ever, as one waits out its timeout with no server."""
+        nats = FakeNatsClient()
+        bucket = await nats.kv_bucket(name="collections")
+        answered = asyncio.Event()
+        sent: list[str] = []
+
+        async def wait(*, key: str, **_: Any) -> bool:
+            sent.append(key)
+            await answered.wait()
+            return True
+
+        nats.disconnect()
+        looked = AsyncMock(side_effect=wait)
+        monkeypatch.setattr(bucket, "get_latest", looked)
+        monkeypatch.setattr(bucket, "delete", wait)
+        l3_rows = {"e1": {"id": "e1", "score": 1}}
+        coll = _Rows(registry, nats, l3_rows=l3_rows)
+        before = _degraded("get", "transport")
+
+        async with asyncio.timeout(5):
+            entity = await coll.get("e1")
+            assert entity is not None and entity.score == 1
+            entity.score = 2
+            await coll.save_entity(entity)
+            await asyncio.sleep(0)
+
+        assert l3_rows["e1"]["score"] == 2
+        assert _degraded("get", "transport") >= before + 2  # the read, and the save's look at the key
+        looked.assert_not_called()
+        assert sent == [coll.l2_key("e1")]  # so what L2 holds from before goes when the connection is back
+        answered.set()
+
+    async def test_a_read_is_still_made_where_l2_is_the_store(
+        self, registry: CollectionRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        nats = FakeNatsClient()
+        bucket = await nats.kv_bucket(name="collections")
+        monkeypatch.setattr(bucket, "get_latest", AsyncMock(side_effect=KvError("no connection")))
+        nats.disconnect()
+        coll = _StoreRows(registry, nats, l3_rows={})
+        with pytest.raises(KvError, match="no connection"):
+            await coll.get("e1")
 
 
 class _Clock:

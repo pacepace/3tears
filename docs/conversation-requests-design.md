@@ -425,7 +425,7 @@ Any number of pods may serve the stream. What holds then:
 - **It is told by the collection.** Every write of a delivery row already tells every pod which row changed, and its key
   names the recipient. `sender.follow_rows(registry)` has the stream look when one of its rows changes. The message
   carries the row's key and status, never words. An open stream also looks as it opens and every 30 seconds, so a lost
-  message costs time and never a delivery.
+  message, or NATS being down altogether, costs time and never a delivery.
 - **The receiver confirms.** One that opens the stream with `X-Confirm-Receipt: yes` gets a `delivery_id` and a
   `handover` number with each event, and posts both to `.../received`. The row is `claimed` until then, and `sent` after. A
   claim not confirmed in 30 seconds may be taken by any pod, under the next hand-over number, and a confirmation

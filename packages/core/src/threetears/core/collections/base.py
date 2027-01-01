@@ -97,7 +97,7 @@ from threetears.core.collections.generation import (
 )
 from threetears.core import packed_keys
 from threetears.core.collections.l1_fence import KeyTicket, L1Fence, ScanReadTicket
-from threetears.core.collections.l2_degrade import degrade_l2
+from threetears.core.collections.l2_degrade import degrade_l2, delete_when_back, out_of_reach
 from threetears.core.collections.l2_first import L2First, L2FirstEpochs, L2FirstSupport
 from threetears.core.collections.l2_shape import (
     L2_CODEC_VERSION,
@@ -3270,6 +3270,22 @@ class BaseCollection(ABC, Generic[EntityT]):
             )
         return self._kv
 
+    async def _kv_to_read(self) -> KvBucketLike | None:
+        """the bucket, for a read L3 can answer instead: refused at once while the connection is down.
+
+        Asked with no connection, each read waits out its timeout before it goes to L3, and one operation makes
+        several: a NATS outage then stops work a durable tier could carry. Where L2 is the store
+        (:attr:`l2_is_the_store`) there is nowhere else to go, so the read is made and waits.
+
+        :return: the bucket, or ``None`` when no NATS client was supplied
+        :rtype: KvBucketLike | None
+        :raises KvError: when the connection is down, or the bucket could not be bound
+        """
+        kv = await self._ensure_kv()
+        if kv is not None and not self.l2_is_the_store and out_of_reach(kv):
+            raise KvError("the NATS connection is down; L2 is not asked until it is back")
+        return kv
+
     def l2_key(self, entity_id: Any) -> str:
         """build a grammar-safe, principal-scoped NATS KV key for given pk.
 
@@ -3420,7 +3436,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         """
         empty = _L2Lookup(row=None, marker=None, revision=None)
         try:
-            kv = await self._ensure_kv()
+            kv = await self._kv_to_read()
             if kv is None:
                 return empty
             key = self._l2_access_key(entity_id)
@@ -3726,8 +3742,9 @@ class BaseCollection(ABC, Generic[EntityT]):
 
         :param entity_id: pk value (single-pk) or tuple of pk values in declared order
         :ptype entity_id: Any
-        :return: whether the key was deleted; ``False`` when there is no bucket, or when a bucket
-            that only caches a durable tier refused the delete
+        :return: whether the key was deleted; ``False`` when there is no bucket, when a bucket that
+            only caches a durable tier refused the delete, or when the connection is down and the
+            delete goes out on its return
         :rtype: bool
         :raises L2WriteRefusedError: when L2 is this collection's store (:attr:`l2_is_the_store`)
             and refused the delete
@@ -3740,7 +3757,13 @@ class BaseCollection(ABC, Generic[EntityT]):
             kv = await self._ensure_kv()
             if kv is None:
                 return False
-            return await kv.delete(key=self._l2_access_key(entity_id))
+            key = self._l2_access_key(entity_id)
+            if not self.l2_is_the_store and out_of_reach(kv):
+                # the client keeps it and sends it when it reconnects, so a row this pod cached before the outage
+                # does not outlive it; only the wait for an answer that cannot come is left out
+                delete_when_back(kv, key=key, table=self.table_name, entity_id=entity_id)
+                return False
+            return await kv.delete(key=key)
         except KvError as exc:
             degrade_l2(
                 exc,
@@ -3949,7 +3972,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         """
         moved = False
         try:
-            kv = await self._ensure_kv()
+            kv = await self._kv_to_read()
             if kv is not None:
                 _, latest = await kv.get_latest(key=self._l2_access_key(entity_id))
                 moved = latest != revision
@@ -5829,7 +5852,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         before = _L2BeforeWrite(fenced=False, revision=None)
         if self.l3_pool is not None:
             try:
-                kv = await self._ensure_kv()
+                kv = await self._kv_to_read()
                 if kv is not None:
                     _, revision = await kv.get_latest(key=self._l2_access_key(entity_id))
                     before = _L2BeforeWrite(fenced=True, revision=revision)
@@ -6053,7 +6076,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         """
         result: tuple[bool, int] | None = None
         try:
-            kv = await self._ensure_kv()
+            kv = await self._kv_to_read()
             if kv is not None:
                 raw, revision = await kv.get_latest(key=self._l2_access_key(entity_id))
                 # an entry of another shape (l2_shape) is no live value: the refresh replaces it
