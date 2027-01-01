@@ -130,7 +130,7 @@ notice; two quick answers both reach the asker; a crash between the answer and t
 ## Not in this step
 
 These come with the service in step 2: queues shared by several agents, topics, checking an agent's owner, the directory,
-sessions and the connector. This step leaves room for both kinds of mailbox. A topic is one row per agent and works with it
+sessions and the connector. This step leaves room for both kinds of inbox. A topic is one row per agent and works with it
 unchanged. A queue is one row several agents may claim, which the claim already settles, and step 2 adds who may.
 
 ## Verification

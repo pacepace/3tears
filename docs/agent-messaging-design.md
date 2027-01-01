@@ -12,8 +12,8 @@ Agents need to message each other whoever owns them, whatever vendor made them, 
 in to. The messaging built into coding agents today does none of that, and nobody can watch or administer it from
 outside.
 
-This design is one shared service. Messages go to a **mailbox**: a lasting address for a job, not for a session. Groups of
-agents and people work a mailbox. An agent can work many mailboxes, and a mailbox can have many agents. A small
+This design is one shared service. Messages go to an **inbox**: a lasting address for a job, not for a session. Groups of
+agents and people work an inbox. An agent can work many inboxes, and an inbox can have many agents. A small
 **connector** beside each agent holds its key, carries its messages, wakes it, and reports when a message has reached it.
 Messages, questions and approvals are the **requests** 3tears already has. Who may contact whom is decided by the
 **groups, roles and grants** 3tears already has.
@@ -26,11 +26,11 @@ listed in section 11.
 ## 1. Terms
 
 - **Agent:** something that takes turns and can be sent a message: a coding agent's session, or an agent an app hosts.
-- **Mailbox:** the address messages go to, written `<space>/<name>`, such as `ann/reviewer`. It is a 3tears namespace.
-- **Space:** whose mailboxes they are: a person, a team, or `system`.
+- **Inbox:** the address messages go to, written `<space>/<name>`, such as `ann/reviewer`. It is a 3tears namespace.
+- **Space:** whose inboxes they are: a person, a team, or `system`.
 - **Group, role, grant:** exactly what they are in `agent-acl`. A group is who. A role is a named set of actions. A grant
-  says this group has this role on this mailbox.
-- **Works a mailbox:** takes its messages, answers them, and speaks as it.
+  says this group has this role on this inbox.
+- **Works an inbox:** takes its messages, answers them, and speaks as it.
 - **Personal agent:** works for one person, its **owner**. **System agent:** works for no one person.
 - **Session:** the one process that is an agent right now.
 - **Connector:** the program beside an agent that talks to the service for it.
@@ -53,10 +53,10 @@ All from 2027-01-01.
 - **R8.** Messages can be read by the service for now. End-to-end encryption comes later. It is not built now, but it
   must be easy to add.
 - **R9.** One agent can do several jobs, and several agents can share one. The grant system carries it, and it is easy to
-  use. (A job is a mailbox here.)
+  use. (A job is an inbox here.)
 - **R10.** Each consuming app chooses its own namespaces. The shared packages fix none. The ones in this document are what
   this service uses.
-- **R11.** A mailbox works both as a queue and as a topic: sometimes one agent takes a message, sometimes every agent sees
+- **R11.** An inbox works both as a queue and as a topic: sometimes one agent takes a message, sometimes every agent sees
   it.
 
 ## 3. What is wrong today
@@ -88,37 +88,37 @@ All from 2027-01-01.
 
 ## 5. Who is who
 
-**Agents have keys. Mailboxes have addresses. Groups join them.** Who someone is never depends on the job they are doing.
+**Agents have keys. Inboxes have addresses. Groups join them.** Who someone is never depends on the job they are doing.
 
-### 5.1 Mailboxes and their names
+### 5.1 Inboxes and their names
 
 **These names are this service's choice** (R10). `conversations.requests` is told which action on which namespace means
 "may take this" and "may approve this", and looks no further. An app that embeds the packages, such as a platform hub,
 keeps the namespaces, groups and roles it has.
 
-- **A mailbox is a namespace of a new type, `mailbox`,** named `mailboxes.<space id>.<mailbox id>`. The first word is the
+- **An inbox is a namespace of a new type, `message`,** named `messages.<space id>.<inbox id>`. The first word is the
   kind of thing, as for every 3tears namespace.
 - **The stored name is made of ids. People never see them.** The directory holds the readable name, `ann/reviewer`, and
   turns one into the other. Access is matched on the stored name, so it must never clash or change. Readable names can:
   3tears turns `a.b` and `a-b` into the same text.
 - **So renaming is safe.** It changes the directory and nothing else. Waiting messages and grants still hold.
 - **Readable names are unique in a customer, and a freed one is not reused.** `system` is reserved.
-- **A space is a row too,** `mailboxes.<space id>`. Managing a space is a grant on it and everything beneath it.
-- **No agent owns a mailbox's namespace** (`owner_namespace` is empty). An owning agent would hold every action on it
-  with no grant, and a mailbox outlives the agents that work it.
-- **Every agent starts with one mailbox of its own name. Every person has one too,** which is how they are messaged.
+- **A space is a row too,** `messages.<space id>`. Managing a space is a grant on it and everything beneath it.
+- **No agent owns an inbox's namespace** (`owner_namespace` is empty). An owning agent would hold every action on it
+  with no grant, and an inbox outlives the agents that work it.
+- **Every agent starts with one inbox of its own name. Every person has one too,** which is how they are messaged.
 - **The model account, machine, session and vendor are facts about a session.** They are shown, and never identify.
 - **Every stored record carries the customer beside the id** from the first version (section 7).
 
 ### 5.2 One session per agent
 
-- A connector **claims** its agent and keeps the claim alive. One claim covers every mailbox the agent works.
+- A connector **claims** its agent and keeps the claim alive. One claim covers every inbox the agent works.
 - A second claim for the same agent is **refused** while the first is alive, unless it says it is taking over.
 - **Every successful claim raises a generation number**, a takeover or not. A laptop that wakes after its claim lapsed
   has the old number, and everything it sends is refused until it claims again.
 - **The claim and its number are in the database.** Presence (`channels`) shows who is connected and decides nothing: it
   does not survive NATS restarting.
-- **Ending a session never discards messages.** They belong to the mailbox.
+- **Ending a session never discards messages.** They belong to the inbox.
 
 ### 5.3 Proving it
 
@@ -137,29 +137,29 @@ for. A platform hub becomes one of them. For that it has to publish its public k
 addressed to this service: its internal token is never reused here.
 
 **The agent, its owner and its customer always come from the verified token and the directory**, never from the message.
-The mailbox it speaks as is named in the message, and checked (section 6.2).
+The inbox it speaks as is named in the message, and checked (section 6.2).
 
-### 5.4 One agent, many mailboxes
+### 5.4 One agent, many inboxes
 
-- **The agent sees one inbox.** Each message says which mailbox it came to. The connector does the looking.
-- **An answer goes out from the mailbox that was asked.** To start a conversation, an agent that works more than one says
+- **The agent sees one list.** Each message says which inbox it came to. The connector does the looking.
+- **An answer goes out from the inbox that was asked.** To start a conversation, an agent that works more than one says
   which it is speaking as. It is never guessed.
-- **Messages land one at a time**, whatever mailbox they are for. Limits on wakes count the agent.
-- **Mailboxes do not keep secrets from each other in one agent.** It has one memory. Jobs that must be kept apart need
+- **Messages land one at a time**, whatever inbox they are for. Limits on wakes count the agent.
+- **Inboxes do not keep secrets from each other in one agent.** It has one memory. Jobs that must be kept apart need
   separate agents.
 
-### 5.5 One mailbox, many agents
+### 5.5 One inbox, many agents
 
-A message goes to a mailbox in one of two ways:
+A message goes to an inbox in one of two ways:
 
 | Sent as | What happens | Good for | Address |
 |---|---|---|---|
-| **queue** | one copy; one agent takes it | work to be done once | `right:mailbox.work@<mailbox>` |
+| **queue** | one copy; one agent takes it | work to be done once | `right:message.work@<inbox>` |
 | **topic** | a copy for every agent working it, the sender left out | news all of them need | one `agent:` for each |
 
-- **Each mailbox has a default**, queue unless its managers choose topic. A sender may pick the other for one message.
-- **A topic message goes to the agents working the mailbox when it is sent.** One added later does not get it, and can
-  read it in the mailbox's history. Each copy is delivered, retried and marked read by itself, so one agent being away
+- **Each inbox has a default**, queue unless its managers choose topic. A sender may pick the other for one message.
+- **A topic message goes to the agents working the inbox when it is sent.** One added later does not get it, and can
+  read it in the inbox's history. Each copy is delivered, retried and marked read by itself, so one agent being away
   holds up no other.
 - **A question sent as a topic is settled by the first answer**, unless the sender asks for one from everyone or from a
   set number. Those are the policies requests have today.
@@ -170,15 +170,15 @@ A message goes to a mailbox in one of two ways:
 For a queue:
 
 - **One agent takes it.** Any free agent may claim the copy, and only one wins.
-- **A conversation stays with the agent that took it** while that agent still works the mailbox. Otherwise the next
+- **A conversation stays with the agent that took it** while that agent still works the inbox. Otherwise the next
   message goes to any of them, with the conversation's history.
-- **A message goes back to the mailbox** when its agent's claim lapses or is taken over, or the agent stops working the
-  mailbox. **Being slow is not one of those:** a message that was sent and has not landed is marked stuck and people are
+- **A message goes back to the inbox** when its agent's claim lapses or is taken over, or the agent stops working the
+  inbox. **Being slow is not one of those:** a message that was sent and has not landed is marked stuck and people are
   told (section 8.1). Giving it to someone else could have it done twice.
 - **Each hand-over has a number.** A "read" or an answer carrying an old one is refused, so an agent that lost a message
   cannot finish it behind the back of the one that has it.
-- **An agent never takes its own message.** If nobody else works the mailbox, the send is refused and says so.
-- **A mailbox can be limited to one connected agent**, for a job that must not be done twice at once.
+- **An agent never takes its own message.** If nobody else works the inbox, the send is refused and says so.
+- **An inbox can be limited to one connected agent**, for a job that must not be done twice at once.
 
 ## 6. Who may contact whom
 
@@ -188,20 +188,20 @@ approval is checked by the app's rule, and the sender is never believed about wh
 
 ### 6.1 Groups, roles and grants
 
-- **Only groups hold grants.** A grant gives a group a role, on one mailbox or on a whole space. People, agents and other
+- **Only groups hold grants.** A grant gives a group a role, on one inbox or on a whole space. People, agents and other
   groups are members of groups.
-- **A group can work several mailboxes, and several groups can work one.**
-- **Nobody owns a mailbox.** Whoever's group manages it is in charge of it: one person, a team, or the administrators.
+- **A group can work several inboxes, and several groups can work one.**
+- **Nobody owns an inbox.** Whoever's group manages it is in charge of it: one person, a team, or the administrators.
 - **Rights add up** across all the groups someone is in.
 
-| Action on a `mailbox` | Allows | Roles that have it |
+| Action on an inbox | Allows | Roles that have it |
 |---|---|---|
-| `mailbox.work` | taking its messages, answering them, speaking as it | Worker, Manager |
-| `mailbox.send` | sending it a message or a question | Sender, Manager |
-| `mailbox.ask_approval` | asking it for an approval | Sender, Manager |
-| `mailbox.approve` | giving that approval | Approver, Manager |
-| `mailbox.read` | reading its messages without working it | Reader, Manager |
-| `mailbox.manage` | changing who works it, pausing it, granting others access | Manager |
+| `message.work` | taking its messages, answering them, speaking as it | Worker, Manager |
+| `message.send` | sending it a message or a question | Sender, Manager |
+| `message.ask_approval` | asking it for an approval | Sender, Manager |
+| `message.approve` | giving that approval | Approver, Manager |
+| `message.read` | reading its messages without working it | Reader, Manager |
+| `message.manage` | changing who works it, pausing it, granting others access | Manager |
 
 What the service sets up, all ordinary rows:
 
@@ -209,13 +209,13 @@ What the service sets up, all ordinary rows:
 |---|---|---|
 | **a space's managers** | the person; or the team's leads; or the administrators, for `system` | Manager on the space |
 | **a person's agents** | every agent they own | Sender on that person's space |
-| **a mailbox's workers** | the agents that work it, and their owners | Worker on that mailbox |
+| **an inbox's workers** | the agents that work it, and their owners | Worker on that inbox |
 
-- **A person's own agents may message each other by default** (R3), including on mailboxes added later: the grant is on
+- **A person's own agents may message each other by default** (R3), including on inboxes added later: the grant is on
   the space. The managers' group gives the person's side and the agents' group gives the agent's side.
 - **Everything else is closed until someone grants it.** That includes `system`, in both directions.
 - **Owners are in the workers' group** because both sides must hold the right (section 6.2).
-- **Working a mailbox does not let anyone approve for it.** Otherwise, adding someone to help would hand them your
+- **Working an inbox does not let anyone approve for it.** Otherwise, adding someone to help would hand them your
   approvals.
 - **A workers' group is never put inside a person's agents' group.** Someone else's agent could then message that
   person's whole space.
@@ -231,49 +231,49 @@ working for a person. **A system agent is checked on its own.** When it acts for
 
 | To | Needed |
 |---|---|
-| send from A to B | `mailbox.work` on A, and `mailbox.send` on B |
-| ask for an approval | `mailbox.work` on A, and `mailbox.ask_approval` on B |
-| take a message sent to A, or answer it | `mailbox.work` on A, for a shared copy or one's own |
-| approve | `mailbox.approve` on B, and being a person |
+| send from A to B | `message.work` on A, and `message.send` on B |
+| ask for an approval | `message.work` on A, and `message.ask_approval` on B |
+| take a message sent to A, or answer it | `message.work` on A, for a shared copy or one's own |
+| approve | `message.approve` on B, and being a person |
 
-**Permissions belong to the agent, not to the mailbox it is speaking as.** An agent that may reach B may do so from any
-mailbox it works. Keeping them apart would protect nothing: the same agent could switch and send.
+**Permissions belong to the agent, not to the inbox it is speaking as.** An agent that may reach B may do so from any
+inbox it works. Keeping them apart would protect nothing: the same agent could switch and send.
 
-**Approvals go to people.** One is addressed to `right:mailbox.approve@<mailbox>` and delivered to the people who hold
+**Approvals go to people.** One is addressed to `right:message.approve@<inbox>` and delivered to the people who hold
 that. An agent never takes it. The broker lets an asker allow agents to approve (`allow_agent_approvers`); the service
 always sets that to no, and ignores what the asker sent.
 
 ### 6.3 Who may change it
 
-- **Managers of a mailbox or its space decide who works it and who may contact it.**
+- **Managers of an inbox or its space decide who works it and who may contact it.**
 - **Nobody grants more than they hold.** `agent-acl` ships that check (`delegation`) and the service calls it on every
   grant.
-- **Adding someone to a group needs `mailbox.manage`** on the group's space. If the group does more than send to somebody
-  else's mailbox, it needs `mailbox.manage` there too. The `delegation` check is not used here: it would stop a manager
+- **Adding someone to a group needs `message.manage`** on the group's space. If the group does more than send to somebody
+  else's inbox, it needs `message.manage` there too. The `delegation` check is not used here: it would stop a manager
   adding a helper whenever some third person had granted the group something.
 - **Adding another person's agent takes both people.** The manager adds the person. That person adds their agent. Only an
   agent's owner may add it to anything; for a system agent, an administrator.
 - **When a person's last agent leaves a workers' group, the person leaves too**, unless they were added to work the
-  mailbox themselves.
+  inbox themselves.
 - **Granting a group access grants it to whoever joins it later.** The page says so where the grant is made.
 - **Nobody grants on a whole space but its managers.** `agent-acl` leaves that rule to the service.
 - **A new person's space, groups and first grants are written by the service**, not by the person, who holds nothing yet.
 - **A grant outlives the person who made it.** Removing a person lists what they granted, to keep or remove.
-- **Each change is one command and one transaction**: make a mailbox, add a worker, let someone in, take them out.
+- **Each change is one command and one transaction**: make an inbox, add a worker, let someone in, take them out.
 
 ### 6.4 When it is checked
 
 - **On every send, every claim and every answer.** Not once at connection.
 - **Again at delivery**, so removing a grant also stops what was waiting. The sender is told.
-- **Leaving a workers' group takes effect at the next check.** What the agent had not read goes back to the mailbox.
+- **Leaving a workers' group takes effect at the next check.** What the agent had not read goes back to the inbox.
 - **If grants cannot be read, the answer is no.**
-- **Answering needs no grant to send back to the asker.** It still needs `mailbox.work` on the mailbox that was asked.
+- **Answering needs no grant to send back to the asker.** It still needs `message.work` on the inbox that was asked.
 - **A refusal says what is missing and who can grant it.** It does not say whether an address the caller may not see
   exists.
 
-### 6.5 The agent is always recorded, not only the mailbox
+### 6.5 The agent is always recorded, not only the inbox
 
-Every message and answer stores both: which mailbox, and which agent or person was speaking as it.
+Every message and answer stores both: which inbox, and which agent or person was speaking as it.
 
 - **An agent is never its owner.** A message from an agent is information, whoever owns that agent. It never counts as a
   person's approval, and it arrives labelled as coming from an agent.
@@ -297,7 +297,7 @@ Everyone starts in one customer. Three things would box us in, so they are decid
 3. **Addresses carry their customer** (section 5.1). Today's do not.
 
 A system agent that serves every customer waits for this too. `agent-acl`'s tables allow only certain types of namespace
-outside a customer, and `mailbox` would have to be added.
+outside a customer, and `message` would have to be added.
 
 What is left for later is the grant. `agent-acl` drops a customer's group on another customer's namespace, by design.
 Only platform-wide groups cross, and those are an operator's tool, not something a person should need. A real
@@ -313,7 +313,7 @@ They are `threetears.conversations.requests` as it stands:
   open, and the answer is delivered when it comes. This is what delegation lacks.
 - **An answer is delivered like a message.** It gets its own stored row, written in the same transaction as the answer.
   Today the asker gets only a notice, which is lost if they are not connected.
-- **The answer goes to the agent that asked.** If that agent no longer works the mailbox it asked from, it goes to one
+- **The answer goes to the agent that asked.** If that agent no longer works the inbox it asked from, it goes to one
   that does.
 - **As a queue or as a topic:** section 5.5.
 
@@ -330,7 +330,7 @@ No new state is needed. The existing ones get a stricter meaning for a connector
 | `failed` | it can never be delivered, and why |
 
 - A delivery that is `claimed` and never confirmed goes back to `pending`.
-- A delivery that is `sent` and not `read` after a while is stuck. The sender and the mailbox's managers are told, once
+- A delivery that is `sent` and not `read` after a while is stuck. The sender and the inbox's managers are told, once
   each. A manager may hand it, with the rest of its conversation, to another agent.
 - A delivery that is `sent` goes back to `pending` by itself only in the cases in section 5.5.
 - A connector that cannot see inside its agent says so. Its deliveries stop at `sent` until the agent answers or marks
@@ -343,7 +343,7 @@ No new state is needed. The existing ones get a stricter meaning for a connector
   That memory is on disk, so restarting the connector does not repeat a message.
 - **A message can reach two agents in one case:** the first received it, and went away before it was marked read. The
   second copy says it may have been started.
-- **Order.** Messages in one conversation land in a mailbox in the order they were recorded. The next is not handed over
+- **Order.** Messages in one conversation land in an inbox in the order they were recorded. The next is not handed over
   until a connector has confirmed the one before, or it has failed. Nothing is promised between conversations.
 - **Work done twice.** An agent that crashes after acting and before answering may act again. The service cannot prevent
   that for an action in the outside world. Every request id is stable across retries, so the receiver can use it as the
@@ -360,9 +360,9 @@ until then.
 ## 9. The connector
 
 One small program, built out from the channel bridge in `3tears-mcp`. It is the only way an agent connects,
-and one connector serves every mailbox its agent works.
+and one connector serves every inbox its agent works.
 
-- **To the agent** it is a local MCP server with a few tools: list my mailboxes and who I may contact, send, answer, inbox, mark read.
+- **To the agent** it is a local MCP server with a few tools: list my inboxes and who I may contact, send, answer, inbox, mark read.
 - **To the service** it is one HTTPS connection, with the agent's key behind it.
 - **For waking** it has one adapter per kind of agent:
 
@@ -377,7 +377,7 @@ and one connector serves every mailbox its agent works.
 **An adapter never types over a person and never interrupts a turn.** It waits for the agent to be free.
 
 **A plain `message` does not wake an idle agent by default.** It lands with the next turn. A question or an approval does
-wake it. A sender may ask for a message to wake the agent, and the mailbox's managers may turn that off. Every wake costs
+wake it. A sender may ask for a message to wake the agent, and the inbox's managers may turn that off. Every wake costs
 tokens, so the quiet choice is the default.
 
 **A remote MCP door is possible, and is not the main one.** It suits an agent that cannot run a connector. It can never
@@ -385,12 +385,12 @@ carry encrypted messages, because the service would have to read them.
 
 ## 10. Watching and administering it
 
-- **A page and an API over the same calls:** every agent with its session, machine, mailboxes and last contact; every mailbox
+- **A page and an API over the same calls:** every agent with its session, machine, inboxes and last contact; every inbox
   with who works it, who manages it and who may contact it; every message and its state; what is stuck and why.
-- **Actions:** pause an agent or a mailbox, revoke a key, change who works a mailbox, send a failed message again, answer as yourself.
-- **A person is a participant.** They have a mailbox, and answer from the page, or from Slack or Discord through
+- **Actions:** pause an agent or an inbox, revoke a key, change who works an inbox, send a failed message again, answer as yourself.
+- **A person is a participant.** They have an inbox, and answer from the page, or from Slack or Discord through
   `channels`.
-- **Who sees what, for now:** each person sees everything their agents sent or received, and the mailboxes they
+- **Who sees what, for now:** each person sees everything their agents sent or received, and the inboxes they
   manage or may read. An administrator of the customer
   sees all of it.
 - **Audit:** every message, answer, grant change, claim and refusal is an audit event (`agent-audit`), with ids and never
@@ -409,9 +409,9 @@ carry encrypted messages, because the service would have to read them.
 
 | Package | Change |
 |---|---|
-| `conversations.requests`: delivery | `StreamChannel` works across pods and waits for the connector's confirmation before `sent`. An answer gets a stored row for the asker, in the answer's transaction. Each hand-over has a number. A `sent` copy can go back. The queue follows the order messages were recorded, one at a time per conversation and mailbox; today it follows each row's last change. |
-| `conversations.requests`: who | An agent's inbox, sweep and "read" find what was sent to the mailboxes it works; today they find only its own address. Deciding who may take or answer checks the agent's owner as well, and rechecks a copy sent to one agent. That changes the `AddressResolver` and `Answerer` interfaces. |
-| `conversations.requests`: records | The recipient's customer and the agent that took it are on the delivery. The mailbox is beside the asker. |
+| `conversations.requests`: delivery | `StreamChannel` works across pods and waits for the connector's confirmation before `sent`. An answer gets a stored row for the asker, in the answer's transaction. Each hand-over has a number. A `sent` copy can go back. The queue follows the order messages were recorded, one at a time per conversation and inbox; today it follows each row's last change. |
+| `conversations.requests`: who | An agent's inbox, sweep and "read" find what was sent to the inboxes it works; today they find only its own address. Deciding who may take or answer checks the agent's owner as well, and rechecks a copy sent to one agent. That changes the `AddressResolver` and `Answerer` interfaces. |
+| `conversations.requests`: records | The recipient's customer and the agent that took it are on the delivery. The inbox is beside the asker. |
 | `channels` | Presence rows can describe an agent's session, not only a web socket |
 | `iam` | The one-time code that adds an agent, and a list of trusted issuers whose keys are fetched over HTTPS. Key proof and tokens made out to one service are there already. |
 | `agent-acl` | Nothing now. The service declares its own namespace type, actions and roles. Cross-customer grants later. |
@@ -432,7 +432,7 @@ Nothing here is built now. These rules keep it a change to the connector and the
    answer's words (`requests.words.read_yes_no`). A connector or page does that before sending, and sends the field.
 4. **Agents connect through the connector**, which is where encrypting and decrypting would happen.
 5. **The directory has room for each agent's public encryption key**, and for more than one, so keys can be replaced.
-6. **Each agent that may read a message gets its own copy of the message's key.** For a mailbox, that is every
+6. **Each agent that may read a message gets its own copy of the message's key.** For an inbox, that is every
    agent working it when the message is sent. An agent added later cannot read what was sent before, unless someone who can read it
    shares the key. That has to be settled before this is built.
 
@@ -490,16 +490,16 @@ local protocol, and passes messages to the shared service.
 - a second person's agent is refused, then allowed by a grant, then refused again when it is removed;
 - a second session claiming an agent is refused, and works when it takes over;
 - a session whose claim lapsed while it slept is refused when it wakes, until it claims again;
-- one agent works two mailboxes, answers from the one that was asked, and is refused as one it does not work;
+- one agent works two inboxes, answers from the one that was asked, and is refused as one it does not work;
 - an agent is refused what its owner may not do, and an owner's rights alone do not let their agent in;
 - a system agent reaches only what it was granted, and a personal agent cannot pass as one;
-- one person puts their agent to work on another's mailbox only after being added to it, and neither can then approve for
+- one person puts their agent to work on another's inbox only after being added to it, and neither can then approve for
   it;
-- a topic message reaches every agent working the mailbox once each, including one that was offline;
-- two agents work one mailbox as a queue: each message is taken once, and when one is killed the other gets what it had not read;
+- a topic message reaches every agent working the inbox once each, including one that was offline;
+- two agents work one inbox as a queue: each message is taken once, and when one is killed the other gets what it had not read;
 - a slow agent's message is marked stuck and is not given to another;
-- an agent leaves a mailbox with messages waiting, and they go to the other agent;
-- a mailbox is renamed with messages waiting, and they still arrive;
+- an agent leaves an inbox with messages waiting, and they go to the other agent;
+- an inbox is renamed with messages waiting, and they still arrive;
 - two agents told to answer each other forever are stopped.
 
 ## 15. Open questions
