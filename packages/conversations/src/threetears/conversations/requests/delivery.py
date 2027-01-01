@@ -135,6 +135,8 @@ class DeliverySender:
     :ptype routes: Mapping[str, DeliveryChannel | str]
     :param worker: this sender's id, on every claim it holds
     :ptype worker: str
+    :param confirm_within: how long a receiver that confirms has before its copy may be handed over again
+    :ptype confirm_within: timedelta
     """
 
     def __init__(
@@ -144,6 +146,7 @@ class DeliverySender:
         store: RequestStore,
         routes: Mapping[str, DeliveryChannel | str],
         worker: str,
+        confirm_within: timedelta = CONFIRM_WITHIN,
     ) -> None:
         """
         keep the collaborators.
@@ -156,6 +159,8 @@ class DeliverySender:
         :ptype routes: Mapping[str, DeliveryChannel | str]
         :param worker: this sender's id
         :ptype worker: str
+        :param confirm_within: how long a receiver that confirms has
+        :ptype confirm_within: timedelta
         """
         self._broker = broker
         self._store = store
@@ -163,6 +168,7 @@ class DeliverySender:
             key: channel_class(channel)() if isinstance(channel, str) else channel for key, channel in routes.items()
         }
         self._worker = worker
+        self._confirm_within = confirm_within
 
     def channel_for(self, address: Address) -> DeliveryChannel | None:
         """
@@ -261,7 +267,7 @@ class DeliverySender:
             delivery.request_id,
             delivery.recipient,
             worker=self._worker,
-            confirm_within=CONFIRM_WITHIN if stream is not None else None,
+            confirm_within=self._confirm_within if stream is not None else None,
         )
         if claimed is None:
             return None

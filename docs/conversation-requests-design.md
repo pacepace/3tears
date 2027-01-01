@@ -406,13 +406,35 @@ records `mark_sent(channel=...)`; nobody there or a failed send releases the row
 read later (a chat agent reads other agents' notes at the start of its next turn): its send returns
 true, the row stays `sent`, and `broker.unread(customer, recipient)` (`RequestStore.unread_deliveries`)
 is that recipient's inbox, each row with its request; `mark_read` takes one out. A request settled before its row went is not sent. An agent
-that asked gets a `Notice` through its own channel when its request is answered or settles. A
-channel is a class with `name`, `send` and `notify`, registered by name with `register_channel`
+that asked gets a `Notice` through its own channel when its request is answered or settles. That
+notice is live only, unless the app names the asker in `RequestBroker(stores_notices_for=...)`: what it is
+told is then a message recorded in the answer's own transaction, delivered as any other, so an asker who was
+away finds it on return. A channel is a class with `name`, `send` and `notify`, registered by name with `register_channel`
 like a policy. The built-in `StreamChannel` pushes to an agent that follows its own event stream:
-`requests.stream.stream_app` is its HTTP door (server-sent events; opening it sweeps the caller's
-pending rows; `POST .../read` calls `mark_read`), behind the app's own key check. A Claude Code
+`requests.stream.stream_app` is its HTTP door (server-sent events; `POST .../received` confirms one,
+`POST .../read` calls `mark_read`), behind the app's own key check. A Claude Code
 session follows the stream through `threetears-mcp channel` (3tears-mcp's stdio channel bridge),
 which turns each event into one `notifications/claude/channel`.
+
+#### The stream across pods
+
+Any number of pods may serve the stream. What holds then:
+
+- **The pod holding the recipient's stream delivers.** It alone claims that recipient's rows. A pod without the
+  stream leaves them `pending` and where they are in line.
+- **It is told by the collection.** Every write of a delivery row already tells every pod which row changed, and its key
+  names the recipient. `sender.follow_rows(registry)` has the stream look when one of its rows changes. The message
+  carries the row's key and status, never words. An open stream also looks as it opens and every 30 seconds, so a lost
+  message costs time and never a delivery.
+- **The receiver confirms.** One that opens the stream with `X-Confirm-Receipt: yes` gets a `delivery_id` and a
+  `handover` number with each event, and posts both to `.../received`. The row is `claimed` until then, and `sent` after. A
+  claim not confirmed in 30 seconds may be taken by any pod, under the next hand-over number, and a confirmation
+  with an old number is refused (409). A receiver may so be given a message twice: it drops the repeat and confirms it.
+  One that does not ask to confirm has each row marked `sent` as it is pushed.
+- **A conversation goes in order, one at a time.** The next message of a conversation waits until the one before it is
+  sent or has failed. Messages of different conversations, or of none, do not wait for each other. Order is by the time the
+  recording pod stamped, so two pods' clocks decide between messages recorded at nearly the same moment.
+- **An app's own channel is not changed by any of this.** It is sent to, released and swept as above.
 
 ### 6.3 Answer and resolve
 

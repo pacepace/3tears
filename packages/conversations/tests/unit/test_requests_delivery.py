@@ -508,3 +508,47 @@ class TestStreamDoor:
         assert [await received(body["handover"]), await received(body["handover"])] == [200, 200]
         assert (await _row(store, asked)).status is DeliveryStatus.SENT
         assert [await received(None), await received("x")] == [422, 422]
+
+
+class _Sealed(dict[str, Any]):
+    """a payload that fails whoever reads the words in it."""
+
+    def __getitem__(self, key: str) -> Any:
+        raise AssertionError(f"something read a request's {key!r}")
+
+    def get(self, key: str, default: Any = None) -> Any:
+        raise AssertionError(f"something read a request's {key!r}")
+
+
+class TestTheWordsStaySealed:
+    async def test_routing_order_and_audit_never_read_them(self) -> None:
+        """only a channel, making the body, opens a request's words: so they can be encrypted for the receiver."""
+        audited: list[Any] = []
+
+        class _Audit:
+            async def emit(self, event: Any) -> None:
+                audited.append(event)
+
+        channel = _Channel()
+        store = MemoryRequestStore()
+        broker = RequestBroker(
+            store=store,
+            resolver=StaticAddressResolver(),
+            verifier=SessionVerifier(),
+            audit=_Audit(),
+            legacy_events=False,
+        )
+        sender = DeliverySender(broker=broker, store=store, routes={"agent": channel}, worker="pod-a")
+        talk = UUID("01930000-0000-7000-8003-0000000000ca")
+        channel.there = False
+        built = [await broker.record(_note("the secret words", talk)) for _ in range(2)]
+        sealed = [replace(request, payload=_Sealed()) for request in built]
+        for request in sealed:
+            await store.replace(request, expected=request.version)
+        channel.there = True
+        ready = await broker.ready(_HELPER)
+        assert [request.request_id for request, _ in ready] == [built[0].request_id]
+        assert len(await sender.sweep()) == 2 and len(channel.sent) == 2
+        assert audited and "secret" not in repr(audited)
+        with pytest.raises(AssertionError, match="something read"):
+            delivery_body(*channel.sent[0])

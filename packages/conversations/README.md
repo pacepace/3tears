@@ -43,20 +43,40 @@ people, agents, ACL groups or holders of a right. `RequestBroker` records a requ
 each recipient, takes answers from those allowed to give them, settles it through a pluggable policy
 (`any`, `all`, `n_of`, or a registered `RequestPolicy`), and returns the value to resume the consumer's
 own graph with (`Command(resume=...)`). A tool gate is the stock LangChain `HumanInTheLoopMiddleware`
-(`interrupt_on_for`); a paused turn is recorded with `record_pause`.
+(`interrupt_on_for`); a paused turn is
+recorded with the interrupt's id, so its answer resumes that turn.
 
 ```python
 from threetears.conversations.requests import (
-    RequestBroker, SessionVerifier, StaticAddressResolver, record_pause, register_requests,
+    NewRequest, RequestBroker, RequestKind, SessionVerifier, register_requests,
 )
 
 register_requests(runner)  # the request tables, in the agent scope by default
-broker = RequestBroker(store=store, resolver=StaticAddressResolver(), verifier=SessionVerifier())
-recorded = await record_pause(broker, graph, config, customer_id=..., asker=..., tools=tools, default_to=...)
-result = await broker.answer(customer_id, recorded[0].request_id, answerer, text="yes")
+broker = RequestBroker(store=store, resolver=my_address_resolver, verifier=SessionVerifier())
+request = await broker.record(NewRequest(
+    customer_id=..., kind=RequestKind.APPROVAL, asker=..., to=[...], payload=hitl_request, interrupt_id=...,
+))
+result = await broker.answer(customer_id, request.request_id, answerer, text="yes")
 if result.resume is not None:
     await graph.ainvoke(Command(resume=result.resume), config)
 ```
+
+An agent follows its requests on a stream, from whichever pod it reaches:
+
+```python
+from threetears.conversations.requests import DeliverySender, RequestBroker, StreamChannel, stream_app
+
+broker = RequestBroker(..., stores_notices_for=lambda asker: asker.is_agent)  # answers wait for an agent who is away
+stream = StreamChannel()
+sender = DeliverySender(broker=broker, store=store, routes={"agent": stream}, worker=pod_name)
+broker.add_listener(sender)
+await registry.start_invalidation_listener(nats)
+sender.follow_rows(registry)  # hear of requests recorded in other pods
+app.mount("/requests/stream", stream_app(channel=stream, sender=sender, broker=broker, authenticate=check_key))
+```
+
+Each message is delivered in its conversation's order and is `sent` once the receiver confirms it
+([how](../../docs/conversation-requests-design.md#the-stream-across-pods)).
 
 The design and the migration paths for existing brokers and asks tables:
 [docs/conversation-requests-design.md](../../docs/conversation-requests-design.md).
