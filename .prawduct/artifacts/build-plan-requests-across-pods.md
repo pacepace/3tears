@@ -101,11 +101,10 @@ NATS stopped and started loses nothing; a full queue drops nothing, because an u
 
 **Deliverables:**
 
-- Table `conversation_request_notices`, a collection: one row per request for its asker, with a delivery's states.
-- When a request an agent asked is answered, settles, expires or is withdrawn, its notice row is set to `pending` in the
-  same transaction as that change, including inside a caller's own (`within=`).
-- It is delivered like a request: wake, claim, confirm, lapse. Its words are built from the request and its answers when it
-  is sent, so a second answer before the first was confirmed is carried too and never lost.
+- When a request an agent asked is answered, settles or runs out, what the asker is told is recorded as an ordinary
+  message to it, in the same transaction as that change, including inside a caller's own (`within=`). No table of its own:
+  it is claimed, ordered, confirmed and read exactly as any other message.
+- Each answer is its own message, so two quick answers are two messages and neither is lost.
 - The app says which askers this is for. The default is none, so an app whose own channel carries answers sees no change.
 
 **Done when:** an answer given while the asker is away arrives on its return; a rolled-back caller transaction leaves no

@@ -44,7 +44,8 @@ how the store's guarantees are met here:
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import AsyncIterator, Collection, Iterable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from typing import Any, Final
@@ -64,7 +65,13 @@ from threetears.conversations.requests.model import (
     RequestKind,
     RequestStatus,
 )
-from threetears.conversations.requests.store import DuplicatePendingError, StaleRequestError, duplicate_pending
+from threetears.conversations.requests.store import (
+    ConversationGate,
+    DuplicatePendingError,
+    StaleRequestError,
+    StoredNotice,
+    duplicate_pending,
+)
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.flush import WriteBuffer
 from threetears.core.collections.registry import CollectionRegistry
@@ -105,6 +112,10 @@ ANSWERS_TABLE: Final[str] = "conversation_request_answers"
 
 #: the delivery ledger table.
 DELIVERIES_TABLE: Final[str] = "conversation_request_deliveries"
+
+#: the waiting rows :meth:`CollectionRequestStore.ready_deliveries` reads a statement. a recipient rarely has more
+#: waiting; a conversation with more held back is read past a page at a time, so it never hides another's rows
+READY_PAGE: Final[int] = 200
 
 #: the partial unique index that keeps one pending, unclosed request per ``(customer_id, dedupe_key)`` (v005).
 PENDING_DEDUPE_INDEX: Final[str] = "uq_conv_requests_unclosed_dedupe"
@@ -341,14 +352,27 @@ class RequestDeliveriesCollection(_RequestCollectionBase):
             Column("failure", STRING_TYPE, nullable=True),
             Column("date_created", DATETIMETZ_TYPE, immutable=True),
             Column("date_updated", DATETIMETZ_TYPE),
+            Column("conversation_id", UUID_TYPE, nullable=True, immutable=True),  # v006
+            Column("handover", INT_TYPE, server_default="0"),  # v006
+            Column("confirm_by", DATETIMETZ_TYPE, nullable=True),  # v006
         ],
         cas_column="date_updated",
+        # a pod hearing that a row changed knows from it whether there is anything for its recipient's stream to do
+        invalidation_columns=("status",),
         indexes=(
             SchemaIndex("idx_conv_request_deliveries_claimed", "status", "claimed_by"),
             SchemaIndex("idx_conv_request_deliveries_pending", "status", "date_updated"),  # v003
             SchemaIndex(
                 "idx_conv_request_deliveries_unread", "customer_id", "recipient", "status", "date_sent"
             ),  # v003
+            SchemaIndex(
+                "idx_conv_request_deliveries_waiting",
+                "recipient",
+                "date_created",
+                "customer_id",
+                "request_id",
+                where="status IN ('pending', 'claimed')",
+            ),  # v006
         ),
         l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
@@ -529,7 +553,7 @@ def _answer_of(row: dict[str, Any]) -> Answer:
     )
 
 
-def _delivery_row(delivery: Delivery, date_created: datetime) -> dict[str, Any]:
+def _delivery_row(delivery: Delivery, *, date_created: datetime, conversation_id: UUID | None) -> dict[str, Any]:
     """
     a delivery as its table row.
 
@@ -537,6 +561,8 @@ def _delivery_row(delivery: Delivery, date_created: datetime) -> dict[str, Any]:
     :ptype delivery: Delivery
     :param date_created: when the row was first written
     :ptype date_created: datetime
+    :param conversation_id: the request's conversation
+    :ptype conversation_id: UUID | None
     :return: the row
     :rtype: dict[str, Any]
     """
@@ -553,6 +579,9 @@ def _delivery_row(delivery: Delivery, date_created: datetime) -> dict[str, Any]:
         "failure": delivery.failure,
         "date_created": date_created,
         "date_updated": delivery.version,
+        "conversation_id": conversation_id,
+        "handover": delivery.handover,
+        "confirm_by": delivery.confirm_by,
     }
 
 
@@ -577,6 +606,8 @@ def _delivery_of(row: dict[str, Any]) -> Delivery:
         date_read=row.get("date_read"),
         failure=row.get("failure"),
         version=row["date_updated"],
+        handover=int(row.get("handover") or 0),
+        confirm_by=row.get("confirm_by"),
     )
 
 
@@ -663,14 +694,27 @@ class CollectionRequestStore:
         if taken is not None:
             raise StaleRequestError(f"request {request.request_id} exists")
         try:
-            if conn is None:
-                async with self._requests.required_l3_pool.acquire() as own, CallerTransaction(own):
-                    await self._write_new(request, deliveries, conn=own)
-            else:
-                async with CallerTransaction(conn):
-                    await self._write_new(request, deliveries, conn=conn)
+            async with self._together(conn) as joined:
+                await self._write_new(request, deliveries, conn=joined)
         except asyncpg.UniqueViolationError as exc:
             raise await self._held_key(request, exc, conn=conn) from exc
+
+    @asynccontextmanager
+    async def _together(self, conn: Any) -> AsyncIterator[Any]:
+        """
+        write several rows, all of them or none: a savepoint of the caller's transaction, or one of the store's own.
+
+        :param conn: the connection of a ``CallerTransaction``, or ``None`` for a connection from the pool
+        :ptype conn: Any
+        :return: the connection to write on
+        :rtype: AsyncIterator[Any]
+        """
+        if conn is not None:
+            async with CallerTransaction(conn):
+                yield conn
+        else:
+            async with self._requests.required_l3_pool.acquire() as own, CallerTransaction(own):
+                yield own
 
     async def _held_key(
         self, request: ConversationRequest, exc: asyncpg.UniqueViolationError, *, conn: Any
@@ -709,7 +753,10 @@ class CollectionRequestStore:
         await self._requests.save_entity(self._requests.create(_request_row(request)), conn=conn)
         for delivery in deliveries:
             await self._deliveries.save_entity(
-                self._deliveries.create(_delivery_row(delivery, request.date_created)), conn=conn
+                self._deliveries.create(
+                    _delivery_row(delivery, date_created=request.date_created, conversation_id=request.conversation_id)
+                ),
+                conn=conn,
             )
 
     async def pending_with_key(self, customer_id: UUID, dedupe_key: str, *, conn: Any = None) -> UUID | None:
@@ -767,7 +814,12 @@ class CollectionRequestStore:
         return _request_of(entity.to_dict())
 
     async def replace(
-        self, request: ConversationRequest, *, expected: datetime, conn: Any = None
+        self,
+        request: ConversationRequest,
+        *,
+        expected: datetime,
+        conn: Any = None,
+        notice: StoredNotice | None = None,
     ) -> ConversationRequest:
         """
         compare-and-set one request on ``date_updated``.
@@ -781,6 +833,8 @@ class CollectionRequestStore:
         :ptype expected: datetime
         :param conn: the connection of a ``CallerTransaction`` the write joins, or ``None`` for the pool
         :ptype conn: Any
+        :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
+        :ptype notice: StoredNotice | None
         :return: the stored request
         :rtype: ConversationRequest
         :raises DuplicatePendingError: when it leaves the request pending while another pending request holds its
@@ -790,16 +844,18 @@ class CollectionRequestStore:
         row = _request_row(request)
         keyed = request.dedupe_key is not None and request.status is RequestStatus.PENDING and not request.is_closed
         try:
-            if conn is None or not keyed:
+            if notice is None and (conn is None or not keyed):
                 version = await self._fenced_save(self._requests, row, expected, conn=conn)
             else:
-                async with CallerTransaction(conn):
-                    version = await self._fenced_save(self._requests, row, expected, conn=conn)
+                async with self._together(conn) as joined:
+                    version = await self._fenced_save(self._requests, row, expected, conn=joined)
+                    if notice is not None:
+                        await self._write_new(notice.request, notice.deliveries, conn=joined)
         except asyncpg.UniqueViolationError as exc:
             raise await self._held_key(request, exc, conn=conn) from exc
         return replace(request, version=version)
 
-    async def add_answer(self, answer: Answer, *, conn: Any = None) -> bool:
+    async def add_answer(self, answer: Answer, *, conn: Any = None, notice: StoredNotice | None = None) -> bool:
         """
         store an answer once per answerer per revision.
 
@@ -810,6 +866,8 @@ class CollectionRequestStore:
         :ptype answer: Answer
         :param conn: the connection of a ``CallerTransaction`` the write joins, or ``None`` for the pool
         :ptype conn: Any
+        :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
+        :ptype notice: StoredNotice | None
         :return: whether this answer was the one stored
         :rtype: bool
         """
@@ -824,11 +882,13 @@ class CollectionRequestStore:
             return False
         entity = self._answers.create(_answer_row(replace(answer, answer_id=answer_id)))
         try:
-            if conn is None:
+            if conn is None and notice is None:
                 await self._answers.save_entity(entity)
             else:
-                async with CallerTransaction(conn):
-                    await self._answers.save_entity(entity, conn=conn)
+                async with self._together(conn) as joined:
+                    await self._answers.save_entity(entity, conn=joined)
+                    if notice is not None:
+                        await self._write_new(notice.request, notice.deliveries, conn=joined)
         except asyncpg.UniqueViolationError:
             # the same answerer's other answer landed between the read and this insert
             return False
@@ -891,7 +951,8 @@ class CollectionRequestStore:
         current = await self._deliveries.get((delivery.customer_id, delivery.request_id, str(delivery.recipient)))
         if current is None:
             raise StaleRequestError(f"delivery {delivery.request_id}/{delivery.recipient} is gone")
-        row = _delivery_row(delivery, current.to_dict()["date_created"])
+        held = current.to_dict()
+        row = _delivery_row(delivery, date_created=held["date_created"], conversation_id=held.get("conversation_id"))
         version = await self._fenced_save(self._deliveries, row, expected)
         return replace(delivery, version=version)
 
@@ -1007,7 +1068,12 @@ class CollectionRequestStore:
         return [_delivery_of(row) for row in self._deliveries.coerced(rows)]
 
     async def pending_deliveries(
-        self, *, limit: int, recipient: Address | None = None, routed: Collection[str] | None = None
+        self,
+        *,
+        limit: int,
+        recipient: Address | None = None,
+        routed: Collection[str] | None = None,
+        besides: Collection[str] = (),
     ) -> list[Delivery]:
         """
         rows no sender has taken yet, oldest first, read from L3.
@@ -1019,6 +1085,8 @@ class CollectionRequestStore:
         :param routed: only rows for these addresses or address kinds (an address is ``kind:value``), or ``None``
             for any
         :ptype routed: Collection[str] | None
+        :param besides: addresses left out of ``routed``: another path sends theirs
+        :ptype besides: Collection[str]
         :return: the pending rows
         :rtype: list[Delivery]
         """
@@ -1039,7 +1107,8 @@ class CollectionRequestStore:
                     Fragment(
                         '(t."recipient" = ANY($1::text[]) OR split_part(t."recipient", \':\', 1) = ANY($1::text[]))',
                         (sorted(routed),),
-                    )
+                    ),
+                    Fragment('NOT (t."recipient" = ANY($1::text[]))', (sorted(besides),)),
                 ],
                 order=order,
                 limit=limit,
@@ -1064,6 +1133,48 @@ class CollectionRequestStore:
                 limit=limit,
             )
         return [_delivery_of(row) for row in self._deliveries.coerced(page.rows)]
+
+    async def ready_deliveries(self, recipient: Address, *, now: datetime, limit: int) -> list[Delivery]:
+        """
+        one recipient's rows that may be handed over now, in the order they were recorded, read from L3.
+
+        :param recipient: whose rows
+        :ptype recipient: Address
+        :param now: the instant a claim's confirmation time is compared against
+        :ptype now: datetime
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the rows, at most one of a conversation
+        :rtype: list[Delivery]
+        """
+        ready: list[Delivery] = []
+        gate = ConversationGate(now)
+        cursor: str | None = None
+        while True:
+            page = await keyset_page(
+                self._deliveries.required_l3_pool,
+                "conversation_request_deliveries",
+                columns=_DELIVERY_COLUMNS,
+                by={"recipient": str(recipient)},
+                # literals, not parameters: the partial index's predicate is proved from them on every plan
+                where=[Fragment("t.\"status\" IN ('pending', 'claimed')")],
+                order=[
+                    Sort("date_created", cast="timestamptz"),
+                    Sort("customer_id", cast="uuid"),
+                    Sort("request_id", cast="uuid"),
+                ],
+                limit=READY_PAGE,
+                cursor=cursor,
+            )
+            for row in self._deliveries.coerced(page.rows):
+                delivery = _delivery_of(row)
+                if gate.passes(delivery, row.get("conversation_id")):
+                    ready.append(delivery)
+                    if len(ready) >= limit:
+                        return ready
+            cursor = page.next_cursor
+            if cursor is None:
+                return ready
 
     async def unread_deliveries(self, customer_id: UUID, recipient: Address, *, limit: int) -> list[Delivery]:
         """

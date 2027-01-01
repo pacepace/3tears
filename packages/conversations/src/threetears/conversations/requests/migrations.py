@@ -37,6 +37,14 @@ version history:
   moment of the run. its rows are a subset of v004's, so building it can find
   no duplicate v004 let in. both statements are guarded (``IF NOT EXISTS``,
   ``IF EXISTS``), so a second runner, or a rerun, changes nothing.
+- v006 -- deliveries handed over in order and confirmed. ``conversation_id`` is the
+  request's, copied beside its deliveries so one recipient's waiting rows are read and
+  held in order without reading each request; rows already waiting are given theirs, and
+  a row that went is left empty (nothing orders it any more). ``handover`` counts a
+  row's claims for a receiver that confirms and ``confirm_by`` is when such a claim
+  lapses. ``idx_conv_request_deliveries_waiting`` holds waiting rows alone, by recipient
+  in recorded order. additive: an older pod's rows read as hand-over 0 with no
+  conversation, so they are delivered, each on its own.
 
 Forward-only: 3tears migrations do not declare downgrades.
 """
@@ -259,6 +267,39 @@ async def _free_the_key_on_close(store: DataStore) -> None:
     log.info("conversation_requests v005: complete")
 
 
+_HAND_OVER_IN_ORDER_SQL: tuple[str, ...] = (
+    "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS conversation_id UUID",
+    "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS handover INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS confirm_by TIMESTAMPTZ",
+    "UPDATE conversation_request_deliveries AS d SET conversation_id = r.conversation_id "
+    "FROM conversation_requests AS r "
+    "WHERE d.status IN ('pending', 'claimed') AND d.conversation_id IS NULL AND r.conversation_id IS NOT NULL "
+    "AND r.customer_id = d.customer_id AND r.request_id = d.request_id",
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.ready_deliveries\n"
+    "-- plan_test: packages/conversations/tests/integration/test_requests_ready_deliveries.py::test_idx_conv_request_deliveries_waiting\n"
+    "-- reason: one recipient's waiting rows in recorded order, read each time its stream looks, without the rows "
+    "that already went\n"
+    "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_waiting "
+    "ON conversation_request_deliveries (recipient, date_created, customer_id, request_id) "
+    "WHERE status IN ('pending', 'claimed')",
+)
+
+
+async def _hand_over_in_order(store: DataStore) -> None:
+    """
+    add what an ordered, confirmed hand-over needs to the deliveries (v006).
+
+    :param store: DataStore bound to the target schema via search_path
+    :ptype store: DataStore
+    :return: nothing
+    :rtype: None
+    """
+    log.info("conversation_requests v006: deliveries are handed over in order and confirmed")
+    for sql in _HAND_OVER_IN_ORDER_SQL:
+        await store.execute(sql)
+    log.info("conversation_requests v006: complete")
+
+
 async def _create_conversation_request_tables(store: DataStore) -> None:
     """
     create the three request tables and their indexes.
@@ -295,5 +336,6 @@ def register_requests(runner: MigrationRunner, *, scope: MigrationScope = Migrat
     pkg.version(3)(_add_listing_indexes)
     pkg.version(4)(_add_pending_dedupe)
     pkg.version(5)(_free_the_key_on_close)
+    pkg.version(6)(_hand_over_in_order)
     runner.register(pkg)
     return pkg

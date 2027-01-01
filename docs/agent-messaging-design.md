@@ -369,12 +369,28 @@ and one connector serves every inbox its agent works.
 | Kind | How a message lands | Proof it landed |
 |---|---|---|
 | A session run by a control plane that already sends prompts | that control plane's send queue | its transcript |
-| Claude Code on its own | its channel, when the session was started with it; otherwise a hook adds it at the next turn | the agent marks it read |
+| Claude Code on its own | its hooks: see below | the hook that added it |
 | Codex | its app server starts a turn (to be tested) | the turn it started |
 | An agent an app hosts | the app's own turn queue | the turn finishing |
 | Anything else | the agent reads its inbox | the agent marks it read |
 
-**An adapter never types over a person and never interrupts a turn.** It waits for the agent to be free.
+**Claude Code is told through its hooks, and sends through MCP tools.** One plugin installs both, with nothing to add to
+the command that starts a session. From its documentation, January 2027:
+
+| When | Hook | What it does |
+|---|---|---|
+| Claude is working | `PostToolBatch` | adds the message between two steps, without stopping the work |
+| The turn is ending | `Stop` | keeps Claude going when a question or approval is waiting |
+| Claude is idle | a background hook with `asyncRewake` | waits beside the session, and wakes Claude when a message comes |
+| The session starts, or a person types | `SessionStart`, `UserPromptSubmit` | adds what came while it was away |
+
+- A hook may add 10,000 characters. A longer message is announced, and the agent reads it with the `inbox` tool.
+- The documentation says `asyncRewake` wakes Claude. That it wakes a session already sitting idle is **tested first** in
+  step 2.
+- **Claude Code's channels stay as the second way.** They are a preview, an unlisted channel needs a development option at
+  every start, and a message waits for the next turn. Its MCP events are a beta with the same limits.
+
+**An adapter never types over a person and never stops a turn.**
 
 **A plain `message` does not wake an idle agent by default.** It lands with the next turn. A question or an approval does
 wake it. A sender may ask for a message to wake the agent, and the inbox's managers may turn that off. Every wake costs
@@ -508,5 +524,6 @@ local protocol, and passes messages to the shared service.
    when stays.
 2. **What is the service called?** It needs a name for its folder and its commands.
 3. **Can the request tables run on the SQLite store** for a small install?
-4. **Can a hook wake an idle Claude Code session?** If it can, the channel and its start-up option are not needed.
+4. **Does `asyncRewake` wake a Claude Code session that is already idle?** Documented as waking Claude; to be seen on a real
+   one. If it does, the channel and its start-up option are not needed.
 5. **Does Codex let an outside program start a turn in a session a person has open?**

@@ -7,10 +7,15 @@ server-sent event stream, and marks one read.
     app.mount("/api/v1/requests/stream", stream_app(channel=channel, sender=sender, broker=broker,
                                                     authenticate=my_key_check))
 
-- ``GET <mount>`` opens the stream (``text/event-stream``). Opening it sends the caller's pending deliveries
-  (the sender's sweep of that address), so each one is marked ``sent`` as it is pushed. Each delivery is an
-  ``event: delivery`` and each notice an ``event: notice`` (``data:`` the JSON body, ``delivery.delivery_body``
-  / ``notice_body``); an idle stream gets a ``: keep-alive`` comment every heartbeat.
+- ``GET <mount>`` opens the stream (``text/event-stream``) and sends the caller's waiting deliveries, in the order
+  they were recorded and one at a time within a conversation. Each delivery is an ``event: delivery`` and each
+  notice an ``event: notice`` (``data:`` the JSON body, ``delivery.delivery_body`` / ``notice_body``); an idle
+  stream gets a ``: keep-alive`` comment every heartbeat. A caller that sends ``X-Confirm-Receipt: yes`` says when
+  it has each delivery; one that does not has each marked ``sent`` as it is pushed.
+- ``POST <mount>/received`` with ``{"delivery_id": "...", "handover": 1}``, both as the event gave them, says the
+  caller has it: 200, and again 200 when it is said twice; 409 when it was handed over
+  again since. A delivery not confirmed in 30 seconds is sent again, so a caller drops one it already has, and
+  confirms it. Any process may take the confirmation.
 - ``POST <mount>/read`` with ``{"request_id": "..."}`` marks that delivery read.
 
 ``authenticate`` is the app's own check of the caller's headers: it returns the tenant and the caller's
@@ -22,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 from uuid import UUID
 
 from threetears.conversations.requests.model import Address
@@ -38,6 +43,9 @@ log = get_logger(__name__)
 
 #: the app's check of a caller's headers (lower-cased names): (tenant, the caller's address), or ``None``
 Authenticate = Callable[[Mapping[str, str]], Awaitable[tuple[UUID, Address] | None]]
+
+#: the header a caller opens the stream with when it confirms each delivery (``yes``)
+CONFIRM_HEADER: Final = "x-confirm-receipt"
 
 ASGIApp = Callable[
     [dict[str, Any], Callable[[], Awaitable[dict[str, Any]]], Callable[[dict[str, Any]], Awaitable[None]]],
@@ -95,7 +103,7 @@ def stream_app(
 
     :param channel: the stream channel the sender routes agents to
     :ptype channel: StreamChannel
-    :param sender: the sender (opening a stream sweeps the caller's pending deliveries)
+    :param sender: the sender (an open stream has it hand over the caller's waiting deliveries)
     :ptype sender: DeliverySender
     :param broker: the broker (a read is recorded through it)
     :ptype broker: RequestBroker
@@ -133,8 +141,25 @@ def stream_app(
                 {"status": row.status.value} if row is not None else {"detail": "no delivery sent to you"},
             )
             return
+        if method == "POST" and tail == "received":
+            try:
+                said = json.loads(await _body(receive) or b"{}")
+                delivery_id, handover = UUID(str(said.get("delivery_id"))), int(said.get("handover"))
+            except ValueError, AttributeError, TypeError:
+                await _reply(send, 422, {"detail": 'the body is {"delivery_id": "<uuid>", "handover": <number>}'})
+                return
+            row = await broker.confirm_delivery(tenant, delivery_id, address, handover=handover, channel=channel.name)
+            channel.wake(address)  # the next in its conversation may go
+            await _reply(
+                send,
+                200 if row is not None else 409,
+                {"status": row.status.value} if row is not None else {"detail": "not your hand-over, or not any more"},
+            )
+            return
         if method != "GET":
-            await _reply(send, 405, {"detail": "GET follows the stream; POST .../read marks one read"})
+            await _reply(
+                send, 405, {"detail": "GET follows the stream; POST .../received and .../read say how far one got"}
+            )
             return
         await send(
             {
@@ -151,7 +176,8 @@ def stream_app(
         log.info("request stream opened", extra={"address": str(address)})
 
         async def pump() -> None:
-            async for body in channel.follow(address, on_open=lambda: sender.sweep(recipient=address)):
+            confirms = headers.get(CONFIRM_HEADER, "").strip().lower() == "yes"
+            async for body in channel.follow(address, look=lambda: sender.sweep(recipient=address), confirms=confirms):
                 frame = _sse_frame(None if body is None else str(body.get("type", "message")), body)
                 await send({"type": "http.response.body", "body": frame, "more_body": True})
 

@@ -20,7 +20,8 @@ It speaks only what a channel needs, by hand rather than through the MCP SDK: ``
 handshake revision, never 2026-07-28, which Claude Code's MCP client runtime does not register as a channel;
 a request in the 2026-07-28 envelope is refused with the revisions it may use instead), ``ping``, an empty
 ``tools/list``, and the channel notification. It reconnects when the stream drops, backing off, and never
-logs the key. Answering is the app's own MCP tools (the instructions say so); the bridge only carries words in.
+logs the key. It tells the app when it has written each delivery to its client, and drops one it wrote already: the
+app sends again what it was not told arrived. Answering is the app's own MCP tools (the instructions say so); the bridge only carries words in.
 """
 
 from __future__ import annotations
@@ -29,8 +30,9 @@ import asyncio
 import json
 import re
 import sys
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
@@ -59,6 +61,10 @@ _MODERN_META_KEY: Final = "io.modelcontextprotocol/protocolVersion"
 #: JSON-RPC error codes
 _METHOD_NOT_FOUND: Final = -32601
 _UNSUPPORTED_PROTOCOL_VERSION: Final = -32022
+#: the deliveries a bridge remembers writing, to drop one the app sends again
+_REMEMBERED: Final = 1000
+#: seconds a confirmation may take; one that fails is made when the app sends the delivery again
+_CONFIRM_TIMEOUT: Final = 10.0
 #: a tag attribute name Claude Code keeps: letters, digits and underscores
 _IDENTIFIER = re.compile(r"[^A-Za-z0-9_]")
 
@@ -196,6 +202,7 @@ class ChannelBridge:
     instructions: str = DEFAULT_INSTRUCTIONS
     version: str = "1"
     max_backoff: float = 30.0
+    _written: OrderedDict[str, None] = field(default_factory=OrderedDict, init=False, repr=False)
 
     def __repr__(self) -> str:
         """the bridge, without its key."""
@@ -271,7 +278,13 @@ class ChannelBridge:
             while True:
                 try:
                     async with http.stream(
-                        "GET", self.url, headers={"Authorization": f"Bearer {self.key}", "Accept": "text/event-stream"}
+                        "GET",
+                        self.url,
+                        headers={
+                            "Authorization": f"Bearer {self.key}",
+                            "Accept": "text/event-stream",
+                            "X-Confirm-Receipt": "yes",
+                        },
                     ) as response:
                         if response.status_code in (401, 403):
                             log.warning("the request stream refused the key", extra={"status": response.status_code})
@@ -290,7 +303,7 @@ class ChannelBridge:
                             except ValueError:
                                 log.warning("a stream event was not JSON", extra={"event": event})
                                 continue
-                            await write({"jsonrpc": "2.0", "method": _NOTIFICATION, "params": _channel_params(body)})
+                            await self._pass_on(body, write, http)
                 except (httpx.HTTPError, OSError) as exc:
                     log.info(
                         "the request stream dropped; reconnecting", extra={"error": type(exc).__name__, "wait_s": wait}
@@ -300,6 +313,44 @@ class ChannelBridge:
         finally:
             if own:
                 await http.aclose()
+
+    async def _pass_on(self, body: Mapping[str, Any], write: Write, http: httpx.AsyncClient) -> None:
+        """
+        write one event to the client and, when the app waits to hear of it, say it arrived.
+
+        :param body: the event
+        :ptype body: Mapping[str, Any]
+        :param write: how a notification is sent
+        :ptype write: Write
+        :param http: the client the stream is followed with
+        :ptype http: httpx.AsyncClient
+        :return: nothing
+        :rtype: None
+        """
+        handover, delivery_id = body.get("handover"), str(body.get("delivery_id"))
+        if handover is None:  # a live notice, or an app that does not wait to hear
+            await write({"jsonrpc": "2.0", "method": _NOTIFICATION, "params": _channel_params(body)})
+            return
+        if delivery_id not in self._written:
+            await write({"jsonrpc": "2.0", "method": _NOTIFICATION, "params": _channel_params(body)})
+            self._written[delivery_id] = None
+            if len(self._written) > _REMEMBERED:
+                self._written.popitem(last=False)
+        url = httpx.URL(self.url)
+        try:
+            response = await http.post(
+                url.copy_with(path=f"{url.path.rstrip('/')}/received"),
+                json={"delivery_id": delivery_id, "handover": handover},
+                headers={"Authorization": f"Bearer {self.key}"},
+                timeout=_CONFIRM_TIMEOUT,
+            )
+            if not response.is_success:
+                log.info("the app did not take a confirmation", extra={"status": response.status_code})
+        except httpx.HTTPError as exc:
+            log.info(
+                "a confirmation did not get through; the app sends the delivery again",
+                extra={"error": type(exc).__name__},
+            )
 
     async def serve(self, reader: asyncio.StreamReader, write: Write) -> None:
         """

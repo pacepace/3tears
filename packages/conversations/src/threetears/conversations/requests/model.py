@@ -741,6 +741,8 @@ class Delivery:
     :ivar date_read: when it was read
     :ivar failure: why it failed for good
     :ivar version: the CAS fence (``date_updated``)
+    :ivar handover: how many times it was claimed for a receiver that confirms; a confirmation names the one it is for
+    :ivar confirm_by: when a claim that waits for the receiver's confirmation lapses; ``None`` for any other row
     """
 
     customer_id: UUID
@@ -754,3 +756,5 @@ class Delivery:
     date_read: datetime | None
     failure: str | None
     version: datetime
+    handover: int = 0
+    confirm_by: datetime | None = None

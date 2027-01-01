@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Protocol
 from uuid import UUID, uuid7
 
@@ -57,7 +57,7 @@ from threetears.conversations.requests.audit import (
     legacy_requested_event,
     request_event,
 )
-from threetears.conversations.requests.channels import EventKind
+from threetears.conversations.requests.channels import EventKind, Notice, notice_body
 from threetears.conversations.requests.delivery import RequestEvent, RequestListener
 from threetears.conversations.requests.identity import Answerer, AnswererVerifier
 from threetears.conversations.requests.model import (
@@ -78,7 +78,13 @@ from threetears.conversations.requests.model import (
     RequestStatus,
 )
 from threetears.conversations.requests.policies import policy_for
-from threetears.conversations.requests.store import DuplicatePendingError, RequestStore, StaleRequestError
+from threetears.conversations.requests.store import (
+    DuplicatePendingError,
+    RequestStore,
+    StaleRequestError,
+    StoredNotice,
+    may_be_claimed,
+)
 from threetears.conversations.requests.words import read_yes_no
 from threetears.conversations.requests.yolo import YoloLedger, YoloSwitch
 from threetears.core.collections.caller_transaction import CallerTransaction
@@ -118,6 +124,47 @@ def _joined(within: CallerTransaction | None) -> dict[str, Any]:
     :rtype: dict[str, Any]
     """
     return {} if within is None else {"conn": within.conn}
+
+
+def _with_notice(notice: StoredNotice | None) -> dict[str, Any]:
+    """
+    the keyword a store call takes for the asker's notice: absent when there is none, as :func:`_joined` is.
+
+    :param notice: what to store with the write, or ``None``
+    :ptype notice: StoredNotice | None
+    :return: ``{"notice": notice}``, or ``{}``
+    :rtype: dict[str, Any]
+    """
+    return {} if notice is None else {"notice": notice}
+
+
+def _delivery_rows(request: ConversationRequest, now: datetime) -> list[Delivery]:
+    """
+    one pending delivery row for each recipient of a new request.
+
+    :param request: the request
+    :ptype request: ConversationRequest
+    :param now: when it is recorded
+    :ptype now: datetime
+    :return: the rows
+    :rtype: list[Delivery]
+    """
+    return [
+        Delivery(
+            customer_id=request.customer_id,
+            request_id=request.request_id,
+            recipient=recipient.address,
+            status=DeliveryStatus.PENDING,
+            claimed_by=None,
+            channel=None,
+            date_claimed=None,
+            date_sent=None,
+            date_read=None,
+            failure=None,
+            version=now,
+        )
+        for recipient in request.recipients
+    ]
 
 
 def _refused_duplicate(exc: DuplicatePendingError) -> RequestRefused:
@@ -292,6 +339,7 @@ class RequestBroker:
         legacy_events: bool = True,
         clock: Callable[[], datetime] = _now,
         listeners: Sequence[RequestListener] = (),
+        stores_notices_for: Callable[[Address], bool] | None = None,
     ) -> None:
         """
         keep the collaborators.
@@ -312,6 +360,8 @@ class RequestBroker:
         :ptype clock: Callable[[], datetime]
         :param listeners: who hears what happens to each request
         :ptype listeners: Sequence[RequestListener]
+        :param stores_notices_for: which askers are told of answers by a stored message, or ``None`` for none
+        :ptype stores_notices_for: Callable[[Address], bool] | None
         """
         self._store = store
         self._resolver = resolver
@@ -320,6 +370,7 @@ class RequestBroker:
         self._held_runner = held_runner
         self._legacy_events = legacy_events
         self._clock = clock
+        self._stores_notices_for = stores_notices_for
         # replaced whole: an event fanned out to the listeners never sees one join under it
         self._listeners: tuple[RequestListener, ...] = tuple(listeners)
 
@@ -376,22 +427,7 @@ class RequestBroker:
         """
         now = self._clock()
         request = await self._build(new, now)
-        deliveries = [
-            Delivery(
-                customer_id=request.customer_id,
-                request_id=request.request_id,
-                recipient=recipient.address,
-                status=DeliveryStatus.PENDING,
-                claimed_by=None,
-                channel=None,
-                date_claimed=None,
-                date_sent=None,
-                date_read=None,
-                failure=None,
-                version=now,
-            )
-            for recipient in request.recipients
-        ]
+        deliveries = _delivery_rows(request, now)
         try:
             await self._store.insert(request, deliveries, **_joined(within))
         except DuplicatePendingError as exc:
@@ -712,7 +748,8 @@ class RequestBroker:
             revision=request.revision,
             details=dict(details or {}),
         )
-        if not await self._store.add_answer(answer, **_joined(within)):
+        notice = await self._notice("answered", request, now=now, by=answerer.address, answer=answer)
+        if not await self._store.add_answer(answer, **_joined(within), **_with_notice(notice)):
             raise RequestRefused("already_answered", f"{answerer.address} has answered this request")
         first = normalized_decisions[0].get("type") if normalized_decisions else None
 
@@ -726,7 +763,9 @@ class RequestBroker:
                     decision=str(first) if first is not None else None,
                 )
             )
-            await self._announce(RequestEvent(kind="answered", request=request, answer=answer, by=answerer.address))
+            await self._announce(
+                RequestEvent(kind="answered", request=request, answer=answer, by=answerer.address, notice=notice)
+            )
 
         await _once_committed(within, announce)
         return await self._settle(customer_id, request_id, answer, within=within)
@@ -873,14 +912,19 @@ class RequestBroker:
                 date_settled=now,
                 version=now,
             )
+            notice = await self._notice("settled", changed, now=now, by=answer.answerer, answer=answer)
             try:
-                stored = await self._store.replace(changed, expected=request.version, **_joined(within))
+                stored = await self._store.replace(
+                    changed, expected=request.version, **_joined(within), **_with_notice(notice)
+                )
             except StaleRequestError:
                 log.info("a request changed while it settled; deciding again", extra={"request_id": str(request_id)})
                 continue
 
-            async def announce(stored: ConversationRequest = stored, now: datetime = now) -> None:
-                await self._after_settled(stored, by=answer.answerer, now=now, answer=answer)
+            async def announce(
+                stored: ConversationRequest = stored, now: datetime = now, notice: StoredNotice | None = notice
+            ) -> None:
+                await self._after_settled(stored, by=answer.answerer, now=now, answer=answer, notice=notice)
 
             await _once_committed(within, announce)
             ran = False
@@ -890,8 +934,60 @@ class RequestBroker:
             return AnswerResult(request=stored, settled=True, resume=resume_value(stored), answer=answer, ran=ran)
         raise StaleRequestError(f"request {request_id} kept changing while it settled")
 
+    async def _notice(
+        self,
+        event: EventKind,
+        request: ConversationRequest,
+        *,
+        now: datetime,
+        by: Address | None,
+        answer: Answer | None = None,
+    ) -> StoredNotice | None:
+        """
+        what the asker is told of its request, as a message to store with the change it tells of.
+
+        a message like any other: it waits for the asker, is delivered in its conversation's order and is confirmed.
+        its ``notice`` payload is the body a live notice carries.
+
+        :param event: what happened
+        :ptype event: EventKind
+        :param request: the request as it stands after it
+        :ptype request: ConversationRequest
+        :param now: when
+        :ptype now: datetime
+        :param by: who did it, or ``None`` for the system
+        :ptype by: Address | None
+        :param answer: the answer given, if one was
+        :ptype answer: Answer | None
+        :return: the message and its delivery row; ``None`` when nothing is stored for this asker, or the asker did it
+        :rtype: StoredNotice | None
+        """
+        asker = request.asker
+        if self._stores_notices_for is None or by == asker or not self._stores_notices_for(asker):
+            return None
+        body = notice_body(Notice(to=asker, event=event, request=request, answer=answer, by=by))
+        message = await self._build(
+            NewRequest(
+                customer_id=request.customer_id,
+                kind=RequestKind.MESSAGE,
+                asker=by or asker,
+                to=[asker],
+                text=str(body["answer"] or body["event"]),
+                payload={"notice": body},
+                conversation_id=request.conversation_id,
+            ),
+            now,
+        )
+        return StoredNotice(request=message, deliveries=tuple(_delivery_rows(message, now)))
+
     async def _after_settled(
-        self, request: ConversationRequest, *, by: Address | None, now: datetime, answer: Answer | None = None
+        self,
+        request: ConversationRequest,
+        *,
+        by: Address | None,
+        now: datetime,
+        answer: Answer | None = None,
+        notice: StoredNotice | None = None,
     ) -> None:
         """
         audit a settled request, and announce it.
@@ -904,6 +1000,8 @@ class RequestBroker:
         :ptype now: datetime
         :param answer: the answer that settled it, when one did
         :ptype answer: Answer | None
+        :param notice: what was stored for the asker with it
+        :ptype notice: StoredNotice | None
         :return: nothing
         :rtype: None
         """
@@ -914,7 +1012,7 @@ class RequestBroker:
             if request.status is RequestStatus.WITHDRAWN
             else "settled"
         )
-        await self._announce(RequestEvent(kind=kind, request=request, answer=answer, by=by))
+        await self._announce(RequestEvent(kind=kind, request=request, answer=answer, by=by, notice=notice))
         denied = request.status in (RequestStatus.DENIED, RequestStatus.EXPIRED, RequestStatus.WITHDRAWN)
         if request.status is RequestStatus.EXPIRED:
             await self._emit(request_event(event_type=EVENT_REQUEST_EXPIRED, request=request, now=now, by=by))
@@ -988,7 +1086,13 @@ class RequestBroker:
             if delivery.status in (DeliveryStatus.PENDING, DeliveryStatus.CLAIMED):
                 try:
                     await self._store.replace_delivery(
-                        replace(delivery, status=DeliveryStatus.FAILED, failure="withdrawn", version=self._clock()),
+                        replace(
+                            delivery,
+                            status=DeliveryStatus.FAILED,
+                            failure="withdrawn",
+                            confirm_by=None,
+                            version=self._clock(),
+                        ),
                         expected=delivery.version,
                     )
                 except StaleRequestError:
@@ -1097,17 +1201,24 @@ class RequestBroker:
             changed = replace(
                 request, status=status, outcome=outcome, settled_by=settled_by, date_settled=now, version=now
             )
+            closer = request.asker if status is RequestStatus.WITHDRAWN else None
+            event: EventKind = "expired" if status is RequestStatus.EXPIRED else "settled"
+            notice = await self._notice(event, changed, now=now, by=closer)
             try:
-                stored = await self._store.replace(changed, expected=request.version, **_joined(within))
+                stored = await self._store.replace(
+                    changed, expected=request.version, **_joined(within), **_with_notice(notice)
+                )
             except StaleRequestError:
                 log.info("a request changed while it closed; deciding again", extra={"request_id": str(request_id)})
                 continue
-            closer = request.asker if status is RequestStatus.WITHDRAWN else None
 
             async def announce(
-                stored: ConversationRequest = stored, now: datetime = now, by: Address | None = closer
+                stored: ConversationRequest = stored,
+                now: datetime = now,
+                by: Address | None = closer,
+                notice: StoredNotice | None = notice,
             ) -> None:
-                await self._after_settled(stored, by=by, now=now)
+                await self._after_settled(stored, by=by, now=now, notice=notice)
 
             await _once_committed(within, announce)
             return AnswerResult(request=stored, settled=True, resume=resume_value(stored))
@@ -1336,9 +1447,14 @@ class RequestBroker:
         recipient: Address,
         *,
         worker: str,
+        confirm_within: timedelta | None = None,
     ) -> Delivery | None:
         """
         take one recipient's copy to send. of any number of callers, one wins.
+
+        with ``confirm_within`` the copy stays claimed until :meth:`confirm_delivery` says the receiver has it. a
+        claim not confirmed in that time may be taken over by the next caller that passes one, and each such claim
+        raises the copy's hand-over number.
 
         :param customer_id: the tenant
         :ptype customer_id: UUID
@@ -1348,16 +1464,29 @@ class RequestBroker:
         :ptype recipient: Address
         :param worker: the sender's id, so a sweep can reopen its claims if it dies
         :ptype worker: str
+        :param confirm_within: how long the receiver has to confirm, or ``None`` for a channel that does not
+        :ptype confirm_within: timedelta | None
         :return: the claimed row, or ``None`` when someone else holds it or it already went
         :rtype: Delivery | None
         """
         row = await self._delivery(customer_id, request_id, recipient)
         result: Delivery | None = None
-        if row is not None and row.status is DeliveryStatus.PENDING:
-            now = self._clock()
+        now = self._clock()
+        free = row is not None and (
+            row.status is DeliveryStatus.PENDING if confirm_within is None else may_be_claimed(row, now)
+        )
+        if row is not None and free:
             try:
                 result = await self._store.replace_delivery(
-                    replace(row, status=DeliveryStatus.CLAIMED, claimed_by=worker, date_claimed=now, version=now),
+                    replace(
+                        row,
+                        status=DeliveryStatus.CLAIMED,
+                        claimed_by=worker,
+                        date_claimed=now,
+                        version=now,
+                        handover=row.handover if confirm_within is None else row.handover + 1,
+                        confirm_by=None if confirm_within is None else now + confirm_within,
+                    ),
                     expected=row.version,
                 )
             except StaleRequestError:
@@ -1382,7 +1511,39 @@ class RequestBroker:
             to_status=DeliveryStatus.SENT,
             channel=channel,
             date_sent=self._clock(),
+            confirm_by=None,
         )
+
+    async def confirm_delivery(
+        self, customer_id: UUID, request_id: UUID, recipient: Address, *, handover: int, channel: str
+    ) -> Delivery | None:
+        """
+        record that the receiver has a claimed copy, whichever process handed it over.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :param recipient: whose copy
+        :ptype recipient: Address
+        :param handover: the hand-over number the receiver was given with it
+        :ptype handover: int
+        :param channel: where it went
+        :ptype channel: str
+        :return: the row as stored, the same again when it was confirmed already; ``None`` when there is no such
+            copy, or it was handed over again since (that one is confirmed by its own number)
+        :rtype: Delivery | None
+        """
+        row = await self._delivery(customer_id, request_id, recipient)
+        if row is not None and row.handover == handover and row.status is DeliveryStatus.CLAIMED:
+            try:
+                row = await self.mark_sent(row, channel=channel)
+            except RequestRefused:  # it moved as we read it: answered from what it is now
+                row = await self._delivery(customer_id, request_id, recipient)
+        confirmed = (
+            row is not None and row.handover == handover and row.status in (DeliveryStatus.SENT, DeliveryStatus.READ)
+        )
+        return row if confirmed else None
 
     async def release_delivery(self, delivery: Delivery) -> Delivery:
         """
@@ -1400,6 +1561,7 @@ class RequestBroker:
             to_status=DeliveryStatus.PENDING,
             claimed_by=None,
             date_claimed=None,
+            confirm_by=None,
         )
 
     async def mark_failed(self, delivery: Delivery, *, failure: str) -> Delivery:
@@ -1415,7 +1577,11 @@ class RequestBroker:
         :raises RequestRefused: ``not_claimed`` when the row is not this claim's any more
         """
         return await self._move(
-            delivery, from_status=DeliveryStatus.CLAIMED, to_status=DeliveryStatus.FAILED, failure=failure
+            delivery,
+            from_status=DeliveryStatus.CLAIMED,
+            to_status=DeliveryStatus.FAILED,
+            failure=failure,
+            confirm_by=None,
         )
 
     async def mark_read(self, customer_id: UUID, request_id: UUID, recipient: Address) -> Delivery | None:
@@ -1468,6 +1634,26 @@ class RequestBroker:
                 found.append((request, row))
         return found
 
+    async def ready(self, recipient: Address, *, limit: int = 100) -> list[tuple[ConversationRequest, Delivery]]:
+        """
+        what may be handed to a recipient that confirms now, in the order it was recorded, each with its request.
+
+        at most one of a conversation: the next waits until the one before it went or failed.
+
+        :param recipient: whose copies, in every tenant
+        :ptype recipient: Address
+        :param limit: the most to return
+        :ptype limit: int
+        :return: ``(request, delivery)`` pairs
+        :rtype: list[tuple[ConversationRequest, Delivery]]
+        """
+        found: list[tuple[ConversationRequest, Delivery]] = []
+        for row in await self._store.ready_deliveries(recipient, now=self._clock(), limit=limit):
+            request = await self._store.get(row.customer_id, row.request_id)
+            if request is not None:
+                found.append((request, row))
+        return found
+
     async def reopen_claims_of(self, workers: Iterable[str]) -> list[Delivery]:
         """
         return dead senders' unsent claims to ``pending`` so a live sender sends them.
@@ -1487,6 +1673,7 @@ class RequestBroker:
                             status=DeliveryStatus.PENDING,
                             claimed_by=None,
                             date_claimed=None,
+                            confirm_by=None,
                             version=self._clock(),
                         ),
                         expected=row.version,
