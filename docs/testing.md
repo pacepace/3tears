@@ -380,7 +380,11 @@ They run in three places, all on the pool:
 - `.github/workflows/yugabyte-nightly.yml`, every night over `develop` and `evals/main`, one matrix
   entry a ref, each checked out by name (a schedule runs against the default branch, and runs the
   workflow file as the default branch holds it). GitHub reads a schedule only from the default branch,
-  so the nightly does not run until this file reaches `develop`.
+  so the nightly does not run until this file reaches `develop`. A commit both suites already gave a
+  verdict, on an earlier night or on its merge into `develop`, is not run again: the night reports that
+  verdict, a red one as red, and names the run. A merge run that was cancelled, or that the pool gave no
+  verdict, does not count, so the nightly still covers that commit. Re-running a night by hand always
+  runs the suites, which is how to clear a red that was the pool's fault.
 
 So a break on YugabyteDB is found after the merge, on the branch's own run. Before the merge only
 `./scripts/check-all.sh --boundary` finds it (`test-integration.sh` also sends the suites for a change
@@ -392,9 +396,9 @@ Each workflow runs `./scripts/ci-unit-pool.sh run integration_yugabyte` and then
 `run integration_yugabyte_timing` whatever the first ended: `testament run --suite <suite> --fresh
 --no-cache --no-fallback`, the suite's own expression over `packages/` and `tests/`, which selects what
 `test-integration.sh`'s paths do, every area of it (no `--changed-since`). Each run is the suites'
-whole cost, whether or not the ref moved: the manifest declares them uncacheable, since their services are outside the
-tree. Unlike the unit route, a run the pool gives no verdict (lost, or `runners_loaded` for the
-timing suite) is red, not measured, never a pass, since nothing falls back.
+whole cost: the manifest declares them uncacheable, since their services are outside the tree. Unlike
+the unit route, a run the pool gives no verdict (lost, or `runners_loaded` for the timing suite) is red,
+not measured, never a pass, since nothing falls back.
 
 ### The pinned clock
 

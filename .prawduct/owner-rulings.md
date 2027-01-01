@@ -7,6 +7,16 @@
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
 
+**2026-12-31 (the YugabyteDB nightly: a tested commit is not run again, and brooks-nas is kept for `loop_timing`).**
+A pull request's `loop_timing` job took 72 minutes, 49 of them waiting for `brooks-nas`, the only runner that suite can
+use, while the nightly's two YugabyteDB speed runs held it. Shown that, and that the nightly repeats commits already
+tested but is what covers `develop` when a merge run is cancelled, and the only automatic YugabyteDB run `evals/main`
+has, and asked two questions: (1) keep `integration_yugabyte_timing` off `brooks-nas`; (2) open a pull request that makes
+the nightly skip commits already tested, for the owner or the maintainer to merge. The owner: "Yes to both". (1) is a
+setting of the pool, not of this repo (`testament op runners.keep_off`, shown by `testament status`): that suite then
+rests on `markpace-mbp`, and ends with no verdict when that machine is not quiet. (2) landed in `yugabyte-nightly.yml`
+and `yugabyte-on-merge.yml`. The questions' wording is the session's; only the quoted words are the owner's.
+
 **2026-12-31 (the startup loader leaves the root import; testament's path limit).** Asked two numbered questions. (1)
 Build the fix that stops `load_declared_collections` and `declared_collections_loaded` being re-exported from
 `threetears.core.collections`, as a pull request into develop, knowing it breaks the import the 14-eng-ai-bot hub uses:

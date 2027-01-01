@@ -11,8 +11,13 @@ name: YugabyteDB nightly
 # integration) unless each grew a guard. A schedule runs this file as the default branch holds it, against the
 # default branch, so each matrix entry checks out its ref by name.
 #
-# Each night runs both suites whole for each ref, moved or not: .testament.toml declares them uncacheable, since their
-# services are outside the tree, so no result is ever served again.
+# A night runs both suites whole for each ref whose commit has no finished run yet: .testament.toml declares them
+# uncacheable, since their services are outside the tree, so the pool serves no result again. A commit both suites
+# already gave a verdict, on an earlier night or in yugabyte-on-merge.yml, is not run again: this run reports that
+# verdict, a red one as red, and names the run. The verdict is kept as a cache entry named for the commit; this workflow
+# reads only entries written on the default branch, so no pull request can plant one. A merge run that was cancelled,
+# or that the pool gave no verdict, leaves none, so the nightly still covers its commit. An entry GitHub has evicted
+# costs one more run.
 
 on:
   schedule:
@@ -42,12 +47,37 @@ jobs:
       # fetch-depth 0: the client sends the worktree as a commit whose objects it walks, with the release tags the
       # manifest asks for
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
         with:
           ref: ${{ matrix.ref }}
           fetch-depth: 0
           persist-credentials: false
 
+      # The newest verdict on this commit, if it has one. Not on a re-run by hand (attempt 2 on), which always runs the
+      # suites: that is how a red that was the pool's fault is cleared.
+      - name: Look for a finished run of this commit
+        id: tested
+        if: github.run_attempt == 1
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/yugabyte-verdict
+          key: yugabyte-verdict-${{ steps.checkout.outputs.commit }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: yugabyte-verdict-${{ steps.checkout.outputs.commit }}-
+
+      - name: Report the verdict this commit already has
+        if: steps.tested.outputs.cache-matched-key != ''
+        env:
+          COMMIT: ${{ steps.checkout.outputs.commit }}
+        run: |
+          { read -r suite; read -r timing; read -r url; } < "$RUNNER_TEMP/yugabyte-verdict/verdict"
+          ended="integration ${suite}, speed tests ${timing}"
+          said="Not run again: ${COMMIT} already has a finished run (${ended}): ${url}"
+          echo "::notice::${said}"
+          echo "$said" >> "$GITHUB_STEP_SUMMARY"
+          [ "$suite $timing" = "passed passed" ]
+
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: steps.tested.outputs.cache-matched-key == ''
         with:
           version: "latest"
 
@@ -55,6 +85,7 @@ jobs:
       # stated per event, as ci.yml states it, so a trigger added here later does not inherit the key unexamined.
       - name: Test integration on YugabyteDB (testament pool)
         id: yugabyte
+        if: steps.tested.outputs.cache-matched-key == ''
         env:
           TESTAMENT_KEY: ${{ github.event_name == 'schedule' && secrets.TESTAMENT_KEY || '' }}
           TESTAMENT_COORDINATOR: ${{ vars.TESTAMENT_COORDINATOR }}
@@ -66,7 +97,7 @@ jobs:
       # whatever the suite above ended, so one failure does not hide the other
       - name: Test integration speed tests on YugabyteDB (testament pool, each batch alone on a quiet runner)
         id: yugabyte_timing
-        if: "!cancelled()"
+        if: "!cancelled() && steps.tested.outputs.cache-matched-key == ''"
         env:
           TESTAMENT_KEY: ${{ github.event_name == 'schedule' && secrets.TESTAMENT_KEY || '' }}
           TESTAMENT_COORDINATOR: ${{ vars.TESTAMENT_COORDINATOR }}
@@ -74,6 +105,27 @@ jobs:
           TESTAMENT_BRANCH: ${{ matrix.ref }}
           OUT: ${{ runner.temp }}/testament
         run: ./scripts/ci-unit-pool.sh run integration_yugabyte_timing
+
+      # For a later night on this commit. Only when both suites ended with a verdict, passed or failed: a suite the pool
+      # gave none (`unreachable`) was not measured, so the next night runs the commit again.
+      - name: Note this commit's verdict
+        id: note
+        if: >-
+          !cancelled() && contains(fromJSON('["passed","failed"]'), steps.yugabyte.outputs.outcome)
+          && contains(fromJSON('["passed","failed"]'), steps.yugabyte_timing.outputs.outcome)
+        env:
+          SUITE: ${{ steps.yugabyte.outputs.outcome }}
+          TIMING: ${{ steps.yugabyte_timing.outputs.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/yugabyte-verdict"
+          printf '%s\n' "$SUITE" "$TIMING" "$RUN_URL" > "$RUNNER_TEMP/yugabyte-verdict/verdict"
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: "!cancelled() && steps.note.outcome == 'success'"
+        with:
+          path: ${{ runner.temp }}/yugabyte-verdict
+          key: yugabyte-verdict-${{ steps.checkout.outputs.commit }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       # the envelopes and JUnit reports, for reading a run after the fact; never the verdict
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
