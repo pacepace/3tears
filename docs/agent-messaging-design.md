@@ -1,10 +1,12 @@
 # Agent messaging: one shared service for agents and people
 
-**Status:** Draft, 2027-01-01. Step 1 (section 14) is built on its own branch and not released; nothing else is. Section 2 holds the owner's rulings; everything else is a proposal
+**Status:** Draft, 2027-01-01. Step 1 (section 14) is built and not released. Step 2 is being built on its own branch. Section 2 holds the owner's rulings; everything else is a proposal
 until the owner agrees it.
 
 **Where it lives:** mostly in packages that exist: `conversations` (`threetears.conversations.requests`), `channels`,
-`agent-acl`, `core.security`, `iam` and `mcp`. The service is a thin program under `services/` that wires them together.
+`agent-acl`, `core.security`, `iam` and `mcp`. The service is a package of its own, `packages/messaging`
+(`threetears.messaging`), that wires them together: the repo's checks read only `packages/`. `services/messaging` holds its
+Dockerfile and deployment files and nothing else.
 
 ## Summary
 
@@ -167,18 +169,23 @@ A message goes to an inbox in one of two ways:
   set number. Those are the policies requests have today.
 - **A topic wakes nobody unless the sender asks**, like any plain message. When it does, each agent woken counts towards
   the limits in section 10.
-- **An approval is neither.** It goes to the people who may approve (section 6.2).
+- **An approval is neither.** It goes to the people who may approve (section 6.2). It is one shared row, which any of them
+  may answer: nothing in `agent-acl` lists who holds a right, so it cannot be a row for each.
+- **A message to two inboxes is two requests.** An agent that works both gets one from each, and answers each from the
+  inbox it came to. One request has one copy for an agent, however many ways it was reached.
 
 For a queue:
 
-- **One agent takes it.** Any free agent may claim the copy, and only one wins.
+- **One agent takes it.** Any free agent may claim the copy, and only one wins. An agent is free when it has read what it
+  last took from that inbox. An app may let it have more than one unread (`DeliverySender(inbox_unread=...)`).
 - **A conversation stays with the agent that took it** while that agent still works the inbox. Otherwise the next
   message goes to any of them, with the conversation's history.
 - **A message goes back to the inbox** when its agent's claim lapses or is taken over, or the agent stops working the
   inbox. **Being slow is not one of those:** a message that was sent and has not landed is marked stuck and people are
   told (section 8.1). Giving it to someone else could have it done twice.
 - **Each hand-over has a number.** A "read" or an answer carrying an old one is refused, so an agent that lost a message
-  cannot finish it behind the back of the one that has it.
+  cannot finish it behind the back of the one that has it. Confirming, reading and answering all carry it. An answer and
+  the reading of its message are stored together or not at all, and a read message never goes back.
 - **An agent never takes its own message.** If nobody else works the inbox, the send is refused and says so.
 - **An inbox can be limited to one connected agent**, for a job that must not be done twice at once.
 
@@ -241,8 +248,8 @@ working for a person. **A system agent is checked on its own.** When it acts for
 **Permissions belong to the agent, not to the inbox it is speaking as.** An agent that may reach B may do so from any
 inbox it works. Keeping them apart would protect nothing: the same agent could switch and send.
 
-**Approvals go to people.** One is addressed to `right:message.approve@<inbox>` and delivered to the people who hold
-that. An agent never takes it. The broker lets an asker allow agents to approve (`allow_agent_approvers`); the service
+**Approvals go to people.** One is addressed to `right:message.approve@<inbox>`, one shared row that anyone who holds that
+may find and answer. An agent never takes it. The broker lets an asker allow agents to approve (`allow_agent_approvers`); the service
 always sets that to no, and ignores what the asker sent.
 
 ### 6.3 Who may change it
@@ -293,7 +300,8 @@ Everyone starts in one customer. Three things would box us in, so they are decid
 
 1. **A delivery row names the recipient's customer as well as the request's.** Today the row is keyed by the request's
    customer alone, and a recipient is found only inside it. The two are equal at first. "What is addressed to me" reads
-   by the recipient's customer.
+   by the recipient's customer. Built: the row has `recipient_customer_id`, and the stream's reads use it. `unread`, for an
+   agent's own address, still reads by the request's customer; its index changes with the first grant across customers.
 2. **No code compares the two customers itself.** One function answers "may this sender reach this recipient". The first
    version refuses when the customers differ. Later only that function changes.
 3. **Addresses carry their customer** (section 5.1). Today's do not.
@@ -341,7 +349,8 @@ No new state is needed. The existing ones get a stricter meaning for a connector
 ### 8.2 Guarantees
 
 - **Nothing stored is lost.** A delivery is tried until it lands, fails for good or expires.
-- **At least once on the wire, once in a session.** The connector remembers what it has delivered and drops a repeat.
+- **At least once on the wire, once in a session.** The connector remembers what it has delivered and drops a repeat. An
+  inbox's message that went back and came again has a new number, and is shown again with it.
   That memory is on disk, so restarting the connector does not repeat a message.
 - **A message can reach two agents in one case:** the first received it, and went away before it was marked read. The
   second copy says it may have been started.
@@ -387,9 +396,10 @@ the command that starts a session. From its documentation, January 2027:
 | The session starts, or a person types | `SessionStart`, `UserPromptSubmit` | adds what came while it was away |
 
 - A hook may add 10,000 characters. A longer message is announced, and the agent reads it with the `inbox` tool.
-- The documentation says `asyncRewake` wakes Claude. That it wakes a session already sitting idle is **tested first** in
-  step 2.
-- **Claude Code's channels stay as the second way.** They are a preview, an unlisted channel needs a development option at
+- **`asyncRewake` wakes an idle session.** Tested on 2027-01-01 on Claude Code 2.1.358, in a real interactive session: in one
+  to two seconds, again after the next turn, and before any first turn when `SessionStart` starts it. A half-typed draft
+  stays in the box. The hook ends with the session. Not tried yet: past its `timeout`, and across a change of account.
+- **Claude Code's channels are not needed.** They stay as the second way. They are a preview, an unlisted channel needs a development option at
   every start, and a message waits for the next turn. Its MCP events are a beta with the same limits.
 
 **An adapter never types over a person and never stops a turn.**
@@ -427,17 +437,18 @@ carry encrypted messages, because the service would have to read them.
 
 | Package | Change |
 |---|---|
-| `conversations.requests`: delivery | `StreamChannel` works across pods and waits for the connector's confirmation before `sent`. An answer gets a stored row for the asker, in the answer's transaction. Each hand-over has a number. The stream follows the order messages were recorded, one at a time per conversation and recipient. **Built in step 1.** Still to do: a `sent` copy can go back. |
-| `conversations.requests`: who | An agent's inbox, sweep and "read" find what was sent to the inboxes it works; today they find only its own address. Deciding who may take or answer checks the agent's owner as well, and rechecks a copy sent to one agent. That changes the `AddressResolver` and `Answerer` interfaces. |
-| `conversations.requests`: records | The recipient's customer and the agent that took it are on the delivery. The inbox is beside the asker. |
+| `conversations.requests`: delivery | `StreamChannel` works across pods and waits for the connector's confirmation before `sent`. An answer gets a stored row for the asker, in the answer's transaction. Each hand-over has a number. The stream follows the order messages were recorded, one at a time per conversation and recipient. **Built in step 1.** A `sent` copy goes back when its agent is gone or has left the inbox. **Built in step 2.** |
+| `conversations.requests`: who | An agent's inbox, sweep and "read" find what was sent to the inboxes it works; today they find only its own address. Deciding who may take or answer checks the agent's owner as well, and rechecks a copy sent to one agent. The app answers both through one new interface, `Inboxes`: which addresses are inboxes, which an agent works, whether it may (its owner included), and whether it is gone. `AddressResolver` and `Answerer` stay as they were, and an app with no inboxes passes none. **Built in step 2.** |
+| `conversations.requests`: records | The recipient's customer and the agent that took it are on the delivery. The inbox is beside the asker. **Built in step 2** (v007). |
 | `channels` | Presence rows can describe an agent's session, not only a web socket |
 | `iam` | The one-time code that adds an agent, and a list of trusted issuers whose keys are fetched over HTTPS. Key proof and tokens made out to one service are there already. |
 | `agent-acl` | Nothing now. The service declares its own namespace type, actions and roles. Cross-customer grants later. |
 | `mcp` | The channel bridge becomes the connector |
-| `services/` | The service: wiring, the directory, sessions' claims, the rules in section 6.3, the page |
+| `packages/messaging`, new | The service: wiring, the directory, sessions' claims, the rules in section 6.3, the page |
+| `services/messaging` | The Dockerfile and deployment files |
 
-**Small installs.** One person on one machine should not need NATS or PostgreSQL. `core` has a one-process SQLite store.
-Whether the request tables run on it has not been checked.
+**Small installs wait.** One person on one machine should not need NATS or PostgreSQL. `core` has a one-process SQLite store,
+but the request tables do not run on it as written, and key proof needs NATS.
 
 ## 12. Encryption, later
 
@@ -521,12 +532,15 @@ local protocol, and passes messages to the shared service.
 - an inbox is renamed with messages waiting, and they still arrive;
 - two agents told to answer each other forever are stopped.
 
-## 15. Open questions
+## 15. Questions
 
-1. **How long are messages kept?** Proposed: 90 days after they are settled, then the words go and the record of who and
-   when stays.
-2. **What is the service called?** It needs a name for its folder and its commands.
-3. **Can the request tables run on the SQLite store** for a small install?
-4. **Does `asyncRewake` wake a Claude Code session that is already idle?** Documented as waking Claude; to be seen on a real
-   one. If it does, the channel and its start-up option are not needed.
-5. **Does Codex let an outside program start a turn in a session a person has open?**
+**Decided on 2027-01-01**, in the [build plan](../.prawduct/artifacts/build-plan-messaging-service.md):
+
+- **Messages are kept 90 days after they settle.** Then the words go and the record of who and when stays. It is a setting.
+- **The package is called `messaging`.** The owner may rename it before the first release.
+- **Small installs wait:** the request tables do not run on the SQLite store as written.
+- **`asyncRewake` wakes a session that is already idle** (section 9), so the channel and its start-up option are not needed.
+
+**Open:**
+
+1. **Does Codex let an outside program start a turn in a session a person has open?**

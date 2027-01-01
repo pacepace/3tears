@@ -1,0 +1,31 @@
+---
+schema: 1
+type: feature
+scope: requests-know-inboxes
+date: 2027-01-01
+title: Several agents can work one inbox, and each message is taken by one of them
+---
+- **conversations:** an app names some `right:` addresses as inboxes with an `Inboxes` of its own
+  (`RequestBroker(inboxes=...)`). An agent's stream follows the inboxes it works, read again at each look, and each message
+  goes to one agent. A conversation stays with the agent that took it while that one works the inbox.
+- **conversations:** what an agent had not read goes back to the inbox when the agent is gone or has left it, and never
+  because it is slow (`RequestBroker.give_back`).
+- **conversations:** reading and answering name the hand-over number, and an old one is refused.
+- **conversations:** a request records the inbox its asker spoke as (`NewRequest(asker_inbox=...)`), and a delivery the
+  recipient's tenant.
+- **conversations:** migration v007 of `conversation_requests`, additive: three nullable columns and two partial indexes that
+  only an inbox's rows enter.
+- **conversations:** a refused or ambiguous `revise` leaves the old answer standing; an inbox's question is reopened only by
+  the agent that has it.
+- **mcp:** `threetears-mcp channel` confirms what came through an inbox by whose copy it is, and tells it again when it comes
+  under a new hand-over number.
+
+## Consumer note
+
+Run the `conversation_requests` migrations (v007). An app that names no inboxes has nothing else to do.
+
+- Upgrade every pod before passing `inboxes`: an older pod does not know who took a message.
+- A receiver of your own sends back an event's `to` and `handover` when the event has an `inbox`, and takes one
+  with a new `handover` in place of the one it had.
+- A `RequestStore` of your own needs `taken_deliveries` and `takers`, and `read` on `add_answer`, stored with
+  the answer or not at all.

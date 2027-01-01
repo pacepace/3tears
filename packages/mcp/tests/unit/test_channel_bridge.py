@@ -341,3 +341,64 @@ def test_the_bridge_is_installed_as_the_threetears_mcp_command() -> None:
 
     (ep,) = [e for e in entry_points(group="console_scripts") if e.name == "threetears-mcp"]
     assert ep.load() is cli.main
+
+
+async def test_what_came_through_an_inbox_is_confirmed_by_whose_copy_it_is() -> None:
+    """one request may come to two inboxes of one agent: each copy is written, and confirmed by its own address."""
+    out: list[dict[str, Any]] = []
+    confirmed: list[Any] = []
+    enough = asyncio.Event()
+
+    async def write(message: dict[str, Any]) -> None:
+        out.append(message["params"]["meta"])
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            confirmed.append(json.loads(request.content))
+            if len(confirmed) == 2:
+                enough.set()
+            return httpx.Response(200)
+        inboxes = ("right:message.work@messages.a", "right:message.work@messages.b")
+        events = [{**_DELIVERY, "delivery_id": "d-1", "handover": 1, "to": each, "inbox": each} for each in inboxes]
+        text = "".join(f"event: delivery\ndata: {json.dumps(event)}\n\n" for event in events)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=text.encode())
+
+    bridge = ChannelBridge(url="http://app/stream", key="k", name="app-requests", max_backoff=60)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = asyncio.create_task(bridge.follow(write, client=client))
+        await asyncio.wait_for(enough.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert [said["to"][-1] for said in confirmed] == ["a", "b"]
+    assert [(meta["inbox"][-1], meta["handover"]) for meta in out] == [("a", "1"), ("b", "1")]
+
+
+async def test_an_inboxs_message_under_a_new_number_is_told_again() -> None:
+    """it is read and answered by its number: the client needs the one that counts now. the same number is a repeat."""
+    out: list[str] = []
+    confirmed: list[int] = []
+    enough = asyncio.Event()
+
+    async def write(message: dict[str, Any]) -> None:
+        out.append(message["params"]["meta"]["handover"])
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            confirmed.append(json.loads(request.content)["handover"])
+            if len(confirmed) == 4:
+                enough.set()
+            return httpx.Response(200)
+        to = "right:message.work@messages.a"
+        events = [{**_DELIVERY, "delivery_id": "d-1", "handover": n, "to": to, "inbox": to} for n in (1, 1, 2, 2)]
+        text = "".join(f"event: delivery\ndata: {json.dumps(event)}\n\n" for event in events)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=text.encode())
+
+    bridge = ChannelBridge(url="http://app/stream", key="k", name="app-requests", max_backoff=60)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = asyncio.create_task(bridge.follow(write, client=client))
+        await asyncio.wait_for(enough.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert out == ["1", "2"] and confirmed == [1, 1, 2, 2]

@@ -55,6 +55,7 @@ from threetears.conversations.requests.delivery import (
     StreamChannel,
 )
 from threetears.conversations.requests.identity import Answerer, AnswererVerifier, SessionVerifier
+from threetears.conversations.requests.inboxes import Inboxes
 from threetears.conversations.requests.migrations import register_requests
 from threetears.conversations.requests.model import (
     SETTLED_BY_TIMEOUT,
@@ -127,6 +128,7 @@ __all__ = [
     "DeliveryStatus",
     "DuplicatePendingError",
     "HeldCallRunner",
+    "Inboxes",
     "MemoryRequestStore",
     "NewRequest",
     "Notice",

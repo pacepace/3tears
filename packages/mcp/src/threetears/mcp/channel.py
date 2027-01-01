@@ -138,7 +138,10 @@ def _channel_params(body: Mapping[str, Any]) -> dict[str, Any]:
         "from": body.get("from"),
         "conversation_id": body.get("conversation_id"),
         "type": kind,
+        "from_inbox": body.get("from_inbox"),
     }
+    if body.get("inbox"):  # what reading or answering it has to name
+        meta |= {"inbox": body["inbox"], "to": body.get("to"), "handover": body.get("handover")}
     clean = {_IDENTIFIER.sub("_", str(k)): str(v) for k, v in meta.items() if v not in (None, "")}
     return {"content": content, "meta": clean}
 
@@ -327,17 +330,21 @@ class ChannelBridge:
         :rtype: None
         """
         handover, delivery_id = body.get("handover"), str(body.get("delivery_id"))
+        # what came through an inbox is named by whose copy it is too: one request may have come to two of them. and it
+        # is read and answered by its number, so one handed over again under a new number is told again with it
+        whose = {"to": str(body.get("to"))} if body.get("inbox") else {}
+        written = delivery_id + "".join(f" {to} {handover}" for to in whose.values())
         if handover is None:  # a live notice, or an app that does not wait to hear
             await write({"jsonrpc": "2.0", "method": _NOTIFICATION, "params": _channel_params(body)})
             return
-        if delivery_id not in self._written:
+        if written not in self._written:
             await write({"jsonrpc": "2.0", "method": _NOTIFICATION, "params": _channel_params(body)})
-            self._written = (*self._written, delivery_id)[-_REMEMBERED:]
+            self._written = (*self._written, written)[-_REMEMBERED:]
         url = httpx.URL(self.url)
         try:
             response = await http.post(
                 url.copy_with(path=f"{url.path.rstrip('/')}/received"),
-                json={"delivery_id": delivery_id, "handover": handover},
+                json={"delivery_id": delivery_id, "handover": handover, **whose},
                 headers={"Authorization": f"Bearer {self.key}"},
                 timeout=_CONFIRM_TIMEOUT,
             )

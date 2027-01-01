@@ -45,6 +45,12 @@ version history:
   lapses. ``idx_conv_request_deliveries_waiting`` holds waiting rows alone, by recipient
   in recorded order. additive: an older pod's rows read as hand-over 0 with no
   conversation, so they are delivered, each on its own.
+- v007 -- inboxes several agents work. on deliveries, ``taken_by`` is the agent that has an inbox's message and
+  ``recipient_customer_id`` the recipient's tenant; on requests, ``asker_inbox`` is the inbox the asker spoke as.
+  ``idx_conv_request_deliveries_taken`` holds what an inbox's agents have and have not read,
+  ``idx_conv_request_deliveries_takers`` who last took each of its conversations. additive and nullable: a row
+  written before it, or by an older pod, was taken by nobody and its recipient is in the request's tenant. an app
+  with no inboxes never puts a row in either index.
 
 Forward-only: 3tears migrations do not declare downgrades.
 """
@@ -301,6 +307,42 @@ async def _hand_over_in_order(store: DataStore) -> None:
     log.info("conversation_requests v006: complete")
 
 
+_SHARE_INBOXES_SQL: tuple[str, ...] = (
+    "ALTER TABLE conversation_requests ADD COLUMN IF NOT EXISTS asker_inbox TEXT",
+    "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS taken_by TEXT",
+    "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS recipient_customer_id UUID",
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.taken_deliveries\n"
+    "-- plan_test: packages/conversations/tests/integration/test_requests_inboxes.py::test_idx_conv_request_deliveries_taken\n"
+    "-- reason: what an inbox's agents have and have not read, read each time one of them looks, without the inbox's "
+    "waiting rows or its history\n"
+    "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_taken "
+    "ON conversation_request_deliveries (recipient, date_created, customer_id, request_id) "
+    "WHERE taken_by IS NOT NULL AND status IN ('claimed', 'sent')",
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.takers\n"
+    "-- plan_test: packages/conversations/tests/integration/test_requests_inboxes.py::test_idx_conv_request_deliveries_takers\n"
+    "-- reason: the agent that last took each of an inbox's conversations, so the next message goes to it, without "
+    "reading the inbox's other conversations\n"
+    "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_takers "
+    "ON conversation_request_deliveries (recipient, conversation_id, date_sent) "
+    "WHERE taken_by IS NOT NULL AND date_sent IS NOT NULL",
+)
+
+
+async def _share_inboxes(store: DataStore) -> None:
+    """
+    add what an inbox several agents work needs to the requests and deliveries (v007).
+
+    :param store: DataStore bound to the target schema via search_path
+    :ptype store: DataStore
+    :return: nothing
+    :rtype: None
+    """
+    log.info("conversation_requests v007: an inbox's messages are each taken by one of its agents")
+    for sql in _SHARE_INBOXES_SQL:
+        await store.execute(sql)
+    log.info("conversation_requests v007: complete")
+
+
 async def _create_conversation_request_tables(store: DataStore) -> None:
     """
     create the three request tables and their indexes.
@@ -338,5 +380,6 @@ def register_requests(runner: MigrationRunner, *, scope: MigrationScope = Migrat
     pkg.version(4)(_add_pending_dedupe)
     pkg.version(5)(_free_the_key_on_close)
     pkg.version(6)(_hand_over_in_order)
+    pkg.version(7)(_share_inboxes)
     runner.register(pkg)
     return pkg

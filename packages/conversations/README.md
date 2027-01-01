@@ -78,6 +78,10 @@ app.mount("/requests/stream", stream_app(channel=stream, sender=sender, broker=b
 Each message is delivered in its conversation's order and is `sent` once the receiver confirms it
 ([how](../../docs/conversation-requests-design.md#the-stream-across-pods)).
 
+Several agents can share one address, an inbox, with each message taken by one of them. Say which addresses are inboxes and
+who works them with an `Inboxes` of your own, `RequestBroker(..., inboxes=my_inboxes)`
+([how](../../docs/conversation-requests-design.md#inboxes-several-agents-work)).
+
 The design and the migration paths for existing brokers and asks tables:
 [docs/conversation-requests-design.md](../../docs/conversation-requests-design.md).
 

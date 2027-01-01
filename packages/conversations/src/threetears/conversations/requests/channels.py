@@ -16,7 +16,13 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
 from threetears.observe import BuildOnce
-from threetears.conversations.requests.model import Address, Answer, ConversationRequest, Delivery, RequestKind
+from threetears.conversations.requests.model import (
+    Address,
+    Answer,
+    ConversationRequest,
+    Delivery,
+    RequestKind,
+)
 
 __all__ = [
     "DeliveryChannel",
@@ -152,7 +158,9 @@ def delivery_body(request: ConversationRequest, delivery: Delivery) -> dict[str,
     a delivery as JSON for a channel: what was asked, by whom, of whom, and how to answer.
 
     a notice stored for an asker is the notice's own body. a copy claimed for a receiver that confirms carries its
-    ``delivery_id`` and ``handover`` number, which the confirmation names.
+    ``delivery_id`` and ``handover`` number, which the confirmation names. one that came through an inbox names it in
+    ``inbox``; one the asker sent as an inbox names that in ``from_inbox``. ``to`` is always whose copy it is: the inbox
+    for one an agent took from it, and what the agent names when it says it has it or read it.
 
     :param request: the request
     :ptype request: ConversationRequest
@@ -180,6 +188,13 @@ def delivery_body(request: ConversationRequest, delivery: Delivery) -> dict[str,
             "details": dict(request.details),
         }
     )
+    sent_to = next((item for item in request.recipients if item.address == delivery.recipient), None)
+    if delivery.taken_by is not None:
+        body |= {"to": str(delivery.recipient), "inbox": str(delivery.recipient)}
+    elif sent_to is not None and sent_to.inbox and delivery.recipient.is_agent:
+        body["inbox"] = str(sent_to.via)
+    if request.asker_inbox is not None:
+        body["from_inbox"] = str(request.asker_inbox)
     if delivery.confirm_by is not None:
         body |= {"delivery_id": str(request.request_id), "handover": delivery.handover}
     return body

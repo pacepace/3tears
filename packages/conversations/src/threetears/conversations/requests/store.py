@@ -184,11 +184,18 @@ class RequestStore(Protocol):
         """
         ...
 
-    async def add_answer(self, answer: Answer, *, conn: Any = None, notice: StoredNotice | None = None) -> bool:
+    async def add_answer(
+        self,
+        answer: Answer,
+        *,
+        conn: Any = None,
+        notice: StoredNotice | None = None,
+        read: Delivery | None = None,
+    ) -> bool:
         """
         store an answer unless its answerer already answered this revision of the request.
 
-        a second answer refused on ``conn`` leaves the caller's transaction usable.
+        a second answer refused on ``conn`` leaves the caller's transaction usable, and ``read`` as it was.
 
         :param answer: the answer
         :ptype answer: Answer
@@ -196,8 +203,12 @@ class RequestStore(Protocol):
         :ptype conn: Any
         :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
         :ptype notice: StoredNotice | None
+        :param read: the inbox's copy it was given from, marked read, its ``version`` the one it was read at: stored with
+            the answer or not at all; ``None`` for an answer given from no inbox
+        :ptype read: Delivery | None
         :return: ``True`` when stored, ``False`` when the answerer had answered this revision already
         :rtype: bool
+        :raises StaleRequestError: when the copy's stored version moved on; nothing is stored
         """
         ...
 
@@ -363,6 +374,36 @@ class RequestStore(Protocol):
         :ptype limit: int
         :return: the sent, unread rows
         :rtype: list[Delivery]
+        """
+        ...
+
+    async def taken_deliveries(self, customer_id: UUID, inbox: Address) -> list[Delivery]:
+        """
+        an inbox's rows that an agent has and has not read, in the order they were recorded.
+
+        :param customer_id: the inbox's tenant
+        :ptype customer_id: UUID
+        :param inbox: whose rows
+        :ptype inbox: Address
+        :return: the claimed and sent rows that name the agent that took them
+        :rtype: list[Delivery]
+        """
+        ...
+
+    async def takers(
+        self, customer_id: UUID, inbox: Address, conversations: Collection[UUID]
+    ) -> Mapping[UUID, Address]:
+        """
+        who was last given a message of each conversation in an inbox.
+
+        :param customer_id: the inbox's tenant
+        :ptype customer_id: UUID
+        :param inbox: the inbox
+        :ptype inbox: Address
+        :param conversations: the conversations asked about
+        :ptype conversations: Collection[UUID]
+        :return: the agent by conversation; one nobody has taken from is absent
+        :rtype: Mapping[UUID, Address]
         """
         ...
 
@@ -609,7 +650,14 @@ class MemoryRequestStore:
             ):
                 raise duplicate_pending(request.dedupe_key, held.request_id)
 
-    async def add_answer(self, answer: Answer, *, conn: Any = None, notice: StoredNotice | None = None) -> bool:
+    async def add_answer(
+        self,
+        answer: Answer,
+        *,
+        conn: Any = None,
+        notice: StoredNotice | None = None,
+        read: Delivery | None = None,
+    ) -> bool:
         """
         store an answer once per answerer per revision.
 
@@ -619,8 +667,12 @@ class MemoryRequestStore:
         :ptype conn: Any
         :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
         :ptype notice: StoredNotice | None
+        :param read: the inbox's copy it was given from, marked read, its ``version`` the one it was read at: stored with
+            the answer or not at all; ``None`` for an answer given from no inbox
+        :ptype read: Delivery | None
         :return: whether it was stored
         :rtype: bool
+        :raises StaleRequestError: when the copy's stored version moved on; nothing is stored
         :raises ValueError: when handed a ``conn``
         """
         _refuse_conn(conn, "add_answer")
@@ -629,6 +681,8 @@ class MemoryRequestStore:
             answers = self._answers.get(key, ())
             stored = all(item.answerer != answer.answerer or item.revision != answer.revision for item in answers)
             if stored:
+                if read is not None:
+                    self._swap(read, expected=read.version)
                 self._answers = with_entry(self._answers, key, (*answers, answer))
                 if notice is not None:
                     self._keep(notice.request, notice.deliveries)
@@ -676,14 +730,28 @@ class MemoryRequestStore:
         :rtype: Delivery
         :raises StaleRequestError: when the stored version moved on
         """
-        key = (delivery.customer_id, delivery.request_id)
         async with self._lock:
-            rows = self._deliveries.get(key, frozen())
-            current = rows.get(str(delivery.recipient))
-            if current is None or current.version != expected:
-                raise StaleRequestError(f"delivery {delivery.request_id}/{delivery.recipient} changed")
-            stored = replace(delivery, version=next_version(current.version, delivery.version))
-            self._deliveries = with_entry(self._deliveries, key, with_entry(rows, str(delivery.recipient), stored))
+            return self._swap(delivery, expected=expected)
+
+    def _swap(self, delivery: Delivery, *, expected: datetime) -> Delivery:
+        """
+        compare-and-set one delivery row. called under the lock.
+
+        :param delivery: the changed row
+        :ptype delivery: Delivery
+        :param expected: the version it was read at
+        :ptype expected: datetime
+        :return: the stored row
+        :rtype: Delivery
+        :raises StaleRequestError: when the stored version moved on
+        """
+        key = (delivery.customer_id, delivery.request_id)
+        rows = self._deliveries.get(key, frozen())
+        current = rows.get(str(delivery.recipient))
+        if current is None or current.version != expected:
+            raise StaleRequestError(f"delivery {delivery.request_id}/{delivery.recipient} changed")
+        stored = replace(delivery, version=next_version(current.version, delivery.version))
+        self._deliveries = with_entry(self._deliveries, key, with_entry(rows, str(delivery.recipient), stored))
         return stored
 
     async def open_requests(self, customer_id: UUID, conversation_id: UUID) -> list[ConversationRequest]:
@@ -829,7 +897,7 @@ class MemoryRequestStore:
             for key, rows in self._deliveries.items()
             for row in rows.values()
             if row.recipient == recipient
-            and customer_id in (None, row.customer_id)
+            and customer_id in (None, row.read_in)
             and row.status in (DeliveryStatus.PENDING, DeliveryStatus.CLAIMED)
         ]
         waiting.sort(key=lambda pair: (pair[0].date_created, pair[1].customer_id, pair[1].request_id))
@@ -857,3 +925,55 @@ class MemoryRequestStore:
         ]
         found.sort(key=lambda row: (row.date_sent or row.version, row.version))
         return found[:limit]
+
+    async def taken_deliveries(self, customer_id: UUID, inbox: Address) -> list[Delivery]:
+        """
+        an inbox's rows that an agent has and has not read, in the order they were recorded.
+
+        :param customer_id: the inbox's tenant
+        :ptype customer_id: UUID
+        :param inbox: whose rows
+        :ptype inbox: Address
+        :return: the rows
+        :rtype: list[Delivery]
+        """
+        found = [
+            (self._requests[key].date_created, row)
+            for key, rows in self._deliveries.items()
+            for row in rows.values()
+            if row.recipient == inbox
+            and row.read_in == customer_id
+            and row.taken_by is not None
+            and row.status in (DeliveryStatus.CLAIMED, DeliveryStatus.SENT)
+        ]
+        found.sort(key=lambda pair: (pair[0], pair[1].customer_id, pair[1].request_id))
+        return [row for _, row in found]
+
+    async def takers(
+        self, customer_id: UUID, inbox: Address, conversations: Collection[UUID]
+    ) -> Mapping[UUID, Address]:
+        """
+        who was last given a message of each conversation in an inbox.
+
+        :param customer_id: the inbox's tenant
+        :ptype customer_id: UUID
+        :param inbox: the inbox
+        :ptype inbox: Address
+        :param conversations: the conversations asked about
+        :ptype conversations: Collection[UUID]
+        :return: the agent by conversation
+        :rtype: Mapping[UUID, Address]
+        """
+        given = [
+            (row.date_sent, row.conversation_id, row.taken_by)
+            for rows in self._deliveries.values()
+            for row in rows.values()
+            if row.recipient == inbox and row.read_in == customer_id and row.conversation_id in conversations
+        ]
+        last: dict[UUID, tuple[datetime, Address]] = {}
+        for sent, conversation, agent in given:
+            if sent is None or conversation is None or agent is None:
+                continue
+            if conversation not in last or last[conversation][0] < sent:
+                last[conversation] = (sent, agent)
+        return {conversation: agent for conversation, (_, agent) in last.items()}

@@ -1,0 +1,103 @@
+"""a test's inboxes: who works which, changed as the test goes."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from uuid import UUID
+
+from threetears.conversations.requests import Address, AddressKind, Inboxes
+
+__all__ = ["StaticInboxes", "inbox"]
+
+
+def inbox(name: str) -> Address:
+    """the address of a test's inbox.
+
+    :param name: its name
+    :ptype name: str
+    :return: ``right:message.work@<name>``
+    :rtype: Address
+    """
+    return Address.right("message.work", f"messages.{name}")
+
+
+class StaticInboxes(Inboxes):
+    """inboxes over a table the test replaces. an agent is asked about together with its owner.
+
+    :param workers: the agents that work each inbox
+    :ptype workers: Mapping[Address, Iterable[Address]]
+    """
+
+    def __init__(self, workers: Mapping[Address, Iterable[Address]]) -> None:
+        """
+        keep the table.
+
+        :param workers: the agents that work each inbox
+        :ptype workers: Mapping[Address, Iterable[Address]]
+        """
+        self.workers = {name: frozenset(agents) for name, agents in workers.items()}
+        #: agents whose owner lost the right: still listed as working it, refused when asked
+        self.owner_refused: frozenset[Address] = frozenset()
+        self.gone: frozenset[Address] = frozenset()
+        self.broken = False
+        #: run once, as the next question about the right is answered
+        self.meanwhile: Callable[[], Awaitable[object]] | None = None
+
+    def names_inbox(self, address: Address) -> bool:
+        """
+        whether an address is an inbox.
+
+        :param address: any address
+        :ptype address: Address
+        :return: whether
+        :rtype: bool
+        """
+        return address.kind is AddressKind.RIGHT and address.action == "message.work"
+
+    async def worked_by(self, customer_id: UUID, agent: Address) -> Sequence[Address]:
+        """
+        the inboxes an agent works.
+
+        :param customer_id: the tenant (unused: the table is one tenant's)
+        :ptype customer_id: UUID
+        :param agent: the agent
+        :ptype agent: Address
+        :return: their addresses
+        :rtype: Sequence[Address]
+        """
+        return [name for name, agents in self.workers.items() if agent in agents]
+
+    async def may_work(self, customer_id: UUID, inbox: Address, agent: Address) -> bool:
+        """
+        whether the agent and its owner both hold the right.
+
+        :param customer_id: the tenant (unused)
+        :ptype customer_id: UUID
+        :param inbox: the inbox
+        :ptype inbox: Address
+        :param agent: the agent
+        :ptype agent: Address
+        :return: whether
+        :rtype: bool
+        :raises ConnectionError: while the table is ``broken``
+        """
+        if self.broken:
+            raise ConnectionError("the grants cannot be read")
+        answer = agent in self.workers.get(inbox, frozenset()) and agent not in self.owner_refused
+        if self.meanwhile is not None:
+            step, self.meanwhile = self.meanwhile, None
+            await step()
+        return answer
+
+    async def is_gone(self, customer_id: UUID, agent: Address) -> bool:
+        """
+        whether the agent's session is over.
+
+        :param customer_id: the tenant (unused)
+        :ptype customer_id: UUID
+        :param agent: the agent
+        :ptype agent: Address
+        :return: whether
+        :rtype: bool
+        """
+        return agent in self.gone

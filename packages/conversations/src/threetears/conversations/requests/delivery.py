@@ -22,7 +22,8 @@ rows, in the order they were recorded and one at a time within a conversation. a
 copy claimed until it says it has it (:meth:`RequestBroker.confirm_delivery`); a claim it never confirms lapses and
 the copy is handed over again. a stream looks for rows when it opens, when a row of its recipient changes
 (:meth:`DeliverySender.follow_rows`: the collection already tells every process) and every so often besides, so a
-change nobody heard costs time and never a message. any other channel is sent to as its routes say, and its rows
+change nobody heard costs time and never a message. an agent's stream also takes from the inboxes the app says it
+works (``requests.inboxes``), asked again at each look: a message there goes to one agent's one stream. any other channel is sent to as its routes say, and its rows
 are marked sent when it says they went.
 
 nothing here runs a tool or touches a checkpoint: a channel only carries the words; the recipient answers
@@ -32,8 +33,8 @@ through the app's own doors.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
+from contextlib import aclosing, contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final, Protocol
@@ -120,6 +121,11 @@ class RequestListener(Protocol):
 #: how long a receiver that confirms has to say it holds a copy before the copy may be handed over again
 CONFIRM_WITHIN: Final = timedelta(seconds=30)
 
+#: how many messages of one inbox an agent may have and not have read before it is given no more: one, so the next goes
+#: to an agent that is free. a target, not a hard limit: two streams of one agent that look at the same moment may each
+#: take one. nothing is lost by it, and neither is given more until the agent has read down to the number
+INBOX_UNREAD: Final = 1
+
 #: the events an agent that asked hears about
 _NOTICE_EVENTS: Final = frozenset({"answered", "settled", "withdrawn", "expired"})
 
@@ -137,6 +143,9 @@ class DeliverySender:
     :ptype worker: str
     :param confirm_within: how long a receiver that confirms has before its copy may be handed over again
     :ptype confirm_within: timedelta
+    :param inbox_unread: how many messages of one inbox an agent may have and not have read; a target, not a hard
+        limit (:data:`INBOX_UNREAD`)
+    :ptype inbox_unread: int
     """
 
     def __init__(
@@ -147,6 +156,7 @@ class DeliverySender:
         routes: Mapping[str, DeliveryChannel | str],
         worker: str,
         confirm_within: timedelta = CONFIRM_WITHIN,
+        inbox_unread: int = INBOX_UNREAD,
     ) -> None:
         """
         keep the collaborators.
@@ -161,6 +171,9 @@ class DeliverySender:
         :ptype worker: str
         :param confirm_within: how long a receiver that confirms has
         :ptype confirm_within: timedelta
+        :param inbox_unread: how many messages of one inbox an agent may have and not have read; a target, not a hard
+            limit (:data:`INBOX_UNREAD`)
+        :ptype inbox_unread: int
         """
         self._broker = broker
         self._store = store
@@ -169,6 +182,7 @@ class DeliverySender:
         }
         self._worker = worker
         self._confirm_within = confirm_within
+        self._inbox_unread = inbox_unread
 
     def channel_for(self, address: Address) -> DeliveryChannel | None:
         """
@@ -190,6 +204,10 @@ class DeliverySender:
         :return: nothing
         :rtype: None
         """
+        if event.answer is not None and event.by is not None and self._broker.is_inbox(event.answer.fills):
+            channel = self.channel_for(event.by)
+            if isinstance(channel, StreamChannel):
+                channel.wake(event.by)  # what it answered is read, so it may be given the next
         if event.notice is not None:
             await self._send_new(event.notice.request, event.notice.deliveries)
         elif event.kind == "recorded":
@@ -215,11 +233,27 @@ class DeliverySender:
         :rtype: None
         """
         for row in deliveries:
+            if self._broker.is_inbox(row.recipient):
+                self._stir(row.recipient)
+                continue
             channel = self.channel_for(row.recipient)
             if isinstance(channel, StreamChannel):
                 await self._hand_over(channel, row.recipient)
             elif row.status is DeliveryStatus.PENDING:
                 await self.deliver(request, row)
+
+    def _stir(self, inbox: Address) -> None:
+        """
+        have the open streams here of the agents working an inbox look at it.
+
+        :param inbox: the inbox
+        :ptype inbox: Address
+        :return: nothing
+        :rtype: None
+        """
+        for channel in self._routes.values():
+            if isinstance(channel, StreamChannel):
+                channel.wake(inbox)
 
     async def notify(self, notice: Notice) -> bool:
         """
@@ -244,7 +278,9 @@ class DeliverySender:
             )
             return False
 
-    async def deliver(self, request: ConversationRequest, delivery: Delivery) -> Delivery | None:
+    async def deliver(
+        self, request: ConversationRequest, delivery: Delivery, *, taken_by: Address | None = None
+    ) -> Delivery | None:
         """
         claim one pending delivery, send it, and record what happened.
 
@@ -255,22 +291,30 @@ class DeliverySender:
         :ptype request: ConversationRequest
         :param delivery: its row for one recipient
         :ptype delivery: Delivery
+        :param taken_by: the agent an inbox's copy is handed to; ``None`` for a recipient that reads its own
+        :ptype taken_by: Address | None
         :return: the row as stored after, or ``None`` when another sender holds it or nothing routes it
         :rtype: Delivery | None
         """
-        channel = self.channel_for(delivery.recipient)
+        reader = taken_by or delivery.recipient
+        channel = self.channel_for(reader)
         stream = channel if isinstance(channel, StreamChannel) else None
-        if channel is None or (stream is not None and not stream.connected(delivery.recipient, delivery.customer_id)):
+        if channel is None or (stream is not None and not stream.connected(reader, delivery.read_in)):
             return None
+        # asked before the claim: a question the app cannot answer leaves the row waiting
+        welcome = await self._broker.may_receive(request, delivery.recipient)
         claimed = await self._broker.claim_delivery(
             delivery.customer_id,
             delivery.request_id,
             delivery.recipient,
             worker=self._worker,
             confirm_within=self._confirm_within if stream is not None else None,
+            taken_by=taken_by,
         )
         if claimed is None:
             return None
+        if not welcome:
+            return await self._broker.mark_failed(claimed, failure="the recipient no longer works the inbox it came to")
         if request.kind is not RequestKind.MESSAGE and request.status is not RequestStatus.PENDING:
             return await self._broker.mark_failed(claimed, failure=f"the request was {request.status.value} first")
         try:
@@ -285,7 +329,7 @@ class DeliverySender:
                 extra={"request_id": str(request.request_id), "channel": channel.name},
             )
             return await self._broker.release_delivery(claimed)
-        if went and stream is not None and stream.confirms(delivery.recipient, delivery.customer_id):
+        if went and stream is not None and stream.confirms(reader, delivery.read_in):
             return claimed
         if went:
             return await self._broker.mark_sent(claimed, channel=channel.name)
@@ -305,7 +349,8 @@ class DeliverySender:
         if recipient is not None:
             channel = self.channel_for(recipient)
             if isinstance(channel, StreamChannel):
-                return await self._hand_over(channel, recipient, limit=limit)
+                moved_own = await self._hand_over(channel, recipient, limit=limit)
+                return moved_own + await self._take(channel, recipient)
             return await self._send_all(await self._store.pending_deliveries(limit=limit, recipient=recipient))
         # only rows some channel here sends: rows nobody sends (a person's, read on a page; an agent's whose stream
         # is not open here) stay pending, and read oldest first they would fill every sweep's ``limit`` and starve
@@ -313,14 +358,37 @@ class DeliverySender:
         streams = {key: channel for key, channel in self._routes.items() if isinstance(channel, StreamChannel)}
         moved: list[Delivery] = []
         if routed := self._routes.keys() - streams.keys():
-            moved += await self._send_all(
-                await self._store.pending_deliveries(limit=limit, routed=routed, besides=streams.keys())
-            )
+            moved += await self._send_all(await self._pending_here(routed, besides=streams.keys(), limit=limit))
         for stream in {id(channel): channel for channel in streams.values()}.values():
             for address in stream.addresses():
                 if self.channel_for(address) is stream:
                     moved += await self._hand_over(stream, address, limit=limit)
+                    moved += await self._take(stream, address)
         return moved
+
+    async def _pending_here(self, routed: Collection[str], *, besides: Collection[str], limit: int) -> list[Delivery]:
+        """
+        the pending rows this sender's own channels send, oldest first, past every inbox's.
+
+        an inbox's rows wait for an agent to take them, so a channel routed ``right`` never sends one. which addresses
+        are inboxes only the app can say, so each one met is left out and the rest read again.
+
+        :param routed: the addresses and kinds its channels send to
+        :ptype routed: Collection[str]
+        :param besides: those its streams hand over
+        :ptype besides: Collection[str]
+        :param limit: the most rows to return
+        :ptype limit: int
+        :return: the rows
+        :rtype: list[Delivery]
+        """
+        left_out = frozenset(besides)
+        while True:
+            rows = await self._store.pending_deliveries(limit=limit, routed=routed, besides=left_out)
+            inboxes = {str(row.recipient) for row in rows if self._broker.is_inbox(row.recipient)}
+            if not inboxes:
+                return rows
+            left_out |= inboxes
 
     def follow_rows(self, registry: CollectionRegistry) -> Callable[[], None]:
         """
@@ -339,6 +407,9 @@ class DeliverySender:
             # a claim gives its recipient's stream nothing to do; every other change may
             if message.ids and (message.columns or {}).get("status") != DeliveryStatus.CLAIMED.value:
                 address = Address.parse(message.ids[-1])
+                if self._broker.is_inbox(address):
+                    self._stir(address)
+                    return
                 channel = self.channel_for(address)
                 if isinstance(channel, StreamChannel):
                     channel.wake(address)
@@ -381,6 +452,67 @@ class DeliverySender:
                         going = going or done.status is not DeliveryStatus.PENDING
         return moved
 
+    async def _take(self, stream: StreamChannel, agent: Address) -> list[Delivery]:
+        """
+        have an agent's stream here take from the inboxes the agent works, asked of the app now.
+
+        :param stream: the channel its address routes to
+        :ptype stream: StreamChannel
+        :param agent: the agent
+        :ptype agent: Address
+        :return: the rows that moved
+        :rtype: list[Delivery]
+        """
+        moved: list[Delivery] = []
+        for customer_id in stream.tenants(agent):
+            if customer_id is None:  # an inbox is worked in a tenant, and this stream proved none
+                continue
+            inboxes = await self._broker.inboxes_of(customer_id, agent)
+            stream.works(agent, customer_id, inboxes)  # first, so a message recorded from here on stirs it
+            for inbox in inboxes:
+                moved += await self._take_from(stream, agent, customer_id, inbox)
+        return moved
+
+    async def _take_from(
+        self, stream: StreamChannel, agent: Address, customer_id: UUID, inbox: Address
+    ) -> list[Delivery]:
+        """
+        take what an inbox has for an agent, in order, until it has all it may have unread or nothing waits.
+
+        :param stream: the channel its address routes to
+        :ptype stream: StreamChannel
+        :param agent: the agent
+        :ptype agent: Address
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param inbox: one it works
+        :ptype inbox: Address
+        :return: the rows that moved
+        :rtype: list[Delivery]
+        """
+        moved: list[Delivery] = []
+        looking = True
+        while looking and stream.has_room(agent, customer_id):
+            looking = False
+            held = await self._broker.give_back(customer_id, inbox)
+            spare = self._inbox_unread - sum(row.taken_by == agent for row in held)
+            if spare <= 0:
+                break
+            async with aclosing(self._broker.ready_from(customer_id, inbox, agent)) as ready:
+                async for request, row in ready:
+                    done = await self._try(request, row, taken_by=agent)
+                    if done is None:
+                        looking = True  # another agent took it first: there may be more behind it
+                        continue
+                    moved.append(done)
+                    if done.status is DeliveryStatus.PENDING:  # given back: tried at the next look, never again now
+                        return moved
+                    if done.status is not DeliveryStatus.FAILED:
+                        spare -= 1
+                    if spare <= 0 or not stream.has_room(agent, customer_id):
+                        return moved
+        return moved
+
     async def _send_all(self, rows: Sequence[Delivery]) -> list[Delivery]:
         """
         send each of these pending rows once.
@@ -398,7 +530,9 @@ class DeliverySender:
                 moved.append(done)
         return moved
 
-    async def _try(self, request: ConversationRequest, row: Delivery) -> Delivery | None:
+    async def _try(
+        self, request: ConversationRequest, row: Delivery, *, taken_by: Address | None = None
+    ) -> Delivery | None:
         """
         deliver one row another sender may move first.
 
@@ -406,11 +540,13 @@ class DeliverySender:
         :ptype request: ConversationRequest
         :param row: its row for one recipient
         :ptype row: Delivery
+        :param taken_by: the agent an inbox's copy is handed to
+        :ptype taken_by: Address | None
         :return: the row as stored after, or ``None`` when another sender has it
         :rtype: Delivery | None
         """
         try:
-            return await self.deliver(request, row)
+            return await self.deliver(request, row, taken_by=taken_by)
         except RequestRefused as exc:
             log.info(
                 "a delivery moved while it was swept",
@@ -435,6 +571,7 @@ class _Subscriber:
     :ivar held: the events it has not taken; a push to a full one drops the oldest
     :ivar stirred: set when there is an event to take or a reason to look for rows
     :ivar look: whether to look for rows
+    :ivar inboxes: the inboxes its reader worked at the last look, whose rows stir it too
     """
 
     confirms: bool
@@ -442,6 +579,7 @@ class _Subscriber:
     held: tuple[dict[str, Any], ...] = ()
     stirred: asyncio.Event = field(default_factory=asyncio.Event)
     look: bool = True
+    inboxes: frozenset[Address] = frozenset()
 
 
 class StreamChannel:
@@ -537,16 +675,35 @@ class StreamChannel:
 
     def wake(self, address: Address) -> None:
         """
-        have this address's open streams look for rows now.
+        have this address's open streams look for rows now; for an inbox, those of the agents that work it.
 
         :param address: the recipient
         :ptype address: Address
         :return: nothing
         :rtype: None
         """
-        for sub in self._subscribers.get(str(address), ()):
+        subs = self._subscribers.get(str(address), frozenset())
+        if address.kind is AddressKind.RIGHT:
+            subs = frozenset(sub for each in self._subscribers.values() for sub in each if address in sub.inboxes)
+        for sub in subs:
             sub.look = True
             sub.stirred.set()
+
+    def works(self, agent: Address, customer_id: UUID, inboxes: Sequence[Address]) -> None:
+        """
+        record the inboxes an agent works now, so that a change to one of their rows has its open streams look.
+
+        :param agent: the agent
+        :ptype agent: Address
+        :param customer_id: the tenant it works them in
+        :ptype customer_id: UUID
+        :param inboxes: their addresses, in place of those recorded before
+        :ptype inboxes: Sequence[Address]
+        :return: nothing
+        :rtype: None
+        """
+        for sub in self._readers(agent, customer_id):
+            sub.inboxes = frozenset(inboxes)
 
     @contextmanager
     def _subscribed(self, address: Address, *, confirms: bool, customer_id: UUID | None) -> Iterator[_Subscriber]:
@@ -561,8 +718,10 @@ class StreamChannel:
                 with_entry(self._subscribers, key, subs) if subs else without_entry(self._subscribers, key)
             )
 
-    def _push(self, address: Address, body: dict[str, Any], customer_id: UUID) -> bool:
+    def _push(self, address: Address, body: dict[str, Any], customer_id: UUID, *, once: bool = False) -> bool:
         subs = self._readers(address, customer_id)
+        if once:  # the one that says when it has it, then the one with the least waiting
+            subs = sorted(subs, key=lambda sub: (not sub.confirms, len(sub.held)))[:1]
         for sub in subs:
             sub.held = (*sub.held, body)[-_STREAM_HOLDS:]
             sub.stirred.set()
@@ -570,7 +729,7 @@ class StreamChannel:
 
     async def send(self, request: ConversationRequest, delivery: Delivery) -> bool:
         """
-        push a delivery to its recipient's open streams.
+        push a delivery to its recipient's open streams; one taken from an inbox, to one stream of the agent that took it.
 
         :param request: the request
         :ptype request: ConversationRequest
@@ -579,7 +738,8 @@ class StreamChannel:
         :return: whether anyone was connected to take it
         :rtype: bool
         """
-        return self._push(delivery.recipient, delivery_body(request, delivery), delivery.customer_id)
+        body = delivery_body(request, delivery)
+        return self._push(delivery.reader, body, delivery.read_in, once=delivery.taken_by is not None)
 
     async def notify(self, notice: Notice) -> bool:
         """

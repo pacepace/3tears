@@ -338,31 +338,38 @@ class Recipient:
 
     :ivar address: who it was sent to
     :ivar via: the address on the request that named them
+    :ivar inbox: whether the app named ``via`` as an inbox when the request was sent
     """
 
     address: Address
     via: Address
+    inbox: bool = False
 
-    def to_json(self) -> dict[str, str]:
+    def to_json(self) -> dict[str, Any]:
         """
         the stored form.
 
-        :return: ``{"address": ..., "via": ...}``
-        :rtype: dict[str, str]
+        :return: ``{"address": ..., "via": ...}``, and ``"inbox": true`` when it is one
+        :rtype: dict[str, Any]
         """
-        return {"address": str(self.address), "via": str(self.via)}
+        stored: dict[str, Any] = {"address": str(self.address), "via": str(self.via)}
+        return stored | {"inbox": True} if self.inbox else stored
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> Recipient:
         """
         read the stored form.
 
-        :param data: ``{"address": ..., "via": ...}``
+        :param data: what :meth:`to_json` gives
         :ptype data: Mapping[str, Any]
         :return: the recipient
         :rtype: Recipient
         """
-        return cls(address=Address.parse(str(data["address"])), via=Address.parse(str(data["via"])))
+        return cls(
+            address=Address.parse(str(data["address"])),
+            via=Address.parse(str(data["via"])),
+            inbox=bool(data.get("inbox")),
+        )
 
 
 class AnswerShapeType(StrEnum):
@@ -530,6 +537,7 @@ class NewRequest:
         closed in the tenant, recording another is refused (``duplicate_pending``, naming that one); ``None`` for no
         such rule. settling, expiring, withdrawing or closing a request frees its key. a message is never pending, so
         it takes none
+    :ivar asker_inbox: the inbox the asking agent speaks as, or ``None`` for itself. it must work it
     """
 
     customer_id: UUID
@@ -553,6 +561,7 @@ class NewRequest:
     request_id: UUID | None = None
     closers: Sequence[Address] = ()
     dedupe_key: str | None = None
+    asker_inbox: Address | None = None
 
 
 @dataclass(frozen=True)
@@ -596,6 +605,7 @@ class ConversationRequest:
     :ivar close_note: what was done about it, in the closer's words
     :ivar dedupe_key: the app's key for "the same request", or ``None``: no two pending, unclosed requests in a
         tenant share one
+    :ivar asker_inbox: the inbox the asking agent spoke as, or ``None``
     """
 
     customer_id: UUID
@@ -631,6 +641,7 @@ class ConversationRequest:
     date_closed: datetime | None = None
     close_note: str | None = None
     dedupe_key: str | None = None
+    asker_inbox: Address | None = None
 
     @property
     def is_open(self) -> bool:
@@ -743,6 +754,11 @@ class Delivery:
     :ivar version: the CAS fence (``date_updated``)
     :ivar handover: how many times it was claimed for a receiver that confirms; a confirmation names the one it is for
     :ivar confirm_by: when a claim that waits for the receiver's confirmation lapses; ``None`` for any other row
+    :ivar conversation_id: the request's conversation, or ``None`` for none
+    :ivar taken_by: the agent that has it, when ``recipient`` is an inbox several work; ``None`` while nobody has,
+        and for a recipient that is its own reader
+    :ivar recipient_customer_id: the recipient's tenant, or ``None`` on a row written before it was recorded:
+        :attr:`read_in` is the one to read
     """
 
     customer_id: UUID
@@ -758,3 +774,26 @@ class Delivery:
     version: datetime
     handover: int = 0
     confirm_by: datetime | None = None
+    conversation_id: UUID | None = None
+    taken_by: Address | None = None
+    recipient_customer_id: UUID | None = None
+
+    @property
+    def read_in(self) -> UUID:
+        """
+        the tenant its recipient reads it in: the recipient's own, or the request's where none was recorded.
+
+        :return: the tenant
+        :rtype: UUID
+        """
+        return self.recipient_customer_id or self.customer_id
+
+    @property
+    def reader(self) -> Address:
+        """
+        who reads it: the agent that took it from an inbox, or its recipient.
+
+        :return: the reader's address
+        :rtype: Address
+        """
+        return self.taken_by or self.recipient

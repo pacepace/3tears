@@ -55,8 +55,16 @@ its `timeout`, and across an account change. Chunk 06 tries both first. So the c
   owner may rename it before the first release at the cost of a search and replace.
 - **A queue is one delivery row addressed `right:message.work@<inbox>`.** The claim already gives it to one taker. An agent's stream
   follows its own address and one for each inbox it works. A row goes to one stream, never to all.
-- **A topic is one row for each agent working the inbox**, made when it is sent. An agent reached through two inboxes gets one
-  copy for each, so it can answer from the right one.
+- **A topic is one row for each agent working the inbox**, made when it is sent. A message to two inboxes is two requests, so an
+  agent that works both gets one from each and answers from the right one. Decided in chunk 01: a request has one row for a
+  recipient, and widening that key would rewrite the table.
+- **The app answers for its inboxes through one interface, `Inboxes`,** and a broker given none behaves as before. Decided in
+  chunk 01, in place of changing `AddressResolver` and `Answerer`, which every consumer implements. The app looks up an agent's
+  owner itself, so the check also holds when no one is at the door.
+- **An agent is given an inbox's next message once it has read the last.** Decided in chunk 01: without a limit the first agent to
+  look takes everything that waits, and a slow agent's messages never go back. `inbox_unread` is a setting.
+- **An answer and the reading of its message are one write**, and a message handed to the same agent again keeps its number: the
+  receiver drops the repeat, so a new number would leave the agent unable to read or answer what it has. Decided in chunk 01.
 - **Messages are kept 90 days after they settle**, then the words go and the record stays. The period is a setting.
 - **Small installs wait.** The request tables do not run on SQLite as written, and key proof needs NATS. Not part of this step.
 
@@ -98,6 +106,10 @@ index-plan tests pass on both databases; step 1's tests pass unchanged.
 - The rules of design section 6.2, over `evaluate_decision`. One function answers "may this sender reach this recipient", and is the only place that
   compares customers.
 - Queue and topic sending, limits on depth, pairs and wakes, and messages marked stuck.
+- A queue message whose sender may send no more while it waits is failed, and the sender told. Chunk 01 asks about the agent
+  that takes it, not about who sent it.
+- Who may close a question in an inbox. After chunk 01 any agent working the inbox may, without having had the message, and
+  closing a pending question stops it taking an answer. Reading, answering and reopening already need the message itself.
 - Every message, answer, grant change, claim and refusal is an audit event with ids and never the words.
 
 **Done when:** every row of the section 6.2 table is tested both ways; two agents told to answer each other forever are stopped.

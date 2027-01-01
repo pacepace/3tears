@@ -238,8 +238,10 @@ would make every reader follow `reopens` to find the live one. So a request carr
 the current revision's answers. Answers are still never rewritten: an answer names the revision it
 answers, the one-answer-per-answerer key is per revision (`answer_id_for(request, answerer,
 revision)`, unchanged for revision 0), and the old answers stay readable as history.
-`broker.revise(...)` is an answerer replacing their answer: reopen if settled, then answer.
-Who: an addressee (it fills an address), never the asker; for questions only. An approval is
+`broker.revise(...)` is an answerer replacing their answer: reopen if settled, then answer. Who answers and what
+with are checked before the reopen, so a refused or ambiguous revision leaves the old answer standing.
+Who: an addressee (it fills an address), never the asker; for questions only. A question that came to an inbox is
+reopened by the agent that has it, naming its hand-over number (section 6.2): working the inbox is not enough. An approval is
 final: its decision may already have run a tool, and a held call ran once. A message takes no
 answer to reopen (`not_reopenable` for both). A reopened request resumes nothing when it settles
 again (`resume_value` returns `None` for `revision > 0`): its paused turn resumed the first time,
@@ -339,7 +341,10 @@ PK `(customer_id, request_id, recipient)`. Columns: `status` (`pending`, `claime
 `date_sent`, `date_read`, `failure` TEXT NULL, `date_created`, `date_updated` (CAS fence),
 `conversation_id` UUID NULL (the request's, so a recipient's rows are ordered without reading each request), `handover`
 INTEGER (how many times it was claimed for a receiver that confirms) and `confirm_by` TIMESTAMPTZ NULL (when such a
-claim lapses). A partial index holds the `pending` and `claimed` rows by recipient in recorded order.
+claim lapses). A partial index holds the `pending` and `claimed` rows by recipient in recorded order. v007 adds
+`taken_by` TEXT NULL (the agent that has an inbox's message) and `recipient_customer_id` UUID NULL (the recipient's
+tenant; the request's where it is NULL), and two partial indexes that only an inbox's rows enter. On requests it adds
+`asker_inbox` TEXT NULL (the inbox the asker spoke as).
 `right:` recipients get one row per address, since the holders are not enumerable; the channel
 that serves it decides who sees it.
 
@@ -434,7 +439,8 @@ Any number of pods may serve the stream. What holds then:
 - **The receiver confirms.** One that opens the stream with `X-Confirm-Receipt: yes` gets a `delivery_id` and a
   `handover` number with each event, and posts both to `.../received`. The row is `claimed` until then, and `sent` after. A
   claim not confirmed in 30 seconds may be taken by any pod, under the next hand-over number, and a confirmation
-  with an old number is refused (409). A receiver may so be given a message twice: it drops the repeat and confirms it.
+  with an old number is refused (409). A receiver may so be given a message twice: it drops the repeat and confirms it
+  (for an inbox's message, see below what a repeat is).
   One that does not ask to confirm has each row marked `sent` as it is pushed.
 - **A conversation goes in order, one at a time.** The next message of a conversation waits until the one before it is
   sent or has failed. A claim that waits for no confirmation, such as one left by a pod that died before it ran this
@@ -445,6 +451,37 @@ Any number of pods may serve the stream. What holds then:
   and the count. It is found again at the stream's next look, so it may wait up to 30 seconds past its lapse.
 - **A stored notice has no audit event of its own.** The answer, settlement or expiry it tells of has one.
 - **An app's own channel is not changed by any of this.** It is sent to, released and swept as above.
+
+#### Inboxes several agents work
+
+An inbox is a `right:` address that the app says is one. Each message sent to it goes to one of the agents working it.
+An app turns this on with `RequestBroker(inboxes=...)`, an `Inboxes` of its own. Without it, nothing below applies.
+
+- **The app is asked each time**, never once at connection: which inboxes an agent works, whether it may take and answer
+  there (its owner included), and whether it is gone. It is asked at each look, at each hand-over, and at each read and
+  answer. An answer it cannot give must be an error, never a "no": a "no" takes the agent's messages away.
+- **An agent's stream follows its inboxes too.** They are read again at each look, so joining or leaving one needs no
+  reconnect. A stream must have proved its tenant (`follow(customer_id=...)`, which `stream_app` does).
+- **One agent takes a message, on one of its streams.** The row's `taken_by` names it. It is never given a message it sent.
+- **An agent is given the next of an inbox once it has read the last**, so the next goes to an agent that is free.
+  `DeliverySender(inbox_unread=...)` lets it have more. A receiver that never says it has read gets no more. The
+  number is a target: two streams of one agent that look at the same moment may each take one.
+- **A conversation stays with the agent that last had a message of it**, while that one is there and works the inbox.
+- **What an agent had not read goes back when it is gone or has left the inbox**, in order. The next of the inbox's agents to
+  look gives it back; an app that wants it at once calls `broker.give_back(customer_id, inbox)`. A slow agent keeps what it has.
+- **Confirming, reading and answering name the copy and its hand-over number.** An event from an inbox carries `inbox`, `to`
+  and `handover`. The confirmation and the read send back `to` and `handover`, and `broker.answer` takes `handover`. An
+  old number is refused, so an agent that lost a message cannot finish it.
+- **An answer and the reading of its message are one write**, in the caller's transaction when there is one, with the
+  asker's notice. If the message went back meanwhile, nothing is stored. If the answer is refused or rolled back, the
+  message is unread as before, and goes back if its agent goes. A read message never goes back.
+- **A message handed to the same agent again keeps its number.** Its confirmation was lost, and it drops the repeat, so the
+  number it has must still do.
+- **A message that went back and came again has a new number, and is not a repeat**, even for the agent that had it. A
+  receiver takes it in place of the one it had: a repeat is the same `delivery_id`, `to` and `handover`.
+- **A copy sent to one agent because it works an inbox** is checked as it is handed over, and fails if the agent has left.
+- **An agent may ask as an inbox it works** (`NewRequest(asker_inbox=...)`). A stored notice goes to the agent, or to the
+  inbox once the agent works it no more.
 
 ### 6.3 Answer and resolve
 
