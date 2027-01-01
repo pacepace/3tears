@@ -33,6 +33,7 @@ from threetears.conversations.requests import (
     SessionVerifier,
     register_requests,
 )
+from threetears.conversations.requests.collections import READY_PAGE
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.collections import init_connection
 from threetears.core.collections.registry import CollectionRegistry
@@ -211,6 +212,29 @@ async def test_a_claim_that_asks_no_confirmation_is_never_taken_over(store: Requ
     assert plain is not None and plain.confirm_by is None
     world.clock.now += timedelta(days=1)
     assert await world.ready() == [] and await world.claim(request_id) is None
+
+
+async def test_a_long_conversation_is_not_read_through_to_find_what_waits_behind_it(pool: Any) -> None:
+    """a page finds the conversation held; the next leaves it out. read through, this took a statement a page."""
+    now, talk, behind, alone = datetime.now(UTC), uuid7(), uuid7(), uuid7()
+    rows = [(uuid7(), talk) for _ in range(5 * READY_PAGE)] + [(behind, uuid7()), (alone, None)]
+    await pool.executemany(
+        "INSERT INTO conversation_request_deliveries (customer_id, request_id, recipient, status, conversation_id,"
+        " date_created, date_updated) VALUES ($1, $2, $3, 'pending', $4, $5, $5)",
+        [(_CUSTOMER, key, str(_HELPER), talks, now + timedelta(seconds=n)) for n, (key, talks) in enumerate(rows)],
+    )
+    captured = CapturedL3(real=pool)
+    ready = await _collection_store(captured).ready_deliveries(_HELPER, now=now, limit=100)
+    assert [row.request_id for row in ready] == [rows[0][0], behind, alone]
+    assert len(captured.asked) == 2
+
+
+async def test_only_the_tenant_asked_for_is_read(store: RequestStore) -> None:
+    world = _World(store)
+    mine = await world.say(uuid7())
+    for customer_id, expected in ((_CUSTOMER, [mine]), (uuid7(), []), (None, [mine])):
+        rows = await store.ready_deliveries(_HELPER, now=world.clock(), limit=10, customer_id=customer_id)
+        assert [row.request_id for row in rows] == expected
 
 
 async def test_a_claim_nothing_ends_holds_back_no_one_else(store: RequestStore) -> None:

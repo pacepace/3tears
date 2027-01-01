@@ -1134,9 +1134,14 @@ class CollectionRequestStore:
             )
         return [_delivery_of(row) for row in self._deliveries.coerced(page.rows)]
 
-    async def ready_deliveries(self, recipient: Address, *, now: datetime, limit: int) -> list[Delivery]:
+    async def ready_deliveries(
+        self, recipient: Address, *, now: datetime, limit: int, customer_id: UUID | None = None
+    ) -> list[Delivery]:
         """
         one recipient's rows that may be handed over now, in the order they were recorded, read from L3.
+
+        a page after the first leaves out the conversations already held back, so a long conversation is not read
+        through to find what waits behind it.
 
         :param recipient: whose rows
         :ptype recipient: Address
@@ -1144,20 +1149,27 @@ class CollectionRequestStore:
         :ptype now: datetime
         :param limit: the most to return
         :ptype limit: int
+        :param customer_id: only this tenant's rows, or ``None`` for every tenant's
+        :ptype customer_id: UUID | None
         :return: the rows, at most one of a conversation
         :rtype: list[Delivery]
         """
         ready: list[Delivery] = []
         gate = ConversationGate(now)
+        by: dict[str, Any] = {"recipient": str(recipient)}
+        if customer_id is not None:
+            by["customer_id"] = customer_id
+        # literals, not parameters: the partial index's predicate is proved from them on every plan
+        waiting = Fragment("t.\"status\" IN ('pending', 'claimed')")
         cursor: str | None = None
+        held: list[Fragment] = []
         while True:
             page = await keyset_page(
                 self._deliveries.required_l3_pool,
                 "conversation_request_deliveries",
                 columns=_DELIVERY_COLUMNS,
-                by={"recipient": str(recipient)},
-                # literals, not parameters: the partial index's predicate is proved from them on every plan
-                where=[Fragment("t.\"status\" IN ('pending', 'claimed')")],
+                by=by,
+                where=[waiting, *held],
                 order=[
                     Sort("date_created", cast="timestamptz"),
                     Sort("customer_id", cast="uuid"),
@@ -1175,6 +1187,11 @@ class CollectionRequestStore:
             cursor = page.next_cursor
             if cursor is None:
                 return ready
+            held = [
+                Fragment(
+                    '(t."conversation_id" IS NULL OR t."conversation_id" <> ALL($1::uuid[]))', (list(gate.holding),)
+                )
+            ]
 
     async def unread_deliveries(self, customer_id: UUID, recipient: Address, *, limit: int) -> list[Delivery]:
         """

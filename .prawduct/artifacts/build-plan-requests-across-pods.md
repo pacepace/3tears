@@ -27,7 +27,8 @@ nothing stored is lost. It is useful to every app on requests, with or without t
 - an answer given while the asker is away is waiting when it returns;
 - two messages in one conversation arrive in the order they were recorded.
 
-**Level:** High on the problem, which was read in the code. Medium on the query cost on YugabyteDB, which chunk 01 measures.
+**Level:** High on the problem, which was read in the code. The query cost on YugabyteDB is held by two tests
+there: a look reads the partial index, and takes two statements however long a conversation is.
 
 ## What 3tears already gives
 

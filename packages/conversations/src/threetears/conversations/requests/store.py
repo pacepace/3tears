@@ -328,9 +328,11 @@ class RequestStore(Protocol):
         """
         ...
 
-    async def ready_deliveries(self, recipient: Address, *, now: datetime, limit: int) -> list[Delivery]:
+    async def ready_deliveries(
+        self, recipient: Address, *, now: datetime, limit: int, customer_id: UUID | None = None
+    ) -> list[Delivery]:
         """
-        one recipient's rows that may be handed over now, every tenant, in the order they were recorded.
+        one recipient's rows that may be handed over now, in the order they were recorded.
 
         a row may go when it is pending, or when it was claimed for a receiver that confirms and the confirmation
         is overdue. within a conversation only the earliest waiting row may go, so a later one waits until the one
@@ -342,6 +344,8 @@ class RequestStore(Protocol):
         :ptype now: datetime
         :param limit: the most to return
         :ptype limit: int
+        :param customer_id: only this tenant's rows, or ``None`` for every tenant's
+        :ptype customer_id: UUID | None
         :return: the rows, at most one of a conversation
         :rtype: list[Delivery]
         """
@@ -399,6 +403,15 @@ class ConversationGate:
         """
         self._now = now
         self._seen: set[UUID] = set()
+
+    @property
+    def holding(self) -> tuple[UUID, ...]:
+        """the conversations whose first row was asked about: none of their later rows passes, so none need be read.
+
+        :return: the conversations
+        :rtype: tuple[UUID, ...]
+        """
+        return tuple(self._seen)
 
     def passes(self, row: Delivery, conversation_id: UUID | str | None) -> bool:
         """
@@ -794,7 +807,9 @@ class MemoryRequestStore:
         found.sort(key=lambda row: row.version)
         return found[:limit]
 
-    async def ready_deliveries(self, recipient: Address, *, now: datetime, limit: int) -> list[Delivery]:
+    async def ready_deliveries(
+        self, recipient: Address, *, now: datetime, limit: int, customer_id: UUID | None = None
+    ) -> list[Delivery]:
         """
         one recipient's rows that may be handed over now, in the order they were recorded.
 
@@ -804,6 +819,8 @@ class MemoryRequestStore:
         :ptype now: datetime
         :param limit: the most to return
         :ptype limit: int
+        :param customer_id: only this tenant's rows, or ``None`` for every tenant's
+        :ptype customer_id: UUID | None
         :return: the rows, at most one of a conversation
         :rtype: list[Delivery]
         """
@@ -811,7 +828,9 @@ class MemoryRequestStore:
             (self._requests[key], row)
             for key, rows in self._deliveries.items()
             for row in rows.values()
-            if row.recipient == recipient and row.status in (DeliveryStatus.PENDING, DeliveryStatus.CLAIMED)
+            if row.recipient == recipient
+            and customer_id in (None, row.customer_id)
+            and row.status in (DeliveryStatus.PENDING, DeliveryStatus.CLAIMED)
         ]
         waiting.sort(key=lambda pair: (pair[0].date_created, pair[1].customer_id, pair[1].request_id))
         gate = ConversationGate(now)

@@ -37,6 +37,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final, Protocol
+from uuid import UUID
 
 from threetears.conversations.requests.model import (
     Address,
@@ -259,7 +260,7 @@ class DeliverySender:
         """
         channel = self.channel_for(delivery.recipient)
         stream = channel if isinstance(channel, StreamChannel) else None
-        if channel is None or (stream is not None and not stream.connected(delivery.recipient)):
+        if channel is None or (stream is not None and not stream.connected(delivery.recipient, delivery.customer_id)):
             return None
         claimed = await self._broker.claim_delivery(
             delivery.customer_id,
@@ -284,7 +285,7 @@ class DeliverySender:
                 extra={"request_id": str(request.request_id), "channel": channel.name},
             )
             return await self._broker.release_delivery(claimed)
-        if went and stream is not None and stream.confirms(delivery.recipient):
+        if went and stream is not None and stream.confirms(delivery.recipient, delivery.customer_id):
             return claimed
         if went:
             return await self._broker.mark_sent(claimed, channel=channel.name)
@@ -366,17 +367,18 @@ class DeliverySender:
         :rtype: list[Delivery]
         """
         moved: list[Delivery] = []
-        going = True
-        while going and stream.has_room(recipient):
-            going = False
-            for request, row in await self._broker.ready(recipient, limit=limit):
-                if not stream.has_room(recipient):
-                    break
-                done = await self._try(request, row)
-                if done is not None:
-                    moved.append(done)
-                    # a row given back is tried at the next look, never again now
-                    going = going or done.status is not DeliveryStatus.PENDING
+        for customer_id in stream.tenants(recipient):
+            going = True
+            while going and stream.has_room(recipient, customer_id):
+                going = False
+                for request, row in await self._broker.ready(recipient, limit=limit, customer_id=customer_id):
+                    if not stream.has_room(recipient, customer_id):
+                        break
+                    done = await self._try(request, row)
+                    if done is not None:
+                        moved.append(done)
+                        # a row given back is tried at the next look, never again now
+                        going = going or done.status is not DeliveryStatus.PENDING
         return moved
 
     async def _send_all(self, rows: Sequence[Delivery]) -> list[Delivery]:
@@ -429,12 +431,14 @@ class _Subscriber:
     """one open stream.
 
     :ivar confirms: whether its reader says when it has a copy
+    :ivar customer_id: the tenant its reader proved, whose events alone it takes; ``None`` for every tenant's
     :ivar held: the events it has not taken; a push to a full one drops the oldest
     :ivar stirred: set when there is an event to take or a reason to look for rows
     :ivar look: whether to look for rows
     """
 
     confirms: bool
+    customer_id: UUID | None = None
     held: tuple[dict[str, Any], ...] = ()
     stirred: asyncio.Event = field(default_factory=asyncio.Event)
     look: bool = True
@@ -467,16 +471,34 @@ class StreamChannel:
         # a snapshot replaced whole: a push holding one never sees a reader join or leave under it
         self._subscribers: Mapping[str, frozenset[_Subscriber]] = frozen()
 
-    def connected(self, address: Address) -> bool:
+    def _readers(self, address: Address, customer_id: UUID | None) -> list[_Subscriber]:
+        subs = self._subscribers.get(str(address), frozenset())
+        return [sub for sub in subs if customer_id is None or sub.customer_id in (None, customer_id)]
+
+    def tenants(self, address: Address) -> list[UUID | None]:
+        """
+        the tenants this address's open streams take events of.
+
+        :param address: the recipient
+        :ptype address: Address
+        :return: the tenants; ``None`` alone when a stream takes every tenant's
+        :rtype: list[UUID | None]
+        """
+        found = {sub.customer_id for sub in self._readers(address, None)}
+        return [None] if None in found else list(found)
+
+    def connected(self, address: Address, customer_id: UUID | None = None) -> bool:
         """
         whether anyone follows this address's stream now, in this process.
 
         :param address: the recipient
         :ptype address: Address
+        :param customer_id: counting only streams that take this tenant's events, or ``None`` for any
+        :ptype customer_id: UUID | None
         :return: whether
         :rtype: bool
         """
-        return bool(self._subscribers.get(str(address)))
+        return bool(self._readers(address, customer_id))
 
     def addresses(self) -> list[Address]:
         """
@@ -487,27 +509,31 @@ class StreamChannel:
         """
         return [Address.parse(key) for key in self._subscribers]
 
-    def confirms(self, address: Address) -> bool:
+    def confirms(self, address: Address, customer_id: UUID | None = None) -> bool:
         """
         whether any of this address's open streams says when it has a copy.
 
         :param address: the recipient
         :ptype address: Address
+        :param customer_id: counting only streams that take this tenant's events, or ``None`` for any
+        :ptype customer_id: UUID | None
         :return: whether
         :rtype: bool
         """
-        return any(sub.confirms for sub in self._subscribers.get(str(address), ()))
+        return any(sub.confirms for sub in self._readers(address, customer_id))
 
-    def has_room(self, address: Address) -> bool:
+    def has_room(self, address: Address, customer_id: UUID | None = None) -> bool:
         """
         whether an open stream of this address can hold another event without dropping one.
 
         :param address: the recipient
         :ptype address: Address
+        :param customer_id: counting only streams that take this tenant's events, or ``None`` for any
+        :ptype customer_id: UUID | None
         :return: whether; ``False`` when nobody is connected
         :rtype: bool
         """
-        return any(len(sub.held) < _STREAM_HOLDS for sub in self._subscribers.get(str(address), ()))
+        return any(len(sub.held) < _STREAM_HOLDS for sub in self._readers(address, customer_id))
 
     def wake(self, address: Address) -> None:
         """
@@ -523,8 +549,8 @@ class StreamChannel:
             sub.stirred.set()
 
     @contextmanager
-    def _subscribed(self, address: Address, *, confirms: bool) -> Iterator[_Subscriber]:
-        sub = _Subscriber(confirms=confirms)
+    def _subscribed(self, address: Address, *, confirms: bool, customer_id: UUID | None) -> Iterator[_Subscriber]:
+        sub = _Subscriber(confirms=confirms, customer_id=customer_id)
         key = str(address)
         self._subscribers = with_entry(self._subscribers, key, self._subscribers.get(key, frozenset()) | {sub})
         try:
@@ -535,8 +561,8 @@ class StreamChannel:
                 with_entry(self._subscribers, key, subs) if subs else without_entry(self._subscribers, key)
             )
 
-    def _push(self, address: Address, body: dict[str, Any]) -> bool:
-        subs = self._subscribers.get(str(address), frozenset())
+    def _push(self, address: Address, body: dict[str, Any], customer_id: UUID) -> bool:
+        subs = self._readers(address, customer_id)
         for sub in subs:
             sub.held = (*sub.held, body)[-_STREAM_HOLDS:]
             sub.stirred.set()
@@ -553,7 +579,7 @@ class StreamChannel:
         :return: whether anyone was connected to take it
         :rtype: bool
         """
-        return self._push(delivery.recipient, delivery_body(request, delivery))
+        return self._push(delivery.recipient, delivery_body(request, delivery), delivery.customer_id)
 
     async def notify(self, notice: Notice) -> bool:
         """
@@ -564,7 +590,7 @@ class StreamChannel:
         :return: whether anyone was connected
         :rtype: bool
         """
-        return self._push(notice.to, notice_body(notice))
+        return self._push(notice.to, notice_body(notice), notice.request.customer_id)
 
     async def follow(
         self,
@@ -573,6 +599,7 @@ class StreamChannel:
         on_open: Callable[[], Any] | None = None,
         look: Callable[[], Awaitable[object]] | None = None,
         confirms: bool = False,
+        customer_id: UUID | None = None,
     ) -> AsyncGenerator[dict[str, Any] | None]:
         """
         follow one recipient's stream: each delivery and notice as it comes, ``None`` as a keep-alive.
@@ -586,11 +613,13 @@ class StreamChannel:
         :ptype look: Callable[[], Awaitable[object]] | None
         :param confirms: whether the reader says when it has a copy; its copies are marked sent only then
         :ptype confirms: bool
+        :param customer_id: the tenant the reader proved, whose events alone it is given; ``None`` for every tenant's
+        :ptype customer_id: UUID | None
         :return: the events
         :rtype: AsyncGenerator[dict[str, Any] | None]
         """
         clock = asyncio.get_running_loop().time
-        with self._subscribed(address, confirms=confirms) as sub:
+        with self._subscribed(address, confirms=confirms, customer_id=customer_id) as sub:
             if on_open is not None:
                 opened = on_open()
                 if asyncio.iscoroutine(opened):

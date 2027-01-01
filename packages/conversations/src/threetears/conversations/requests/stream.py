@@ -146,10 +146,15 @@ def stream_app(
             try:
                 said = json.loads(await _body(receive) or b"{}")
                 delivery_id, handover = UUID(str(said.get("delivery_id"))), int(said.get("handover"))
-            except ValueError, AttributeError, TypeError:
+            except ValueError, AttributeError, TypeError, OverflowError:
                 await _reply(send, 422, {"detail": 'the body is {"delivery_id": "<uuid>", "handover": <number>}'})
                 return
             row = await broker.confirm_delivery(tenant, delivery_id, address, handover=handover, channel=channel.name)
+            if row is None:
+                log.info(
+                    "a confirmation named no hand-over now waiting for one",
+                    extra={"request_id": str(delivery_id), "recipient": str(address), "handover": handover},
+                )
             channel.wake(address)  # the next in its conversation may go
             await _reply(
                 send,
@@ -178,7 +183,10 @@ def stream_app(
 
         async def pump() -> None:
             confirms = headers.get(CONFIRM_HEADER, "").strip().lower() == "yes"
-            async for body in channel.follow(address, look=lambda: sender.sweep(recipient=address), confirms=confirms):
+            events = channel.follow(
+                address, look=lambda: sender.sweep(recipient=address), confirms=confirms, customer_id=tenant
+            )
+            async for body in events:
                 frame = _sse_frame(None if body is None else str(body.get("type", "message")), body)
                 await send({"type": "http.response.body", "body": frame, "more_body": True})
 

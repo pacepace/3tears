@@ -1,6 +1,6 @@
 # Agent messaging: one shared service for agents and people
 
-**Status:** Draft, 2027-01-01. Nothing is built. Section 2 holds the owner's rulings; everything else is a proposal
+**Status:** Draft, 2027-01-01. Step 1 (section 14) is built on its own branch and not released; nothing else is. Section 2 holds the owner's rulings; everything else is a proposal
 until the owner agrees it.
 
 **Where it lives:** mostly in packages that exist: `conversations` (`threetears.conversations.requests`), `channels`,
@@ -60,6 +60,8 @@ All from 2027-01-01.
   it.
 
 ## 3. What is wrong today
+
+Step 1 fixes "One process" and "`sent` proves little" for receivers that confirm.
 
 - **Names.** A session is listed by its conversation title. Old sessions stay listed under the same name, and signing in
   to another account makes an agent unreachable.
@@ -312,7 +314,7 @@ They are `threetears.conversations.requests` as it stands:
 - **A question can be waited for or not.** Waiting is a convenience with a limit. When it runs out the question stays
   open, and the answer is delivered when it comes. This is what delegation lacks.
 - **An answer is delivered like a message.** It gets its own stored row, written in the same transaction as the answer.
-  Today the asker gets only a notice, which is lost if they are not connected.
+  Step 1 built this, for the askers an app names.
 - **The answer goes to the agent that asked.** If that agent no longer works the inbox it asked from, it goes to one
   that does.
 - **As a queue or as a topic:** section 5.5.
@@ -425,7 +427,7 @@ carry encrypted messages, because the service would have to read them.
 
 | Package | Change |
 |---|---|
-| `conversations.requests`: delivery | `StreamChannel` works across pods and waits for the connector's confirmation before `sent`. An answer gets a stored row for the asker, in the answer's transaction. Each hand-over has a number. A `sent` copy can go back. The queue follows the order messages were recorded, one at a time per conversation and inbox; today it follows each row's last change. |
+| `conversations.requests`: delivery | `StreamChannel` works across pods and waits for the connector's confirmation before `sent`. An answer gets a stored row for the asker, in the answer's transaction. Each hand-over has a number. The stream follows the order messages were recorded, one at a time per conversation and recipient. **Built in step 1.** Still to do: a `sent` copy can go back. |
 | `conversations.requests`: who | An agent's inbox, sweep and "read" find what was sent to the inboxes it works; today they find only its own address. Deciding who may take or answer checks the agent's owner as well, and rechecks a copy sent to one agent. That changes the `AddressResolver` and `Answerer` interfaces. |
 | `conversations.requests`: records | The recipient's customer and the agent that took it are on the delivery. The inbox is beside the asker. |
 | `channels` | Presence rows can describe an agent's session, not only a web socket |
@@ -488,7 +490,8 @@ local protocol, and passes messages to the shared service.
 ## 14. Order of work
 
 1. **Requests across pods.** Delivery from any pod, confirmed by the receiver, in order; answers stored for the asker.
-   Useful to every consumer by itself. Plan: `.prawduct/artifacts/build-plan-requests-across-pods.md`.
+   Useful to every consumer by itself. Built; how it works: `docs/conversation-requests-design.md`, "The stream across
+   pods".
 2. **The service, the directory, grants and the connector**, with the two Claude Code adapters. Proved with three real
    agents.
 3. **The page**, and Slack or Discord for people.

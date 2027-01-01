@@ -326,6 +326,8 @@ class RequestBroker:
     :param listeners: who hears what happens to each request (``delivery.RequestEvent``: a
         ``DeliverySender`` sends deliveries and notices); more join with :meth:`add_listener`
     :ptype listeners: Sequence[RequestListener]
+    :param stores_notices_for: which askers are told of answers by a stored message, or ``None`` for none
+    :ptype stores_notices_for: Callable[[Address], bool] | None
     """
 
     def __init__(
@@ -542,7 +544,9 @@ class RequestBroker:
             stored.append(request)
         return stored
 
-    async def _build(self, new: NewRequest, now: datetime) -> ConversationRequest:
+    async def _build(
+        self, new: NewRequest, now: datetime, *, recipients: tuple[Recipient, ...] | None = None
+    ) -> ConversationRequest:
         """
         check a new request and build its stored form, groups expanded.
 
@@ -550,6 +554,8 @@ class RequestBroker:
         :ptype new: NewRequest
         :param now: the record instant
         :ptype now: datetime
+        :param recipients: who it reaches, when that is known already; ``None`` asks the app's resolver
+        :ptype recipients: tuple[Recipient, ...] | None
         :return: the request to store
         :rtype: ConversationRequest
         :raises RequestRefused: when it could never settle
@@ -577,7 +583,8 @@ class RequestBroker:
             }[new.kind]
         )
         _check_shape_fits_kind(new.kind, shape)
-        recipients = await self._expand(new.customer_id, new.to)
+        if recipients is None:
+            recipients = await self._expand(new.customer_id, new.to)
         if not recipients:
             raise RequestRefused("no_recipients", "the addresses reach nobody")
         request_id = new.request_id or uuid7()
@@ -976,6 +983,8 @@ class RequestBroker:
                 conversation_id=request.conversation_id,
             ),
             now,
+            # named here, never looked up: an app that no longer knows the asker must not stop its request settling
+            recipients=(Recipient(address=asker, via=asker),),
         )
         block = {**message.payload["request"], "notice": body}
         message = replace(message, payload={**message.payload, "request": block})
@@ -1492,6 +1501,16 @@ class RequestBroker:
                 )
             except StaleRequestError:
                 result = None
+        if row is not None and result is not None and row.status is DeliveryStatus.CLAIMED:
+            log.warning(
+                "a delivery was not confirmed in time; it is handed over again",
+                extra={
+                    "request_id": str(request_id),
+                    "recipient": str(recipient),
+                    "handover": result.handover,
+                    "held_by": row.claimed_by,
+                },
+            )
         return result
 
     async def mark_sent(self, delivery: Delivery, *, channel: str | None = None) -> Delivery:
@@ -1635,21 +1654,27 @@ class RequestBroker:
                 found.append((request, row))
         return found
 
-    async def ready(self, recipient: Address, *, limit: int = 100) -> list[tuple[ConversationRequest, Delivery]]:
+    async def ready(
+        self, recipient: Address, *, limit: int = 100, customer_id: UUID | None = None
+    ) -> list[tuple[ConversationRequest, Delivery]]:
         """
         what may be handed to a recipient that confirms now, in the order it was recorded, each with its request.
 
         at most one of a conversation: the next waits until the one before it went or failed.
 
-        :param recipient: whose copies, in every tenant
+        :param recipient: whose copies
         :ptype recipient: Address
         :param limit: the most to return
         :ptype limit: int
+        :param customer_id: only this tenant's copies, or ``None`` for every tenant's
+        :ptype customer_id: UUID | None
         :return: ``(request, delivery)`` pairs
         :rtype: list[tuple[ConversationRequest, Delivery]]
         """
         found: list[tuple[ConversationRequest, Delivery]] = []
-        for row in await self._store.ready_deliveries(recipient, now=self._clock(), limit=limit):
+        for row in await self._store.ready_deliveries(
+            recipient, now=self._clock(), limit=limit, customer_id=customer_id
+        ):
             request = await self._store.get(row.customer_id, row.request_id)
             if request is not None:
                 found.append((request, row))

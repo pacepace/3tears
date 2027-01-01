@@ -15,6 +15,8 @@ title: Conversation requests are delivered from any pod, confirmed by the receiv
 - **conversations:** the stream hands over one message of a conversation at a time, in the order they were recorded.
 - **conversations:** `RequestBroker(stores_notices_for=...)` names the askers whose answers are stored for them: the notice
   is a message recorded in the answer's own transaction, so an asker who was away finds it on return.
+- **conversations:** a key following the stream is given its own tenant's deliveries only. An address known in two tenants
+  was given both.
 - **conversations:** a notice's `answer` carries a value given without words, which was an empty string.
 - **conversations:** migration v006 of `conversation_requests` adds `conversation_id`, `handover` and `confirm_by` to the
   deliveries, and an index over waiting rows. Rows written before it, or by a pod not yet upgraded, name no conversation and

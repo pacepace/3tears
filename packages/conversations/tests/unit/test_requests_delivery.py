@@ -35,6 +35,7 @@ from threetears.conversations.requests import (
     RequestBroker,
     RequestEvent,
     RequestKind,
+    RequestStatus,
     SessionVerifier,
     StreamChannel,
     channel_class,
@@ -424,6 +425,18 @@ class TestStoredNotices:
         assert [b["event"] for b in told].count("settled") == 1
         assert chat.notices == []  # told once: the stored message stands in for the live notice
 
+    async def test_an_asker_the_app_no_longer_knows_stops_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        broker, store, _ = _keeping_world({"agent": _Channel()})
+        asked = await broker.record(_question(to=_ALICE))
+
+        async def gone(*_: Any) -> tuple[Address, ...]:
+            raise LookupError("no such agent")
+
+        monkeypatch.setattr(StaticAddressResolver, "expand", gone)
+        await broker.answer(_CUSTOMER, asked.request_id, Answerer(address=_ALICE, proved_by="session"), text="three")
+        settled = await store.get(_CUSTOMER, asked.request_id)
+        assert settled is not None and settled.status is RequestStatus.ANSWERED
+
     async def test_an_asker_hears_its_request_ran_out_and_not_what_it_did_itself(self) -> None:
         chat = _Channel("asker")
         broker, store, _ = _keeping_world({str(_ASKER): chat})
@@ -517,7 +530,30 @@ class TestStreamDoor:
         assert (await _row(store, asked)).status is DeliveryStatus.CLAIMED
         assert [await received(body["handover"]), await received(body["handover"])] == [200, 200]
         assert (await _row(store, asked)).status is DeliveryStatus.SENT
-        assert [await received(None), await received("x")] == [422, 422]
+        assert [await received(None), await received("x"), await received(float("inf"))] == [422, 422, 422]
+
+    async def test_a_key_is_given_its_own_tenants_deliveries_alone(self) -> None:
+        """one address may be known in two tenants: the other's words never reach this key, and wait for their own."""
+        stream = StreamChannel(heartbeat=0.05)
+        broker, store, sender = _world({"agent": stream})
+        other = UUID("01930000-0000-7000-8003-0000000000fe")
+        theirs = await broker.record(replace(_note("theirs"), customer_id=other))
+        mine = await broker.record(_note("mine"))
+
+        async def authenticate(headers: Any) -> tuple[UUID, Address] | None:
+            return (other if headers["authorization"] == "Bearer other" else _CUSTOMER), _HELPER
+
+        app = stream_app(channel=stream, sender=sender, broker=broker, authenticate=authenticate)
+        confirms = ((b"x-confirm-receipt", b"yes"),)
+        _, chunks = await _asgi(app, "GET", "/stream", until=3, headers=confirms)
+        text = b"".join(chunks).decode()
+        assert str(mine.request_id) in text and "theirs" not in text
+        assert (await _row(store, theirs)).status is DeliveryStatus.PENDING
+        _, chunks = await _asgi(app, "GET", "/stream", key="other", until=2, headers=confirms)
+        body = json.loads(chunks[1].decode().split("data: ", 1)[1])
+        said = json.dumps({"delivery_id": body["delivery_id"], "handover": body["handover"]}).encode()
+        assert body["text"] == "theirs"
+        assert (await _asgi(app, "POST", "/stream/received", key="other", body=said))[0] == 200
 
 
 class _Sealed(dict[str, Any]):

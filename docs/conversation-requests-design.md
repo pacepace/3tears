@@ -192,9 +192,11 @@ own approval.
 yes, only deny words gives no, both or neither gives `None` (ambiguous; nothing changes). It is used
 for `yes_no` questions and for a typed reply to an approval.
 
-**D15. Exactly-once delivery is a ledger row per recipient.** States: `pending` -> `claimed` ->
+**D15. Delivery is a ledger row per recipient.** States: `pending` -> `claimed` ->
 `sent` -> `read`; `release` returns `claimed` to `pending`. A claim is a CAS on a `pending` row and
-stamps `claimed_by` (the worker). `reopen_claims_of(dead_workers)` returns a dead worker's unsent
+stamps `claimed_by` (the worker), so one sender has a copy at a time. On the built-in stream a receiver may
+confirm: its claim lapses at `confirm_by`, any pod may then claim the copy again, and the receiver drops a repeat. That is
+at least once on the wire and once to the reader (section 6.2). `reopen_claims_of(dead_workers)` returns a dead worker's unsent
 claims to `pending`. A message is settled (`sent`) once recorded; its rows go on to `read` when a
 channel reports it.
 
@@ -334,7 +336,10 @@ and the answerer answers again (D20).
 
 PK `(customer_id, request_id, recipient)`. Columns: `status` (`pending`, `claimed`, `sent`,
 `read`, `failed`), `claimed_by` TEXT NULL (worker id), `channel` TEXT NULL, `date_claimed`,
-`date_sent`, `date_read`, `failure` TEXT NULL, `date_created`, `date_updated` (CAS fence).
+`date_sent`, `date_read`, `failure` TEXT NULL, `date_created`, `date_updated` (CAS fence),
+`conversation_id` UUID NULL (the request's, so a recipient's rows are ordered without reading each request), `handover`
+INTEGER (how many times it was claimed for a receiver that confirms) and `confirm_by` TIMESTAMPTZ NULL (when such a
+claim lapses). A partial index holds the `pending` and `claimed` rows by recipient in recorded order.
 `right:` recipients get one row per address, since the holders are not enumerable; the channel
 that serves it decides who sees it.
 
@@ -435,6 +440,10 @@ Any number of pods may serve the stream. What holds then:
   sent or has failed. A claim that waits for no confirmation, such as one left by a pod that died before it ran this
   version, holds nothing back. Messages of different conversations, or of none, do not wait for each other. Order is by the time the
   recording pod stamped, so two pods' clocks decide between messages recorded at nearly the same moment.
+- **A key gets its own tenant's deliveries.** An address known in two tenants has two streams, one for each.
+- **A delivery nobody confirms is logged** each time it is handed over again, at WARNING, with the request, the recipient
+  and the count. It is found again at the stream's next look, so it may wait up to 30 seconds past its lapse.
+- **A stored notice has no audit event of its own.** The answer, settlement or expiry it tells of has one.
 - **An app's own channel is not changed by any of this.** It is sent to, released and swept as above.
 
 ### 6.3 Answer and resolve
