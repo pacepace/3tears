@@ -26,8 +26,10 @@ listed in section 11.
 
 - **Agent:** something that takes turns and can be sent a message: a coding agent's session, or an agent an app hosts.
 - **Role:** a job that can be sent messages. Its address is `<person>/<role>`, which stands for an id that never changes.
-  Not `agent-acl`'s `Role`, which is a bundle of permissions; in code this one needs another name (section 15).
+  In code it is a **mailbox**, because `Role` is taken.
+- **Permission role:** `agent-acl`'s `Role`, a named set of actions. It is always called that here.
 - **Fills:** an agent fills a role when it is a member of that role's group. Many agents, many roles.
+- **Owner:** the person an agent works for. Each agent has one.
 - **Session:** the one process that is an agent right now.
 - **Connector:** the program beside an agent that talks to the service for it.
 - **Landed:** the message is in the agent's own context, so the agent will act on it.
@@ -84,8 +86,12 @@ depends on which job they are doing.
 
 ### 5.1 Roles and their addresses
 
-- **A role is two rows `agent-acl` already has:** a namespace, which is its address, and a group, whose members are the
-  agents that fill it. Group membership is many to many already, and indexed both ways.
+- **A role is made of rows `agent-acl` already has:** a namespace, which is its address; a group, whose members fill it;
+  and a grant that lets the group fill it. Group membership is many to many already.
+- **The namespace is `mailboxes.<person>.<role>`, of a new type, `mailbox`.** It is not under `agents.`: that prefix names
+  each agent's own storage, by id.
+- **No agent owns a role's namespace** (`owner_namespace` is empty). An owning agent would hold every action on it with
+  no grant at all, and a role outlives the agents in it.
 - **Every agent starts with one role of its own name**, filled only by itself. With nothing else set up, an address and an
   agent look like the same thing.
 - **Records store ids.** `person/role` is how people and agents write it.
@@ -134,12 +140,14 @@ named in the message, and checked (section 6.2).
 
 ### 5.5 One role, many agents
 
-The sender chooses which of two things it means. Both exist in `conversations.requests`:
+The sender chooses which of two things it means. Both use addresses `conversations.requests` has:
 
-| Sent to | What happens | Address kind today |
+| Sent to | What happens | Address |
 |---|---|---|
-| **the role** (default) | one copy; one of its agents takes it | `right:agent.fill@<role>` |
-| **everyone in the role** | a copy each, fixed when it is sent | `group:<role's group>` |
+| **the role** (default) | one copy; one of its agents takes it | `right:mailbox.fill@<role>` |
+| **everyone in the role** | a copy each, fixed when it is sent | one `agent:` for each agent in the group |
+
+`group:` is not used for the second: it would also send a copy to every person in the group (section 6.1).
 
 - **One agent takes it.** Any free agent in the role may claim the copy, and only one wins.
 - **A conversation stays with the agent that took it** while that agent still fills the role. Otherwise the next message
@@ -152,45 +160,69 @@ The sender chooses which of two things it means. Both exist in `conversations.re
 
 Everything here is `agent-acl`: groups, memberships, and grants on namespaces.
 
-### 6.1 The grants
+### 6.1 How `agent-acl` works, and what that means here
 
-- **Each role is a namespace:** `agents.<person>.<role>`. Everything under `agents.<person>` is that person's.
-- **Grants are given to a role's group, never to an agent.** An agent gets them by filling the role and loses them when it
-  stops.
-- **Filling a role is one membership row.** The role's group holds `agent.fill` on the role's own namespace, so the same
-  row lets an agent take the role's messages and speak as it. There is no second list to keep in step.
-- **A person's own roles** are nested in that person's group, which holds `agent.message` on the subtree
-  `agents.<person>`. That is ruling R3's default, and a new role has it by being nested.
-- **Someone else's roles** hold nothing there until the person grants it: to one role or a group of them, on one of their
-  own roles or on all.
+- **Only groups hold grants.** A grant ties a permission role to a group, on a namespace or on everything beneath one.
+  People, agents and other groups are members of groups.
+- **An agent working for a person may do only what both may do.** The evaluator works out the person's rights and the
+  agent's separately and keeps what they share. So every check here names both: the agent, and its owner.
+- **Rights add up.** Each side holds whatever any of its groups holds.
 
-| Right | Allows |
+The actions, on namespaces of type `mailbox`:
+
+| Action | Allows |
 |---|---|
-| `agent.fill` | taking the role's messages and speaking as it |
-| `agent.message` | sending the role a message or a question |
-| `agent.ask_approval` | asking the role for an approval |
-| `agent.read` | reading the role's messages |
-| `agent.manage` | changing who fills it, pausing it, granting others access to it |
+| `mailbox.fill` | taking the role's messages and speaking as it |
+| `mailbox.send` | sending the role a message or a question |
+| `mailbox.ask_approval` | asking the role for an approval |
+| `mailbox.read` | reading the role's messages |
+| `mailbox.manage` | changing who fills it, pausing it, granting others access to it |
 
-### 6.2 Two questions, each asked alone
+The groups, all ordinary rows:
 
-To send as role A to role B, the service asks:
+| Group | Members | Holds |
+|---|---|---|
+| **the person's own** | the person | every action, on everything beneath `mailboxes.<person>` |
+| **the person's agents** | every agent they own | `mailbox.send`, on the same |
+| **one for each role** | the agents that fill it, and their owners | `mailbox.fill` on that role, and whatever others grant the role |
 
-1. **Does this agent fill A?** Its membership in A's group.
-2. **May A message B?** What A's group alone holds on B.
+- **Own agents may message each other by default** (R3). The person's own group gives the person's side and the agents'
+  group gives the agent's side. A new role is covered at once, because the grant is on everything beneath the name.
+- **Filling a role is a membership row.** Adding it lets the agent take the role's messages and speak as it. Removing it
+  ends both.
+- **Owners are in the role's group too.** Without that, a grant to the role would give the agents' side only, and the
+  check would refuse.
+- **Another person's roles are closed until they grant it:** to a role's group, or to all of a person's agents. The
+  second is a grant to both of that person's groups.
+- **Role groups are never put inside the person's agents' group.** Someone else's agent in a role would then be able to
+  message all of that person's roles.
 
-**An agent's rights are never added together across its roles.** Asking the evaluator about the agent would do exactly
-that: it adds up every group the agent is in, so an agent allowed to reach B as one role could reach it as any. The
-evaluator can already be asked about one group by itself (`EvaluationContext.group_id`), and that is the only form this
-service uses for question 2. That form was written for audit and skips the check on the member's own customer, so
-question 1 makes that check.
+### 6.2 What is checked
+
+| To | The agent and its owner must both hold |
+|---|---|
+| send as role A to role B | `mailbox.fill` on A, and `mailbox.send` on B |
+| ask for an approval | `mailbox.fill` on A, and `mailbox.ask_approval` on B |
+| take a message sent to A, or answer it as A | `mailbox.fill` on A |
+
+**Permissions belong to the agent, not to the role it is speaking as.** Rights add up, so an agent that may reach B
+through one role may reach B as any role it fills. Keeping them apart would protect nothing: the same agent, with the
+same memory, could switch roles and send. Two roles that must not share access need two agents.
+
+**A person may answer for a role they fill.** That answer is recorded as the person's.
 
 ### 6.3 Who may change it
 
-- **A role's owner decides who fills it and who may contact it.** `agent-acl` leaves it to the host to say who may write
-  such rows. Here, a person may write them only on their own branch, and an administrator of the customer on any.
-- **Putting someone else's agent in your role takes a yes from both of you.** It gets your role's access, and the work
-  costs its owner tokens.
+- **The owner of a role decides who fills it and who may contact it.** An administrator of the customer may too.
+- **Nobody hands out more than they hold.** `agent-acl` ships that check (`delegation`), and leaves calling it to the
+  service. Every write of a grant or a membership calls it.
+- **Putting someone else's agent in your role takes both of you.** You add the person. They add their agent. Only an
+  agent's owner may add it to anything.
+- **Granting a role access grants it to whoever fills that role, now or later.** The page says so where the grant is made.
+- **`agent-acl` ships no rule for who may grant on everything beneath a name.** Here: a person, beneath their own name
+  only.
+- **A grant outlives the person who made it.** Removing a person from the service lists what they granted, to keep or
+  remove.
 - **Each change is one command and one transaction**, so a half-made role never exists.
 
 ### 6.4 When it is checked
@@ -216,8 +248,8 @@ Every message and answer stores both: which role, and which agent was speaking a
 
 - **Grants only allow.** There is no "everyone except".
 - **They do not expire.** One with an end date is removed on a schedule (`scheduled-jobs`).
-- **Nesting is three levels by default.** Agent, role and person use all three. A group of several people's roles needs
-  the setting raised, or its grants given to the roles directly.
+- **Nesting is three levels by default**, counting the member. Nothing above nests, so one level is free: a team group
+  can hold several roles' groups.
 
 ## 7. Across customers, later
 
@@ -332,11 +364,12 @@ carry encrypted messages, because the service would have to read them.
 
 | Package | Change |
 |---|---|
-| `conversations.requests` | `StreamChannel` works across pods, notices included, and waits for the connector's confirmation before `sent`. Delivery rows gain the recipient's customer and the agent that took the message, and a copy that was sent and never landed can go back. A request records the role beside the asker. A yes or no is its own field. The body is separate from the routing fields. |
+| `conversations.requests` | `StreamChannel` works across pods, notices included, and waits for the connector's confirmation before `sent`. Delivery rows gain the recipient's customer and the agent that took the message, and a copy that was sent and never landed can go back. A request records the role beside the asker. Deciding who fills a `right:` address checks the agent's owner as well; today it checks the agent alone. A yes or no is its own field. The body is separate from the routing fields. |
 | `channels` | Presence rows can describe an agent's session, not only a web socket |
 | `core.security` | A token made out to one service (`aud`), and a trusted-issuer list with keys fetched over HTTPS |
 | `iam` | The one-time code that adds an agent |
-| `agent-acl` | No new tables. Its maintainers agree that `group_id` may decide a send, not only an audit. Cross-customer grants later. |
+| `agent-acl` | Nothing now. The service declares its actions in the permission catalog. Cross-customer grants later. |
+| `core.namespaces` | The `mailbox` type and its `mailboxes` prefix |
 | `mcp` | The channel bridge becomes the connector |
 | `services/` | The service: wiring, the directory, the page |
 
@@ -409,7 +442,9 @@ local protocol, and passes messages to the shared service.
 - a service pod and a connector are each killed with messages waiting, and each message lands once;
 - a second person's agent is refused, then allowed by a grant, then refused again when it is removed;
 - a second session claiming an agent is refused, and works when it takes over;
-- one agent fills two roles, and is refused as one where it is allowed as the other;
+- one agent fills two roles, answers each as the role that was asked, and is refused as a role it does not fill;
+- an agent is refused what its owner may not do, and an owner's rights alone do not let their agent in;
+- one person puts their agent in another's role only after being added to it;
 - two agents fill one role: each message is taken once, and when one is killed the other gets what it had not read;
 - an agent loses a role with messages waiting, and they go to the other agent;
 - an agent asks for an approval as one role and is refused when it answers as another;
@@ -421,8 +456,7 @@ local protocol, and passes messages to the shared service.
    its id. Either it learns to hold the id, or a rename leaves the old name pointing at the role.
 2. **How long are messages kept?** Proposed: 90 days after they are settled, then the words go and the record of who and
    when stays.
-3. **What are the service and a role called in code?** The service needs a name for its folder and commands. `Role` is
-   taken in `agent-acl`.
+3. **What is the service called?** It needs a name for its folder and its commands.
 4. **Can the request tables run on the SQLite store** for a small install?
 5. **Can a hook wake an idle Claude Code session?** If it can, the channel and its start-up option are not needed.
 6. **Does Codex let an outside program start a turn in a session a person has open?**
