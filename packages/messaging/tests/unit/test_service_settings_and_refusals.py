@@ -35,6 +35,7 @@ _GOOD = {
 
 @pytest.fixture(autouse=True)
 def _secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    # prawduct:allow prawduct/credential-shape -- a made-up password, here to check that settings never print it
     monkeypatch.setenv("TEST_DATABASE", "postgresql://u:the-password@db/one")
     monkeypatch.setenv("TEST_SECRET", _SECRET)
 
