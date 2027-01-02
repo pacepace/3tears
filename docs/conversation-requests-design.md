@@ -188,9 +188,11 @@ the caller's in-process session. The hub implements the protocol with its approv
 per-turn assertion. The broker also refuses, whatever the verifier says, any agent answering its
 own approval.
 
-**D14. Typed yes/no.** `read_yes_no(text)` keeps the hub's words and rule: only approve words gives
-yes, only deny words gives no, both or neither gives `None` (ambiguous; nothing changes). It is used
-for `yes_no` questions and for a typed reply to an approval.
+**D14. Typed yes/no.** `read_yes_no(text)`: a reply of only approve words gives yes, of only deny words
+gives no, and anything else gives `None` (unclear; nothing changes and the person is asked again).
+Politeness is allowed beside them. Any other word is not: "don't run it" and "yes, if the tests pass"
+each hold an approve word and approve nothing. It is used for `yes_no` questions and for a typed
+reply to an approval.
 
 **D15. Delivery is a ledger row per recipient.** States: `pending` -> `claimed` ->
 `sent` -> `read`; `release` returns `claimed` to `pending`. A claim is a CAS on a `pending` row and
