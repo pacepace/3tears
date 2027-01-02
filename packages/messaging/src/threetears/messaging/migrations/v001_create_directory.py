@@ -144,7 +144,7 @@ _V001: Final[tuple[str, ...]] = (
         PRIMARY KEY (customer_id, conversation_id)
     )
     """,
-    "-- purpose: packages/messaging/src/threetears/messaging/directory.py::_CustomerReading.person\n"
+    "-- purpose: packages/messaging/src/threetears/messaging/rows.py::person_row\n"
     "-- plan_test: packages/messaging/tests/integration/test_index_plans.py::test_a_person_s_space_is_read_by_its_owner\n"
     "-- reason: every command that names a person finds their space by who they are; the key starts with the space\n"
     "CREATE INDEX IF NOT EXISTS idx_message_spaces_owner ON message_spaces (customer_id, owner_user_id)",

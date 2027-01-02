@@ -5,8 +5,8 @@ None of it needs the words of a message, so it will work the same when messages 
 - **Paused is waiting.** What would be given out stays where it is, in order, until it goes on. A pause outlives a restart.
 - **Stopped is over.** A question is settled ``stopped``, what nobody had read is never given out, and the agents in it are
   told once. A service shutting down stops nothing.
-- A conversation is for whoever works one of its inboxes, as its managers do. An inbox is for its managers, an agent for its
-  owner or an administrator.
+- A conversation is for whoever works one of its inboxes, as its managers do, and for the customer's administrators, who see
+  everything anyway. An inbox is for its managers, an agent for its owner or an administrator.
 """
 
 from __future__ import annotations
@@ -251,7 +251,7 @@ class MessageControl:
         return audited(self._audit, Act(name=name, customer_id=caller.customer_id, by_user=caller.user_id, **about))
 
     async def _theirs(self, caller: Person, conversation_id: UUID) -> None:
-        """refuse a conversation somebody works no inbox of.
+        """refuse a conversation somebody works no inbox of, unless they are an administrator.
 
         :param caller: who
         :ptype caller: Person
@@ -267,4 +267,5 @@ class MessageControl:
             inbox = await rights.inbox(caller.customer_id, UUID(inbox_id))
             if inbox is not None and await rights.holds(me, MessageAction.WORK, inbox):
                 return
-        raise no_such_conversation()
+        if row is None or not await self._directory.administers(caller):
+            raise no_such_conversation()

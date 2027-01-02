@@ -324,7 +324,7 @@ _SHARE_INBOXES_SQL: tuple[str, ...] = (
     "-- plan_test: packages/conversations/tests/integration/test_requests_inboxes.py::test_idx_conv_request_deliveries_silent\n"
     "-- reason: the few rows that were silent too long, earliest first, looked for every minute without reading the rest\n"
     "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_silent "
-    "ON conversation_request_deliveries (look_at, customer_id, request_id, recipient) WHERE look_at IS NOT NULL",
+    "ON conversation_request_deliveries (look_at ASC, customer_id, request_id, recipient) WHERE look_at IS NOT NULL",
     "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.asked_by\n"
     "-- plan_test: packages/conversations/tests/integration/test_requests_inboxes.py::test_idx_conv_requests_asked\n"
     "-- reason: what one agent still waits for, read at each of its turns, without the tenant's other open requests\n"

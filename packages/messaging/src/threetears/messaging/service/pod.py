@@ -45,6 +45,7 @@ from threetears.observe.health import HealthCheck, HealthServer, HealthTier
 
 from threetears.messaging.agent_keys import AgentKeys
 from threetears.messaging.claims import AgentClaims
+from threetears.messaging.control import MessageControl
 from threetears.messaging.directory import DirectoryTables, MessageDirectory
 from threetears.messaging.messenger import Messenger
 from threetears.messaging.permissions import ensure_message_roles
@@ -184,8 +185,9 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
             register_url=f"{settings.public_url}/v1/agents/keys",
             token_url=f"{settings.public_url}/v1/agents/token",
             code_lasts=CODE_LASTS,
+            audit=audit,
         )
-        claims = AgentClaims(tables, lasts=settings.claim_lasts)
+        claims = AgentClaims(tables, lasts=settings.claim_lasts, audit=audit)
 
         deliveries = RequestDeliveriesCollection(registry, config, pool, nats_client=nats)
         store = CollectionRequestStore(
@@ -230,7 +232,7 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
                 "confirm_within_seconds": settings.confirm_within.total_seconds(),
             }
 
-        streams = AgentStreams(channel, sender, messenger.broker, keys, claims, names, hello)
+        streams = AgentStreams(channel, sender, keys, claims, names, hello)
         opened.callback(streams.stop)
         api = MessagingApi(
             directory=directory,
@@ -238,6 +240,7 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
             keys=keys,
             claims=claims,
             messenger=messenger,
+            control=MessageControl(messenger, directory, audit=audit),
             reading=Reading(tables, rights, messenger.broker, deliveries, names),
             names=names,
             streams=streams,

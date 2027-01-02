@@ -76,7 +76,7 @@ from threetears.messaging.permissions import (
     named_id,
     stored_name,
 )
-from threetears.messaging.rows import add_row, again, change_row, person_key_rows
+from threetears.messaging.rows import add_row, again, change_row, person_key_rows, person_row
 
 __all__ = ["DirectoryTables", "MessageDirectory"]
 
@@ -350,11 +350,8 @@ class _CustomerReading:
         :return: their space, or ``None`` for someone never added
         :rtype: Space | None
         """
-        spaces = self.tables.spaces
-        found = await read_by(
-            spaces.required_l3_pool, "message_spaces", by={"customer_id": self.customer_id, "owner_user_id": user_id}
-        )
-        return next(map(Space.from_row, spaces.coerced(found)), None)
+        row = await person_row(self.tables.spaces, self.customer_id, user_id)
+        return None if row is None else Space.from_row(row)
 
     async def agents_of(self, user_id: UUID) -> list[Agent]:
         """the agents a person owns that were not removed.
