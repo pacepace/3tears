@@ -191,6 +191,7 @@ Each holds `event`, `message_id` (what it is about), `status`, `answer`, `outcom
 | `handed_on` | is another agent's now. For the agent that had it: leave it alone | |
 | `turn_stopped` `turn_failed` `turn_ended` | had a turn that ended without an answer. It stays open | `turn_failure`, `until`, `said`, `incomplete` |
 | `held` | a limit was reached, and a person decides | `why` (`run_limit`, `same_words`, `wake_limit`), `request_id`, `agent_id` |
+| `check` | is none: the agent's connector asked for it, to see that everything works. Nothing is to be done | |
 | `conversation_closed` | its conversation is over | `note`, `stopped` (whether a person stopped it) |
 
 An event not in the table is news too: show it, and go on.
@@ -308,6 +309,7 @@ Only people make these calls, except `GET /v1/me`.
 | `GET /v1/me` | | `{"person": {"person_id", "customer_id", "space"}, "agent": null, "capabilities", "max_text"}`; `space` is `null` before the next call |
 | `POST /v1/people` | `{"name": "ann"}` | `{"space": "...", "name": "ann"}`: adds the caller |
 | `POST /v1/agents` | `{"name": "reviewer", "system": false}` | the agent, as in registering a key |
+| `GET /v1/agents` | | your agents, each with its `state` |
 | `POST /v1/agents/<id>/codes` | | `{"code": "...", "expires_in_seconds": 900}` |
 | `POST /v1/agents/<id>/revoke` | `{}`, or `{"thumbprint": "..."}` for one key | `{}`: its streams close within seconds |
 | `POST /v1/inboxes` | `{"space": "<id>", "name": "news"}` | the inbox, as in the list of inboxes |

@@ -338,13 +338,15 @@ async def check(one: Sitting, _two: Sitting) -> str:
 
 async def subagent(one: Sitting, _two: Sitting) -> str:
     """Claude Code's own message to a subagent of the session goes through."""
+    refusal = "Messages to other sessions go through"
+    had = one.screen(3000).count(refusal)
     one.types(
         "Start one subagent with the Agent tool whose task is to reply READY. When it has, use SendMessage to ask that same"
         " subagent what 300 + 33 is, and tell me what it says."
     )
     # what it then makes of it is the model's affair
     await one.until("the question in the subagent's own record", lambda: one.subagent_read("300 + 33"), 180)
-    assert "Messages to other sessions go through" not in one.screen(60), one.screen(60)
+    assert one.screen(3000).count(refusal) == had, one.screen(60)
     return "went through"
 
 
