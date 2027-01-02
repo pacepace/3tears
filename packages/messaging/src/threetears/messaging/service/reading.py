@@ -26,7 +26,7 @@ from threetears.messaging.rights import MessageRights, inbox_address
 from threetears.messaging.service.names import Names
 from threetears.messaging.service.refusals import CallRefused
 
-__all__ = ["Reading", "Which"]
+__all__ = ["Reading", "Which", "described_inbox"]
 
 #: how many of a customer's inboxes one page looks at, and how many messages one holds
 _INBOXES: Final[int] = 100
@@ -129,9 +129,7 @@ class Reading:
         for inbox in map(Inbox.from_row, inboxes.coerced(page.rows)):
             allowed = await self._may(who, inbox)
             if allowed and (may is None or may in allowed):
-                found.append(
-                    {"inbox": f"{inbox.inbox_id}", "name": inbox.name, "topic": inbox.topic, "you_may": allowed}
-                )
+                found.append(described_inbox(inbox) | {"you_may": allowed})
         return {"inboxes": found, "next": page.next_cursor}
 
     async def known(self, who: Speaker, inbox_id: UUID) -> bool:
@@ -331,6 +329,7 @@ class Reading:
             if request.settled_by is None or request.settled_by.startswith("system:")
             else await self._names.of(customer_id, Address.parse(request.settled_by)),
             "sent_at": request.date_created.isoformat(),
+            "wakes": request.wakes,
             "expires_at": None if request.expires_at is None else request.expires_at.isoformat(),
             "closed_by": None if request.closed_by is None else f"{request.closed_by}",
             "closed_by_name": None
@@ -338,6 +337,25 @@ class Reading:
             else await self._names.of(customer_id, request.closed_by),
             "close_note": request.close_note,
         }
+
+
+def described_inbox(inbox: Inbox) -> dict[str, Any]:
+    """an inbox as callers are sent it.
+
+    :param inbox: the inbox
+    :ptype inbox: Inbox
+    :return: the JSON
+    :rtype: dict[str, Any]
+    """
+    return {
+        "inbox": f"{inbox.inbox_id}",
+        "name": inbox.name,
+        "topic": inbox.topic,
+        "one_agent": inbox.one_agent,
+        "wake_on_request": inbox.wake_on_request,
+        "paused": inbox.paused,
+        "retired": inbox.retired,
+    }
 
 
 def _open(request: ConversationRequest) -> bool:

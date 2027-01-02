@@ -460,7 +460,8 @@ class MessageRights(Inboxes, AddressResolver):
 
     async def in_charge_of(self, inbox: Inbox) -> list[Address]:
         """the people who are told when something in an inbox needs a person: whoever's space it is in, and the
-        administrators for ``system``. For a space whose people are gone it is whoever is in charge of the inbox now.
+        administrators for ``system``. For a space whose people are gone it is the administrators who took it over, or all
+        of them while none has.
 
         :param inbox: the inbox
         :ptype inbox: Inbox
@@ -468,24 +469,35 @@ class MessageRights(Inboxes, AddressResolver):
         :rtype: list[Address]
         :raises RightsUnknown: when it cannot be read
         """
-        customer_id, spaces = inbox.customer_id, self.tables.spaces
+        customer_id = inbox.customer_id
         with _reading():
-            space = await spaces.get((customer_id, inbox.space_id))
-            if space is None:
-                return []
-            members = await self.tables.members.members_of_groups([space.to_dict()["managers_group_id"]])
-            people = {one.member_id for one in members if one.member_type == MemberType.USER}
-            if not people:
-                rows = spaces.coerced(
-                    await read_by(spaces.required_l3_pool, "message_spaces", by={"customer_id": customer_id})
-                )
-                owners = [row["owner_user_id"] for row in rows if row["owner_user_id"] and row["date_removed"] is None]
-                people = {
-                    owner
-                    for owner in owners
-                    if await self.holds(Speaker(customer_id, owner), MessageAction.MANAGE, inbox)
+            people = await self._managers_of(customer_id, inbox.space_id)
+            customer = None if people else await self.tables.customers.get(customer_id)
+            if customer is not None:
+                administrators = await self._managers_of(customer_id, customer.to_dict()["system_space_id"])
+                took_over = {
+                    one
+                    for one in administrators
+                    if await self.holds(Speaker(customer_id, one), MessageAction.MANAGE, inbox)
                 }
+                people = took_over or administrators
         return sorted((Address.user(person) for person in people), key=str)
+
+    async def _managers_of(self, customer_id: UUID, space_id: UUID) -> set[UUID]:
+        """the people in charge of a space.
+
+        :param customer_id: the customer
+        :ptype customer_id: UUID
+        :param space_id: the space
+        :ptype space_id: UUID
+        :return: the people
+        :rtype: set[UUID]
+        """
+        space = await self.tables.spaces.get((customer_id, space_id))
+        if space is None:
+            return set()
+        members = await self.tables.members.members_of_groups([space.to_dict()["managers_group_id"]])
+        return {one.member_id for one in members if one.member_type == MemberType.USER}
 
     async def in_charge_of_agent(self, customer_id: UUID, agent_id: UUID) -> list[Address]:
         """who is told when an agent needs a person: its owner, or the administrators for a system agent.

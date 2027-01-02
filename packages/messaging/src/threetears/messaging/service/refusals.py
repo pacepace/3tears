@@ -84,6 +84,7 @@ _DIRECTORY: Final[Mapping[Refusal, tuple[int, str | None]]] = MappingProxyType(
         Refusal.NOT_SET_UP: (409, "whoever runs this service"),
         Refusal.NOBODY: (422, None),
         Refusal.REMOVED: (409, "an administrator"),
+        Refusal.NOT_REMOVED: (409, None),
         Refusal.WRONG_ROLE: (422, None),
         Refusal.OWN_SPACE: (422, None),
         Refusal.WHOLE_SPACE: (422, None),
@@ -205,13 +206,13 @@ def _of_request(exc: RequestRefused) -> CallRefused:
     status = 409
     if exc.code == "try_again":
         status = 503
-    elif exc.code == "not_found":
+    elif exc.code in {"not_found", "no_such_conversation"}:
         status = 404
     elif exc.code in _RIGHTS:
         status = 403
     elif exc.code in _WRONG:
         status = 422
-    named = exc.code in {"not_your_inbox", "may_not_send", "not_found"}
+    named = exc.code in {"not_your_inbox", "may_not_send", "not_found", "no_such_conversation"}
     # the exception's own text leads with its code, which has a field of its own here
     words = f"{exc}".removeprefix(f"{exc.code}: ")
     if exc.code == "answer_does_not_fit":

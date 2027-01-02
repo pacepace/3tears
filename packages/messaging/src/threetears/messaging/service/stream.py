@@ -25,7 +25,14 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import Receive, Scope, Send
 
-from threetears.conversations.requests import Address, DeliverySender, RequestBroker, StreamChannel
+from threetears.conversations.requests import (
+    Address,
+    ConversationRequest,
+    Delivery,
+    DeliverySender,
+    StreamChannel,
+    delivery_body,
+)
 from threetears.observe import cancel_and_wait, contain, get_logger
 
 from threetears.messaging.agent_keys import AgentKeys
@@ -59,7 +66,6 @@ class AgentStreams:
         self,
         channel: StreamChannel,
         sender: DeliverySender,
-        broker: RequestBroker,
         keys: AgentKeys,
         claims: AgentClaims,
         names: Names,
@@ -71,8 +77,6 @@ class AgentStreams:
         :ptype channel: StreamChannel
         :param sender: what hands them over
         :ptype sender: DeliverySender
-        :param broker: the messages
-        :ptype broker: RequestBroker
         :param keys: whether an agent's key still stands
         :ptype keys: AgentKeys
         :param claims: whether its claim still stands
@@ -84,7 +88,6 @@ class AgentStreams:
         """
         self._channel = channel
         self._sender = sender
-        self._broker = broker
         self._keys = keys
         self._claims = claims
         self._names = names
@@ -197,8 +200,21 @@ class AgentStreams:
                 else:
                     await _say(send, str(body.get("type", "delivery")), await self._readable(customer_id, body))
 
+    async def held(self, request: ConversationRequest, copy: Delivery) -> dict[str, Any]:
+        """something an agent was given before, as its ``delivery`` said it, for an agent that lost it.
+
+        :param request: what was sent
+        :ptype request: ConversationRequest
+        :param copy: the agent's copy
+        :ptype copy: Delivery
+        :return: the event's JSON
+        :rtype: dict[str, Any]
+        """
+        given = {"delivery_id": f"{request.request_id}", "handover": copy.handover}
+        return await self._readable(request.customer_id, delivery_body(request, copy) | given)
+
     async def _readable(self, customer_id: UUID, body: dict[str, Any]) -> dict[str, Any]:
-        """an event with the name of each address in it, and when it was sent.
+        """an event with the name of each address in it.
 
         An event whose names cannot be read goes without them: it is the message that matters.
 
@@ -216,8 +232,6 @@ class AgentStreams:
                 address = body.get(field)
                 if address is not None:
                     named[f"{field}_name"] = await self._names.of(customer_id, Address.parse(address))
-            sent = await self._broker.get(customer_id, UUID(body["delivery_id"])) if "delivery_id" in body else None
-            named["sent_at"] = None if sent is None else sent.date_created.isoformat()
         except Exception as exc:  # noqa: BLE001 -- recorded; a message is not held back for a name
             contain(hidden(exc), log=log, what="an event went without its names")
         return {**body, **named}

@@ -14,6 +14,7 @@ from pydantic import AwareDatetime, Field, StrictBool, StrictInt, model_validato
 from threetears.conversations.requests import AnswerShape, AnswerShapeType, OnTimeout, RequestKind
 from threetears.core.wire import TolerantWireModel
 
+from threetears.messaging.model import Turn, TurnEnd, TurnOpener
 from threetears.messaging.permissions import MessageRole
 
 __all__ = [
@@ -22,21 +23,29 @@ __all__ = [
     "AnswerBody",
     "ClaimBody",
     "CloseBody",
+    "HandOnBody",
     "InboxBody",
     "KeyBody",
     "MessageBody",
     "NameBody",
     "NewPersonBody",
+    "OneAgentBody",
+    "PausedBody",
     "PersonKeyBody",
     "PersonTokenBody",
+    "ProgressBody",
     "ReadBody",
     "ReceivedBody",
     "RemovePersonBody",
     "RevokeBody",
     "RevokePersonKeyBody",
+    "SpaceBody",
+    "StopBody",
     "TakeOutBody",
     "TokenBody",
     "TopicBody",
+    "TurnEndedBody",
+    "WakeBody",
     "WorkerBody",
 ]
 
@@ -145,6 +154,30 @@ class TopicBody(_CallBody):
     topic: StrictBool
 
 
+class OneAgentBody(_CallBody):
+    """whether one agent works the inbox at a time."""
+
+    one_agent: StrictBool
+
+
+class WakeBody(_CallBody):
+    """whether a plain message to the inbox may wake an idle agent when its sender asks for that."""
+
+    wake_on_request: StrictBool
+
+
+class PausedBody(_CallBody):
+    """whether nothing is given out for now: of a conversation, an inbox or an agent."""
+
+    paused: StrictBool
+
+
+class SpaceBody(_CallBody):
+    """a space, by its id or readable name."""
+
+    space: _Named
+
+
 class WorkerBody(_CallBody):
     """somebody who works an inbox, or no longer does: a person or an agent."""
 
@@ -215,6 +248,22 @@ class _ShapeBody(TolerantWireModel):
         )
 
 
+class _TurnBody(TolerantWireModel):
+    """the turn an agent sends something in, as its connector saw it. A word not known here is taken as not knowing."""
+
+    opened_by: str = TurnOpener.UNKNOWN
+    message_id: UUID | None = None
+
+    def turn(self) -> Turn:
+        """the turn.
+
+        :return: it
+        :rtype: Turn
+        """
+        known = self.opened_by in set(TurnOpener)
+        return Turn(TurnOpener(self.opened_by) if known else TurnOpener.UNKNOWN, self.message_id)
+
+
 class MessageBody(_CallBody):
     """send a message, a question or an approval. ``from`` and ``to`` are an inbox's id or readable name."""
 
@@ -233,6 +282,8 @@ class MessageBody(_CallBody):
     expires_at: AwareDatetime | None = None
     on_timeout: OnTimeout | None = None
     dedupe_key: _Named | None = None
+    wake: StrictBool = False
+    turn: _TurnBody = Field(default_factory=_TurnBody)
 
 
 class AnswerBody(_CallBody):
@@ -252,6 +303,35 @@ class CloseBody(_CallBody):
     handover: StrictInt | None = None
 
 
+class StopBody(_CallBody):
+    """stop a conversation, and say why."""
+
+    note: str
+
+
+class ProgressBody(_CallBody):
+    """say how far a question is."""
+
+    text: str
+    handover: StrictInt | None = None
+
+
+class TurnEndedBody(_CallBody):
+    """say that the turn that had a message ended without answering it. ``text`` is what the agent had written by then."""
+
+    end: TurnEnd
+    handover: StrictInt | None = None
+    failure: _Named | None = None
+    until: AwareDatetime | None = None
+    text: str | None = None
+
+
+class HandOnBody(_CallBody):
+    """give a question to another agent that works its inbox."""
+
+    agent: UUID
+
+
 class ReceivedBody(_CallBody):
     """say that an event arrived. All three are the event's own."""
 
@@ -261,4 +341,6 @@ class ReceivedBody(_CallBody):
 
 
 class ReadBody(ReceivedBody):
-    """say that an event was read, so that the next may come."""
+    """say that an event was read, so that the next may come. ``woke`` is whether it woke the agent."""
+
+    woke: StrictBool = False

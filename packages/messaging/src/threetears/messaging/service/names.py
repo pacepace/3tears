@@ -10,11 +10,11 @@ from typing import Any
 from uuid import UUID, uuid7
 
 from threetears.conversations.requests import Address, AddressKind
-from threetears.core.keyed import read_by
 
 from threetears.messaging.directory import DirectoryTables
 from threetears.messaging.model import Inbox
 from threetears.messaging.permissions import named_id
+from threetears.messaging.rows import person_row
 
 __all__ = ["Names"]
 
@@ -83,11 +83,7 @@ class Names:
         :return: its row, or ``None`` for a person nobody added
         :rtype: dict[str, Any] | None
         """
-        spaces = self._tables.spaces
-        rows = await read_by(
-            spaces.required_l3_pool, "message_spaces", by={"customer_id": customer_id, "owner_user_id": user_id}
-        )
-        return next(iter(spaces.coerced(rows)), None)
+        return await person_row(self._tables.spaces, customer_id, user_id)
 
     async def _person(self, customer_id: UUID, user_id: UUID) -> str | None:
         """a person's name.

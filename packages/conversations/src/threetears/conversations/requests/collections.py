@@ -411,6 +411,7 @@ class RequestDeliveriesCollection(_RequestCollectionBase):
                 "customer_id",
                 "request_id",
                 "recipient",
+                asc=("look_at",),
                 where="look_at IS NOT NULL",
             ),  # v007
         ),

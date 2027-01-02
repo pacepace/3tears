@@ -153,6 +153,11 @@ def _because_of(request: ConversationRequest) -> Turn:
     return Turn(TurnOpener.MESSAGE, request.request_id)
 
 
+def _stranger(world: World) -> Person:
+    """somebody of the same customer who works none of its inboxes."""
+    return Person(world.admin.customer_id, uuid.uuid4())
+
+
 async def _why(talk: Talk, agent: Agent, request: ConversationRequest) -> str | None:
     """why something one agent sent waits."""
     return (await talk.messenger.how_far(speaker_of(agent), request.request_id)).why
@@ -215,7 +220,7 @@ async def test_what_is_held_goes_on_in_order_when_a_person_says_so(world: World)
     conversation = sent[0].request_id
     assert await talk.words(talk.taker) == ["0", "1", "2"]
     assert await _why(talk, talk.mine, sent[3]) == "held"
-    assert await refused(talk.control.let_go_on(world.admin, conversation)) == "no_such_conversation"
+    assert await refused(talk.control.let_go_on(_stranger(world), conversation)) == "no_such_conversation"
     assert len(await talk.told(world.bob, "held")) == 1
     assert await _looked_for(talk, sent[3], talk.control.let_go_on(world.bob, conversation))
     assert await talk.words(talk.taker) == ["3", "4"]
@@ -362,16 +367,25 @@ async def test_what_is_paused_waits_over_a_restart_and_goes_on_in_order(world: W
 
 
 async def test_who_may_pause_and_stop_a_conversation(world: World) -> None:
-    """whoever works one of its inboxes. To anybody else it is not there."""
+    """whoever works one of its inboxes, and the customer's administrators. To anybody else it is not there."""
     talk = await Talk.start(world)
     conversation = (await talk.say(talk.mine, "0")).request_id
     for act in (
-        talk.control.set_conversation_paused(world.admin, conversation, True),
-        talk.control.stop_conversation(world.admin, conversation, why="x"),
+        talk.control.set_conversation_paused(_stranger(world), conversation, True),
+        talk.control.let_go_on(_stranger(world), conversation),
+        talk.control.stop_conversation(_stranger(world), conversation, why="x"),
         talk.control.stop_conversation(world.ann, uuid.uuid4(), why="x"),
+        talk.control.stop_conversation(world.admin, uuid.uuid4(), why="x"),
     ):
         assert await refused(act) == "no_such_conversation"
+    await talk.control.set_conversation_paused(world.admin, conversation, True)
+    assert await talk.words(talk.taker) == []
+    await talk.control.set_conversation_paused(world.admin, conversation, False)
+    await talk.control.let_go_on(world.admin, conversation)
     assert await talk.words(talk.taker) == ["0"]
+    await talk.control.stop_conversation(world.admin, conversation, why="x")
+    late = talk.say(talk.mine, "1", conversation_id=conversation)
+    assert await refused(late) == "conversation_closed"
 
 
 # ---- waking
@@ -763,7 +777,7 @@ async def test_what_people_do_is_recorded_with_ids_only(world: World) -> None:
     talk.heard.events.clear()
     await talk.control.set_conversation_paused(world.ann, first.request_id, True)
     await talk.control.let_go_on(world.ann, first.request_id)
-    await refused(talk.control.stop_conversation(world.admin, first.request_id, why="the secret reason"))
+    await refused(talk.control.stop_conversation(_stranger(world), first.request_id, why="the secret reason"))
     await talk.messenger.close_conversation(speaker_of(talk.taker), first.request_id, note="the secret reason")
     ours = [event for event in talk.heard.events if event.event_type.startswith("messaging.")]
     assert [(event.action, event.details["refusal"], event.details["to"]) for event in ours] == [
