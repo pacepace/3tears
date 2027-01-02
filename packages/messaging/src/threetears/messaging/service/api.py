@@ -35,12 +35,13 @@ from threetears.messaging.claims import AgentClaims, Claim
 from threetears.messaging.control import MessageControl
 from threetears.messaging.directory import MessageDirectory
 from threetears.messaging.messenger import Messenger
-from threetears.messaging.model import Agent, Message, OpenQuestion, Person, Space, Speaker
+from threetears.messaging.model import Message, OpenQuestion, Person, Space, Speaker
 from threetears.messaging.permissions import MessageAction
 from threetears.messaging.person_keys import PersonKey, PersonKeys
 from threetears.messaging.service import wire
 from threetears.messaging.service.door import AgentCaller, Door
 from threetears.messaging.service.names import Names
+from threetears.messaging.service.overview import Overview, Show
 from threetears.messaging.service.reading import Reading, Which, described_inbox
 from threetears.messaging.service.refusals import CallRefused, refusal_of
 from threetears.messaging.service.stream import AgentStreams, hidden
@@ -62,6 +63,7 @@ CAPABILITIES: Final[tuple[str, ...]] = (
     "take-back",
     "pauses",
     "conversations",
+    "overview",
 )
 
 #: how much larger than its longest text a call may be: names, ids, details and an approval's arguments
@@ -102,6 +104,7 @@ class MessagingApi:
     :ivar messenger: messages
     :ivar control: pausing, stopping and handing on
     :ivar reading: what somebody may read
+    :ivar overview: what people look over
     :ivar names: readable names
     :ivar streams: agents' streams
     :ivar channel: where deliveries go, told when an agent is ready for more
@@ -116,6 +119,7 @@ class MessagingApi:
     messenger: Messenger
     control: MessageControl
     reading: Reading
+    overview: Overview
     names: Names
     streams: AgentStreams
     channel: StreamChannel
@@ -342,7 +346,7 @@ def _held_to(call: Call, **texts: Any) -> None:
 
 async def _register_key(call: Call) -> dict[str, Any]:
     agent = await call.api.keys.register(call.body.code, _proof(call))
-    return await _agent(call.api, agent)
+    return await call.api.reading.agent(agent)
 
 
 async def _get_token(call: Call) -> dict[str, Any]:
@@ -435,7 +439,7 @@ async def _claim(call: Call) -> dict[str, Any]:
     if len(json.dumps(session)) > _SESSION:
         raise CallRefused("too_long", f"a session says at most {_SESSION} characters about itself", 413)
     claim = await call.api.claims.claim(call.agent.proven, session, take_over=call.body.take_over)
-    agent = await _agent(call.api, call.agent.proven.agent)
+    agent = await call.api.reading.agent(call.agent.proven.agent)
     return {**_claimed(claim), "agent": agent, "capabilities": CAPABILITIES, "max_text": call.api.max_text}
 
 
@@ -462,29 +466,6 @@ async def _end(call: Call) -> dict[str, Any]:
 # ---- the directory
 
 
-async def _agent(api: MessagingApi, agent: Agent) -> dict[str, Any]:
-    """an agent as callers are sent it.
-
-    :param api: what its name is read from
-    :ptype api: MessagingApi
-    :param agent: the agent
-    :ptype agent: Agent
-    :return: the JSON
-    :rtype: dict[str, Any]
-    """
-    return {
-        "agent_id": f"{agent.agent_id}",
-        "customer_id": f"{agent.customer_id}",
-        "name": await api.names.of(agent.customer_id, Address.agent(agent.agent_id)),
-        "inbox": f"{agent.inbox_id}",
-        "owner": None if agent.owner_user_id is None else f"{agent.owner_user_id}",
-        "owner_name": None
-        if agent.owner_user_id is None
-        else await api.names.of(agent.customer_id, Address.user(agent.owner_user_id)),
-        "paused": agent.paused,
-    }
-
-
 def _space(space: Space) -> dict[str, Any]:
     """a space as callers are sent it.
 
@@ -499,7 +480,7 @@ def _space(space: Space) -> dict[str, Any]:
 async def _me(call: Call) -> dict[str, Any]:
     about: dict[str, Any] = {"capabilities": CAPABILITIES, "max_text": call.api.max_text}
     if isinstance(call.caller, AgentCaller):
-        return about | {"agent": await _agent(call.api, call.caller.proven.agent), "person": None}
+        return about | {"agent": await call.api.reading.agent(call.caller.proven.agent), "person": None}
     space = await call.api.names.space_of(call.person.customer_id, call.person.user_id)
     added = None if space is None else _space(Space.from_row(space)) | {"removed": space["date_removed"] is not None}
     person = {"person_id": f"{call.person.user_id}", "customer_id": f"{call.person.customer_id}", "space": added}
@@ -517,8 +498,8 @@ async def _add_person(call: Call) -> dict[str, Any]:
 
 
 async def _add_agent(call: Call) -> dict[str, Any]:
-    return await _agent(
-        call.api, await call.api.directory.add_agent(call.person, call.body.name, system=call.body.system)
+    return await call.api.reading.agent(
+        await call.api.directory.add_agent(call.person, call.body.name, system=call.body.system)
     )
 
 
@@ -623,7 +604,44 @@ async def _inboxes(call: Call) -> dict[str, Any]:
     words = [action.removeprefix("message.") for action in MessageAction]
     if may is not None and may not in words:
         raise CallRefused("bad_request", f"may is one of {', '.join(words)}", 422)
-    return await call.api.reading.inboxes(call.speaker, may, asked.get("cursor"))
+    paused = _yes(asked.get("paused"), "paused")
+    return await call.api.reading.inboxes(call.speaker, may, asked.get("cursor"), paused=paused)
+
+
+def _yes(said: str | None, name: str) -> bool:
+    """a switch in a call's address.
+
+    :param said: what it says, or ``None`` when it is not there
+    :ptype said: str | None
+    :param name: its name
+    :ptype name: str
+    :return: whether it is on
+    :rtype: bool
+    :raises CallRefused: when it says anything but ``true`` or ``false``
+    """
+    if said not in (None, "true", "false"):
+        raise CallRefused("bad_request", f"{name} is true or false", 422)
+    return said == "true"
+
+
+async def _agents(call: Call) -> dict[str, Any]:
+    asked = call.request.query_params
+    waiting = _yes(asked.get("waiting"), "waiting")
+    return await call.api.overview.agents(call.person, waiting=waiting, cursor=asked.get("cursor"))
+
+
+async def _conversations(call: Call) -> dict[str, Any]:
+    asked = call.request.query_params
+    try:
+        show = Show(asked.get("which", Show.ALL))
+    except ValueError:
+        raise CallRefused("bad_request", f"which is one of {', '.join(Show)}", 422) from None
+    return await call.api.overview.conversations(call.person, show, asked.get("cursor"))
+
+
+async def _conversation_messages(call: Call) -> dict[str, Any]:
+    cursor = call.request.query_params.get("cursor")
+    return await call.api.overview.messages(call.person, call.id("conversation"), cursor)
 
 
 async def _inbox_messages(call: Call) -> dict[str, Any]:
@@ -844,13 +862,13 @@ async def _hand_on(call: Call) -> dict[str, Any]:
 
 
 async def _pause_agent(call: Call) -> dict[str, Any]:
-    return await _agent(
-        call.api, await call.api.control.set_agent_paused(call.person, call.id("agent"), call.body.paused)
+    return await call.api.reading.agent(
+        await call.api.control.set_agent_paused(call.person, call.id("agent"), call.body.paused)
     )
 
 
 async def _more_wakes(call: Call) -> dict[str, Any]:
-    return await _agent(call.api, await call.api.control.allow_more_wakes(call.person, call.id("agent")))
+    return await call.api.reading.agent(await call.api.control.allow_more_wakes(call.person, call.id("agent")))
 
 
 # ---- the stream
@@ -889,6 +907,8 @@ CALLS: Final[tuple[_Endpoint, ...]] = (
     _Endpoint("POST", "/v1/messages/{message:uuid}/hand-on", _Who.PERSON, _hand_on, wire.HandOnBody),
     _Endpoint("GET", "/v1/me/waiting-for", _Who.EITHER, _waiting_for),
     _Endpoint("GET", "/v1/me/holding", _Who.AGENT, _holding),
+    _Endpoint("GET", "/v1/conversations", _Who.PERSON, _conversations),
+    _Endpoint("GET", "/v1/conversations/{conversation:uuid}/messages", _Who.PERSON, _conversation_messages),
     _Endpoint("POST", "/v1/conversations/{conversation:uuid}/close", _Who.EITHER, _close_conversation, wire.StopBody),
     _Endpoint("POST", "/v1/conversations/{conversation:uuid}/pause", _Who.PERSON, _pause_conversation, wire.PausedBody),
     _Endpoint("POST", "/v1/conversations/{conversation:uuid}/go-on", _Who.PERSON, _let_go_on),
@@ -902,6 +922,7 @@ CALLS: Final[tuple[_Endpoint, ...]] = (
     ),
     _Endpoint("GET", "/v1/people/{person:uuid}/grants", _Who.PERSON, _grants),
     _Endpoint("POST", "/v1/people/{person:uuid}/remove", _Who.PERSON, _remove_person, wire.RemovePersonBody),
+    _Endpoint("GET", "/v1/agents", _Who.PERSON, _agents),
     _Endpoint("POST", "/v1/agents", _Who.PERSON, _add_agent, wire.AgentBody),
     _Endpoint("POST", "/v1/agents/{agent:uuid}/codes", _Who.PERSON, _make_code),
     _Endpoint("POST", "/v1/agents/{agent:uuid}/revoke", _Who.PERSON, _revoke, wire.RevokeBody),

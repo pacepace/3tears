@@ -485,7 +485,8 @@ class MessageConversationsCollection(DirectoryCollection):
 
     ``parties`` holds, for each inbox in it, who spoke as it and when last. A run that began in another conversation is
     counted there: ``counts_in`` names it, and is the conversation itself for most. ``messages`` only ever goes up; what has
-    a number above ``allowed`` waits. ``words`` counts the same words of the run, by a digest and never as they are.
+    a number above ``allowed`` waits. ``words`` counts the same words of the run, by a digest and never as they are, since
+    ``date_words``.
     """
 
     tenancy = tenant_column("customer_id")
@@ -502,6 +503,7 @@ class MessageConversationsCollection(DirectoryCollection):
             Column("allowed", BIGINT_TYPE),
             Column("words", JSONB_TYPE),
             Column("date_last", DATETIMETZ_TYPE),
+            Column("date_words", DATETIMETZ_TYPE, nullable=True),  # v002
             Column("paused_by", UUID_TYPE, nullable=True),
             Column("closed_by", STRING_TYPE, nullable=True),
             Column("date_closed", DATETIMETZ_TYPE, nullable=True),
@@ -509,6 +511,40 @@ class MessageConversationsCollection(DirectoryCollection):
             Column("date_updated", DATETIMETZ_TYPE),
         ],
         cas_column="date_updated",
+        indexes=(
+            Index(
+                "idx_message_conversations_last",
+                "customer_id",
+                "date_last",
+                "conversation_id",
+                desc=("date_last", "conversation_id"),
+            ),
+            Index(
+                "idx_message_conversations_paused",
+                "customer_id",
+                "date_last",
+                "conversation_id",
+                desc=("date_last", "conversation_id"),
+                where="paused_by IS NOT NULL AND date_closed IS NULL",
+            ),
+            Index(
+                "idx_message_conversations_held",
+                "customer_id",
+                "date_last",
+                "conversation_id",
+                desc=("date_last", "conversation_id"),
+                where="messages > allowed AND date_closed IS NULL",
+            ),
+            Index("idx_message_conversations_run", "customer_id", "counts_in", "conversation_id"),
+            Index(
+                "idx_message_conversations_words",
+                "date_words",
+                "customer_id",
+                "conversation_id",
+                where="date_words IS NOT NULL",
+                asc=("date_words",),
+            ),
+        ),
         l1_eviction=_L1,
     )
 

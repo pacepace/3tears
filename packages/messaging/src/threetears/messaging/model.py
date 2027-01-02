@@ -186,6 +186,8 @@ class Limits:
     :ivar waiting: how long a question waits before whoever asked is told
     :ivar stuck: how long an agent that has a question may be silent before people are told
     :ivar hand_overs: how often a message is handed over without being read before it has failed
+    :ivar kept: how long words are kept: of what settled since then, of a message nobody takes since it was sent. A question
+        with no deadline of its own ends then too
     """
 
     run: int = 100
@@ -195,6 +197,7 @@ class Limits:
     waiting: timedelta = timedelta(minutes=10)
     stuck: timedelta = timedelta(minutes=30)
     hand_overs: int = 5
+    kept: timedelta = timedelta(days=90)
 
 
 @dataclass(frozen=True, slots=True)

@@ -349,6 +349,36 @@ class RequestStore(Protocol):
         """
         ...
 
+    async def unread_messages(self, before: datetime, limit: int) -> list[ConversationRequest]:
+        """
+        messages sent before an instant that somebody was never given, the oldest first, every tenant.
+
+        :param before: the instant
+        :ptype before: datetime
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the messages
+        :rtype: list[ConversationRequest]
+        """
+        ...
+
+    async def forget_words_of(
+        self, request: ConversationRequest, *, now: datetime, keep: Collection[str] = ()
+    ) -> ConversationRequest | None:
+        """
+        take away the words of one settled request and its answers', over the version read.
+
+        :param request: the request as read
+        :ptype request: ConversationRequest
+        :param now: the current instant
+        :ptype now: datetime
+        :param keep: the fields of its payload that hold no words, by the app that wrote them
+        :ptype keep: Collection[str]
+        :return: the request as it is now, or ``None`` when it was changed meanwhile
+        :rtype: ConversationRequest | None
+        """
+        ...
+
     async def claims_of(self, workers: Iterable[str]) -> list[Delivery]:
         """
         delivery rows claimed by any of ``workers`` and not yet sent.
@@ -945,28 +975,93 @@ class MemoryRequestStore:
         :rtype: list[ConversationRequest]
         """
         async with self._lock:
-            found = [
-                (request.date_settled, request)
-                for key, request in self._requests.items()
-                if request.date_settled is not None
-                and request.date_settled < before
-                and request.date_words_gone is None
-                and not (
-                    request.kind is RequestKind.MESSAGE
-                    and any(
-                        row.status in (DeliveryStatus.PENDING, DeliveryStatus.CLAIMED)
-                        for row in self._deliveries[key].values()
-                    )
-                )
-            ]
-            found.sort(key=lambda pair: (pair[0], pair[1].customer_id, pair[1].request_id))
-            done = [request_without_words(request, now=now, keep=keep) for _, request in found[:limit]]
-            for request in done:
-                key = (request.customer_id, request.request_id)
-                self._requests = with_entry(self._requests, key, request)
-                answers = tuple(answer_without_words(answer) for answer in self._answers.get(key, ()))
-                self._answers = with_entry(self._answers, key, answers)
-            return done
+            found = [request for request in self._with_words(before) if not self._waits(request)][:limit]
+            return [self._without_words(request, now, keep) for request in found]
+
+    async def unread_messages(self, before: datetime, limit: int) -> list[ConversationRequest]:
+        """
+        messages sent before an instant that somebody was never given, the oldest first.
+
+        :param before: the instant
+        :ptype before: datetime
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the messages
+        :rtype: list[ConversationRequest]
+        """
+        return [request for request in self._with_words(before) if self._waits(request)][:limit]
+
+    async def forget_words_of(
+        self, request: ConversationRequest, *, now: datetime, keep: Collection[str] = ()
+    ) -> ConversationRequest | None:
+        """
+        take away the words of one settled request and its answers', over the version read.
+
+        :param request: the request as read
+        :ptype request: ConversationRequest
+        :param now: the current instant
+        :ptype now: datetime
+        :param keep: the fields of its payload that hold no words, by the app that wrote them
+        :ptype keep: Collection[str]
+        :return: the request as it is now, or ``None`` when it was changed meanwhile
+        :rtype: ConversationRequest | None
+        """
+        async with self._lock:
+            held = self._requests.get((request.customer_id, request.request_id))
+            if held is None or held.version != request.version:
+                return None
+            return self._without_words(held, now, keep)
+
+    def _with_words(self, before: datetime) -> list[ConversationRequest]:
+        """
+        the requests that settled before an instant and still have their words, the longest settled first.
+
+        :param before: the instant
+        :ptype before: datetime
+        :return: the requests
+        :rtype: list[ConversationRequest]
+        """
+        found = [
+            (request.date_settled, request)
+            for request in self._requests.values()
+            if request.date_settled is not None and request.date_settled < before and request.date_words_gone is None
+        ]
+        found.sort(key=lambda pair: (pair[0], pair[1].customer_id, pair[1].request_id))
+        return [request for _, request in found]
+
+    def _waits(self, request: ConversationRequest) -> bool:
+        """
+        whether a message still waits for somebody to be given it.
+
+        :param request: the message
+        :ptype request: ConversationRequest
+        :return: whether
+        :rtype: bool
+        """
+        copies = self._deliveries[(request.customer_id, request.request_id)].values()
+        return request.kind is RequestKind.MESSAGE and any(
+            copy.status in (DeliveryStatus.PENDING, DeliveryStatus.CLAIMED) for copy in copies
+        )
+
+    def _without_words(self, request: ConversationRequest, now: datetime, keep: Collection[str]) -> ConversationRequest:
+        """
+        keep a request and its answers without their words.
+
+        :param request: the request
+        :ptype request: ConversationRequest
+        :param now: the current instant
+        :ptype now: datetime
+        :param keep: the fields of its payload that stay
+        :ptype keep: Collection[str]
+        :return: the request as it is now
+        :rtype: ConversationRequest
+        """
+        key = (request.customer_id, request.request_id)
+        left = request_without_words(request, now=now, keep=keep)
+        self._requests = with_entry(self._requests, key, left)
+        answers = tuple(answer_without_words(answer) for answer in self._answers.get(key, ()))
+        self._answers = with_entry(self._answers, key, answers)
+        return left
 
     async def claims_of(self, workers: Iterable[str]) -> list[Delivery]:
         """

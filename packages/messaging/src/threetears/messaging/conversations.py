@@ -10,7 +10,7 @@
   (:meth:`~threetears.messaging.rights.MessageRights.holds_back`). Raising that one number lets it all go on, in order.
 - Answers are counted and never held.
 
-Nothing here needs a message's words but the digest that tells the same ones apart.
+Nothing here needs a message's words but the digest that tells the same ones apart, which goes when the words do.
 """
 
 from __future__ import annotations
@@ -18,12 +18,13 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 from threetears.conversations.requests import Address, RequestRefused
 from threetears.core.collections.caller_transaction import CallerTransaction
+from threetears.core.keyed import Fragment, Sort, keyset_page
 
 from threetears.messaging.audit import Recording
 from threetears.messaging.directory import DirectoryTables
@@ -149,6 +150,7 @@ class Conversations:
                 same = _digest(counted.run, from_inbox, to_inbox, words)
                 said = change["words"].get(same, 0) + 1
                 change["words"] = {**change["words"], same: said}
+                change["date_words"] = change["date_words"] or now
                 if said >= self._limits.same_words and not cause.person:
                     change["allowed"] = counted.number - 1
                     counted = replace(counted, held="same_words", first_held=True)
@@ -210,9 +212,49 @@ class Conversations:
             await self.change(
                 customer_id,
                 row["counts_in"],
-                lambda run: {"allowed": run["messages"] + self._limits.run, "words": {}, "date_last": self._clock()},
+                lambda run: {
+                    "allowed": run["messages"] + self._limits.run,
+                    "words": {},
+                    "date_words": None,
+                    "date_last": self._clock(),
+                },
                 recording=recording,
             )
+
+    async def forget_words(self, older_than: timedelta, *, limit: int = 100) -> int:
+        """stop counting the same words where that began long ago, so that no digest outlives the words it is of.
+
+        A short message can be guessed from its digest. The next message begins a new count.
+
+        :param older_than: how long words are kept
+        :ptype older_than: timedelta
+        :param limit: the most conversations to change in one sweep
+        :ptype limit: int
+        :return: how many it changed
+        :rtype: int
+        """
+        before = self._clock() - older_than
+        page = await keyset_page(
+            self._tables.conversations.required_l3_pool,
+            "message_conversations",
+            columns=("customer_id", "conversation_id", "date_words"),
+            by={},
+            where=[Fragment('t."date_words" IS NOT NULL'), Fragment('t."date_words" < $1', (before,))],
+            order=[
+                Sort("date_words", cast="timestamptz"),
+                Sort("customer_id", cast="uuid"),
+                Sort("conversation_id", cast="uuid"),
+            ],
+            limit=limit,
+        )
+
+        def without(row: Mapping[str, Any]) -> Mapping[str, Any] | None:
+            old = row["date_words"] is not None and row["date_words"] < before
+            return {"words": {}, "date_words": None} if old else None
+
+        for row in page.rows:
+            await self.change(row["customer_id"], row["conversation_id"], without)
+        return len(page.rows)
 
     async def change(
         self,
@@ -275,7 +317,8 @@ class Conversations:
         # with nothing to say what it was sent because of, time decides. what is held stays held
         if root is not None and cause.run is None and root["messages"] <= root["allowed"]:
             over = over or root["date_last"] < now - self._limits.pause
-        was: Mapping[str, Any] = {"messages": 0, "allowed": 0, "words": {}} if root is None else root
+        new = {"messages": 0, "allowed": 0, "words": {}, "date_words": None}
+        was: Mapping[str, Any] = new if root is None else root
         run = conversation_id if root is None else root["conversation_id"]
         number = was["messages"] + 1
         allowed = was["messages"] + self._limits.run if over else was["allowed"]
@@ -288,7 +331,8 @@ class Conversations:
             let_go=over and was["messages"] > was["allowed"],
             both_write=False,
         )
-        change = {"messages": number, "allowed": allowed, "words": {} if over else was["words"], "date_last": now}
+        words = {"words": {}, "date_words": None} if over else {name: was[name] for name in ("words", "date_words")}
+        change = {"messages": number, "allowed": allowed, **words, "date_last": now}
         return counted, root, change
 
     async def _save(
@@ -327,7 +371,7 @@ class Conversations:
             if row is not None:
                 await change_row(conn, table, row, **mine)
             else:
-                new = {"messages": 0, "allowed": 0, "words": {}, **mine}
+                new = {"messages": 0, "allowed": 0, "words": {}, "date_words": None, **mine}
                 await add_row(
                     conn,
                     table,

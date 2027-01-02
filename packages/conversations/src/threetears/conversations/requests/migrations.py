@@ -57,11 +57,14 @@ version history:
   ``idx_conv_request_deliveries_silent`` holds the rows to look at, none for a broker that looks at none.
   ``idx_conv_requests_asked`` holds what each asker still waits for. ``date_words_gone`` is when a settled request's
   words were taken away, and ``idx_conv_requests_words`` holds the settled ones that still have them.
+- v008 -- ``idx_conv_requests_in_conversation``: one conversation's requests in the order they were recorded.
 
 Forward-only: 3tears migrations do not declare downgrades.
 """
 
 from __future__ import annotations
+
+from typing import Final
 
 from threetears.core.data.migrations import MigrationRunner, MigrationScope, PackageMigrations
 from threetears.core.data.store import DataStore
@@ -327,7 +330,7 @@ _SHARE_INBOXES_SQL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_silent "
     "ON conversation_request_deliveries (look_at ASC, customer_id, request_id, recipient) WHERE look_at IS NOT NULL",
     "ALTER TABLE conversation_requests ADD COLUMN IF NOT EXISTS date_words_gone TIMESTAMPTZ",
-    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.forget_words\n"
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore._with_words\n"
     "-- plan_test: packages/conversations/tests/integration/test_requests_words.py::test_idx_conv_requests_words\n"
     "-- reason: the requests whose words are still there, the longest settled first, looked for every minute without "
     "reading those whose words went\n"
@@ -371,6 +374,29 @@ async def _share_inboxes(store: DataStore) -> None:
     log.info("conversation_requests v007: complete")
 
 
+_READ_A_CONVERSATION_SQL: Final[str] = (
+    "-- purpose: packages/messaging/src/threetears/messaging/service/overview.py::Overview.messages\n"
+    "-- plan_test: packages/messaging/tests/integration/test_service_reads_by_index.py::test_a_conversation_is_read_in_order\n"
+    "-- reason: one conversation's messages in the order they were sent, a page at a time, without sorting them all\n"
+    "CREATE INDEX IF NOT EXISTS idx_conv_requests_in_conversation "
+    "ON conversation_requests (customer_id, conversation_id, date_created, request_id)"
+)
+
+
+async def _read_a_conversation(store: DataStore) -> None:
+    """
+    add the index that reads a conversation in order (v008).
+
+    :param store: DataStore bound to the target schema via search_path
+    :ptype store: DataStore
+    :return: nothing
+    :rtype: None
+    """
+    log.info("conversation_requests v008: a conversation is read in order")
+    await store.execute(_READ_A_CONVERSATION_SQL)
+    log.info("conversation_requests v008: complete")
+
+
 async def _create_conversation_request_tables(store: DataStore) -> None:
     """
     create the three request tables and their indexes.
@@ -409,5 +435,6 @@ def register_requests(runner: MigrationRunner, *, scope: MigrationScope = Migrat
     pkg.version(5)(_free_the_key_on_close)
     pkg.version(6)(_hand_over_in_order)
     pkg.version(7)(_share_inboxes)
+    pkg.version(8)(_read_a_conversation)
     runner.register(pkg)
     return pkg

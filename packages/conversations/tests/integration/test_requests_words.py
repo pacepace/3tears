@@ -21,6 +21,7 @@ from threetears.conversations.requests import (
     CollectionRequestStore,
     ConversationRequest,
     ConversationRequestsCollection,
+    DeliveryStatus,
     MemoryRequestStore,
     NewRequest,
     RequestAnswersCollection,
@@ -130,6 +131,13 @@ class _World:
         """the answer of whoever it went to."""
         await self.broker.answer(_CUSTOMER, request_id, Answerer(_ANN, "session"), **said)
 
+    async def reads(self, request_id: UUID) -> None:
+        """whoever it went to is given it and reads it."""
+        claimed = await self.broker.claim_delivery(_CUSTOMER, request_id, _ANN, worker="pod")
+        assert claimed is not None
+        await self.broker.mark_sent(claimed)
+        await self.broker.mark_read(_CUSTOMER, request_id, _ANN)
+
     async def has(self, request_id: UUID) -> ConversationRequest:
         """a request as it is now."""
         found = await self.broker.get(_CUSTOMER, request_id)
@@ -208,8 +216,36 @@ async def test_a_question_without_words_is_not_opened_again(store: RequestStore)
         await world.broker.reopen(_CUSTOMER, asked, Answerer(_ANN, "session"))
 
 
+async def test_a_message_nobody_took_ends_and_its_sender_is_told(store: RequestStore) -> None:
+    """once, and then its words go as any other's. One that was read is left alone."""
+    world = _World(store)
+    unread = (await world.asks(RequestKind.MESSAGE)).request_id
+    read = (await world.asks(RequestKind.MESSAGE)).request_id
+    await world.reads(read)
+    world.now += _KEPT - timedelta(minutes=1)
+    assert await world.broker.end_unread(_KEPT) == 0
+    world.now += timedelta(minutes=2)
+    assert await world.broker.end_unread(_KEPT) == 1 and await world.broker.end_unread(_KEPT) == 0
+    [copy] = await world.broker.deliveries(_CUSTOMER, unread)
+    assert (copy.status, copy.failure) == (DeliveryStatus.FAILED, "nobody took it in 90 days")
+    assert await world.broker.forget_words(_KEPT) == 2
+    assert _SECRET not in str(await world.has(unread))
+
+
+async def test_an_old_question_nobody_read_loses_its_words_as_it_ends(store: RequestStore) -> None:
+    """they were kept as long already. One that somebody read keeps them from the day it ended, as all do."""
+    world = _World(store)
+    ends = world.now + _KEPT
+    unread, read = [(await world.asks(expires_at=ends)).request_id for _ in range(2)]
+    await world.reads(read)
+    world.now += _KEPT + timedelta(seconds=1)
+    for ended in await world.broker.expire_due():
+        await world.broker.forget_if_unread(ended.request, _KEPT)
+    assert (await world.has(unread)).date_words_gone is not None and (await world.has(read)).date_words_gone is None
+
+
 async def test_idx_conv_requests_words(pool: Any) -> None:
-    """Flips if ``CollectionRequestStore.forget_words`` stops reading idx_conv_requests_words: of a tenant's many
+    """Flips if ``CollectionRequestStore._with_words`` stops reading idx_conv_requests_words: of a tenant's many
     requests whose words went long ago, the few that still have theirs."""
     world = _World(_collection_store(pool))
     await world.asks(RequestKind.MESSAGE)  # nobody was given it yet, so the sweep looks at it and writes nothing

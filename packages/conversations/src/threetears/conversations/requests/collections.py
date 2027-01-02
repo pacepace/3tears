@@ -46,8 +46,8 @@ how the store's guarantees are met here:
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Collection, Iterable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Collection, Iterable, Mapping, Sequence
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from typing import Any, Final
@@ -282,6 +282,9 @@ class ConversationRequestsCollection(_RequestCollectionBase):
                 where="date_settled IS NOT NULL AND date_words_gone IS NULL",
                 asc=("date_settled",),
             ),  # v007
+            SchemaIndex(
+                "idx_conv_requests_in_conversation", "customer_id", "conversation_id", "date_created", "request_id"
+            ),  # v008
             SchemaIndex(
                 PENDING_DEDUPE_INDEX,
                 "customer_id",
@@ -1263,8 +1266,47 @@ class CollectionRequestStore:
         :rtype: list[ConversationRequest]
         """
         done: list[ConversationRequest] = []
+        async with aclosing(self._with_words(before, limit)) as found:
+            async for request, waits in found:
+                if not waits and (left := await self.forget_words_of(request, now=now, keep=keep)) is not None:
+                    done.append(left)
+                if len(done) == limit:
+                    break
+        return done
+
+    async def unread_messages(self, before: datetime, limit: int) -> list[ConversationRequest]:
+        """
+        messages sent before an instant that somebody was never given, the oldest first, every tenant.
+
+        :param before: the instant
+        :ptype before: datetime
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the messages
+        :rtype: list[ConversationRequest]
+        """
+        unread: list[ConversationRequest] = []
+        async with aclosing(self._with_words(before, limit)) as found:
+            async for request, waits in found:
+                if waits:
+                    unread.append(request)
+                if len(unread) == limit:
+                    break
+        return unread
+
+    async def _with_words(self, before: datetime, page_of: int) -> AsyncGenerator[tuple[ConversationRequest, bool]]:
+        """
+        the requests that settled before an instant and still have their words, the longest settled first.
+
+        :param before: the instant
+        :ptype before: datetime
+        :param page_of: how many one statement reads
+        :ptype page_of: int
+        :return: each, and whether it is a message somebody was not given yet
+        :rtype: AsyncGenerator[tuple[ConversationRequest, bool]]
+        """
         cursor: str | None = None
-        while len(done) < limit:
+        while True:
             # every tenant on purpose: one sweep takes whichever settled longest ago
             page = await keyset_page(
                 self._requests.required_l3_pool,
@@ -1281,37 +1323,37 @@ class CollectionRequestStore:
                     Sort("customer_id", cast="uuid"),
                     Sort("request_id", cast="uuid"),
                 ],
-                limit=limit,
+                limit=page_of,
                 cursor=cursor,
             )
-            for row in self._requests.coerced(page.rows):
-                request = _request_of(row)
+            for request in map(_request_of, self._requests.coerced(page.rows)):
                 waits = request.kind is RequestKind.MESSAGE and any(
                     copy.status in (DeliveryStatus.PENDING, DeliveryStatus.CLAIMED)
                     for copy in await self.deliveries(request.customer_id, request.request_id)
                 )
-                if len(done) < limit and not waits and await self._forget(request, now=now, keep=keep):
-                    done.append(request_without_words(request, now=now, keep=keep))
+                yield request, waits
             cursor = page.next_cursor
             if cursor is None:
-                break
-        return done
+                return
 
-    async def _forget(self, request: ConversationRequest, *, now: datetime, keep: Collection[str]) -> bool:
+    async def forget_words_of(
+        self, request: ConversationRequest, *, now: datetime, keep: Collection[str] = ()
+    ) -> ConversationRequest | None:
         """
-        take away one request's words and its answers'.
+        take away the words of one settled request and its answers', over the version read.
 
         :param request: the request as read
         :ptype request: ConversationRequest
         :param now: the current instant
         :ptype now: datetime
-        :param keep: the fields of its payload that stay
+        :param keep: the fields of its payload that hold no words, by the app that wrote them
         :ptype keep: Collection[str]
-        :return: whether it was done; not when the request was changed meanwhile, and the next sweep looks again
-        :rtype: bool
+        :return: the request as it is now, or ``None`` when it was changed meanwhile; the next sweep looks again
+        :rtype: ConversationRequest | None
         """
         key = (request.customer_id, request.request_id)
-        left = _request_row(request_without_words(request, now=now, keep=keep))
+        without = request_without_words(request, now=now, keep=keep)
+        left = _request_row(without)
         async with self._together(None) as conn:
             async with self._requests.bypassing_write(key, conn=conn):
                 # cache-bypass: columns no other write may change; the row leaves every cache once it lands
@@ -1332,7 +1374,7 @@ class CollectionRequestStore:
                             values={name: kept[name] for name in _WORDS_OF_AN_ANSWER},
                             by={"customer_id": key[0], "request_id": key[1], "answer_id": answer.answer_id},
                         )
-        return bool(written.count)
+        return without if written.count else None
 
     async def claims_of(self, workers: Iterable[str]) -> list[Delivery]:
         """

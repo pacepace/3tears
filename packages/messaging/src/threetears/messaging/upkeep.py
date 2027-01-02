@@ -29,6 +29,7 @@ from threetears.scheduled_jobs.entities import ScheduledJobEntity
 
 from threetears.messaging.messenger import Messenger
 from threetears.messaging.permissions import named_id
+from threetears.messaging.rights import ACTS_FOR
 
 __all__ = ["UPKEEP_JOB", "ensure_upkeep", "forget_runs", "looking_after", "upkeep_dispatch"]
 
@@ -47,14 +48,13 @@ _MOST_STEPS: Final[int] = 10
 
 
 async def _look_after(messenger: Messenger) -> None:
-    """look once at everything that is open. Safe to do twice: each thing is told once.
+    """look once at everything that is silent. Safe to do twice: each thing is told once.
 
     :param messenger: the messenger
     :ptype messenger: Messenger
     :return: nothing
     :rtype: None
     """
-    await messenger.broker.expire_due()
 
     async def why(request: ConversationRequest, row: Delivery) -> str:
         return await messenger.why_waiting(request, row)
@@ -72,6 +72,18 @@ async def _look_after(messenger: Messenger) -> None:
                 await messenger.broker.tell(request, "stuck", to=person, by=row.reader, about=about)
 
 
+async def _end_overdue(messenger: Messenger) -> None:
+    """end what ran out of time. The words of an old question nobody ever read go with it.
+
+    :param messenger: the messenger
+    :ptype messenger: Messenger
+    :return: nothing
+    :rtype: None
+    """
+    for ended in await messenger.broker.expire_due():
+        await messenger.broker.forget_if_unread(ended.request, messenger.rights.limits.kept, keep=(ACTS_FOR,))
+
+
 def upkeep_dispatch(
     messenger: Messenger, *, sweeps: Mapping[str, Callable[[], Awaitable[object]]] | None = None
 ) -> DispatchCallback:
@@ -84,7 +96,12 @@ def upkeep_dispatch(
     :return: the handler
     :rtype: DispatchCallback
     """
+    kept = messenger.rights.limits.kept
     steps: dict[str, Callable[[], Awaitable[object]]] = {
+        "ending what ran out of time": lambda: _end_overdue(messenger),
+        "ending what nobody took": lambda: messenger.broker.end_unread(kept),
+        "taking old words away": lambda: messenger.broker.forget_words(kept, keep=(ACTS_FOR,)),
+        "taking the digests of old words away": lambda: messenger.conversations.forget_words(kept),
         "looking after what is open": lambda: _look_after(messenger),
         **(sweeps or {}),
     }

@@ -103,6 +103,10 @@ __all__ = [
 
 log = get_logger(__name__)
 
+#: who holds an old copy while it is ended, and how long at most: it is looked at again when that process dies
+_ENDING: Final[str] = "ending-what-nobody-took"
+_ENDING_TAKES: Final[timedelta] = timedelta(minutes=1)
+
 #: how many times a settle re-reads after losing a compare-and-set before it gives up.
 _SETTLE_ATTEMPTS: Final[int] = 8
 
@@ -1850,6 +1854,68 @@ class RequestBroker:
         """
         now = self._clock()
         return len(await self._store.forget_words(now - older_than, limit, now=now, keep=keep))
+
+    async def end_unread(self, older_than: timedelta, *, limit: int = 100) -> int:
+        """
+        end the messages somebody was never given in all that time: each such copy has failed, and the sender is told.
+
+        a sender is told once no copy may still be read, and not of a topic's message that others did read. a question ends
+        by its own deadline instead.
+
+        :param older_than: how long a message may wait
+        :ptype older_than: timedelta
+        :param limit: the most messages to end in one sweep
+        :ptype limit: int
+        :return: how many copies it ended
+        :rtype: int
+        """
+        ended = 0
+        failure = f"nobody took it in {older_than.days} days"
+        for request in await self._store.unread_messages(self._clock() - older_than, limit):
+            for row in await self._store.deliveries(request.customer_id, request.request_id):
+                if row.status is not DeliveryStatus.PENDING:  # one on its way is read, or comes back
+                    continue
+                now = self._clock()
+                claimed = replace(
+                    row,
+                    status=DeliveryStatus.CLAIMED,
+                    claimed_by=_ENDING,
+                    date_claimed=now,
+                    confirm_by=now + _ENDING_TAKES,
+                    version=now,
+                )
+                try:
+                    held = await self._store.replace_delivery(claimed, expected=row.version)
+                    await self.mark_failed(held, failure=failure, tell=request)
+                    ended += 1
+                except (StaleRequestError, RequestRefused) as taken:
+                    log.info("an old message was taken after all", extra={"why": type(taken).__name__})
+        return ended
+
+    async def forget_if_unread(
+        self, request: ConversationRequest, older_than: timedelta, *, keep: Collection[str] = ()
+    ) -> bool:
+        """
+        take away the words of a question that just ran out of time, when it is old and nobody ever read it.
+
+        words are else kept from the day a request settled, and this one has been kept as long already.
+
+        :param request: the question
+        :ptype request: ConversationRequest
+        :param older_than: how long words are kept
+        :ptype older_than: timedelta
+        :param keep: the fields of a payload that hold no words, by the app that wrote them
+        :ptype keep: Collection[str]
+        :return: whether they went
+        :rtype: bool
+        """
+        now = self._clock()
+        if request.is_open or request.date_words_gone is not None or request.date_created > now - older_than:
+            return False
+        copies = await self._store.deliveries(request.customer_id, request.request_id)
+        if any(copy.date_read is not None for copy in copies):
+            return False
+        return await self._store.forget_words_of(request, now=now, keep=keep) is not None
 
     async def _close(
         self,

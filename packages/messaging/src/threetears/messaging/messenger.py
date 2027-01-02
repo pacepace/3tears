@@ -198,6 +198,9 @@ class Messenger:
                 own["for"] = str(Address.user(speaker.user_id))
             payload[ACTS_FOR] = own
             said |= {"payload": payload, "request_id": request_id}
+            if message.kind is not RequestKind.MESSAGE and message.expires_at is None:
+                # a forgotten question ends too, by the one way a question runs out of time
+                said["expires_at"] = self.rights.clock() + self.rights.limits.kept
             said["conversation_id"] = message.conversation_id or request_id
             # news for everybody is no part of an exchange, so it wakes them only when its sender asks for that
             wakes = (counted.both_write and not to_each) or (message.wake and target.wake_on_request)
@@ -613,7 +616,7 @@ class Messenger:
         :raises RequestRefused: ``not_found``: also when somebody else sent it
         """
         async with self._asked(self._act("how_far", speaker, request_id=request_id)):
-            return await self._reached(await self._sent_by(speaker, request_id))
+            return await self.reached(await self._sent_by(speaker, request_id))
 
     async def waiting_for(self, speaker: Speaker, *, to_inbox: UUID | None = None) -> list[OpenQuestion]:
         """what somebody asked and still has no answer to, oldest first: what an agent is reminded of at each turn.
@@ -628,7 +631,7 @@ class Messenger:
         async with self._asked(self._act("waiting_for", speaker, to_inbox=to_inbox)):
             asked = await self.broker.asked_by(speaker.customer_id, speaker.address)
             return [
-                await self._reached(request)
+                await self.reached(request)
                 for request in asked
                 if to_inbox is None or to_inbox in {named_id(address.namespace) for address in request.to}
             ]
@@ -667,7 +670,7 @@ class Messenger:
             raise RequestRefused("not_found", "there is no such message of yours")
         return request
 
-    async def _reached(self, request: ConversationRequest) -> OpenQuestion:
+    async def reached(self, request: ConversationRequest) -> OpenQuestion:
         """how far something has got: as far as the copy that got furthest.
 
         :param request: what was sent

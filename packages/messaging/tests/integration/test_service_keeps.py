@@ -114,6 +114,47 @@ async def test_words_and_runs_and_events_go_when_they_are_old(service: Service, 
     assert (left["text"], left["from"], bool(left["words_removed_at"])) == (None, f"agent:{asks.id}", True)
 
 
+async def test_what_nobody_took_ends_and_its_sender_is_told(service: Service, rows: asyncpg.Connection) -> None:
+    """a message as undelivered, and a question by the deadline it was given: the words of both go at once. No digest stays."""
+    _, asks, helps = await _pair(service)
+    sent = await asks.sends(helps.name, "is anybody there")
+    asked = await asks.sends(helps.name, "and now?", kind="question")
+    ends = datetime.fromisoformat((await asks.does("GET", f"/v1/messages/{asked}"))["expires_at"])
+    assert timedelta(days=89) < ends - datetime.now(UTC) < timedelta(days=91)
+    both = "WHERE request_id = ANY($1::uuid[])"
+    long_ago = "now() - interval '91 days'"
+    await rows.execute(
+        f"UPDATE conversation_requests SET date_created = {long_ago}, date_settled = date_settled - interval '91 days',"  # noqa: S608
+        f" expires_at = expires_at - interval '91 days' {both}",
+        [sent, asked],
+    )
+    talks = "message_conversations WHERE conversation_id = ANY($1::uuid[])"
+    assert await rows.fetchval(f"SELECT count(*) FROM {talks} AND words <> '{{}}'::jsonb", [sent, asked]) == 2  # noqa: S608
+    await rows.execute(
+        f"UPDATE message_conversations SET date_words = {long_ago} WHERE conversation_id = ANY($1::uuid[])",  # noqa: S608
+        [sent, asked],
+    )
+
+    async def over() -> bool:
+        return not await rows.fetchval(
+            f"SELECT (SELECT count(*) FROM conversation_requests {both} AND date_words_gone IS NULL)"  # noqa: S608
+            f" + (SELECT count(*) FROM {talks} AND words <> '{{}}'::jsonb)",
+            [sent, asked],
+        )
+
+    await _until(over)
+    far = await asks.does("GET", f"/v1/messages/{sent}/how-far")
+    assert (far["how_far"], far["why"], far["text"]) == ("failed", "nobody took it in 90 days", None)
+    assert (await asks.does("GET", f"/v1/messages/{asked}"))["status"] == "expired"
+    told: dict[str, str] = {}
+    async with asks.stream() as events:
+        await event(events, "hello")
+        while len(told) < 2:
+            body = await event(events, "notice")
+            told[body["message_id"]] = body["event"]
+    assert told == {sent: "failed", asked: "expired"}
+
+
 async def test_two_pods_may_migrate_at_once_and_a_running_one_goes_on(service: Service) -> None:
     """a first install and an upgrade alike: an init container of each pod runs it."""
     new = {"THREETEARS_MESSAGING_DATABASE_SCHEMA": f"msgsvc_{uuid4().hex[:12]}"}

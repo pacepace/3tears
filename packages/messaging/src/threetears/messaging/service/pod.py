@@ -49,13 +49,15 @@ from threetears.messaging.claims import AgentClaims
 from threetears.messaging.control import MessageControl
 from threetears.messaging.directory import DirectoryTables, MessageDirectory
 from threetears.messaging.messenger import Messenger
+from threetears.messaging.model import Limits
 from threetears.messaging.permissions import ensure_message_roles
 from threetears.messaging.person_keys import PersonKeys
-from threetears.messaging.rights import ACTS_FOR, MessageRights
+from threetears.messaging.rights import MessageRights
 from threetears.messaging.service.api import CAPABILITIES, CODE_LASTS, MessagingApi
 from threetears.messaging.service.buckets import BUCKETS, Bucket, declare_buckets
 from threetears.messaging.service.door import AgentCaller, Door
 from threetears.messaging.service.names import Names
+from threetears.messaging.service.overview import Overview
 from threetears.messaging.service.reading import Reading
 from threetears.messaging.service.schema import open_nats, open_pool
 from threetears.messaging.service.settings import ServiceSettings
@@ -150,7 +152,7 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
         )
         audit = AuditRecord(pool, also=_NatsAudit(nats, settings.nats.namespace) if settings.audit_stream else None)
         directory = MessageDirectory(tables, roles, cache, audit=audit)
-        rights = MessageRights(tables, cache)
+        rights = MessageRights(tables, cache, limits=Limits(kept=settings.words_kept))
 
         proofs = ReplayGuard(
             nats,
@@ -233,6 +235,7 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
                 "confirm_within_seconds": settings.confirm_within.total_seconds(),
             }
 
+        reading = Reading(tables, rights, messenger.broker, deliveries, names, directory)
         streams = AgentStreams(channel, sender, keys, claims, names, hello)
         opened.callback(streams.stop)
         api = MessagingApi(
@@ -242,7 +245,8 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
             claims=claims,
             messenger=messenger,
             control=MessageControl(messenger, directory, audit=audit),
-            reading=Reading(tables, rights, messenger.broker, deliveries, names),
+            reading=reading,
+            overview=Overview(tables, rights, messenger, directory, reading, names),
             names=names,
             streams=streams,
             channel=channel,
@@ -251,9 +255,6 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
         )
         fires = JobFireCollection(registry, config, nats_client=nats)
         sweeps = {
-            "the words of what settled long ago": partial(
-                messenger.broker.forget_words, settings.words_kept, keep=(ACTS_FOR,)
-            ),
             "the record of who did what": partial(audit.forget, settings.audit_kept),
             "its own old runs": partial(forget_runs, fires),
         }

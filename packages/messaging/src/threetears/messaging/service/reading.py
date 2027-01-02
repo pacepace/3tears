@@ -1,6 +1,7 @@
 """what somebody may read: the inboxes they can do something with, an inbox's messages, and one message.
 
-An inbox the caller can do nothing with is never listed, and asking for it by id is answered as for one that does not exist.
+An inbox the caller can do nothing with is never listed, and asking for it by id is answered as for one that does not exist. Only
+an administrator sees every one.
 """
 
 from __future__ import annotations
@@ -19,8 +20,8 @@ from threetears.conversations.requests import (
 )
 from threetears.core.keyed import Fragment, KeyPage, Sort, keyset_page
 
-from threetears.messaging.directory import DirectoryTables
-from threetears.messaging.model import Inbox, Speaker
+from threetears.messaging.directory import DirectoryTables, MessageDirectory
+from threetears.messaging.model import Agent, Inbox, Person, Speaker
 from threetears.messaging.permissions import MessageAction, named_id
 from threetears.messaging.rights import MessageRights, inbox_address
 from threetears.messaging.service.names import Names
@@ -62,6 +63,7 @@ class Reading:
         broker: RequestBroker,
         deliveries: RequestDeliveriesCollection,
         names: Names,
+        directory: MessageDirectory,
     ) -> None:
         """read for one service.
 
@@ -75,12 +77,27 @@ class Reading:
         :ptype deliveries: RequestDeliveriesCollection
         :param names: readable names
         :ptype names: Names
+        :param directory: who administers
+        :ptype directory: MessageDirectory
         """
         self._tables = tables
         self._rights = rights
         self._broker = broker
         self._deliveries = deliveries
         self._names = names
+        self._directory = directory
+
+    async def administers(self, who: Speaker) -> bool:
+        """whether somebody is an administrator, who sees everything of their customer. An agent is none.
+
+        :param who: who
+        :ptype who: Speaker
+        :return: whether
+        :rtype: bool
+        """
+        if who.agent_id is not None or who.user_id is None:
+            return False
+        return await self._directory.administers(Person(who.customer_id, who.user_id))
 
     async def _may(self, who: Speaker, inbox: Inbox) -> list[str]:
         """everything somebody may do with an inbox.
@@ -103,8 +120,10 @@ class Reading:
             )
         ]
 
-    async def inboxes(self, who: Speaker, may: str | None, cursor: str | None) -> dict[str, Any]:
-        """a page of the inboxes somebody can do something with, each with what.
+    async def inboxes(
+        self, who: Speaker, may: str | None, cursor: str | None, *, paused: bool = False
+    ) -> dict[str, Any]:
+        """a page of the inboxes somebody can do something with, each with what. An administrator is shown every one.
 
         :param who: who
         :ptype who: Speaker
@@ -112,10 +131,12 @@ class Reading:
         :ptype may: str | None
         :param cursor: where the last page ended
         :ptype cursor: str | None
+        :param paused: only those somebody paused
+        :ptype paused: bool
         :return: the page. One with nothing in it may have another after it
         :rtype: dict[str, Any]
         """
-        inboxes = self._tables.inboxes
+        inboxes, administers = self._tables.inboxes, await self.administers(who)
         page = await keyset_page(
             inboxes.required_l3_pool,
             "message_inboxes",
@@ -126,10 +147,16 @@ class Reading:
             cursor=cursor,
         )
         found = []
-        for inbox in map(Inbox.from_row, inboxes.coerced(page.rows)):
+        for row in inboxes.coerced(page.rows):
+            inbox = Inbox.from_row(row)
+            if paused and not inbox.paused:
+                continue
             allowed = await self._may(who, inbox)
-            if allowed and (may is None or may in allowed):
-                found.append(described_inbox(inbox) | {"you_may": allowed})
+            if may in allowed or (may is None and (allowed or administers)):
+                by = None if row["paused_by"] is None else Address.user(row["paused_by"])
+                name = None if by is None else await self._names.of(who.customer_id, by)
+                paused_by = {"paused_by": None if by is None else f"{by}", "paused_by_name": name}
+                found.append(described_inbox(inbox) | paused_by | {"you_may": allowed})
         return {"inboxes": found, "next": page.next_cursor}
 
     async def known(self, who: Speaker, inbox_id: UUID) -> bool:
@@ -256,7 +283,8 @@ class Reading:
     async def message(self, who: Speaker, message_id: UUID) -> dict[str, Any]:
         """one message and what came of it.
 
-        :param who: who reads it: who sent it, who may answer it, and who may read the inbox it came to
+        :param who: who reads it: who sent it, who may answer it, who works or may read the inbox it is from or came to, and
+            an administrator
         :ptype who: Speaker
         :param message_id: the message
         :ptype message_id: UUID
@@ -265,7 +293,7 @@ class Reading:
         :raises CallRefused: when they may not, or there is no such message
         """
         request = await self._broker.get(who.customer_id, message_id)
-        if request is None or not await self._may_see(who, request):
+        if request is None or not (await self.may_see(who, request) or await self.administers(who)):
             raise CallRefused(
                 "not_found",
                 f"there is no such message, or it is not yours to read: that takes {MessageAction.READ} on the inbox it came to",
@@ -274,7 +302,7 @@ class Reading:
             )
         return await self.described(request)
 
-    async def _may_see(self, who: Speaker, request: ConversationRequest) -> bool:
+    async def may_see(self, who: Speaker, request: ConversationRequest) -> bool:
         """whether somebody may read a message.
 
         :param who: who
@@ -286,7 +314,8 @@ class Reading:
         """
         if request.asker == who.address:
             return True
-        for address in request.to:
+        # who works an inbox sees what was sent from it, as what came to it
+        for address in (*request.to, *filter(None, (request.asker_inbox,))):
             if await self._rights.answers_for(who, address):
                 return True
             inbox_id = named_id(address.namespace)
@@ -294,6 +323,25 @@ class Reading:
             if inbox is not None and await self._rights.holds(who, MessageAction.READ, inbox):
                 return True
         return False
+
+    async def agent(self, agent: Agent) -> dict[str, Any]:
+        """an agent as callers are sent it.
+
+        :param agent: the agent
+        :ptype agent: Agent
+        :return: the JSON
+        :rtype: dict[str, Any]
+        """
+        owner = None if agent.owner_user_id is None else Address.user(agent.owner_user_id)
+        return {
+            "agent_id": f"{agent.agent_id}",
+            "customer_id": f"{agent.customer_id}",
+            "name": await self._names.of(agent.customer_id, Address.agent(agent.agent_id)),
+            "inbox": f"{agent.inbox_id}",
+            "owner": None if owner is None else f"{owner.id}",
+            "owner_name": None if owner is None else await self._names.of(agent.customer_id, owner),
+            "paused": agent.paused,
+        }
 
     async def described(self, request: ConversationRequest) -> dict[str, Any]:
         """a message as its readers are sent it.
