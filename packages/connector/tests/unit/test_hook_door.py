@@ -38,9 +38,9 @@ def at(door: tuple[Driven, HookDoor]) -> Driven:
     return door[0]
 
 
-async def _starts(mode: str, pid: int | str) -> asyncio.subprocess.Process:
+async def _starts(mode: str, pid: int | str, **more: str) -> asyncio.subprocess.Process:
     pipe = asyncio.subprocess.PIPE
-    environ = {"CLAUDE_PID": str(pid), "PATH": os.environ["PATH"]}
+    environ = {"CLAUDE_PID": str(pid), "PATH": os.environ["PATH"], **more}
     command = (sys.executable, "-I", "-S", hook.__file__, mode)
     return await asyncio.create_subprocess_exec(*command, stdin=pipe, stdout=pipe, stderr=pipe, env=environ)
 
@@ -104,6 +104,13 @@ async def test_the_waiting_hook_wakes_and_only_one_waits(door: tuple[Driven, Hoo
         assert await waits.wait() == 2
     assert "awake?" in said
     assert question.state is State.SHOWN
+
+
+async def test_a_run_nobody_sits_at_is_never_kept_by_the_waiting_hook(at: Driven) -> None:
+    waits = await _starts("wait", os.getpid(), CLAUDE_CODE_ENTRYPOINT="sdk-cli")
+    async with asyncio.timeout(5):
+        out, err = await waits.communicate(json.dumps({"hook_event_name": "Stop"}).encode())
+    assert (waits.returncode, out, err) == (0, b"", b"")
 
 
 async def test_a_start_that_was_missed_is_learned_from_the_waiting_hook(at: Driven) -> None:

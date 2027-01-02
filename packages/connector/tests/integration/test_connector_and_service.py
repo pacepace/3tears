@@ -178,9 +178,9 @@ async def machine(
     db_container: str, nats_container: str, tmp_path_factory: pytest.TempPathFactory
 ) -> AsyncIterator[Machine]:
     """a service, and a machine whose person is signed in."""
-    with socket.create_server(("127.0.0.1", 0)) as free:
-        port = free.getsockname()[1]
     async with running_service(db_container, nats_container, tmp_path_factory.mktemp("service")) as service:
+        with socket.create_server(("127.0.0.1", 0)) as free:  # just before it is used, as another may take it
+            port = free.getsockname()[1]
         made = Machine(tmp_path_factory.mktemp("machine"), f"http://127.0.0.1:{port}")
         await service.start(port=port, THREETEARS_MESSAGING_PUBLIC_URL=made.url)
         assert "Signed in as root" in await made.does("sign-in", made.url, await service.says("person-code", "root"))

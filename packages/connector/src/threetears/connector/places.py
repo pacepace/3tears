@@ -35,13 +35,15 @@ class ConnectorError(Exception):
     """something a person has to know and can do something about. Its words are for them."""
 
 
-def write_private(path: Path, content: bytes) -> None:
+def write_private(path: Path, content: bytes, *, sync: bool = True) -> None:
     """put a file in place whole, readable by its user alone.
 
     :param path: the file
     :ptype path: Path
     :param content: what goes in it
     :ptype content: bytes
+    :param sync: whether to wait until it is on the disk, as a loss of power would find it. That may take a second
+    :ptype sync: bool
     :return: nothing
     :rtype: None
     """
@@ -50,7 +52,8 @@ def write_private(path: Path, content: bytes) -> None:
     with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as out:
         out.write(content)
         out.flush()
-        os.fsync(out.fileno())
+        if sync:
+            os.fsync(out.fileno())
     new.replace(path)
 
 

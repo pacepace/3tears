@@ -320,6 +320,17 @@ async def check(one: Sitting, _two: Sitting) -> str:
     return said.splitlines()[-1]
 
 
+async def subagent(one: Sitting, _two: Sitting) -> str:
+    """Claude Code's own message to a subagent of the session goes through."""
+    one.types(
+        "Start one subagent with the Agent tool whose task is to reply READY. When it has, use SendMessage to ask that same"
+        " subagent what 300 + 33 is, and tell me what it says."
+    )
+    await one.until("the subagent's answer", lambda: "333" in one.screen(60), 180)
+    assert "Messages to other sessions go through" not in one.screen(60), one.screen(60)
+    return "went through"
+
+
 #: what colleagues ask: facts, opinions, small work, and something that can only be declined
 ASKED: Final = (
     "What is 17 times 3?",
@@ -365,7 +376,7 @@ async def rate(_one: Sitting, two: Sitting) -> str:
 
 
 SCENARIOS: Final[dict[str, Callable[[Sitting, Sitting], Awaitable[str]]]] = {
-    each.__name__: each for each in (exchange, behind, stop, esc, clear, compact, own, rate, check)
+    each.__name__: each for each in (exchange, behind, stop, esc, clear, compact, own, subagent, rate, check)
 }
 
 

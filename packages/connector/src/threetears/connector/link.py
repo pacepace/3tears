@@ -330,6 +330,7 @@ class Link:
         :rtype: None
         """
         self.session.arrived(body)
+        await asyncio.to_thread(self.session.spool.sync)  # before it is said that it is here
         self._outgoing.set()  # one that nobody has to be shown was read at once
         if body.get("handover") is None:
             return

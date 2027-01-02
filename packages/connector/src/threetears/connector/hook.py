@@ -121,6 +121,8 @@ def main() -> int:
     """
     try:
         mode, said, pid = sys.argv[1], sys.stdin.buffer.read(), _parent()
+        if mode == "wait" and os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk"):
+            return 0  # ``claude -p`` ends when its hooks have, so one that waits would keep it for ever
         if mode == "wait":
             words = _wait(pid, said)
             sys.stderr.buffer.write(words)

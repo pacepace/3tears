@@ -222,6 +222,7 @@ class Tools:
             )
         self._session.spool.save()
         self._link.tell_soon()
+        await asyncio.to_thread(self._session.spool.sync)
         warning = self._warning()
         return (said if warning is None else f"{said}\n\n{warning}"), failed
 

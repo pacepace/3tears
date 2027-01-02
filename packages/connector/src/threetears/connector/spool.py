@@ -15,6 +15,7 @@ it again when it becomes the agent.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -159,6 +160,7 @@ class Spool:
     talks: dict[str, tuple[str, float]] = field(default_factory=dict)
     outgoing: list[Outgoing] = field(default_factory=list)
     held: bool = False
+    _written: bytes = field(default=b"", init=False, repr=False)
 
     @classmethod
     def load(cls, path: Path) -> Spool:
@@ -193,11 +195,12 @@ class Spool:
             if not was:  # what was sent before the connection was there
                 now.outgoing += [one for one in self.outgoing if one not in now.outgoing]
                 now.asked = self.asked | now.asked
+            self._written = b""
             self.items, self.asked, self.talks, self.outgoing = now.items, now.asked, now.talks, now.outgoing
         return not was
 
     def save(self) -> None:
-        """write it, when it is this process's.
+        """write it, when it is this process's and something changed. It does not wait for the disk: hooks wait for this.
 
         :return: nothing
         :rtype: None
@@ -214,7 +217,20 @@ class Spool:
             "talks": self.talks,
             "outgoing": [asdict(one) for one in self.outgoing],
         }
-        write_private(self.path, json.dumps(said, ensure_ascii=False).encode())
+        content = json.dumps(said, ensure_ascii=False).encode()
+        if content != self._written:
+            write_private(self.path, content, sync=False)
+            self._written = content
+
+    def sync(self) -> None:
+        """wait until what was written is on the disk. It may take a second, so it is for a thread.
+
+        :return: nothing
+        :rtype: None
+        """
+        if self.path is not None and self.held and self.path.exists():
+            with self.path.open("rb") as written:
+                os.fsync(written.fileno())
 
     def add(self, body: Mapping[str, Any], now: float) -> Item | None:
         """keep an event.

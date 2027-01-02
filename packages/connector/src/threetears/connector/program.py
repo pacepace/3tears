@@ -183,7 +183,7 @@ class _Program:
             self._session,
             after=self._link.tell_soon,
             asked={"status": self._status, "check": self._check, "take-over": self._take_over},
-            wakes=not handed,
+            wakes=not handed and not self._headless,
         )
         self._met = asyncio.Event()
         self._tools = Tools(self._link, warning=self._warning)

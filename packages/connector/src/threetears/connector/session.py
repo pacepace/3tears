@@ -728,7 +728,7 @@ class Session:
             "from": None if opener is None else _from(opener),
             "session_id": self.session_id,
         }
-        write_private(self._turn_file, json.dumps(said).encode())
+        write_private(self._turn_file, json.dumps(said).encode(), sync=False)
 
     @property
     def state(self) -> str:
