@@ -31,7 +31,7 @@ event, with ids and never the words.
 
 **Consumers:**
 
-- Run the `agent_acl` migrations: v013 adds one index to `role_assignments` and rewrites nothing.
+- Run the `agent_acl` migrations: v013 (`v013_grants_by_who_made_them`) adds one index to `role_assignments` and rewrites nothing.
 - A deployment whose own migrations create the access tables adds that index itself, `role_assignments_live_by_granter`, as
   `RoleAssignmentCollection.schema` declares it, before pods of this version start.
 - `ensure_group_role_assignment` still writes no `granted_by`. To record who gave a grant, use `grant_within`.
@@ -141,7 +141,12 @@ key is revoked, its token runs out or another session takes over. Pods share not
 `$JS.API.STREAM.INFO.<stream>` and `$JS.API.STREAM.UPDATE.<stream>` for it, and a `ReplayGuard`'s user the first for its bucket; without
 the second a loss is not noticed.
 
-**Consumers:** nothing changes for who uses the package without the extra.
+**`LogKeeper` and `QuietPass`:** nothing to do. A `LogKeeper` pass also labels an open log that was made before this version, so that its loss is
+noticed. A `QuietPass` has one more field, `log_found`, `True` unless there was no log to judge by.
+
+**Consumers of `3tears-messaging`:** its tables are made by `python -m threetears.messaging migrate`, or by `register_messaging` in a host's own
+migrations: `v001_create_directory`, `v002_key_purposes` and `v003_list_conversations`. All are new, and each may run twice. Without the
+`service` extra nothing else changes.
 
 ### conversations: several agents can work one inbox, and each message is taken by one of them
 
