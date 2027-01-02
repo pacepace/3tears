@@ -267,11 +267,13 @@ class EpochChangeRetention:
     :ivar replicas: how many servers hold it; ``None`` creates on one (a local single-node broker). A
         platform declares three: durable state is never in a one-replica bucket, and the hub's source
         passes them (its start and reconnect sweep raises any stream it finds below three as well).
+    :ivar storage: ``"memory"``, or ``"file"`` where the broker gives no memory
     """
 
     max_age: timedelta = EPOCH_CHANGE_MAX_AGE
     max_bytes: int = 64 * 1024 * 1024
     replicas: int | None = None
+    storage: str = "memory"
 
 
 #: what a source keeps unless told otherwise.
@@ -1844,6 +1846,7 @@ class EpochGenerationSource(_ChangeLogReading):
                 max_age=retention.max_age,
                 max_bytes=retention.max_bytes,
                 replicas=retention.replicas,
+                storage=retention.storage,
                 anchor=_anchor_record(self._database, anchor_s_min) if anchored else None,
             )
         except KvError as exc:
@@ -2593,6 +2596,7 @@ class EpochGenerationSource(_ChangeLogReading):
                 max_age=retention.max_age,
                 max_bytes=retention.max_bytes,
                 replicas=retention.replicas,
+                storage=retention.storage,
                 incarnation=restored,
                 restoring=lost,
                 anchor=_anchor_record(self._database, anchor_s_min),

@@ -5017,6 +5017,7 @@ class NatsChangeLog:
         continues: tuple[str, int | None] | None = None,
         restoring: str | None = None,
         anchor: tuple[str, bytes] | None = None,
+        storage: str = "memory",
     ) -> ChangeLogState:
         """create the log when absent, and say what it holds; a live log is kept as it is.
 
@@ -5049,6 +5050,9 @@ class NatsChangeLog:
         :ptype restoring: str | None
         :param anchor: the log's first record, ``(key, value)``; ``None`` opens the log to every key at once
         :ptype anchor: tuple[str, bytes] | None
+        :param storage: ``"memory"`` (the default), or ``"file"`` on a broker that gives no memory. a log that is there
+            keeps its own
+        :ptype storage: str
         :return: what it holds
         :rtype: ChangeLogState
         :raises KvError: when it can be neither created nor read, or (with ``anchor``) not opened
@@ -5067,7 +5071,7 @@ class NatsChangeLog:
             return StreamConfig(
                 name=self._stream,
                 subjects=[every_key if anchor is None else self._subject(anchor[0])],
-                storage=StorageType.MEMORY,
+                storage=StorageType.FILE if storage == "file" else StorageType.MEMORY,
                 num_replicas=count,
                 max_age=max_age.total_seconds(),
                 max_bytes=max_bytes,

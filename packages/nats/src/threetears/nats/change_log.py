@@ -226,6 +226,7 @@ class ChangeLogLike(Protocol):
         continues: tuple[str, int | None] | None = None,
         restoring: str | None = None,
         anchor: tuple[str, bytes] | None = None,
+        storage: str = "memory",
     ) -> ChangeLogState: ...
 
     async def state(self) -> ChangeLogState | None: ...
