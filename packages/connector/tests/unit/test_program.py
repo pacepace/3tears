@@ -382,4 +382,5 @@ def test_commands_say_in_words_what_is_wrong(
     assert "nobody is signed in" in capsys.readouterr().err.lower()
     assert main(["set", "headless", "maybe"]) == 1
     assert main(["set", "headless", "on"]) == 0
+    assert main(["join", "http://127.0.0.1:1", "a-code"]) == 75  # a service that is away is no "no"
     assert Places(tmp_path / "home").settings().headless is True

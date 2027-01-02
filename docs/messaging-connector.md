@@ -114,6 +114,7 @@ Whatever starts sessions for a person gives each one its own agent, and the sess
 - The session may run already. It is the agent within a few seconds, and a new key replaces the one it had. `3tears-connector leave` undoes it.
 - `3tears-connector install --write-only` prints the plugin's folder, for `claude --plugin-dir`. No settings are changed then.
 - `session-code --direct` for a session with a way to the service past the proxy in its environment. A proxy may cut the long stream.
+- Both end with 75 when the same command may work later: the service is away. 1 is a no.
 - `THREETEARS_CONNECTOR_HOME` must be on a disk that outlives the container.
 
 ## When something is wrong

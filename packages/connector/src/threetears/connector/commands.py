@@ -386,6 +386,9 @@ _PURPOSES: Final[dict[str, tuple[str, ...]]] = {
     "add-agents": ("It adds the agents of your sessions, and does nothing else.",),
 }
 
+#: how a command ends that may do better later, as sysexits.h has it (EX_TEMPFAIL). A program that makes sessions goes by it
+_LATER: Final[int] = 75
+
 _RUNS: Final = {
     "leave": _leave,
     "code": _code,
@@ -418,6 +421,7 @@ def run(places: Places, asked: argparse.Namespace) -> int:
     :return: the exit status
     :rtype: int
     """
+    status = 1
     try:
         return int(asyncio.run(_RUNS[asked.command](places, asked)) or 0)
     except FileNotFoundError as error:
@@ -425,9 +429,10 @@ def run(places: Places, asked: argparse.Namespace) -> int:
     except ConnectorError as error:
         words = f"{error}"
     except Refused as error:
-        words = error.words
+        words, status = error.words, _LATER if error.try_again else 1
     except NotReached as error:
+        status = _LATER
         words = f"The service could not be reached ({error}). Look at its address, and try again"
     log.debug("a command ended with a refusal")
     sys.stderr.write(f"{words[0].upper()}{words[1:].rstrip('.')}.\n")
-    return 1
+    return status
