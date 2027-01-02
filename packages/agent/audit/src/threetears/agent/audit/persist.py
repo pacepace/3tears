@@ -13,6 +13,7 @@ dropped ``acting_as_principal_id`` on the way). This is it, once:
   is one row. Deliberately NOT on ``(correlation_id, event_type)``: producers stamp every event of a
   request with the request's correlation id, and two writes of one type in one request are two records
   an audit trail must keep.
+- :func:`ensure_audit_stream`: the ``audit`` stream alone, for who publishes and runs no persister.
 - :func:`start_audit_persister`: ensures the ``audit`` stream with its sibling dead-letter subject and runs
   a shared durable PULL consumer, so every replica may run it and each event is persisted once. The
   stream's storage must match every other declarer of that stream name in the deployment (a mismatch
@@ -66,6 +67,7 @@ __all__ = [
     "AuditStore",
     "anonymize_audit_rows",
     "ensure_audit_events_table",
+    "ensure_audit_stream",
     "handle_audit_message",
     "persist_audit_event",
     "prune_audit_events",
@@ -274,6 +276,35 @@ class AuditPersisterHandle:
             await cancel_and_wait(self.task)
 
 
+async def ensure_audit_stream(
+    nats_client: Any,  # noqa: ANN401 -- the connected NatsClient
+    *,
+    storage: str = "memory",
+    max_age_seconds: float | None = None,
+) -> str:
+    """declare the stream every audit event goes to, and is kept in until it is too old.
+
+    For a deployment that publishes before any persister runs, or runs none: an event published with no stream is lost.
+
+    :param nats_client: the connected NATS client
+    :ptype nats_client: NatsClient
+    :param storage: ``memory`` or ``file``; must match every other declarer of the stream in this deployment
+    :ptype storage: str
+    :param max_age_seconds: how long an event is kept, as :func:`start_audit_persister` describes it; every declarer
+        must give the same
+    :ptype max_age_seconds: float | None
+    :return: the stream's full name
+    :rtype: str
+    """
+    stream: str = await nats_client.ensure_jetstream_stream(
+        name=AUDIT_STREAM_NAME,
+        subjects=[Subjects.audit_wildcard().path, Subjects.audit_deadletter().path],
+        storage=storage,
+        max_age_seconds=max_age_seconds,
+    )
+    return stream
+
+
 async def start_audit_persister(
     nats_client: Any,  # noqa: ANN401 -- the connected NatsClient
     db: AuditStore,
@@ -314,12 +345,7 @@ async def start_audit_persister(
     :return: the running persister
     :rtype: AuditPersisterHandle
     """
-    stream = await nats_client.ensure_jetstream_stream(
-        name=AUDIT_STREAM_NAME,
-        subjects=[Subjects.audit_wildcard().path, Subjects.audit_deadletter().path],
-        storage=storage,
-        max_age_seconds=max_age_seconds,
-    )
+    stream = await ensure_audit_stream(nats_client, storage=storage, max_age_seconds=max_age_seconds)
 
     async def _on_message(msg: Any) -> None:  # noqa: ANN401
         await handle_audit_message(db, msg)
