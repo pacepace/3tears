@@ -173,9 +173,10 @@ class AgentKeys:
                     public_key=dict(proven.public_jwk),
                     date_revoked=None,
                 )
+                await recording.within(conn)
             return agent
 
-        async with audited(self._audit, _act("register_key", caller, agent_id, by_agent=agent_id)):
+        async with audited(self._audit, _act("register_key", caller, agent_id, by_agent=agent_id)) as recording:
             agent = await again(once)
         log.info("an agent's key was registered", extra={"extra_data": _ids(caller.customer_id, agent_id)})
         return agent
@@ -259,8 +260,9 @@ class AgentKeys:
                 for key in named:
                     if key["date_revoked"] is None:
                         await change_row(conn, self._tables.keys, key, date_revoked=datetime.now(UTC))
+                await recording.within(conn)
 
-        async with audited(self._audit, _act("revoke_key", caller, agent_id)):
+        async with audited(self._audit, _act("revoke_key", caller, agent_id)) as recording:
             await again(once)
         log.info("an agent's keys were revoked", extra={"extra_data": _ids(caller.customer_id, agent_id)})
 

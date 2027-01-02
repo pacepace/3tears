@@ -25,6 +25,7 @@ from uuid import UUID
 from threetears.conversations.requests import Address, RequestRefused
 from threetears.core.collections.caller_transaction import CallerTransaction
 
+from threetears.messaging.audit import Recording
 from threetears.messaging.directory import DirectoryTables
 from threetears.messaging.model import Limits
 from threetears.messaging.rows import add_row, again, change_row, conversation_row
@@ -192,13 +193,15 @@ class Conversations:
 
         return await again(once)
 
-    async def let_go_on(self, customer_id: UUID, conversation_id: UUID) -> None:
+    async def let_go_on(self, customer_id: UUID, conversation_id: UUID, *, recording: Recording | None = None) -> None:
         """let what a conversation's run holds go on, and as many again.
 
         :param customer_id: the customer
         :ptype customer_id: UUID
         :param conversation_id: the conversation
         :ptype conversation_id: UUID
+        :param recording: what records it in the same transaction; ``None`` when nothing does
+        :ptype recording: Recording | None
         :return: nothing
         :rtype: None
         """
@@ -208,10 +211,16 @@ class Conversations:
                 customer_id,
                 row["counts_in"],
                 lambda run: {"allowed": run["messages"] + self._limits.run, "words": {}, "date_last": self._clock()},
+                recording=recording,
             )
 
     async def change(
-        self, customer_id: UUID, conversation_id: UUID, to: Callable[[Mapping[str, Any]], Mapping[str, Any] | None]
+        self,
+        customer_id: UUID,
+        conversation_id: UUID,
+        to: Callable[[Mapping[str, Any]], Mapping[str, Any] | None],
+        *,
+        recording: Recording | None = None,
     ) -> dict[str, Any] | None:
         """change a conversation, decided from it as it stands.
 
@@ -221,6 +230,8 @@ class Conversations:
         :ptype conversation_id: UUID
         :param to: the columns to change, given its row; ``None`` to leave it
         :ptype to: Callable[[Mapping[str, Any]], Mapping[str, Any] | None]
+        :param recording: what records it in the same transaction; ``None`` when nothing does
+        :ptype recording: Recording | None
         :return: its row as it was, or ``None`` when it was left
         :rtype: dict[str, Any] | None
         """
@@ -232,6 +243,8 @@ class Conversations:
                 return None
             async with self._tables.conversations.required_l3_pool.acquire() as conn, CallerTransaction(conn):
                 await change_row(conn, self._tables.conversations, row, **changed)
+                if recording is not None:
+                    await recording.within(conn)
             return row
 
         return await again(once)

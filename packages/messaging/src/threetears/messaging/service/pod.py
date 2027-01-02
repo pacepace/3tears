@@ -6,10 +6,11 @@ confirmed is handed over again by another.
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncGenerator, Callable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import partial
 from typing import Any, Final
 from uuid import uuid7
 
@@ -20,7 +21,6 @@ from threetears.agent.acl import AclCache
 from threetears.agent.acl.generation_follow import AccessTableFollowing, follow_access_tables
 from threetears.agent.acl.loaders import CollectionGrantLoader, CollectionMembershipLoader
 from threetears.agent.audit import AuditEvent, publish_audit
-from threetears.agent.audit.persist import AUDIT_STREAM_NAME
 from threetears.conversations.requests import (
     CollectionRequestStore,
     ConversationRequestsCollection,
@@ -29,45 +29,44 @@ from threetears.conversations.requests import (
     RequestDeliveriesCollection,
     StreamChannel,
 )
-from threetears.core.collections.bucket import COLLECTIONS_BUCKET_SUFFIX
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.coordination import ReplayGuard
 from threetears.core.coordination.replay_anchor import CollectionReplayAnchor
 from threetears.core.security import CLIENT_ISSUE_TIME_FUTURE_TOLERANCE
-from threetears.epoch import EpochGenerationReader, EpochGenerationSource
+from threetears.epoch import EpochChangeRetention, EpochGenerationReader, EpochGenerationSource
 from threetears.iam.stores.nats_kv import ticket_store
 from threetears.iam.trusted_issuers import TrustedIssuers
 from threetears.nats import NatsClient
 from threetears.nats.subject_permissions import kv_key_scope_for_service
 from threetears.observe import get_logger
 from threetears.observe.health import HealthCheck, HealthServer, HealthTier
+from threetears.scheduled_jobs import JobFireCollection, ScheduledJobCollection
 
 from threetears.messaging.agent_keys import AgentKeys
+from threetears.messaging.audit_record import AuditRecord
 from threetears.messaging.claims import AgentClaims
 from threetears.messaging.control import MessageControl
 from threetears.messaging.directory import DirectoryTables, MessageDirectory
 from threetears.messaging.messenger import Messenger
 from threetears.messaging.permissions import ensure_message_roles
 from threetears.messaging.person_keys import PersonKeys
-from threetears.messaging.rights import MessageRights
+from threetears.messaging.rights import ACTS_FOR, MessageRights
 from threetears.messaging.service.api import CAPABILITIES, CODE_LASTS, MessagingApi
+from threetears.messaging.service.buckets import BUCKETS, Bucket, declare_buckets
 from threetears.messaging.service.door import AgentCaller, Door
 from threetears.messaging.service.names import Names
 from threetears.messaging.service.reading import Reading
 from threetears.messaging.service.schema import open_nats, open_pool
-from threetears.messaging.service.settings import ServiceSettings, SettingRefused
+from threetears.messaging.service.settings import ServiceSettings
 from threetears.messaging.service.stream import AgentStreams
+from threetears.messaging.upkeep import forget_runs, looking_after, upkeep_dispatch
 
 __all__ = ["Pod", "open_pod"]
 
 log = get_logger(__name__)
 
 _SERVICE: Final[str] = "messaging"
-
-#: where one-time codes wait, and where used proofs are remembered
-_CODES: Final[str] = "messaging_codes"
-_PROOFS: Final[str] = "messaging_proofs"
 
 #: how long a used proof is remembered: longer than one is accepted
 _PROOF_SECONDS: Final[int] = 180
@@ -82,14 +81,16 @@ class Pod:
 
     :ivar api: what its calls are answered from
     :ivar health: whether it is alive and ready
+    :ivar upkeep: what it does by itself while the block lasts, for a pod that serves
     """
 
     api: MessagingApi
     health: HealthServer
+    upkeep: Callable[[], AbstractAsyncContextManager[None]]
 
 
 class _NatsAudit:
-    """records every act where the deployment's audit trail is collected. One that cannot be recorded stops nothing."""
+    """publishes every event of the record as well, for a program that collects a deployment's."""
 
     def __init__(self, nats: NatsClient, namespace: str) -> None:
         """publish on a connection.
@@ -103,7 +104,7 @@ class _NatsAudit:
         self._namespace = namespace
 
     async def emit(self, event: AuditEvent) -> None:
-        """record one.
+        """publish one.
 
         :param event: the event
         :ptype event: AuditEvent
@@ -128,18 +129,17 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
         worker = f"{_SERVICE}-{uuid7()}"
         nats = await open_nats(settings, worker)
         opened.push_async_callback(nats.shutdown)
-        if settings.audit and not await nats.jetstream_stream_exists(AUDIT_STREAM_NAME):
-            raise SettingRefused(
-                "nothing would keep the record of who did what: there is no audit stream in NATS. Run `python -m"
-                " threetears.messaging migrate`, which makes it, or say THREETEARS_MESSAGING_AUDIT=off to keep none"
-            )
-        # this deployment's NATS namespace is the service's alone, so it declares the bucket its pods share
-        await nats.ensure_kv_bucket(name=COLLECTIONS_BUCKET_SUFFIX)
+        kept = settings.nats.kept
+        # this deployment's NATS namespace is the service's alone, so it declares the buckets its pods share
+        await declare_buckets(nats, kept, codes_last=_CODES_KEPT)
         config = DefaultCoreConfig(collection_flush="ALWAYS", collection_flush_tables="")
         registry = CollectionRegistry()
         # one scope for every pod: what one wrote is what another reads
         registry.configure(l3_pool=pool, l2_client=nats, kv_key_scope=kv_key_scope_for_service(_SERVICE))
-        registry.set_generation_source(EpochGenerationSource(nats))
+        changes = EpochChangeRetention(
+            max_bytes=kept.max_bytes(Bucket.CHANGES), replicas=kept.replicas, storage=kept.storage
+        )
+        registry.set_generation_source(EpochGenerationSource(nats, change_retention=changes))
         opened.push_async_callback(registry.close_collections)
 
         tables = DirectoryTables.over(registry, config, nats)
@@ -148,21 +148,22 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
             membership_loader=CollectionMembershipLoader(tables.members),
             grant_loader=CollectionGrantLoader(tables.assignments, tables.roles, tables.groups),
         )
-        audit = _NatsAudit(nats, settings.nats_namespace) if settings.audit else None
-        if audit is None:
-            log.warning("no record is kept of who did what: THREETEARS_MESSAGING_AUDIT is off")
+        audit = AuditRecord(pool, also=_NatsAudit(nats, settings.nats.namespace) if settings.audit_stream else None)
         directory = MessageDirectory(tables, roles, cache, audit=audit)
         rights = MessageRights(tables, cache)
 
         proofs = ReplayGuard(
             nats,
-            bucket_name=_PROOFS,
+            bucket_name=BUCKETS[Bucket.PROOFS].name,
             ttl_seconds=_PROOF_SECONDS,
             verifier_future_tolerance=CLIENT_ISSUE_TIME_FUTURE_TOLERANCE,
             anchor=CollectionReplayAnchor(registry, config=config),
+            max_bytes=kept.max_bytes(Bucket.PROOFS),
+            storage=kept.storage,
+            replicas=kept.replicas,
         )
         await proofs.bind()
-        codes = await ticket_store(nats, name=_CODES, ttl=_CODES_KEPT)
+        codes = await ticket_store(nats, name=BUCKETS[Bucket.CODES].name, ttl=_CODES_KEPT)
         people = PersonKeys(
             directory,
             tables,
@@ -248,8 +249,24 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
             door=Door(issuers, people, keys, claims),
             max_text=settings.max_text,
         )
+        fires = JobFireCollection(registry, config, nats_client=nats)
+        sweeps = {
+            "the words of what settled long ago": partial(
+                messenger.broker.forget_words, settings.words_kept, keep=(ACTS_FOR,)
+            ),
+            "the record of who did what": partial(audit.forget, settings.audit_kept),
+            "its own old runs": partial(forget_runs, fires),
+        }
+        upkeep = partial(
+            looking_after,
+            ScheduledJobCollection(registry, config, nats_client=nats),
+            fires,
+            upkeep_dispatch(messenger, sweeps=sweeps),
+            nats,
+            every=settings.upkeep_every,
+        )
         log.info("the messaging service is open", extra={"extra_data": {"worker": worker}})
-        yield Pod(api, _health(pool, nats, following, streams))
+        yield Pod(api, _health(pool, nats, following, streams), upkeep)
 
 
 def _health(

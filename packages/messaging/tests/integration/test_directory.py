@@ -9,9 +9,10 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import asyncpg
 import pytest
 
 from threetears.agent.audit import AuditEvent
@@ -27,6 +28,8 @@ from threetears.messaging import (
     Refusal,
     ensure_message_roles,
 )
+from threetears.messaging.audit import Act, act_event
+from threetears.messaging.audit_record import AuditRecord
 
 from .world import ALL, NONE, World
 
@@ -835,6 +838,60 @@ async def test_every_command_is_recorded_done_or_refused_with_ids_and_no_names(w
     assert (let_in.details["who"], let_in.details["on"], let_in.details["role"]) == (str(who), str(on), "MessageSender")
     assert take_out.actor_user_id == world.bob.user_id and listed.details["user_id"] == str(ann_id)
     assert "chatterbox" not in "".join(e.model_dump_json() for e in heard.events)
+
+
+async def _recorded(world: World) -> list[tuple[str, str]]:
+    """what the record holds of the test's customer: what was done or refused, the first first."""
+    rows = await world.pool.fetch(
+        "SELECT event_type, action FROM audit_events WHERE customer_id = $1 ORDER BY timestamp, id",
+        world.ann.customer_id,
+    )
+    return [(row["event_type"], row["action"]) for row in rows]
+
+
+async def test_the_record_is_written_with_what_it_is_about_or_neither_is(world: World) -> None:
+    """once for each act, as part of it. One that cannot be written stops the act, which then left nothing."""
+    d = MessageDirectory(world.tables, world.roles, world.cache, audit=AuditRecord(world.pool))
+    await d.add_agent(world.ann, "first")
+    with refused(Refusal.NOT_YOURS):
+        await d.grants_made_by(world.bob, world.ann.user_id)
+    said = [("messaging.done", "add_agent"), ("messaging.refused", "grants_made_by")]
+    assert await _recorded(world) == said
+
+    class Away(AuditRecord):
+        """a record that cannot be written just now."""
+
+        async def write(self, conn: Any, event: AuditEvent) -> None:
+            await conn.execute("INSERT INTO no_such_table VALUES (1)")
+
+    away = MessageDirectory(world.tables, world.roles, world.cache, audit=Away(world.pool))
+    with pytest.raises(asyncpg.UndefinedTableError):
+        await away.add_agent(world.ann, "second")
+    assert [agent.name for agent in await d.agents_of(world.ann)] == ["first"] and await _recorded(world) == said
+
+
+async def test_an_event_with_no_transaction_of_its_own_is_never_lost_silently(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    """what it records is done already, so nothing is stopped: the log holds the whole event, as an error."""
+    event = act_event(Act(name="send", customer_id=world.ann.customer_id), refusal="may_not_send")
+    closed = await asyncpg.create_pool("postgresql://nobody@127.0.0.1:1/none", min_size=0, timeout=1)
+    with caplog.at_level("ERROR"):
+        await AuditRecord(closed).emit(event)
+    [said] = [record for record in caplog.records if "could not be written" in record.getMessage()]
+    assert str(event.id) in str(said.__dict__) and "may_not_send" in str(said.__dict__)
+
+
+async def test_old_events_go_and_newer_ones_stay(world: World) -> None:
+    record = AuditRecord(world.pool)
+    for name in ("old", "new"):
+        await record.emit(act_event(Act(name=name, customer_id=world.ann.customer_id)))
+    await world.pool.execute(
+        "UPDATE audit_events SET timestamp = now() - interval '91 days' WHERE action = 'old' AND customer_id = $1",
+        world.ann.customer_id,
+    )
+    await record.forget(timedelta(days=90))
+    assert await _recorded(world) == [("messaging.done", "new")]
 
 
 async def test_an_administrator_takes_another_out(world: World) -> None:

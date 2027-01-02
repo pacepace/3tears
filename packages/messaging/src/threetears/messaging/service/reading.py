@@ -392,6 +392,8 @@ class Reading:
             if request.closed_by is None
             else await self._names.of(customer_id, request.closed_by),
             "close_note": request.close_note,
+            # when its words were taken away, long after it settled
+            "words_removed_at": None if request.date_words_gone is None else request.date_words_gone.isoformat(),
         }
 
 

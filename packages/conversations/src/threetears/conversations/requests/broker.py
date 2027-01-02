@@ -1832,6 +1832,25 @@ class RequestBroker:
                 log.info("a due request moved", extra={"request_id": str(request.request_id), "why": str(lost)})
         return results
 
+    async def forget_words(self, older_than: timedelta, *, limit: int = 100, keep: Collection[str] = ()) -> int:
+        """
+        take away what was written in requests that settled long ago, and in their answers, the oldest first.
+
+        who asked, whom, when and what came of it stay. an open request keeps its words however old it is, and so does a
+        message nobody has been given yet. a question whose words are gone is not opened again.
+
+        :param older_than: how long words are kept once a request has settled
+        :ptype older_than: timedelta
+        :param limit: the most requests to change in one sweep
+        :ptype limit: int
+        :param keep: the fields of a payload that hold no words, by the app that wrote them
+        :ptype keep: Collection[str]
+        :return: how many it changed
+        :rtype: int
+        """
+        now = self._clock()
+        return len(await self._store.forget_words(now - older_than, limit, now=now, keep=keep))
+
     async def _close(
         self,
         customer_id: UUID,
@@ -1986,7 +2005,7 @@ class RequestBroker:
         :ptype handover: int | None
         :return: the request as it now stands (not settled)
         :rtype: AnswerResult
-        :raises RequestRefused: ``not_found``, ``not_reopenable`` (an approval or a message), ``not_settled``
+        :raises RequestRefused: ``not_found``, ``not_reopenable`` (an approval or a message, or its words are gone), ``not_settled``
             (pending and not closed: nothing to reopen), ``duplicate_pending`` (its ``dedupe_key`` is held by a
             request recorded since it settled or closed, named in ``existing_request_id``), ``asker_cannot_answer``,
             ``not_an_addressee``, ``handover_needed``, ``old_handover``, or the verifier's ``answerer_unproved``
@@ -2013,6 +2032,8 @@ class RequestBroker:
         answerer = await self._verifier.verify(proof, request)
         if request.kind is not RequestKind.QUESTION:
             raise RequestRefused("not_reopenable", f"a {request.kind.value} is final once settled")
+        if request.date_words_gone is not None:
+            raise RequestRefused("not_reopenable", "it settled so long ago that its words are gone: ask again")
         self._check_answerer(request, answerer)
         if await self._taken_copy(request, answerer.address, handover) is None:
             await self._fills(request, answerer.address)

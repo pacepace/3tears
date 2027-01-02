@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pickle
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -13,6 +14,7 @@ from threetears.conversations.requests import RequestRefused
 from threetears.iam.tokens import TokenError
 from threetears.messaging import IdentityRefused
 from threetears.messaging.identity import IdentityRefusal
+from threetears.messaging.service.buckets import Bucket
 from threetears.messaging.service.refusals import CallRefused, refusal_of
 from threetears.messaging.service.settings import ServiceSettings, SettingRefused
 from threetears.messaging.service.stream import hidden
@@ -55,7 +57,8 @@ def test_it_trusts_no_issuer_and_keeps_its_record_when_nothing_else_is_said() ->
     settings = ServiceSettings.read(
         {key: value for key, value in _GOOD.items() if key != "THREETEARS_MESSAGING_TRUSTED_ISSUERS"}
     )
-    assert (settings.issuers, settings.audit, settings.audit_kept.days) == ((), True, 90)
+    assert (settings.issuers, settings.audit_kept.days, settings.audit_stream) == ((), 90, False)
+    assert settings.words_kept.days == 90
 
 
 @pytest.mark.parametrize(
@@ -66,8 +69,12 @@ def test_it_trusts_no_issuer_and_keeps_its_record_when_nothing_else_is_said() ->
         ("PORT", "-1"),
         ("PUBLIC_URL", "messages.example"),
         ("DATABASE_SCHEMA", 'x"; DROP'),
-        ("AUDIT", "false"),
+        ("AUDIT_STREAM", "false"),
         ("AUDIT_DAYS", "0"),
+        ("KEEP_DAYS", "0"),
+        ("NATS_STORAGE", "disk"),
+        ("NATS_REPLICAS", "0"),
+        ("NATS_CACHE_BYTES", "1"),
         ("TRUSTED_ISSUERS", "[{}]"),
         ("TRUSTED_ISSUERS", "nonsense"),
     ],
@@ -75,6 +82,38 @@ def test_it_trusts_no_issuer_and_keeps_its_record_when_nothing_else_is_said() ->
 def test_it_does_not_start_with_a_setting_it_cannot_use(name: str, value: str) -> None:
     with pytest.raises(SettingRefused, match=name):
         ServiceSettings.read(_GOOD | {f"THREETEARS_MESSAGING_{name}": value})
+
+
+def test_nats_is_reached_with_any_one_login_and_any_number_of_servers(tmp_path: Path) -> None:
+    creds = tmp_path / "service.creds"
+    creds.write_text("x")
+    settings = ServiceSettings.read(_GOOD | {"THREETEARS_NATS_URL": "nats://a:4222, nats://b:4222"}).nats
+    assert settings.urls == ("nats://a:4222", "nats://b:4222")
+    assert (settings.credentials, settings.user, settings.token) == (None, None, None)
+    ways = {
+        "THREETEARS_NATS_CREDENTIALS": f"{creds}",
+        "THREETEARS_NATS_USER": "messaging",
+        "THREETEARS_NATS_TOKEN": "the-token",
+    }
+    for name, value in ways.items():
+        alone = ServiceSettings.read(_GOOD | {name: value})
+        assert sum(way is not None for way in (alone.nats.credentials, alone.nats.user, alone.nats.token)) == 1
+        assert "the-token" not in repr(alone)
+    with pytest.raises(SettingRefused, match="set one"):
+        ServiceSettings.read(_GOOD | ways)
+    with pytest.raises(SettingRefused, match="no file"):
+        ServiceSettings.read(_GOOD | {"THREETEARS_NATS_CREDENTIALS": f"{tmp_path / 'none.creds'}"})
+
+
+def test_what_it_keeps_in_nats_is_bounded_and_every_limit_is_a_setting() -> None:
+    kept = ServiceSettings.read(_GOOD).nats.kept
+    assert (kept.storage, kept.replicas) == ("memory", 1)
+    assert sum(kept.max_bytes(bucket) for bucket in Bucket) < 16 * 1024 * 1024
+    set_to = {f"THREETEARS_MESSAGING_NATS_{bucket.upper()}_BYTES": "99000" for bucket in Bucket}
+    other = {"THREETEARS_MESSAGING_NATS_STORAGE": "file", "THREETEARS_MESSAGING_NATS_REPLICAS": "3"}
+    kept = ServiceSettings.read(_GOOD | set_to | other).nats.kept
+    assert (kept.storage, kept.replicas) == ("file", 3)
+    assert {kept.max_bytes(bucket) for bucket in Bucket} == {99_000}
 
 
 @pytest.mark.parametrize(

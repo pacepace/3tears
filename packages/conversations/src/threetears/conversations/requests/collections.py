@@ -74,6 +74,7 @@ from threetears.conversations.requests.store import (
     StoredNotice,
     duplicate_pending,
 )
+from threetears.conversations.requests.forgetting import answer_without_words, request_without_words
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.flush import WriteBuffer
 from threetears.core.collections.registry import CollectionRegistry
@@ -93,7 +94,17 @@ from threetears.core.config import CoreConfig
 from threetears.core.eviction import Declared, Policy
 from threetears.core.entities.base import BaseEntity
 from threetears.core.exceptions import ConcurrentModificationError
-from threetears.core.keyed import AnyOf, Fragment, Sort, keyset_page, keyset_rows, latest_per_key, read_row, read_step
+from threetears.core.keyed import (
+    AnyOf,
+    Fragment,
+    Sort,
+    keyset_page,
+    keyset_rows,
+    latest_per_key,
+    read_row,
+    read_step,
+    update_keyed,
+)
 from threetears.core.tenancy import TENANT_BY_SCHEMA
 from threetears.observe import get_logger
 
@@ -248,6 +259,7 @@ class ConversationRequestsCollection(_RequestCollectionBase):
             Column("close_note", STRING_TYPE, nullable=True),  # v002
             Column("dedupe_key", STRING_TYPE, nullable=True, immutable=True),  # v004
             Column("asker_inbox", STRING_TYPE, nullable=True, immutable=True),  # v007
+            Column("date_words_gone", DATETIMETZ_TYPE, nullable=True),  # v007
         ],
         cas_column="date_updated",
         indexes=(
@@ -261,6 +273,14 @@ class ConversationRequestsCollection(_RequestCollectionBase):
                 "date_created",
                 "request_id",
                 where="status = 'pending'",
+            ),  # v007
+            SchemaIndex(
+                "idx_conv_requests_words",
+                "date_settled",
+                "customer_id",
+                "request_id",
+                where="date_settled IS NOT NULL AND date_words_gone IS NULL",
+                asc=("date_settled",),
             ),  # v007
             SchemaIndex(
                 PENDING_DEDUPE_INDEX,
@@ -443,6 +463,18 @@ class RequestDeliveriesCollection(_RequestCollectionBase):
 _REQUEST_COLUMNS: Final[tuple[str, ...]] = tuple(
     column.name for column in ConversationRequestsCollection.schema.columns
 )
+#: what changes of a request, and of an answer, when its words go
+_WORDS_OF_A_REQUEST: Final[tuple[str, ...]] = (
+    "payload",
+    "answer_shape",
+    "details",
+    "made_against",
+    "outcome",
+    "close_note",
+    "date_words_gone",
+    "date_updated",
+)
+_WORDS_OF_AN_ANSWER: Final[tuple[str, ...]] = ("decisions", "value", "text", "details")
 _ANSWER_COLUMNS: Final[tuple[str, ...]] = tuple(column.name for column in RequestAnswersCollection.schema.columns)
 _DELIVERY_COLUMNS: Final[tuple[str, ...]] = tuple(column.name for column in RequestDeliveriesCollection.schema.columns)
 
@@ -491,6 +523,7 @@ def _request_row(request: ConversationRequest) -> dict[str, Any]:
         "close_note": request.close_note,
         "dedupe_key": request.dedupe_key,
         "asker_inbox": str(request.asker_inbox) if request.asker_inbox is not None else None,
+        "date_words_gone": request.date_words_gone,
     }
 
 
@@ -542,6 +575,7 @@ def _request_of(row: dict[str, Any]) -> ConversationRequest:
         close_note=row.get("close_note"),
         dedupe_key=row.get("dedupe_key"),
         asker_inbox=Address.parse(asker_inbox) if asker_inbox else None,
+        date_words_gone=row.get("date_words_gone"),
     )
 
 
@@ -1207,6 +1241,98 @@ class CollectionRequestStore:
                 order=order,
             )
         return [_request_of(row) for row in self._requests.coerced(rows)]
+
+    async def forget_words(
+        self, before: datetime, limit: int, *, now: datetime, keep: Collection[str] = ()
+    ) -> list[ConversationRequest]:
+        """
+        take away the words of requests that settled before an instant, the longest settled first, every tenant.
+
+        each is changed with its answers in a transaction of its own, over the version read. a message that nobody has
+        been given yet is left as it is: its words are still to be read.
+
+        :param before: the instant
+        :ptype before: datetime
+        :param limit: the most to change
+        :ptype limit: int
+        :param now: the current instant
+        :ptype now: datetime
+        :param keep: the fields of a payload that hold no words, by the app that wrote them
+        :ptype keep: Collection[str]
+        :return: the requests as they are now
+        :rtype: list[ConversationRequest]
+        """
+        done: list[ConversationRequest] = []
+        cursor: str | None = None
+        while len(done) < limit:
+            # every tenant on purpose: one sweep takes whichever settled longest ago
+            page = await keyset_page(
+                self._requests.required_l3_pool,
+                "conversation_requests",
+                columns=_REQUEST_COLUMNS,
+                by={},
+                where=[
+                    Fragment('t."date_settled" IS NOT NULL'),
+                    Fragment('t."date_words_gone" IS NULL'),
+                    Fragment('t."date_settled" < $1', (before,)),
+                ],
+                order=[
+                    Sort("date_settled", cast="timestamptz"),
+                    Sort("customer_id", cast="uuid"),
+                    Sort("request_id", cast="uuid"),
+                ],
+                limit=limit,
+                cursor=cursor,
+            )
+            for row in self._requests.coerced(page.rows):
+                request = _request_of(row)
+                waits = request.kind is RequestKind.MESSAGE and any(
+                    copy.status in (DeliveryStatus.PENDING, DeliveryStatus.CLAIMED)
+                    for copy in await self.deliveries(request.customer_id, request.request_id)
+                )
+                if len(done) < limit and not waits and await self._forget(request, now=now, keep=keep):
+                    done.append(request_without_words(request, now=now, keep=keep))
+            cursor = page.next_cursor
+            if cursor is None:
+                break
+        return done
+
+    async def _forget(self, request: ConversationRequest, *, now: datetime, keep: Collection[str]) -> bool:
+        """
+        take away one request's words and its answers'.
+
+        :param request: the request as read
+        :ptype request: ConversationRequest
+        :param now: the current instant
+        :ptype now: datetime
+        :param keep: the fields of its payload that stay
+        :ptype keep: Collection[str]
+        :return: whether it was done; not when the request was changed meanwhile, and the next sweep looks again
+        :rtype: bool
+        """
+        key = (request.customer_id, request.request_id)
+        left = _request_row(request_without_words(request, now=now, keep=keep))
+        async with self._together(None) as conn:
+            async with self._requests.bypassing_write(key, conn=conn):
+                # cache-bypass: columns no other write may change; the row leaves every cache once it lands
+                written = await update_keyed(
+                    conn,
+                    REQUESTS_TABLE,
+                    values={name: left[name] for name in _WORDS_OF_A_REQUEST},
+                    by={"customer_id": key[0], "request_id": key[1], "date_updated": request.version},
+                )
+            if written.count:
+                for answer in await self.answers(*key, conn=conn):
+                    kept = _answer_row(answer_without_words(answer))
+                    async with self._answers.bypassing_write((*key, answer.answer_id), conn=conn):
+                        # cache-bypass: as above
+                        await update_keyed(
+                            conn,
+                            ANSWERS_TABLE,
+                            values={name: kept[name] for name in _WORDS_OF_AN_ANSWER},
+                            by={"customer_id": key[0], "request_id": key[1], "answer_id": answer.answer_id},
+                        )
+        return bool(written.count)
 
     async def claims_of(self, workers: Iterable[str]) -> list[Delivery]:
         """

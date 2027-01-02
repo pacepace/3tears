@@ -7094,17 +7094,6 @@ class NatsClient:
         )
         return NatsObjectStore(client=self, full_name=full_name)
 
-    async def jetstream_stream_exists(self, name: str) -> bool:
-        """whether a stream is there now, for a program that publishes to one another program declares.
-
-        :param name: the stream's name suffix, as :meth:`ensure_jetstream_stream` takes it
-        :ptype name: str
-        :return: whether it is
-        :rtype: bool
-        :raises Exception: when the server did not answer that: nothing is known then
-        """
-        return await _stream_exists(self.jetstream_context(), f"{self._namespace}-{name}")
-
     async def _withdraw(self, stream: str) -> None:
         """forget a declared stream and delete it: it is not put back after a reconnect.
 

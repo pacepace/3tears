@@ -247,6 +247,7 @@ class PersonKeys:
                     public_key=dict(proven.public_jwk),
                     date_revoked=None,
                 )
+                await recording.within(conn)
             made = await person_key_row(self._tables.person_keys, person.customer_id, person.user_id, proven.jkt)
             if made is None:
                 raise _bad_key()
@@ -255,7 +256,7 @@ class PersonKeys:
         act = Act(
             name="register_person_key", customer_id=person.customer_id, by_user=person.user_id, user_id=person.user_id
         )
-        async with audited(self._audit, act):
+        async with audited(self._audit, act) as recording:
             key = await again(once)
         log.info("a person's key was registered", extra={"extra_data": _ids(person)})
         return person, key
@@ -349,8 +350,9 @@ class PersonKeys:
                 for key in named:
                     if key["date_revoked"] is None:
                         await change_row(conn, self._tables.person_keys, key, date_revoked=datetime.now(UTC))
+                await recording.within(conn)
 
-        async with audited(self._audit, _act("revoke_person_key", caller, user_id)):
+        async with audited(self._audit, _act("revoke_person_key", caller, user_id)) as recording:
             await again(once)
         log.info("a person's keys were revoked", extra={"extra_data": _ids(Person(caller.customer_id, user_id))})
 

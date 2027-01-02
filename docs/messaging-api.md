@@ -326,28 +326,36 @@ Only people make these calls, except `GET /v1/me`.
 ## Running it
 
 1. Install `3tears-messaging[service]`, or build the image (`docker buildx bake threetears-messaging`).
-2. `python -m threetears.messaging migrate`, before the first pod and before each upgrade. It makes the tables and the audit stream.
+2. `python -m threetears.messaging migrate`, before the first pod and before each upgrade. It makes the tables. Any number of pods may run it at once,
+   and pods of the version before go on working during it and after it.
 3. `python -m threetears.messaging add-customer <customer id> --administrator <person's id>=<name>`, once a customer. There is no
    call for this. `<person's id>` is a new UUID, or the one a trusted issuer gives them.
 4. `python -m threetears.messaging person-code <person's id or name>` prints the code for that administrator's first machine, and nothing
    else, on standard output. With more than one customer, add `--customer <id>`. It works for anybody in the directory, so whoever may run
    it can become anybody.
 5. `python -m threetears.messaging`, as many pods as you like. [`services/messaging/deployment.yaml`](../services/messaging/deployment.yaml)
-   is an example for Kubernetes.
+   is an example for Kubernetes, and [`README.md`](../services/messaging/README.md) beside it says how to run one container without.
 
-It needs PostgreSQL or YugabyteDB, NATS with JetStream, and TLS in front. `GET /healthz/live` and `GET /healthz/ready` need no token.
+It needs PostgreSQL or YugabyteDB, NATS with JetStream, and TLS in front. What is in front may speak HTTP/2 or HTTP/1.1 to callers; it must
+not hold an answer back, and not cut a connection that is silent for 15 seconds. NATS may lose everything at any time. `GET /healthz/live` and `GET /healthz/ready` need no token.
 
 | Setting | | |
 |---|---|---|
-| `THREETEARS_NATS_URL`, `THREETEARS_NATS_SUBJECT_NAMESPACE` | needed | the namespace is this deployment's alone |
-| `THREETEARS_NATS_USER`, `THREETEARS_NATS_PASSWORD` | | when NATS asks for them |
+| `THREETEARS_NATS_URL`, `THREETEARS_NATS_SUBJECT_NAMESPACE` | needed | one address or several, with commas between; the namespace is this deployment's alone |
+| `THREETEARS_NATS_CREDENTIALS` | | the path of a credentials file (`.creds`) |
+| `THREETEARS_NATS_USER`, `THREETEARS_NATS_PASSWORD` | | or a user and its password |
+| `THREETEARS_NATS_TOKEN` | | or a token. Two ways to log in at once are refused |
+| `THREETEARS_MESSAGING_NATS_STORAGE`, `_NATS_REPLICAS` | `memory`, 1 | `file` where the servers give no memory |
+| `THREETEARS_MESSAGING_NATS_CACHE_BYTES`, `_CHANGES_`, `_PROOFS_`, `_CODES_`, `_LOCK_` | 15.25 MiB in all | [each bucket's limit](../services/messaging/README.md#what-it-keeps-in-nats) |
 | `THREETEARS_MESSAGING_DATABASE_REF` | needed | where the database's address is: `env://NAME` or `k8s://path` |
 | `THREETEARS_MESSAGING_TOKEN_SECRET_REF` | needed | where the secret that signs the tokens this service gives is: the same for every pod |
 | `THREETEARS_MESSAGING_PUBLIC_URL` | needed | the address callers use. Proofs are made for it |
 | `THREETEARS_MESSAGING_TRUSTED_ISSUERS` | none | who else signs people in: `[{"issuer": "...", "jwks_url": "https://...", "customers": ["<id>"]}]` |
 | `THREETEARS_MESSAGING_AUDIENCE` | the public URL | what a trusted issuer's tokens must be for |
-| `THREETEARS_MESSAGING_AUDIT` | `on` | `off`: no record is kept of who did what |
-| `THREETEARS_MESSAGING_AUDIT_DAYS` | 90 | how long the record is kept. `migrate` applies it |
+| `THREETEARS_MESSAGING_KEEP_DAYS` | 90 | how long words are kept after a message settled |
+| `THREETEARS_MESSAGING_AUDIT_DAYS` | 90 | how long the record of who did what is kept |
+| `THREETEARS_MESSAGING_AUDIT_STREAM` | `off` | `on`: each event of it is published to `<namespace>.audit.>` as well |
+| `THREETEARS_MESSAGING_UPKEEP_SECONDS` | 30 | how often one of the pods ends what ran out of time and takes away what is old |
 | `THREETEARS_MESSAGING_DATABASE_SCHEMA`, `_DATABASE_POOL` | `messaging`, 10 | |
 | `THREETEARS_MESSAGING_HOST`, `_PORT` | `0.0.0.0`, 8080 | |
 | `THREETEARS_MESSAGING_MAX_TEXT` | 32000 | the longest text, in characters |
@@ -356,6 +364,12 @@ It needs PostgreSQL or YugabyteDB, NATS with JetStream, and TLS in front. `GET /
 | `THREETEARS_MESSAGING_INBOX_UNREAD` | 1 | how many of an inbox's messages an agent has unread at once |
 | `THREETEARS_MESSAGING_HEARTBEAT_SECONDS`, `_LOOK_SECONDS` | 15, 15 | how often a quiet stream says so, and looks for what NATS did not tell it |
 
-**Every act is recorded**, done or refused, in the NATS stream `<namespace>-audit`, in files. `migrate` makes it. A pod does not start without
-it, unless `THREETEARS_MESSAGING_AUDIT` is `off`. `threetears.agent.audit.persist` copies it to a table for who wants to keep it longer.
+**Every act is recorded**, done or refused, in the table `audit_events` of the service's own schema, with ids and never words. What changes
+the directory, a key, a claim or a conversation is recorded in the same transaction: both are there or neither. What is refused, a token, a
+code and what becomes of a message are recorded right after. One that cannot be written then is an error in the log that holds the whole event.
+
+**Words go after a while.** `THREETEARS_MESSAGING_KEEP_DAYS` after a message settled, its text, its answers, its details and its action
+requests are taken away. Who, whom, when and what came of it stay, with `words_removed_at`. A plain message settles when it is sent. An open
+question keeps its words, and so does a message nobody has been given yet.
+
 Logs hold ids and codes, never words, tokens or proofs.

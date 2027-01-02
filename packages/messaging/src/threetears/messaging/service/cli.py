@@ -1,7 +1,7 @@
 """the service's commands.
 
 - ``python -m threetears.messaging`` serves.
-- ``python -m threetears.messaging migrate`` makes its tables and its audit stream or brings them up to date. Run it before a pod of a new version.
+- ``python -m threetears.messaging migrate`` makes its tables or brings them up to date. Run it before a pod of a new version.
 - ``python -m threetears.messaging add-customer <id> --administrator <person's id>=<name>`` sets a customer up. Nobody can do
   that over HTTP.
 - ``python -m threetears.messaging person-code <person's id or name>`` prints a code with which a machine of theirs signs in. It is
@@ -109,7 +109,7 @@ async def _serve(settings: ServiceSettings) -> None:
     :return: nothing
     :rtype: None
     """
-    async with open_pod(settings) as pod:
+    async with open_pod(settings) as pod, pod.upkeep():
         # the server sends itself the signal again once it has stopped, which would end the process before the pod is closed
         for each in (signal.SIGTERM, signal.SIGINT):
             signal.signal(each, lambda _sig, _frame: None)
@@ -190,7 +190,7 @@ def _arguments(given: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python -m threetears.messaging", description="the messaging service")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("serve", help="serve (what it does when nothing is said)")
-    commands.add_parser("migrate", help="make the tables and the audit stream, or bring them up to date")
+    commands.add_parser("migrate", help="make the tables, or bring them up to date")
     adding = commands.add_parser("add-customer", help="set a customer up")
     adding.add_argument("customer", type=UUID, help="the customer's id, as its people's tokens have it")
     adding.add_argument("--administrator", type=_administrator, action="append", required=True, metavar="ID=NAME")

@@ -15,7 +15,7 @@ import ssl
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -417,8 +417,13 @@ class Service:
 
 
 @asynccontextmanager
-async def running_service(database: str, nats: str, logs: Path) -> AsyncIterator[Service]:
-    """a service with its tables made, a customer set up and no pod yet; ended with everything it made."""
+async def running_service(
+    database: str, nats: str, logs: Path, *, login: Callable[[str], dict[str, str]] = lambda namespace: {}
+) -> AsyncIterator[Service]:
+    """a service with its tables made, a customer set up and no pod yet; ended with everything it made.
+
+    ``login`` gives the settings its NATS asks for, for the namespace it has.
+    """
     tag = uuid4().hex[:12]
     customer, administrator = uuid7(), uuid7()
     with _over_https(logs) as (issuer, trusted):
@@ -438,6 +443,7 @@ async def running_service(database: str, nats: str, logs: Path) -> AsyncIterator
             "THREETEARS_MESSAGING_CONFIRM_SECONDS": "2",
             "THREETEARS_NATS_URL": nats,
             "THREETEARS_NATS_SUBJECT_NAMESPACE": f"ms{tag}",
+            **login(f"ms{tag}"),
         }
         async with httpx.AsyncClient(timeout=30, trust_env=False) as http:
             service = Service(environ, issuer, customer, administrator, http, logs)

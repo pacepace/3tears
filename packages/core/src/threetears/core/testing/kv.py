@@ -1432,6 +1432,7 @@ class FakeChangeLog:
         continues: tuple[str, int | None] | None = None,
         restoring: str | None = None,
         anchor: tuple[str, bytes] | None = None,
+        storage: str = "memory",
     ) -> ChangeLogState:
         """create the log when absent, and say what it holds; a live log is kept as it is.
 
@@ -1454,6 +1455,8 @@ class FakeChangeLog:
         :ptype restoring: str | None
         :param anchor: the log's first record, ``(key, value)``; ``None`` opens it to every key at once
         :ptype anchor: tuple[str, bytes] | None
+        :param storage: ignored by the fake
+        :ptype storage: str
         :return: what it holds
         :rtype: ChangeLogState
         """

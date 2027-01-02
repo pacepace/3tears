@@ -55,7 +55,8 @@ version history:
   with no inboxes never puts a row in either index. ``attempts`` counts a row's hand-overs, a repeat to the same
   receiver included. ``look_at`` is when a silent row is looked at next and ``told`` what its asker was last told of it;
   ``idx_conv_request_deliveries_silent`` holds the rows to look at, none for a broker that looks at none.
-  ``idx_conv_requests_asked`` holds what each asker still waits for.
+  ``idx_conv_requests_asked`` holds what each asker still waits for. ``date_words_gone`` is when a settled request's
+  words were taken away, and ``idx_conv_requests_words`` holds the settled ones that still have them.
 
 Forward-only: 3tears migrations do not declare downgrades.
 """
@@ -325,6 +326,14 @@ _SHARE_INBOXES_SQL: tuple[str, ...] = (
     "-- reason: the few rows that were silent too long, earliest first, looked for every minute without reading the rest\n"
     "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_silent "
     "ON conversation_request_deliveries (look_at ASC, customer_id, request_id, recipient) WHERE look_at IS NOT NULL",
+    "ALTER TABLE conversation_requests ADD COLUMN IF NOT EXISTS date_words_gone TIMESTAMPTZ",
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.forget_words\n"
+    "-- plan_test: packages/conversations/tests/integration/test_requests_words.py::test_idx_conv_requests_words\n"
+    "-- reason: the requests whose words are still there, the longest settled first, looked for every minute without "
+    "reading those whose words went\n"
+    "CREATE INDEX IF NOT EXISTS idx_conv_requests_words "
+    "ON conversation_requests (date_settled ASC, customer_id, request_id) "
+    "WHERE date_settled IS NOT NULL AND date_words_gone IS NULL",
     "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.asked_by\n"
     "-- plan_test: packages/conversations/tests/integration/test_requests_inboxes.py::test_idx_conv_requests_asked\n"
     "-- reason: what one agent still waits for, read at each of its turns, without the tenant's other open requests\n"

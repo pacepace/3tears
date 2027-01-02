@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 import yaml
 
+from threetears.messaging.service.buckets import BUCKETS
 from threetears.messaging.service.settings import ServiceSettings
 
 _FILE = Path(__file__).parents[4] / "services" / "messaging" / "deployment.yaml"
@@ -34,10 +35,18 @@ def test_its_parts_are_there_and_name_each_other(parts: dict[str, Any]) -> None:
     [rule] = parts["Ingress"]["spec"]["rules"]
     backend = rule["http"]["paths"][0]["backend"]["service"]
     assert backend == {"name": parts["Service"]["metadata"]["name"], "port": {"name": "http"}}
-    # an agent's stream is neither held back nor cut
-    noted = parts["Ingress"]["metadata"]["annotations"]
-    assert noted["nginx.ingress.kubernetes.io/proxy-buffering"] == "off"
-    assert int(noted["nginx.ingress.kubernetes.io/proxy-read-timeout"]) >= 60
+    # no controller, issuer or registry of one cluster's
+    assert "ingressClassName" not in parts["Ingress"]["spec"]
+    assert "annotations" not in parts["Ingress"]["metadata"]
+
+
+def test_every_bucket_is_listed_for_who_has_to_grant_it() -> None:
+    """by its name, with its stream, its limit and its setting."""
+    listed = (_FILE.parent / "README.md").read_text()
+    for bucket, made in BUCKETS.items():
+        row = f"| `<ns>-{made.name}` | `KV_<ns>-{made.name}` | {made.max_bytes} | `{bucket.upper()}` |"
+        assert row in listed
+    assert f"{sum(made.max_bytes for made in BUCKETS.values()) / 1024 / 1024:g} MiB" in listed
 
 
 def test_its_pods_have_no_root_and_keep_to_limits(parts: dict[str, Any]) -> None:

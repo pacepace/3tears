@@ -43,8 +43,10 @@ from threetears.conversations.requests.model import (
     ConversationRequest,
     Delivery,
     DeliveryStatus,
+    RequestKind,
     RequestStatus,
 )
+from threetears.conversations.requests.forgetting import answer_without_words, request_without_words
 from threetears.core.frozen_state import frozen, with_entry
 
 __all__ = [
@@ -323,6 +325,26 @@ class RequestStore(Protocol):
         :param limit: the most to return
         :ptype limit: int
         :return: the due requests, earliest first
+        :rtype: list[ConversationRequest]
+        """
+        ...
+
+    async def forget_words(
+        self, before: datetime, limit: int, *, now: datetime, keep: Collection[str] = ()
+    ) -> list[ConversationRequest]:
+        """
+        take away the words of requests that settled before an instant, and their answers', the longest settled first,
+        every tenant. a message that nobody has been given yet is left as it is.
+
+        :param before: the instant
+        :ptype before: datetime
+        :param limit: the most to change
+        :ptype limit: int
+        :param now: the current instant
+        :ptype now: datetime
+        :param keep: the fields of a payload that hold no words, by the app that wrote them
+        :ptype keep: Collection[str]
+        :return: the requests as they are now
         :rtype: list[ConversationRequest]
         """
         ...
@@ -904,6 +926,47 @@ class MemoryRequestStore:
         ]
         found.sort(key=lambda request: request.expires_at or now)
         return found[:limit]
+
+    async def forget_words(
+        self, before: datetime, limit: int, *, now: datetime, keep: Collection[str] = ()
+    ) -> list[ConversationRequest]:
+        """
+        take away the words of requests that settled before an instant, and their answers', the longest settled first.
+
+        :param before: the instant
+        :ptype before: datetime
+        :param limit: the most to change
+        :ptype limit: int
+        :param now: the current instant
+        :ptype now: datetime
+        :param keep: the fields of a payload that hold no words, by the app that wrote them
+        :ptype keep: Collection[str]
+        :return: the requests as they are now
+        :rtype: list[ConversationRequest]
+        """
+        async with self._lock:
+            found = [
+                (request.date_settled, request)
+                for key, request in self._requests.items()
+                if request.date_settled is not None
+                and request.date_settled < before
+                and request.date_words_gone is None
+                and not (
+                    request.kind is RequestKind.MESSAGE
+                    and any(
+                        row.status in (DeliveryStatus.PENDING, DeliveryStatus.CLAIMED)
+                        for row in self._deliveries[key].values()
+                    )
+                )
+            ]
+            found.sort(key=lambda pair: (pair[0], pair[1].customer_id, pair[1].request_id))
+            done = [request_without_words(request, now=now, keep=keep) for _, request in found[:limit]]
+            for request in done:
+                key = (request.customer_id, request.request_id)
+                self._requests = with_entry(self._requests, key, request)
+                answers = tuple(answer_without_words(answer) for answer in self._answers.get(key, ()))
+                self._answers = with_entry(self._answers, key, answers)
+            return done
 
     async def claims_of(self, workers: Iterable[str]) -> list[Delivery]:
         """

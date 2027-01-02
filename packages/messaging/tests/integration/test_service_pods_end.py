@@ -69,6 +69,8 @@ async def test_a_pod_told_to_stop_closes_its_streams_at_once(
         agent = await (await service.person()).agent("one")
         headers = agent.headers | {"x-confirm-receipt": "yes"}
         async with asyncio.timeout(10), pod.http.stream("GET", f"{pod.base}/v1/stream", headers=headers) as quiet:
+            # a header of HTTP/1.1 alone would end the stream at a proxy that speaks HTTP/2
+            assert not {"connection", "keep-alive", "upgrade"} & set(quiet.headers)
             # so that a dead connection is told from one with nothing to say
             async for line in quiet.aiter_lines():
                 if line == ": still here":

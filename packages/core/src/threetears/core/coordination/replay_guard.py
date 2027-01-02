@@ -188,6 +188,8 @@ class ReplayGuard:
         create_if_missing: Literal[True] = True,
         key_scope: str | None = None,
         max_bytes: int | None = None,
+        storage: Literal["memory", "file"] = "memory",
+        replicas: int | None = None,
     ) -> None: ...
 
     @overload
@@ -214,6 +216,8 @@ class ReplayGuard:
         create_if_missing: bool = True,
         key_scope: str | None = None,
         max_bytes: int | None = None,
+        storage: Literal["memory", "file"] = "memory",
+        replicas: int | None = None,
     ) -> None:
         """configure the guard; the bucket is opened by :meth:`bind`, which a service calls at start.
 
@@ -272,6 +276,12 @@ class ReplayGuard:
             artifact -- failing closed on its own bucket rather than filling the NATS servers'
             shared memory store for every other bucket. Only a declaring guard sizes its bucket
         :ptype max_bytes: int | None
+        :param storage: what the declared bucket is kept in: ``"memory"`` (the default), or ``"file"`` where the NATS
+            servers give no memory. Files change nothing of the wipe rule: a bucket made again is newer, and a proof
+            from before it is refused
+        :ptype storage: Literal["memory", "file"]
+        :param replicas: how many servers hold the declared bucket; ``None`` one
+        :ptype replicas: int | None
         :raises ValueError: when ``ttl_seconds`` is not positive, the tolerance is negative,
             ``key_scope`` is not one literal subject token, ``max_bytes`` is not positive, or a
             bind-only guard is given a ``max_bytes``
@@ -306,6 +316,8 @@ class ReplayGuard:
         self._anchor = anchor
         self._create_if_missing = create_if_missing
         self._max_bytes = max_bytes
+        self._storage = storage
+        self._replicas = replicas
         # Read once, at bind, and kept: the anchor is a fact about this ledger's whole history, so
         # re-reading it per artifact would put a durable round trip on the hot path to learn
         # something that cannot change while the process runs. A failed read stays None and is
@@ -639,11 +651,13 @@ class ReplayGuard:
             bucket = await declaring.ensure_kv_bucket(
                 name=self._bucket_name,
                 ttl=self._ttl,
-                storage="memory",
+                storage=self._storage,
                 history=1,
                 create_if_missing=True,
-                owns_bucket=True,
-                drop_file_storage=True,
+                # only a bucket in memory has an owner that may make it again in another shape
+                owns_bucket=self._storage == "memory",
+                drop_file_storage=self._storage == "memory",
+                replicas=self._replicas,
                 max_bytes=self._max_bytes,
             )
         else:

@@ -101,11 +101,3 @@ async def test_no_secret_is_logged_and_the_command_says_who_is_nobody(service: S
         assert secret not in logged
     with pytest.raises(AssertionError, match="nobody in this directory"):
         await service.says("person-code", "nobody-here")
-
-
-async def test_it_does_not_start_where_nothing_keeps_the_record(service: Service) -> None:
-    """a namespace nobody ran migrate for has no audit stream."""
-    elsewhere = {"THREETEARS_NATS_SUBJECT_NAMESPACE": f"no{uuid4().hex[:10]}"}
-    with pytest.raises(AssertionError, match="no audit stream"):
-        await service.says("person-code", "root", **elsewhere)
-    assert await service.says("person-code", "root", **elsewhere, THREETEARS_MESSAGING_AUDIT="off")

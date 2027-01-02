@@ -1,4 +1,8 @@
-"""the service's tables, and the stream that keeps the record of who did what: made and brought up to date by a step of its own, before a pod of the new version starts."""
+"""the service's tables: made and brought up to date by a step of its own, before a pod of the new version starts.
+
+Pods of the version before go on working while it runs and after it: a migration only adds, and what it adds may be left
+empty. Two that run at once take turns.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +11,7 @@ from typing import Final
 import asyncpg
 
 from threetears.agent.acl.migrations import register as register_access
-from threetears.agent.audit.persist import ensure_audit_stream
+from threetears.agent.audit.migrations import register as register_audit
 from threetears.agent.tools.platform_migrations import register as register_namespaces
 from threetears.conversations.requests import register_requests
 from threetears.core.collections import init_connection
@@ -20,6 +24,7 @@ from threetears.core.utils.pg_pool_kwargs import (
 )
 from threetears.nats import NatsClient
 from threetears.observe import get_logger
+from threetears.scheduled_jobs import register as register_scheduled_jobs
 
 from threetears.messaging.migrations import register_messaging
 from threetears.messaging.service.settings import ServiceSettings
@@ -64,17 +69,22 @@ async def open_nats(settings: ServiceSettings, name: str) -> NatsClient:
     :return: the connection, which its caller shuts down
     :rtype: NatsClient
     """
+    nats = settings.nats
+    token = nats.token
     return await NatsClient.connect(
-        nats_url=settings.nats_url,
-        nats_subject_namespace=settings.nats_namespace,
+        nats_url=nats.urls[0],
+        cluster_urls=list(nats.urls[1:]),
+        nats_subject_namespace=nats.namespace,
         client_name=name,
-        user=settings.nats_user,
-        password=None if settings.nats_password is None else settings.nats_password.get_secret_value(),
+        user_credentials=nats.credentials,
+        user=nats.user,
+        password=None if nats.password is None else nats.password.get_secret_value(),
+        auth_token=None if token is None else token.get_secret_value,
     )
 
 
 async def migrate(settings: ServiceSettings) -> int:
-    """make the service's schema, its tables and its audit stream, or bring them up to date. Again, it changes nothing.
+    """make the service's schema and its tables, or bring them up to date. Again, it changes nothing.
 
     :param settings: the settings
     :ptype settings: ServiceSettings
@@ -87,6 +97,8 @@ async def migrate(settings: ServiceSettings) -> int:
     register_namespaces(runner, depends_on=("agent_acl",))
     register_coordination(runner)
     register_requests(runner, scope=MigrationScope.PLATFORM)
+    register_audit(runner)
+    register_scheduled_jobs(runner)
     register_messaging(runner)
     pool = await open_pool(settings)
     try:
@@ -99,12 +111,5 @@ async def migrate(settings: ServiceSettings) -> int:
             ran = await runner.apply_for_platform_schema(ConnectionSession(conn))
     finally:
         await pool.close()
-    if settings.audit:
-        nats = await open_nats(settings, f"{_POOL}-migrate")
-        try:
-            # in files: a record that a restart of NATS takes away is none
-            await ensure_audit_stream(nats, storage="file", max_age_seconds=settings.audit_kept.total_seconds())
-        finally:
-            await nats.shutdown()
     log.info("the messaging service's tables are up to date", extra={"extra_data": {"ran": ran}})
     return ran
