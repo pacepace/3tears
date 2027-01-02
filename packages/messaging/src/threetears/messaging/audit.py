@@ -22,7 +22,7 @@ from threetears.messaging.identity import IdentityRefused
 from threetears.messaging.model import DirectoryRefused, RightsUnknown
 from threetears.messaging.permissions import MESSAGE_NAMESPACE_TYPE
 
-__all__ = ["Act", "Recording", "act_event", "audited"]
+__all__ = ["Act", "Recording", "audited"]
 
 #: an act was done; the event's ``action`` says which
 _EVENT_DONE: Final[str] = "messaging.done"
@@ -90,7 +90,7 @@ def _text(of: UUID | None) -> str | None:
     return None if of is None else f"{of}"
 
 
-def act_event(act: Act, *, refusal: str | None = None) -> AuditEvent:
+def _act_event(act: Act, *, refusal: str | None = None) -> AuditEvent:
     """the ``messaging.done`` or ``messaging.refused`` event of an act.
 
     :param act: what was asked for
@@ -161,7 +161,7 @@ class Recording:
         :return: nothing
         :rtype: None
         """
-        self._event = act_event(replace(self._act, **made))  # type: ignore[arg-type]  # ids, each a field of its own
+        self._event = _act_event(replace(self._act, **made))  # type: ignore[arg-type]  # ids, each a field of its own
         if isinstance(self._audit, AuditRecord):
             await self._audit.write(conn, self._event)
 
@@ -172,7 +172,7 @@ class Recording:
         :rtype: None
         """
         if self._audit is not None:
-            await self._audit.emit(self._event or act_event(self._act))
+            await self._audit.emit(self._event or _act_event(self._act))
 
     async def refused(self, why: str) -> None:
         """record that it was refused.
@@ -183,7 +183,7 @@ class Recording:
         :rtype: None
         """
         if self._audit is not None:
-            await self._audit.emit(act_event(self._act, refusal=why))
+            await self._audit.emit(_act_event(self._act, refusal=why))
 
 
 @asynccontextmanager

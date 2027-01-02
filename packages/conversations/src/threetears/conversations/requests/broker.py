@@ -1746,7 +1746,7 @@ class RequestBroker:
             "event": event,
             "to": str(to),
             "by": str(by),
-            "conversation_id": str(conversation_id),
+            "conversation_id": str(conversation_id),  # convert at border: a notice's body is JSON
             "wakes": wakes,
             **(about or {}),
         }

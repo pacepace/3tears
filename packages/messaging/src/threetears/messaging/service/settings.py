@@ -23,7 +23,7 @@ from threetears.iam.trusted_issuers import TrustedIssuer
 
 from threetears.messaging.service.buckets import BUCKETS, Kept
 
-__all__ = ["NatsSettings", "ServiceSettings", "SettingRefused"]
+__all__ = ["ServiceSettings", "SettingRefused"]
 
 #: what every setting of this service's own starts with
 _OWN: Final[str] = "THREETEARS_MESSAGING_"
@@ -133,7 +133,7 @@ class _Environment:
 
 
 @dataclass(frozen=True, slots=True)
-class NatsSettings:
+class _NatsSettings:
     """where NATS is and how to log in: with a credentials file, a user and a password, a token, or nothing.
 
     :ivar urls: its servers, one or more of them
@@ -229,7 +229,7 @@ class ServiceSettings:
     database: SecretStr
     schema: str
     pool_size: int
-    nats: NatsSettings
+    nats: _NatsSettings
     public_url: str
     audience: str
     issuers: tuple[TrustedIssuer, ...]
@@ -259,7 +259,7 @@ class ServiceSettings:
         :raises SettingRefused: when one is missing or wrong
         """
         own = _Environment(environ)
-        nats = NatsSettings.read(environ)
+        nats = _NatsSettings.read(environ)
         public_url = own.text("PUBLIC_URL").rstrip("/")
         if not public_url.startswith(("https://", "http://")):
             raise SettingRefused(f"{_OWN}PUBLIC_URL is the full address the service is called at")

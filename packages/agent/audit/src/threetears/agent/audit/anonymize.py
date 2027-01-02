@@ -522,8 +522,9 @@ _BUILT_IN_FAMILY_SAFE_KEYS: Final[Mapping[str, frozenset[str]]] = MappingProxyTy
                 "revision",
             }
         ),
-        # a directory command or a refused act: a refusal code, a role's name, whether an inbox sends to each, and ids of
-        # inboxes, spaces and grants, which erasure never changes (3tears)
+        # a directory command or a refused act: a refusal code, a role's name, whether an inbox sends to each, the number
+        # of an agent's claim, whether a switch was turned on or off (``to``), and ids of inboxes, spaces and grants,
+        # which erasure never changes (3tears)
         "messaging": frozenset(
             {
                 "refusal",
@@ -537,6 +538,8 @@ _BUILT_IN_FAMILY_SAFE_KEYS: Final[Mapping[str, frozenset[str]]] = MappingProxyTy
                 "to_inbox",
                 "inbox_id",
                 "space_id",
+                "generation",
+                "to",
             }
         ),
         # a decimal score delta and a regression flag (hub)
