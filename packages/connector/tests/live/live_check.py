@@ -144,8 +144,11 @@ class Sitting:
         """wait until it is connected and idle."""
         began = time.monotonic()
         while not (self.status()["connected"] and self.status()["hooks"]):
-            if "Yes, I trust this folder" in self.screen():
+            screen = self.screen()
+            if "❯ Yes, I trust this folder" in screen:
                 self.keys("Enter")
+            elif "Yes, I trust this folder" in screen:  # it starts on "No, exit"
+                self.keys("Down")
             assert time.monotonic() - began < 60, self.screen()
             await asyncio.sleep(0.5)
 
