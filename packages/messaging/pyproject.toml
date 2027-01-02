@@ -23,6 +23,8 @@ classifiers = [
 dependencies = [
     "3tears>=0.102.0,<0.103.0",
     "3tears-agent-acl>=0.102.0,<0.103.0",
+    # an agent's one-time code, the proof of its key and the token it gets for it. [core] is the proof
+    "3tears-iam[core]>=0.102.0,<0.103.0",
     "3tears-observe>=0.102.0,<0.103.0",
     # two commands making one row at once: the loser's UniqueViolationError runs it again
     "asyncpg",
@@ -42,6 +44,7 @@ packages = ["src/threetears"]
 [tool.uv.sources]
 3tears = { workspace = true }
 3tears-agent-acl = { workspace = true }
+3tears-iam = { workspace = true }
 3tears-observe = { workspace = true }
 
 [tool.mypy]

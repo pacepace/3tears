@@ -619,10 +619,10 @@ tests = ["packages/agent/acl/**"]
 inputs = [
     "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**", "packages/agent/tools/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration.areas."agent.audit"]
@@ -630,10 +630,10 @@ tests = ["packages/agent/audit/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/memory/**", "packages/agent/skills/**", "packages/agent/tools/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration.areas."agent.identity"]
@@ -641,7 +641,7 @@ tests = ["packages/agent/identity/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -652,7 +652,7 @@ tests = ["packages/agent/intention/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -663,7 +663,7 @@ tests = ["packages/agent/knowledge/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -674,10 +674,10 @@ tests = ["packages/agent/memory/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/skills/**", "packages/agent/tools/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration.areas."agent.skills"]
@@ -685,10 +685,10 @@ tests = ["packages/agent/skills/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/tools/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration.areas."agent.tools"]
@@ -696,10 +696,10 @@ tests = ["packages/agent/tools/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration.areas."agent.wake"]
@@ -707,10 +707,10 @@ tests = ["packages/agent/wake/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration.areas."agent.workspace"]
@@ -718,7 +718,7 @@ tests = ["packages/agent/workspace/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -729,7 +729,7 @@ tests = ["packages/backup/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/object-store/**", "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**",
     "packages/scrape/**", "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -740,10 +740,10 @@ tests = ["packages/channels/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration.areas."conversations"]
@@ -751,10 +751,10 @@ tests = ["packages/conversations/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration.areas."core"]
@@ -762,10 +762,10 @@ tests = ["packages/core/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/agent/workspace/**", "packages/channels/**",
-    "packages/conversations/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
-    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
-    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
-    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/conversations/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**",
+    "packages/interfaces/**", "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**",
+    "packages/nats/**", "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**",
+    "packages/scrape/**", "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration.areas."datasources"]
@@ -773,10 +773,10 @@ tests = ["packages/datasources/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**", "packages/mcp/**",
-    "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**", "packages/registry/**",
-    "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**", "packages/tool-contract/**",
-    "packages/tool-schema/**",
+    "packages/core/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**", "packages/langgraph/**",
+    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
+    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
+    "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration.areas."epoch"]
@@ -784,10 +784,10 @@ tests = ["packages/epoch/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/knowledge/**", "packages/agent/memory/**",
     "packages/agent/skills/**", "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**",
-    "packages/conversations/**", "packages/core/**", "packages/datasources/**", "packages/interfaces/**",
-    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
-    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
-    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/conversations/**", "packages/core/**", "packages/datasources/**", "packages/iam/**",
+    "packages/interfaces/**", "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**",
+    "packages/nats/**", "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**",
+    "packages/scrape/**", "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration.areas."geo"]
@@ -795,7 +795,7 @@ tests = ["packages/geo/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/object-store/**", "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**",
     "packages/scrape/**", "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -817,10 +817,10 @@ tests = ["packages/langgraph/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/mcp/**",
-    "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**", "packages/registry/**",
-    "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**", "packages/tool-contract/**",
-    "packages/tool-schema/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
+    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
+    "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration.areas."mcp"]
@@ -828,7 +828,7 @@ tests = ["packages/mcp/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
     "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -839,7 +839,7 @@ tests = ["packages/messaging/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
     "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -850,7 +850,7 @@ tests = ["packages/nats/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/observe/**",
     "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -861,7 +861,7 @@ tests = ["packages/object-store/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -872,7 +872,7 @@ tests = ["packages/registry/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -883,7 +883,7 @@ tests = ["packages/scheduled-jobs/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -894,7 +894,7 @@ tests = ["packages/scrape/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -906,10 +906,10 @@ inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/identity/**", "packages/agent/intention/**",
     "packages/agent/memory/**", "packages/agent/skills/**", "packages/agent/tools/**", "packages/agent/wake/**",
     "packages/agent/workspace/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration.selection]
@@ -923,10 +923,10 @@ tests = ["packages/agent/acl/**"]
 inputs = [
     "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**", "packages/agent/tools/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_timing.areas."agent.audit"]
@@ -934,10 +934,10 @@ tests = ["packages/agent/audit/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/memory/**", "packages/agent/skills/**", "packages/agent/tools/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_timing.areas."agent.identity"]
@@ -945,7 +945,7 @@ tests = ["packages/agent/identity/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -956,7 +956,7 @@ tests = ["packages/agent/intention/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -967,7 +967,7 @@ tests = ["packages/agent/knowledge/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -978,10 +978,10 @@ tests = ["packages/agent/memory/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/skills/**", "packages/agent/tools/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_timing.areas."agent.skills"]
@@ -989,10 +989,10 @@ tests = ["packages/agent/skills/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/tools/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_timing.areas."agent.tools"]
@@ -1000,10 +1000,10 @@ tests = ["packages/agent/tools/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_timing.areas."agent.wake"]
@@ -1011,10 +1011,10 @@ tests = ["packages/agent/wake/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_timing.areas."agent.workspace"]
@@ -1022,7 +1022,7 @@ tests = ["packages/agent/workspace/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1033,7 +1033,7 @@ tests = ["packages/backup/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/object-store/**", "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**",
     "packages/scrape/**", "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1044,10 +1044,10 @@ tests = ["packages/channels/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_timing.areas."conversations"]
@@ -1055,10 +1055,10 @@ tests = ["packages/conversations/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_timing.areas."core"]
@@ -1066,10 +1066,10 @@ tests = ["packages/core/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/agent/workspace/**", "packages/channels/**",
-    "packages/conversations/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
-    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
-    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
-    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/conversations/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**",
+    "packages/interfaces/**", "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**",
+    "packages/nats/**", "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**",
+    "packages/scrape/**", "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_timing.areas."datasources"]
@@ -1077,10 +1077,10 @@ tests = ["packages/datasources/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**", "packages/mcp/**",
-    "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**", "packages/registry/**",
-    "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**", "packages/tool-contract/**",
-    "packages/tool-schema/**",
+    "packages/core/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**", "packages/langgraph/**",
+    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
+    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
+    "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_timing.areas."epoch"]
@@ -1088,10 +1088,10 @@ tests = ["packages/epoch/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/knowledge/**", "packages/agent/memory/**",
     "packages/agent/skills/**", "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**",
-    "packages/conversations/**", "packages/core/**", "packages/datasources/**", "packages/interfaces/**",
-    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
-    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
-    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/conversations/**", "packages/core/**", "packages/datasources/**", "packages/iam/**",
+    "packages/interfaces/**", "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**",
+    "packages/nats/**", "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**",
+    "packages/scrape/**", "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_timing.areas."geo"]
@@ -1099,7 +1099,7 @@ tests = ["packages/geo/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/object-store/**", "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**",
     "packages/scrape/**", "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1121,10 +1121,10 @@ tests = ["packages/langgraph/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/mcp/**",
-    "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**", "packages/registry/**",
-    "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**", "packages/tool-contract/**",
-    "packages/tool-schema/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
+    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
+    "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_timing.areas."mcp"]
@@ -1132,7 +1132,7 @@ tests = ["packages/mcp/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
     "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1143,7 +1143,7 @@ tests = ["packages/messaging/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
     "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1154,7 +1154,7 @@ tests = ["packages/nats/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/observe/**",
     "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1165,7 +1165,7 @@ tests = ["packages/object-store/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1176,7 +1176,7 @@ tests = ["packages/registry/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1187,7 +1187,7 @@ tests = ["packages/scheduled-jobs/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1198,7 +1198,7 @@ tests = ["packages/scrape/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1210,10 +1210,10 @@ inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/identity/**", "packages/agent/intention/**",
     "packages/agent/memory/**", "packages/agent/skills/**", "packages/agent/tools/**", "packages/agent/wake/**",
     "packages/agent/workspace/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_timing.selection]
@@ -1227,10 +1227,10 @@ tests = ["packages/agent/acl/**"]
 inputs = [
     "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**", "packages/agent/tools/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte.areas."agent.audit"]
@@ -1238,10 +1238,10 @@ tests = ["packages/agent/audit/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/memory/**", "packages/agent/skills/**", "packages/agent/tools/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte.areas."agent.identity"]
@@ -1249,7 +1249,7 @@ tests = ["packages/agent/identity/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1260,7 +1260,7 @@ tests = ["packages/agent/intention/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1271,7 +1271,7 @@ tests = ["packages/agent/knowledge/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1282,10 +1282,10 @@ tests = ["packages/agent/memory/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/skills/**", "packages/agent/tools/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte.areas."agent.skills"]
@@ -1293,10 +1293,10 @@ tests = ["packages/agent/skills/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/tools/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte.areas."agent.tools"]
@@ -1304,10 +1304,10 @@ tests = ["packages/agent/tools/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte.areas."agent.wake"]
@@ -1315,10 +1315,10 @@ tests = ["packages/agent/wake/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte.areas."agent.workspace"]
@@ -1326,7 +1326,7 @@ tests = ["packages/agent/workspace/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1337,7 +1337,7 @@ tests = ["packages/backup/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/object-store/**", "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**",
     "packages/scrape/**", "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1348,10 +1348,10 @@ tests = ["packages/channels/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte.areas."conversations"]
@@ -1359,10 +1359,10 @@ tests = ["packages/conversations/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte.areas."core"]
@@ -1370,10 +1370,10 @@ tests = ["packages/core/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/agent/workspace/**", "packages/channels/**",
-    "packages/conversations/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
-    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
-    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
-    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/conversations/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**",
+    "packages/interfaces/**", "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**",
+    "packages/nats/**", "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**",
+    "packages/scrape/**", "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte.areas."datasources"]
@@ -1381,10 +1381,10 @@ tests = ["packages/datasources/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**", "packages/mcp/**",
-    "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**", "packages/registry/**",
-    "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**", "packages/tool-contract/**",
-    "packages/tool-schema/**",
+    "packages/core/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**", "packages/langgraph/**",
+    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
+    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
+    "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte.areas."epoch"]
@@ -1392,10 +1392,10 @@ tests = ["packages/epoch/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/knowledge/**", "packages/agent/memory/**",
     "packages/agent/skills/**", "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**",
-    "packages/conversations/**", "packages/core/**", "packages/datasources/**", "packages/interfaces/**",
-    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
-    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
-    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/conversations/**", "packages/core/**", "packages/datasources/**", "packages/iam/**",
+    "packages/interfaces/**", "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**",
+    "packages/nats/**", "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**",
+    "packages/scrape/**", "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte.areas."geo"]
@@ -1403,7 +1403,7 @@ tests = ["packages/geo/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/object-store/**", "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**",
     "packages/scrape/**", "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1425,10 +1425,10 @@ tests = ["packages/langgraph/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/mcp/**",
-    "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**", "packages/registry/**",
-    "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**", "packages/tool-contract/**",
-    "packages/tool-schema/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
+    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
+    "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte.areas."mcp"]
@@ -1436,7 +1436,7 @@ tests = ["packages/mcp/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
     "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1447,7 +1447,7 @@ tests = ["packages/messaging/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
     "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1458,7 +1458,7 @@ tests = ["packages/nats/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/observe/**",
     "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1469,7 +1469,7 @@ tests = ["packages/object-store/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1480,7 +1480,7 @@ tests = ["packages/registry/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1491,7 +1491,7 @@ tests = ["packages/scheduled-jobs/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1502,7 +1502,7 @@ tests = ["packages/scrape/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1514,10 +1514,10 @@ inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/identity/**", "packages/agent/intention/**",
     "packages/agent/memory/**", "packages/agent/skills/**", "packages/agent/tools/**", "packages/agent/wake/**",
     "packages/agent/workspace/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte.selection]
@@ -1531,10 +1531,10 @@ tests = ["packages/agent/acl/**"]
 inputs = [
     "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**", "packages/agent/tools/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte_timing.areas."agent.audit"]
@@ -1542,10 +1542,10 @@ tests = ["packages/agent/audit/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/memory/**", "packages/agent/skills/**", "packages/agent/tools/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte_timing.areas."agent.identity"]
@@ -1553,7 +1553,7 @@ tests = ["packages/agent/identity/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1564,7 +1564,7 @@ tests = ["packages/agent/intention/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1575,7 +1575,7 @@ tests = ["packages/agent/knowledge/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1586,10 +1586,10 @@ tests = ["packages/agent/memory/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/skills/**", "packages/agent/tools/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte_timing.areas."agent.skills"]
@@ -1597,10 +1597,10 @@ tests = ["packages/agent/skills/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/tools/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte_timing.areas."agent.tools"]
@@ -1608,10 +1608,10 @@ tests = ["packages/agent/tools/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte_timing.areas."agent.wake"]
@@ -1619,10 +1619,10 @@ tests = ["packages/agent/wake/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte_timing.areas."agent.workspace"]
@@ -1630,7 +1630,7 @@ tests = ["packages/agent/workspace/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1641,7 +1641,7 @@ tests = ["packages/backup/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/object-store/**", "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**",
     "packages/scrape/**", "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1652,10 +1652,10 @@ tests = ["packages/channels/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte_timing.areas."conversations"]
@@ -1663,10 +1663,10 @@ tests = ["packages/conversations/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte_timing.areas."core"]
@@ -1674,10 +1674,10 @@ tests = ["packages/core/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/agent/workspace/**", "packages/channels/**",
-    "packages/conversations/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
-    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
-    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
-    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/conversations/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**",
+    "packages/interfaces/**", "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**",
+    "packages/nats/**", "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**",
+    "packages/scrape/**", "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte_timing.areas."datasources"]
@@ -1685,10 +1685,10 @@ tests = ["packages/datasources/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**", "packages/mcp/**",
-    "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**", "packages/registry/**",
-    "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**", "packages/tool-contract/**",
-    "packages/tool-schema/**",
+    "packages/core/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**", "packages/langgraph/**",
+    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
+    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
+    "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte_timing.areas."epoch"]
@@ -1696,10 +1696,10 @@ tests = ["packages/epoch/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/knowledge/**", "packages/agent/memory/**",
     "packages/agent/skills/**", "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**",
-    "packages/conversations/**", "packages/core/**", "packages/datasources/**", "packages/interfaces/**",
-    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
-    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
-    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/conversations/**", "packages/core/**", "packages/datasources/**", "packages/iam/**",
+    "packages/interfaces/**", "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**",
+    "packages/nats/**", "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**",
+    "packages/scrape/**", "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte_timing.areas."geo"]
@@ -1707,7 +1707,7 @@ tests = ["packages/geo/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/object-store/**", "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**",
     "packages/scrape/**", "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1729,10 +1729,10 @@ tests = ["packages/langgraph/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/mcp/**",
-    "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**", "packages/registry/**",
-    "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**", "packages/tool-contract/**",
-    "packages/tool-schema/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
+    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
+    "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte_timing.areas."mcp"]
@@ -1740,7 +1740,7 @@ tests = ["packages/mcp/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
     "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1751,7 +1751,7 @@ tests = ["packages/messaging/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
     "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1762,7 +1762,7 @@ tests = ["packages/nats/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/observe/**",
     "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1773,7 +1773,7 @@ tests = ["packages/object-store/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1784,7 +1784,7 @@ tests = ["packages/registry/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1795,7 +1795,7 @@ tests = ["packages/scheduled-jobs/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scrape/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1806,7 +1806,7 @@ tests = ["packages/scrape/**"]
 inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
-    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/search/**",
     "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1818,10 +1818,10 @@ inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/identity/**", "packages/agent/intention/**",
     "packages/agent/memory/**", "packages/agent/skills/**", "packages/agent/tools/**", "packages/agent/wake/**",
     "packages/agent/workspace/**", "packages/channels/**", "packages/conversations/**", "packages/core/**",
-    "packages/datasources/**", "packages/epoch/**", "packages/interfaces/**", "packages/langgraph/**",
-    "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**", "packages/observe/**",
-    "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**", "packages/search/**",
-    "packages/tool-contract/**", "packages/tool-schema/**",
+    "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
 [suites.integration_yugabyte_timing.selection]

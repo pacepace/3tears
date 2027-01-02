@@ -33,13 +33,14 @@ raises an :class:`ImportError` naming the extra.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric.ec import SECP256R1, EllipticCurvePublicKey
+from jwt.algorithms import ECAlgorithm
 
 from threetears.iam._core_extra import core_extra_missing
 
@@ -110,14 +111,17 @@ def _loggable_htu(htu: object) -> str:
 
 @dataclass(frozen=True, slots=True)
 class DpopProof:
-    """A validated proof's holder-key thumbprint.
+    """The key a validated proof was signed with.
 
     :ivar jkt: the RFC 7638 thumbprint to bind into, or match against, a token's ``cnf``
         claim. The same value :func:`~threetears.core.security.identity_token.jwk_thumbprint`
         computes for any other holder-key binding in this platform.
+    :ivar public_jwk: that key's public half as a JWK, for a service that registers the key
+        it was shown. Public members only, whatever else the proof's header carried.
     """
 
     jkt: str
+    public_jwk: Mapping[str, str] = field(hash=False)
 
 
 async def validate_dpop_proof(
@@ -247,7 +251,7 @@ async def validate_dpop_proof(
         raise DpopError("dpop proof jti must be a non-empty string.")
     if not await replay_guard.record_unique(jti, issued_at=datetime.fromtimestamp(iat, UTC)):
         raise DpopError("dpop proof jti refused: already used, or issued before the replay guard's bucket was created.")
-    return DpopProof(jkt=jwk_thumbprint(holder_key))
+    return DpopProof(jkt=jwk_thumbprint(holder_key), public_jwk=ECAlgorithm.to_jwk(holder_key, as_dict=True))
 
 
 def _holder_key_from_header(header: dict[str, Any]) -> EllipticCurvePublicKey:

@@ -134,6 +134,15 @@ class TestValidProof:
         # is what makes it comparable against a token's `cnf.jkt`.
         assert result.jkt == jwk_thumbprint(key.public_key())
 
+    async def test_the_key_it_answers_is_the_signer_s_and_nothing_else_the_header_held(
+        self, guard: ReplayGuard
+    ) -> None:
+        """a service registering the key stores this, so what a client adds to its header must not reach it."""
+        key = _key()
+        proof = _proof(key, jwk={**_public_jwk(key), "note": "stored?"})
+        result = await validate_dpop_proof(proof, expected_htm=_HTM, expected_htu=_HTU, replay_guard=guard)
+        assert result.public_jwk == _public_jwk(key)
+
     async def test_several_acceptable_htus_are_an_allow_list_not_a_relaxation(self, guard: ReplayGuard) -> None:
         key = _key()
         other = "https://other.example/v1/token"

@@ -19,16 +19,12 @@ A write to the access tables that is not one of these commands takes no part in 
 
 from __future__ import annotations
 
-import asyncio
-import random
 import re
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final, Self
 from uuid import UUID, uuid7
-
-import asyncpg
 
 from threetears.agent.acl import (
     MAX_GROUP_MEMBERSHIP_DEPTH,
@@ -54,9 +50,7 @@ from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.schema_backed import SchemaBackedCollection
 from threetears.core.config import CoreConfig
-from threetears.core.exceptions import ConcurrentModificationError
 from threetears.core.keyed import read_by
-from threetears.core.utils.serialization_retry import retry_serialization_conflicts
 from threetears.observe import get_logger
 
 from threetears.messaging.collections import (
@@ -71,6 +65,7 @@ from threetears.messaging.collections import (
 )
 from threetears.messaging.model import Agent, DirectoryRefused, Grant, Inbox, Person, Refusal, Space
 from threetears.messaging.permissions import MESSAGE_NAMESPACE_TYPE, MessageAction, MessageRole, stored_name
+from threetears.messaging.rows import add_row, again, change_row
 
 __all__ = ["DirectoryTables", "MessageDirectory"]
 
@@ -656,10 +651,7 @@ class _Writing:
         :return: nothing
         :rtype: None
         """
-        columns = {column.name for column in collection.schema.columns}
-        dates: dict[str, Any] = {name: self.now for name in ("date_created", "date_updated") if name in columns}
-        entity = collection.create({"customer_id": self.customer_id, **dates, **row})
-        await collection.save_entity(entity, conn=self.conn)
+        await add_row(self.conn, collection, self.customer_id, **row)
 
     async def change(self, collection: DirectoryCollection, row: Mapping[str, Any], **to: Any) -> None:
         """change a row, if it is still what was read.
@@ -674,11 +666,7 @@ class _Writing:
         :rtype: None
         :raises ConcurrentModificationError: when it was changed since
         """
-        entity = collection.entity_class(dict(row), is_new=False, collection=collection)
-        entity.original_date_updated = row["date_updated"]
-        for column, value in to.items():
-            setattr(entity, column, value)
-        await collection.save_entity(entity, conn=self.conn)
+        await change_row(self.conn, collection, row, **to)
 
     async def change_inbox(self, inbox_id: UUID, **to: Any) -> None:
         """change an inbox's row.
@@ -972,7 +960,7 @@ class MessageDirectory:
 
             return await self._write(customer_id, work)
 
-        return await self._again(once)
+        return await again(once, tries=self._tries)
 
     async def add_person(self, person: Person, name: str) -> Space:
         """give a person their space, their groups and an inbox of their own name.
@@ -1128,6 +1116,40 @@ class MessageDirectory:
         names_id = await reading.names_id(name)
         inbox = None if names_id is None else await reading.inbox(names_id)
         return inbox if inbox is not None and inbox.name == name else None
+
+    async def agent(self, customer_id: UUID, agent_id: UUID) -> Agent | None:
+        """an agent as the directory has it now, whose it is included. Who may know of it is for the caller to decide.
+
+        :param customer_id: the customer
+        :ptype customer_id: UUID
+        :param agent_id: the agent
+        :ptype agent_id: UUID
+        :return: the agent, or ``None``: also for one that was removed
+        :rtype: Agent | None
+        """
+        return await _CustomerReading(self._tables, customer_id).agent(agent_id)
+
+    async def agent_of(self, caller: Person, agent_id: UUID, *, or_administrator: bool = False) -> Agent:
+        """an agent the caller is in charge of: their own, or a system agent when they are an administrator.
+
+        :param caller: who asks
+        :ptype caller: Person
+        :param agent_id: the agent
+        :ptype agent_id: UUID
+        :param or_administrator: whether an administrator is answered for anybody's agent
+        :ptype or_administrator: bool
+        :return: the agent
+        :rtype: Agent
+        :raises DirectoryRefused: when they are not
+        """
+        reading = _CustomerReading(self._tables, caller.customer_id)
+        system = await self._system_space(reading)
+        if or_administrator and await reading.manages(caller, system):
+            agent = await reading.agent(agent_id)
+            if agent is None:
+                raise _not_yours()
+            return agent
+        return await self._own_agent(reading, caller, agent_id, system)
 
     async def add_worker(
         self, caller: Person, inbox_id: UUID, *, user_id: UUID | None = None, agent_id: UUID | None = None
@@ -1449,28 +1471,7 @@ class MessageDirectory:
 
             return await self._write(caller.customer_id, fenced)
 
-        return await self._again(once)
-
-    async def _again[T](self, once: Callable[[], Awaitable[T]]) -> T:
-        """run a command until no other of its customer's got in between.
-
-        :param once: one try, its checks included
-        :ptype once: Callable[[], Awaitable[T]]
-        :return: its answer
-        :rtype: T
-        :raises ConcurrentModificationError: when others got in first every time
-        """
-        for tried in range(1, self._tries + 1):
-            try:
-                return await retry_serialization_conflicts(
-                    once, attempts=8, first_wait=0.02, what="a messaging directory command"
-                )
-            except ConcurrentModificationError, asyncpg.UniqueViolationError:
-                if tried == self._tries:
-                    raise
-                # spread out, so that two that met do not meet again
-                await asyncio.sleep(random.uniform(0, 0.02 * tried))  # noqa: S311 - a wait, not a secret
-        raise AssertionError("unreachable: the last try returns or raises")
+        return await again(once, tries=self._tries)
 
     async def _write[T](self, customer_id: UUID, work: _Work[T]) -> T:
         """do a command's writes in one transaction, then tell the shared cache.
