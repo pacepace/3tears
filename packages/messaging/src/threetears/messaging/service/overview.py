@@ -30,6 +30,12 @@ __all__ = ["Overview", "Show"]
 _ROWS: Final[int] = 50
 _LOOKS: Final[int] = 10
 
+#: the last to be written in first
+_LAST_FIRST: Final[tuple[Sort, ...]] = (
+    Sort("date_last", descending=True, cast="timestamptz"),
+    Sort("conversation_id", descending=True, cast="uuid"),
+)
+
 
 class Show(StrEnum):
     """which conversations.
@@ -122,22 +128,88 @@ class Overview:
         :return: the page
         :rtype: KeyPage
         """
-        where = {
-            Show.ALL: [],
-            Show.OPEN: [Fragment('t."date_closed" IS NULL')],
-            Show.HELD: [Fragment('t."messages" > t."allowed" AND t."date_closed" IS NULL')],
-            Show.PAUSED: [Fragment('t."paused_by" IS NOT NULL AND t."date_closed" IS NULL')],
-        }[show]
+        pages = {Show.ALL: self._all, Show.OPEN: self._open, Show.HELD: self._held, Show.PAUSED: self._paused}
+        return await pages[show](customer_id, cursor)
+
+    async def _all(self, customer_id: UUID, cursor: str | None) -> KeyPage:
+        """a page of every conversation.
+
+        :param customer_id: the customer
+        :ptype customer_id: UUID
+        :param cursor: where the page before ended
+        :ptype cursor: str | None
+        :return: the page
+        :rtype: KeyPage
+        """
         return await keyset_page(
             self._tables.conversations.required_l3_pool,
             "message_conversations",
             columns=None,
             by={"customer_id": customer_id},
-            where=where,
-            order=[
-                Sort("date_last", descending=True, cast="timestamptz"),
-                Sort("conversation_id", descending=True, cast="uuid"),
-            ],
+            order=_LAST_FIRST,
+            limit=_ROWS,
+            cursor=cursor,
+        )
+
+    async def _open(self, customer_id: UUID, cursor: str | None) -> KeyPage:
+        """a page of those that were not closed.
+
+        :param customer_id: the customer
+        :ptype customer_id: UUID
+        :param cursor: where the page before ended
+        :ptype cursor: str | None
+        :return: the page
+        :rtype: KeyPage
+        """
+        return await keyset_page(
+            self._tables.conversations.required_l3_pool,
+            "message_conversations",
+            columns=None,
+            by={"customer_id": customer_id},
+            where=[Fragment('t."date_closed" IS NULL')],
+            order=_LAST_FIRST,
+            limit=_ROWS,
+            cursor=cursor,
+        )
+
+    async def _held(self, customer_id: UUID, cursor: str | None) -> KeyPage:
+        """a page of those whose own run waits.
+
+        :param customer_id: the customer
+        :ptype customer_id: UUID
+        :param cursor: where the page before ended
+        :ptype cursor: str | None
+        :return: the page
+        :rtype: KeyPage
+        """
+        return await keyset_page(
+            self._tables.conversations.required_l3_pool,
+            "message_conversations",
+            columns=None,
+            by={"customer_id": customer_id},
+            where=[Fragment('t."messages" > t."allowed"'), Fragment('t."date_closed" IS NULL')],
+            order=_LAST_FIRST,
+            limit=_ROWS,
+            cursor=cursor,
+        )
+
+    async def _paused(self, customer_id: UUID, cursor: str | None) -> KeyPage:
+        """a page of those somebody paused.
+
+        :param customer_id: the customer
+        :ptype customer_id: UUID
+        :param cursor: where the page before ended
+        :ptype cursor: str | None
+        :return: the page
+        :rtype: KeyPage
+        """
+        return await keyset_page(
+            self._tables.conversations.required_l3_pool,
+            "message_conversations",
+            columns=None,
+            by={"customer_id": customer_id},
+            where=[Fragment('t."paused_by" IS NOT NULL'), Fragment('t."date_closed" IS NULL')],
+            order=_LAST_FIRST,
             limit=_ROWS,
             cursor=cursor,
         )
@@ -309,8 +381,10 @@ class Overview:
             )
             rows, following = agents.coerced(page.rows), page.next_cursor
         else:
-            own = {"customer_id": who.customer_id, "owner_user_id": who.user_id}
-            rows = agents.coerced(await read_by(agents.required_l3_pool, "message_agents", by=own))
+            own = [
+                await agents.get((who.customer_id, agent.agent_id)) for agent in await self._directory.agents_of(who)
+            ]
+            rows = [agent.to_dict() for agent in own if agent is not None]
         found = []
         for row in rows:
             left = wakes_left(row, self._rights.limits, self._rights.clock())

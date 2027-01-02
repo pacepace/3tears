@@ -20,18 +20,18 @@ _PLANS: Final[str] = "packages/messaging/tests/integration/test_index_plans.py"
 #: v002's statements, each safe to run twice (FROZEN)
 _V002: Final[tuple[str, ...]] = (
     "ALTER TABLE message_conversations ADD COLUMN IF NOT EXISTS date_words TIMESTAMPTZ",
-    f"-- purpose: {_LISTED}._page\n"
+    f"-- purpose: {_LISTED}._all; {_LISTED}._open\n"
     f"-- plan_test: {_PLANS}::test_conversations_are_listed_by_an_index\n"
     "-- reason: a customer's conversations, the last to be written in first, a page at a time\n"
     "CREATE INDEX IF NOT EXISTS idx_message_conversations_last "
     "ON message_conversations (customer_id, date_last DESC, conversation_id DESC)",
-    f"-- purpose: {_LISTED}._page\n"
+    f"-- purpose: {_LISTED}._paused\n"
     f"-- plan_test: {_PLANS}::test_conversations_are_listed_by_an_index\n"
     "-- reason: the few that are paused, however many there are\n"
     "CREATE INDEX IF NOT EXISTS idx_message_conversations_paused "
     "ON message_conversations (customer_id, date_last DESC, conversation_id DESC) "
     "WHERE paused_by IS NOT NULL AND date_closed IS NULL",
-    f"-- purpose: {_LISTED}._page\n"
+    f"-- purpose: {_LISTED}._held\n"
     f"-- plan_test: {_PLANS}::test_conversations_are_listed_by_an_index\n"
     "-- reason: the few whose run is held, however many there are\n"
     "CREATE INDEX IF NOT EXISTS idx_message_conversations_held "

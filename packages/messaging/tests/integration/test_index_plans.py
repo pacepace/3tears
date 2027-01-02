@@ -140,17 +140,15 @@ def _overview(tables: Any) -> Overview:
     return Overview(tables, limits, anything, anything, anything, anything)
 
 
-@pytest.mark.parametrize(
-    ("show", "index"),
-    [
-        (Show.ALL, "idx_message_conversations_last"),
-        (Show.OPEN, "idx_message_conversations_last"),
-        (Show.HELD, "idx_message_conversations_held"),
-        (Show.PAUSED, "idx_message_conversations_paused"),
-    ],
-)
-async def test_conversations_are_listed_by_an_index(pool: asyncpg.Pool, show: Show, index: str) -> None:
-    """Flips if ``Overview._page`` reads or sorts a customer's conversations to show one page of them."""
+@pytest.mark.parametrize("show", list(Show))
+async def test_conversations_are_listed_by_an_index(pool: asyncpg.Pool, show: Show) -> None:
+    """Flips if a page of ``Overview``'s lists reads or sorts a customer's conversations to show one page of them."""
+    index = {
+        Show.ALL: "idx_message_conversations_last",
+        Show.OPEN: "idx_message_conversations_last",
+        Show.HELD: "idx_message_conversations_held",
+        Show.PAUSED: "idx_message_conversations_paused",
+    }[show]
     await _talks(pool)
     captured, tables = _captured(pool)
     page = await _overview(tables).conversations(Person(_CUSTOMER, uuid.uuid4()), show, None)

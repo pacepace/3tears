@@ -512,13 +512,9 @@ class MessageConversationsCollection(DirectoryCollection):
         ],
         cas_column="date_updated",
         indexes=(
-            Index(
-                "idx_message_conversations_last",
-                "customer_id",
-                "date_last",
-                "conversation_id",
-                desc=("date_last", "conversation_id"),
-            ),
+            # idx_message_conversations_last (v002) is left out on purpose. A keyed read names a declared index to
+            # YugabyteDB, and it cannot tell that the two below serve the held and the paused better: it would read
+            # every conversation for them. Undeclared, the database chooses, and it chooses rightly for each list.
             Index(
                 "idx_message_conversations_paused",
                 "customer_id",

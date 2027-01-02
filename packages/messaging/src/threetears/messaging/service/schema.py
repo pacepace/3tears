@@ -23,6 +23,7 @@ from threetears.core.utils.pg_pool_kwargs import (
     log_pool_created,
 )
 from threetears.nats import NatsClient
+from threetears.nats.kv import KvTimings
 from threetears.observe import get_logger
 from threetears.scheduled_jobs import register as register_scheduled_jobs
 
@@ -35,6 +36,10 @@ log = get_logger(__name__)
 
 #: the pool's name, in the logs
 _POOL: Final[str] = "messaging"
+
+#: how long one look or write in a bucket may take. What is in NATS is in the database too, or is asked for again, so
+#: nothing waits long for servers that are choosing a leader or have no quorum: a call makes several such writes
+_BUCKET_ANSWERS: Final[KvTimings] = KvTimings(op_timeout_seconds=1.0)
 
 
 async def open_pool(settings: ServiceSettings) -> asyncpg.Pool:
@@ -80,6 +85,7 @@ async def open_nats(settings: ServiceSettings, name: str) -> NatsClient:
         user=nats.user,
         password=None if nats.password is None else nats.password.get_secret_value(),
         auth_token=None if token is None else token.get_secret_value,
+        kv_timings=_BUCKET_ANSWERS,
     )
 
 
