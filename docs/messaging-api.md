@@ -6,6 +6,15 @@ stream. Every call is JSON over HTTPS, under `/v1`.
 Run it with `python -m threetears.messaging` (see [Running it](#running-it)). What the words mean is in the
 [package's README](../packages/messaging/README.md).
 
+**New, and nothing of before is gone** (`capabilities` holds `overview` where the service has it):
+
+- People look things over: [`GET /v1/conversations`](#looking-things-over), a conversation's messages in order, `GET /v1/agents`, and
+  `GET /v1/inboxes?paused=true`.
+- **Nothing waits for good.** A question or approval sent without `expires_at` gets one: 90 days on. A message nobody took in 90 days ends:
+  its sender gets the notice `failed`.
+- `GET /v1/messages/<id>` also works for an administrator, and for who works or may read the inbox it was sent *from*.
+- While NATS is without most of its servers, a token is refused with `try_again`. Before, it could be `bad_proof`.
+
 ## Every call
 
 - **A person** sends `Authorization: Bearer <token>`: the token this service gave their machine ([below](#a-persons-start)), or one of an
@@ -178,7 +187,7 @@ Each holds `event`, `message_id` (what it is about), `status`, `answer`, `outcom
 | `event` | The question | Adds |
 |---|---|---|
 | `answered` `settled` `expired` `withdrawn` `stopped` `closed` | is over. `stopped` also comes to the agent that has it: end the work on it | `why`, for `stopped` |
-| `failed` | could not be delivered | `failure` |
+| `failed` | could not be delivered, or nobody took it in 90 days | `failure` |
 | `waiting` | nobody has taken it yet | `why` |
 | `landed` | is in an agent's context after all, after `waiting` or `stuck` | |
 | `progress` | is being worked on | `said` |
@@ -201,7 +210,7 @@ POST /v1/messages
 ```
 
 Make `message_id` yourself (a version 7 UUID), and a call repeated after `try_again` or a lost connection sends once: the answer is the
-message already there. The answer also holds its `conversation_id`. Optional: `conversation_id`, `topic` (a copy to every agent, or to one), `answer_shape`, `expires_at`, `on_timeout`, `dedupe_key`, `details`,
+message already there. The answer also holds its `conversation_id`. Optional: `conversation_id`, `topic` (a copy to every agent, or to one), `answer_shape`, `expires_at` (a question or approval without one ends after 90 days, [or what the service is set to](#running-it)), `on_timeout`, `dedupe_key`, `details`,
 `policy`, `policy_args`, `action_requests` for an approval, and:
 
 - **`wake`**: `true` asks that a plain message wakes an idle agent. The inbox's managers can turn that off. A question always does.
@@ -271,8 +280,46 @@ People have no stream: they look here. A message sent to every agent of a topic 
 ```
 GET /v1/inboxes?may=send
 -> {"inboxes": [{"inbox": "...", "name": "ann/reviewer", "topic": false, "one_agent": false, "wake_on_request": true,
-                 "paused": false, "retired": false, "you_may": ["send"]}], "next": null}
+                 "paused": false, "paused_by": null, "paused_by_name": null, "retired": false, "you_may": ["send"]}], "next": null}
 ```
+
+`paused=true` lists only the paused ones. An administrator is shown every inbox, with what they may do themselves in `you_may`.
+
+## Looking things over
+
+For people. An administrator sees everything of their customer. Anybody else sees a conversation when they work one of its inboxes or may
+read it, and the agents they own. What somebody may not see is never in a list, and asking for it is answered `no_such_conversation`.
+
+```
+GET /v1/conversations?which=held&cursor=...
+-> {"conversations": [{"conversation_id": "...",
+      "between": [{"inbox": "...", "inbox_name": "ann/reviewer", "spoke": [{"who": "agent:...", "who_name": "ann/reviewer", "last_at": "..."}]}],
+      "started_at": "...", "last_at": "...", "paused": false, "paused_by": null, "paused_by_name": null,
+      "held": true, "held_why": "same_words", "held_in": "<conversation id>",
+      "closed_at": null, "closed_by": null, "closed_by_name": null, "you_may_change": true}], "next": null}
+```
+
+- `which` is `all` (when left out), `open`, `held` or `paused`. The last to be written in comes first. With `held`, a conversation that waits for
+  another's limit comes right after that one.
+- `held_why` is `same_words` (agents said the same again and again) or `run_limit` (they wrote to each other too often with no person in
+  between). `held_in` is the conversation to let go on.
+- `you_may_change` is whether `pause`, `go-on` and `stop` [below](#pausing-stopping-and-handing-on) work for who asks.
+
+```
+GET /v1/conversations/<id>/messages?cursor=...
+-> {"conversation": {...}, "messages": [{..., "how_far": "waiting", "why": "held"}], "next": null}
+```
+
+In the order they were sent, each as `GET /v1/messages/<id>` shows it. One that the caller may not read is left out.
+
+```
+GET /v1/agents?waiting=true&cursor=...
+-> {"agents": [{"agent_id": "...", "name": "ann/reviewer", "inbox": "...", "owner_name": "ann", ..., "paused": true,
+                "why": "agent_paused", "paused_by": "user:...", "paused_by_name": "ann", "wakes_left_today": 31}], "next": null}
+```
+
+`waiting=true` lists only those given nothing now. `why` is `agent_paused`, or `wake_limit`: it was woken as often as it may be today.
+`POST /v1/agents/<id>/pause` and `/more-wakes` end that.
 
 ## Pausing, stopping and handing on
 
@@ -348,7 +395,7 @@ connections to the service open for a minute: the service closes one after 75 se
 | `THREETEARS_MESSAGING_PUBLIC_URL` | needed | the address callers use. Proofs are made for it |
 | `THREETEARS_MESSAGING_TRUSTED_ISSUERS` | none | who else signs people in: `[{"issuer": "...", "jwks_url": "https://...", "customers": ["<id>"]}]` |
 | `THREETEARS_MESSAGING_AUDIENCE` | the public URL | what a trusted issuer's tokens must be for |
-| `THREETEARS_MESSAGING_KEEP_DAYS` | 90 | how long words are kept after a message settled |
+| `THREETEARS_MESSAGING_KEEP_DAYS` | 90 | how long words are kept after a message settled, and how long a message or question waits before it ends |
 | `THREETEARS_MESSAGING_AUDIT_DAYS` | 90 | how long the record of who did what is kept |
 | `THREETEARS_MESSAGING_AUDIT_STREAM` | `off` | `on`: each event of it is published to `<namespace>.audit.>` as well |
 | `THREETEARS_MESSAGING_UPKEEP_SECONDS` | 30 | how often one of the pods ends what ran out of time and takes away what is old |
@@ -365,7 +412,14 @@ the directory, a key, a claim or a conversation is recorded in the same transact
 code and what becomes of a message are recorded right after. One that cannot be written then is an error in the log that holds the whole event.
 
 **Words go after a while.** `THREETEARS_MESSAGING_KEEP_DAYS` after a message settled, its text, its answers, its details and its action
-requests are taken away. Who, whom, when and what came of it stay, with `words_removed_at`. A plain message settles when it is sent. An open
-question keeps its words, and so does a message nobody has been given yet.
+requests are taken away. Who, whom, when and what came of it stay, with `words_removed_at`. A plain message settles when it is sent.
+
+**What is forgotten ends too**, after as many days from when it was sent:
+
+- a message nobody took has failed, and its sender is told (`failed`). Of a topic's message, only when nobody at all took it;
+- a question or approval sent without `expires_at` has expired, and its sender is told (`expired`).
+
+Their words go then, if nobody ever read them. To tell when agents say the same again and again, the service keeps a digest of each text, never the
+text. It goes as the words do, because a short text can be guessed from its digest.
 
 Logs hold ids and codes, never words, tokens or proofs.

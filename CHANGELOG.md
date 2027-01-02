@@ -96,8 +96,19 @@ key is revoked, its token runs out or another session takes over. Pods share not
 - Who did what is recorded in `audit_events`, in the service's own schema and in the act's own transaction where it has one. It is kept
   90 days, and so are the words of a settled message (`THREETEARS_MESSAGING_AUDIT_DAYS`, `_KEEP_DAYS`).
 - NATS may lose everything while it runs. What it keeps there is bounded, and `services/messaging/README.md` lists it.
+- People list conversations, those that are held or paused and why, a conversation's messages in order, and the agents that wait
+  (`GET /v1/conversations`, `/v1/conversations/<id>/messages`, `/v1/agents`).
+- Nothing waits for good: a message nobody took in 90 days has failed and its sender is told, and a question or approval without a
+  deadline gets one of 90 days (`Limits(kept=)`). The digests that tell the same words apart go with the words.
 - **conversations:** `RequestBroker.forget_words` takes away the words of requests that settled long ago, and leaves who and when.
-  `ConversationRequest.date_words_gone` says when. A `RequestStore` of your own needs `forget_words` only if you call it.
+  `ConversationRequest.date_words_gone` says when. `RequestBroker.end_unread` ends messages nobody took, and `forget_if_unread`
+  takes the words of a question nobody read. A `RequestStore` of your own needs `forget_words`, `unread_messages` and
+  `forget_words_of` only if you call these.
+- **core:** `ReplayGuard.record_unique` raises `KvError`, and no longer calls a proof used, when NATS refuses a write over a key that is
+  not there: its servers have no quorum.
+- **core, nats (security):** `ReplayGuard` refuses a proof used before when every server of a NATS cluster restarted. The bucket in memory came
+  back empty with its first creation time, so for as long as such a proof was valid it was taken again. The guard now reads
+  `NatsKvBucket.date_begun`, and writes an entry of its own when it binds and when NATS comes back.
 - **core, epoch:** `ReplayGuard(storage=, replicas=)` and `EpochChangeRetention(storage=)`, for NATS servers that give no memory. Memory
   stays the default. A `ChangeLogLike` of your own takes `storage`.
 

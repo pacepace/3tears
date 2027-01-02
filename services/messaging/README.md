@@ -18,16 +18,56 @@ Nothing that matters is only there. All of it may be lost at any moment, in a re
 no message is lost. For about a minute afterwards no new token is given, because a proof used before could not be told from a new one.
 Tokens that were given go on working.
 
-`<ns>` is `THREETEARS_NATS_SUBJECT_NAMESPACE`. NATS sets the whole limit aside when it makes a stream, once for each replica: 15.25 MiB
-in all with one.
+`<ns>` is `THREETEARS_NATS_SUBJECT_NAMESPACE`. Each bucket is one stream, kept in memory, on 1 server or as many as
+`THREETEARS_MESSAGING_NATS_REPLICAS` says.
 
-| Bucket | Its stream | Limit in bytes | Setting `THREETEARS_MESSAGING_NATS_..._BYTES` | When it is full |
-|---|---|---|---|---|
-| `<ns>-collections` | `KV_<ns>-collections` | 8388608 | `CACHE` | rows are read from the database |
-| `<ns>-epoch-changes` | `KV_<ns>-epoch-changes` | 4194304 | `CHANGES` | a change of who may do what is saved, and answered with an error |
-| `<ns>-messaging_proofs` | `KV_<ns>-messaging_proofs` | 2097152 | `PROOFS` | no token is given until the oldest proofs go, within 3 minutes |
-| `<ns>-messaging_codes` | `KV_<ns>-messaging_codes` | 1048576 | `CODES` | no code is made until the oldest go, within 20 minutes |
-| `<ns>-scheduler-locks` | `KV_<ns>-scheduler-locks` | 262144 | `LOCK` | two pods may look after things at once, and nothing is done twice |
+| Bucket | Its stream | Limit in bytes | Setting `THREETEARS_MESSAGING_NATS_..._BYTES` | What it is for | When it is full | When it was emptied |
+|---|---|---|---|---|---|---|
+| `<ns>-collections` | `KV_<ns>-collections` | 8388608 | `CACHE` | rows of the database that are read often | rows are read from the database | the same |
+| `<ns>-epoch-changes` | `KV_<ns>-epoch-changes` | 4194304 | `CHANGES` | tells every pod that who may do what was changed | a change is saved, and answered with an error | each pod reads rights from the database again |
+| `<ns>-messaging_proofs` | `KV_<ns>-messaging_proofs` | 2097152 | `PROOFS` | the proofs of a key that were used | no token is given until the oldest proofs go, within 3 minutes | no token is given for 65 seconds. Those given go on working |
+| `<ns>-messaging_codes` | `KV_<ns>-messaging_codes` | 1048576 | `CODES` | one-time codes that wait to be used | no code is made until the oldest go, within 20 minutes | a code that waited is no good: make another |
+| `<ns>-scheduler-locks` | `KV_<ns>-scheduler-locks` | 262144 | `LOCK` | which pod looks after things now | two pods may look after things at once, and nothing is done twice | the same |
+
+**The memory limit to give its account.** NATS sets the whole of each limit aside when it makes a stream, and a plain limit counts every
+replica:
+
+| Replicas | The buckets take | Set at least |
+|---|---|---|
+| 1 | 15.25 MiB | 16 MiB |
+| 3 | 45.75 MiB | 48 MiB |
+
+Allow 5 streams. A limit that is counted for each replica (a tiered one) is the first row's, whatever the replicas.
+
+**Its consumers** are all on `KV_<ns>-epoch-changes`: 5 for each pod, about 20 for half a minute after it starts, and close to 40 for as long
+after NATS itself was away. They are ephemeral, in memory, on one server, and need no acknowledgement. NATS removes one 30 seconds after
+its pod is gone. A limit on consumers has to leave room for 50 a pod.
+
+**An old proof cannot be used again after the proofs were emptied.** Each proof holds the time it was signed. The service refuses every
+proof signed before the bucket began, and up to 65 seconds after: a proof may be signed 60 seconds ahead of the service's clock, and 5 more
+are for the clocks of the service and of NATS. So whatever was used before is refused, whichever pod gets it.
+
+- **When it began** is the later of two times that NATS gives: when the bucket was made, and when its very first entry was written. The second
+  is needed when all servers of a cluster restart: NATS then brings the bucket back empty, and says it was made when it was made at first. Its
+  entries are numbered from 1 again, and that is how the service sees it. Entry 1 goes after 3 minutes, and by then every proof from
+  before is too old to be taken.
+- The service asks for it with every proof, after it wrote that proof down. Each pod writes a first entry when it starts and when NATS comes
+  back, so the 65 seconds run from then and not from the next agent's call.
+- That there was a bucket before is kept in the database, so only the very first start takes proofs at once. If any of this cannot be read, or
+  NATS does not answer, the proof is refused.
+
+**With three servers**, as measured:
+
+- One stops: nothing is lost, messages go on at once, and tokens are given again within a second.
+- Two stop: there is no quorum. Messages are still sent, delivered and read, from the database. For the first 10 to 20 seconds, until NATS
+  knows, they are slow: one took 21 seconds. Tokens that were given work, and claims are renewed. **No token and no code is given** (`try_again`), so an agent goes on for the ten minutes its token lasts. Pods that run stay ready. A
+  pod that starts now does not come up, and tries again.
+- Those two come back: the third still had everything, so each bucket is whole again by itself, and tokens are given within 3 to 15 seconds.
+- All three stop and come back: no message is lost, the buckets are empty, and tokens are given again after about 70 seconds.
+
+**Give each NATS server a small disk that outlives its restart** (`store_dir`), also when the buckets are in memory. NATS keeps there which
+servers belong together and which streams there are. When two of three came back with an empty disk, they sometimes never agreed again, and no
+bucket could be made until somebody mended NATS by hand.
 
 - `THREETEARS_MESSAGING_NATS_STORAGE` is `memory` or `file`, `THREETEARS_MESSAGING_NATS_REPLICAS` how many servers hold each. Both, and the
   limits, are for a bucket that is made. To change them later, delete its stream: a pod makes it again.
@@ -46,8 +86,20 @@ One pod, measured on a busy 24-core machine with PostgreSQL 16 and one NATS serv
 | and 5 messages a second, each read by its agent | 0.3 | 272 MiB |
 | and 20 a second | 0.85 | 284 MiB |
 
-Python uses one core, so a pod takes a little over 20 messages a second; add pods for more. At 20 a second most arrived within about 0.1 s,
-and one in twenty took 2 s. A start takes 3 seconds of one core. NATS held 10 KB with nobody there and 5.6 MB after two minutes of messages.
+Python uses one core, so a pod takes a little over 20 messages a second; add pods for more.
+
+**How long a message takes**, from the call to the other agent's stream, with two pods, 50 streams and 5 messages a second:
+
+| | Half within | 19 of 20 within |
+|---|---|---|
+| PostgreSQL | 0.04 s | 0.05 s |
+| YugabyteDB, one node | 0.06 s | 0.09 s |
+
+That is with a database that does not wait for its disk. A message is written three times before it is delivered, and each waits until the disk
+has it. On that machine, whose disk now and then took 3 to 7 seconds to say so, 1 message in 20 took over 2 s. So give the database a disk that
+answers quickly.
+
+A start takes 3 seconds of one core. NATS held 10 KB with nobody there and 5.6 MB after two minutes of messages.
 
 ## Without Kubernetes
 
