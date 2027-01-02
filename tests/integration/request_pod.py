@@ -26,6 +26,7 @@ from threetears.conversations.requests import (
     Address,
     Answerer,
     CollectionRequestStore,
+    ConversationRequest,
     ConversationRequestsCollection,
     DeliverySender,
     Inboxes,
@@ -78,6 +79,15 @@ class _Works(Inboxes):
     async def may_work(self, customer_id: UUID, inbox: Address, agent: Address) -> bool:
         return agent in self._works.get(inbox, ())
 
+    async def agents_of(self, customer_id: UUID, inbox: Address) -> Sequence[Address]:
+        return self._works.get(inbox, ())
+
+    async def may_send(self, request: ConversationRequest, inbox: Address) -> bool:
+        return True
+
+    async def holds_back(self, request: ConversationRequest, reader: Address) -> str | None:
+        return None
+
     async def is_gone(self, customer_id: UUID, agent: Address) -> bool:
         return agent in self.gone
 
@@ -86,7 +96,8 @@ async def serve(config: Mapping[str, Any]) -> None:
     """run the pod until it is killed.
 
     :param config: ``name``, ``database``, ``schema``, ``nats``, ``namespace``, ``customer``, ``look_every``,
-        ``confirm_within``, ``works`` (the agents of each inbox) and ``inbox_unread``
+        ``confirm_within``, ``works`` (the agents of each inbox) and ``inbox_unread`` (of
+        questions, and of plain messages)
     :ptype config: Mapping[str, Any]
     :return: nothing
     :rtype: None
@@ -126,6 +137,7 @@ async def serve(config: Mapping[str, Any]) -> None:
         worker=config["name"],
         confirm_within=timedelta(seconds=config["confirm_within"]),
         inbox_unread=config["inbox_unread"],
+        inbox_unread_messages=config["inbox_unread"],
     )
     broker.add_listener(sender)
     await registry.start_invalidation_listener(nats)
