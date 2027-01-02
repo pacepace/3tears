@@ -43,6 +43,9 @@ class _Stream:
     async def date_created(self) -> datetime:
         return self.created
 
+    async def first_message(self) -> tuple[int, datetime] | None:
+        return (self.messages[0].sequence, self.messages[0].stored) if self.messages else None
+
     async def purge_aged_removal_markers(
         self, *, before: datetime, from_sequence: int = 1, max_messages: int, apply: bool = True
     ) -> AgedMarkerPurge:
@@ -134,6 +137,19 @@ class TestAPass:
         await purger.run_pass()
         stream.messages = _stream(4).messages
         stream.created = _NOW - timedelta(minutes=5)
+
+        result = await purger.run_pass()
+
+        assert result.purged == 4
+        assert stream.pages[-1][0] == 1
+
+    async def test_a_stream_emptied_under_its_old_creation_time_is_walked_from_its_first_message(self) -> None:
+        stream, clock = _stream(5), [_NOW]
+        purger = RemovalMarkerPurger(stream, lease=None, clock=lambda: clock[0])
+        await purger.run_pass()
+        # every server restarted: the creation time stays, the numbers begin again
+        stream.messages = [_Message(n + 1, _NOW + timedelta(minutes=n), marker=True) for n in range(4)]
+        clock[0] = _NOW + timedelta(days=2)
 
         result = await purger.run_pass()
 

@@ -145,7 +145,9 @@ class ChangeLogState:
     :ivar bytes: the bytes held
     :ivar max_bytes: the byte bound, or ``None`` when unbounded
     :ivar incarnation: the stream's incarnation, minted when it was declared, so a sequence under one
-        incarnation is never compared with one under another
+        incarnation is never compared with one under another. It is kept with the stream's settings, so one case is NOT
+        told: a memory log whose servers ALL restarted is back empty under the incarnation it had, numbering from one
+        again, and a follower counts what it did not hear as known until the numbers pass its mark
     :ivar continues: for a restored log, the incarnation of the lost log it continues; ``None`` otherwise
     :ivar covered_from: the sequence of :attr:`continues` from which the restore's change notes cover every
         epoch, so a follower whose mark is at or past it misses nothing by walking the restored log;

@@ -109,6 +109,10 @@ key is revoked, its token runs out or another session takes over. Pods share not
 - **core, nats (security):** `ReplayGuard` refuses a proof used before when every server of a NATS cluster restarted. The bucket in memory came
   back empty with its first creation time, so for as long as such a proof was valid it was taken again. The guard now reads
   `NatsKvBucket.date_begun`, and writes an entry of its own when it binds and when NATS comes back.
+- **core, nats:** after every server of a NATS cluster restarted, a row changed by `l2_cas_mutate` reaches L3 again. The bucket in memory
+  came back empty with the creation time it had, so each later change was taken for an old one: reported as done, and never stored.
+  `RemovalMarkerPurger` notices the same restart and starts over (`NatsKvBucket.first_message`). Not covered: the epoch change log keeps its
+  incarnation through such a restart, so a follower does not notice a change whose broadcast it missed. Restart one server at a time.
 - **core, epoch:** `ReplayGuard(storage=, replicas=)` and `EpochChangeRetention(storage=)`, for NATS servers that give no memory. Memory
   stays the default. A `ChangeLogLike` of your own takes `storage`.
 

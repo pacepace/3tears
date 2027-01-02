@@ -1261,11 +1261,15 @@ class _InfoClient:
         return json.dumps(self._answer).encode()
 
 
+def _aged(created: datetime, **state: object) -> NatsKvBucket:
+    """a bucket over a stream of this age and state."""
+    client = _InfoClient({"created": created.isoformat(), "state": state})
+    return NatsKvBucket(kv=object(), full_name="ns-b", client=client, ttl=None)  # type: ignore[arg-type]
+
+
 async def _begun(created: datetime, **state: object) -> datetime:
     """what a bucket over a stream of this age and state says it began."""
-    client = _InfoClient({"created": created.isoformat(), "state": state})
-    bucket = NatsKvBucket(kv=object(), full_name="ns-b", client=client, ttl=None)  # type: ignore[arg-type]
-    return await bucket.date_begun()
+    return await _aged(created, **state).date_begun()
 
 
 class TestDateBegun:
@@ -1294,6 +1298,13 @@ class TestDateBegun:
         before = datetime.now(UTC)
         began = await _begun(self._CREATED, messages=0, first_seq=0, last_seq=0, first_ts="0001-01-01T00:00:00Z")
         assert began >= before
+
+    @pytest.mark.asyncio
+    async def test_the_first_message_is_its_number_and_its_time(self) -> None:
+        bucket = _aged(self._CREATED, messages=2, first_seq=3, last_seq=4, first_ts=self._LATER.isoformat())
+        assert await bucket.first_message() == (3, self._LATER)
+        emptied = _aged(self._CREATED, messages=0, first_seq=5, last_seq=4, first_ts="0001-01-01T00:00:00Z")
+        assert await emptied.first_message() is None
 
     @pytest.mark.asyncio
     async def test_an_answer_without_times_is_an_error(self) -> None:

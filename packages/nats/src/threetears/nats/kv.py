@@ -3073,6 +3073,28 @@ class NatsKvBucket:
         :rtype: datetime
         :raises KvError: on transport failure, or when the server's answer holds no such times
         """
+        created, first_sequence, first_at = await self._stream_life()
+        if first_sequence > 1:
+            return created
+        return datetime.now(UTC) if first_at is None else max(created, first_at)
+
+    async def first_message(self) -> tuple[int, datetime] | None:
+        """the sequence and the time of the oldest message the bucket holds, read fresh from the server.
+
+        :return: both, or ``None`` when it holds none
+        :rtype: tuple[int, datetime] | None
+        :raises KvError: on transport failure, or when the server's answer holds no such times
+        """
+        _, sequence, at = await self._stream_life()
+        return None if at is None else (sequence, at)
+
+    async def _stream_life(self) -> tuple[datetime, int, datetime | None]:
+        """when the stream was created, and its first message, by one request.
+
+        :return: the creation time, the first sequence, and that message's time; no time when the stream holds nothing
+        :rtype: tuple[datetime, int, datetime | None]
+        :raises KvError: on transport failure, or when the server's answer holds no such times
+        """
         stream = kv_stream_name(self._full_name)
 
         async def ask() -> dict[str, Any]:
@@ -3089,11 +3111,8 @@ class NatsKvBucket:
         info = await self._run_op(ask, passthrough=(), failure=f"KV stream info failed: bucket={self._full_name}")
         try:
             created, state = datetime.fromisoformat(info["created"]), info["state"]
-            if state["first_seq"] > 1:
-                return created
-            if state["messages"] == 0:
-                return datetime.now(UTC)
-            return max(created, datetime.fromisoformat(state["first_ts"]))
+            first_at = datetime.fromisoformat(state["first_ts"]) if state["messages"] else None
+            return created, int(state["first_seq"]), first_at
         except (KeyError, TypeError, ValueError) as exc:
             raise KvError(f"KV stream info carries no times: bucket={self._full_name}") from exc
 

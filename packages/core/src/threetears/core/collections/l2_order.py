@@ -14,7 +14,10 @@ The fence is the pair ``(epoch, revision)``, stored in two columns of the row it
 - ``epoch`` is the creation time of the stream that revision belongs to. A wiped bucket is
   recreated with its sequence back at 1, so a revision alone would order every write after a
   broker restart below every write before it and refuse them all. The creation time moves forward
-  on every recreation, which is what makes the pair monotonic across incarnations.
+  on every recreation, which is what makes the pair monotonic across incarnations. One case it does
+  not tell: a memory bucket whose servers ALL restarted is back empty under its old creation time.
+  A swap refused then, which L2 still holds, is stored one revision above the order in its way
+  (``BaseCollection._persist_over_an_earlier_life``).
 
 An L3 write carrying an order lands only over a row whose stored order is strictly older. A row
 with a newer-or-equal stored order is left alone, and that is not an error: the newer value is

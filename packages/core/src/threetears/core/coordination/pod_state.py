@@ -287,7 +287,8 @@ class PodStateBucket:
         return gone
 
     async def date_created(self) -> datetime:
-        """when the pod-state bucket was created.
+        """when the pod-state bucket was created. Nothing decides by it, so that a bucket emptied by a restart of
+        every NATS server keeps its creation time does no harm here.
 
         :return: the time
         :rtype: datetime

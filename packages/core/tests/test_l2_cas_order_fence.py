@@ -406,6 +406,98 @@ class TestARecreatedBucketIsAdmitted:
         )
 
 
+async def _emptied(nats: _Nats) -> None:
+    """every server restarted: the bucket is back empty, under the creation time it had."""
+    bucket = await _bucket(nats)
+    bucket.wipe(date_created=await bucket.date_created())
+
+
+class TestABucketEmptiedUnderItsOldCreationTime:
+    """its revisions begin again below those L3 holds, under the same epoch."""
+
+    @pytest.mark.asyncio
+    async def test_every_swap_reaches_l3_and_outlives_the_next_loss_of_l2(self) -> None:
+        nats, store = _Nats(), _Store()
+        coll, _ = _replica(_Synchronous, nats, store)
+        for _ in range(5):
+            await coll.l2_cas_mutate(_ID, _increment)
+        for expected in range(6, 20, 2):
+            await _emptied(nats)
+            for count in (expected, expected + 1):
+                await coll.l2_cas_mutate(_ID, _increment)
+                assert store.rows[_ID]["count"] == count
+
+    @pytest.mark.asyncio
+    async def test_a_flushed_swap_reaches_l3(self) -> None:
+        nats, store, buffer = _Nats(), _Store(), WriteBuffer()
+        coll, registry = _replica(_WriteBehind, nats, store, buffer=buffer)
+        for _ in range(5):
+            await coll.l2_cas_mutate(_ID, _increment)
+        await flush_pending(buffer, registry)
+        await _emptied(nats)
+        await coll.l2_cas_mutate(_ID, _increment)
+        await flush_pending(buffer, registry)
+        assert store.rows[_ID]["count"] == 6
+
+    @pytest.mark.asyncio
+    async def test_of_two_swaps_after_it_the_later_stays(self) -> None:
+        nats, store = _Nats(), _Store()
+        first, _ = _replica(_Synchronous, nats, store)
+        second, _ = _replica(_Synchronous, nats, store)
+        for member in "abc":
+            await first.l2_cas_mutate(_ID, _add(member))
+        await _emptied(nats)
+        await _reverse_delivery(first, second, store, _add("x"), _add("y"))
+        assert _members(store.rows[_ID]) == ["a", "b", "c", "x", "y"]
+
+    @pytest.mark.asyncio
+    async def test_a_persist_from_before_it_does_not_pass_for_the_swap_that_has_its_revision_now(self) -> None:
+        nats, store = _Nats(), _Store()
+        first, _ = _replica(_Synchronous, nats, store)
+        second, _ = _replica(_Synchronous, nats, store)
+        release = store.hold_next_write()
+        late = asyncio.create_task(first.l2_cas_mutate(_ID, _add("lost")))
+        await store.held.wait()
+        await _emptied(nats)
+        await second.l2_cas_mutate(_ID, _add("kept"))
+        release.set()
+        await late
+        assert _members(store.rows[_ID]) == ["kept"]
+
+    @pytest.mark.asyncio
+    async def test_a_persist_into_a_bucket_created_again_does_not_pass_for_its_swap(self) -> None:
+        nats, store = _Nats(), _Store()
+        first, _ = _replica(_Synchronous, nats, store)
+        second, _ = _replica(_Synchronous, nats, store)
+        release = store.hold_next_write()
+        late = asyncio.create_task(first.l2_cas_mutate(_ID, _add("lost")))
+        await store.held.wait()
+        (await _bucket(nats)).wipe()
+        await second.l2_cas_mutate(_ID, _add("kept"))
+        release.set()
+        await late
+        assert _members(store.rows[_ID]) == ["kept"]
+
+    @pytest.mark.asyncio
+    async def test_a_persist_sent_again_after_it_landed_leaves_its_order(self) -> None:
+        nats, store = _Nats(), _Store()
+        coll, _ = _replica(_Synchronous, nats, store)
+        await coll.l2_cas_mutate(_ID, _add("x"))
+        landed = dict(store.rows[_ID])
+        assert await coll.persist_to_store(dict(landed)) == 0
+        assert store.rows[_ID] == landed
+
+    @pytest.mark.asyncio
+    async def test_the_write_buffer_keeps_the_later_change(self) -> None:
+        buffer, epoch = WriteBuffer(), datetime(2026, 9, 26, tzinfo=UTC)
+        before = {"id": _ID, "members": '["x"]', "date_updated": epoch + timedelta(seconds=1)}
+        after = {"id": _ID, "members": '["x", "y"]', "date_updated": epoch + timedelta(seconds=2)}
+        await buffer.add(_TABLE, _ID, with_l2_order(before, L2Order(epoch, 9)))
+        await buffer.add(_TABLE, _ID, with_l2_order(after, L2Order(epoch, 1)))
+        (pending,) = await buffer.drain()
+        assert pending.data["members"] == '["x", "y"]'
+
+
 class TestWhatCannotBeFencedIsRefused:
     @pytest.mark.asyncio
     async def test_a_three_tier_collection_without_the_order_columns_is_refused_before_l2(self) -> None:
