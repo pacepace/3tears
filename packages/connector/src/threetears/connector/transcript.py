@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
-__all__ = ["Seen", "Transcript"]
+__all__ = ["Transcript"]
 
 #: what the record says when a person stops a turn
 _STOPPED: Final[bytes] = b"[Request interrupted by user"
@@ -94,7 +94,7 @@ class Transcript:
             try:
                 entry = json.loads(line)
             except ValueError:
-                continue
+                continue  # NOSILENT: the record is another program's, and a line that is not JSON says nothing to us
             stopped = stopped or _is_stop(entry)
             # in the queue it is not in front of the model yet
             if entry.get("type") in ("user", "attachment") and entry.get("isSidechain") is not True:

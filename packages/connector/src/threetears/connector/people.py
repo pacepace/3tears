@@ -93,7 +93,8 @@ class People:
         :return: nothing
         :rtype: None
         """
-        shutil.rmtree(self._folder, ignore_errors=True)
+        if self._folder.exists():  # and when it cannot go, that is an error: a key that is still there is not "gone"
+            shutil.rmtree(self._folder)
 
     def about(self) -> dict[str, Any]:
         """who is signed in here.

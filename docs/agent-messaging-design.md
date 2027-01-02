@@ -417,6 +417,13 @@ the command that starts a session. From its documentation, January 2027:
 | The session starts, or a person types | `SessionStart`, `UserPromptSubmit` | adds what came while it was away |
 
 - A hook may add 10,000 characters. A longer message is announced, and the agent reads it with the `inbox` tool.
+- **Built as `packages/connector`, 2027-01-02**, and tried in real sessions of 2.1.358: twenty messages with nobody helping, each waking in under 0.1
+  seconds. What those sessions taught:
+  - The MCP server process is the connector. The Claude Code process id is what it and the hooks have in common.
+  - `UserPromptSubmit` starts a waiting hook too. After Esc no other hook runs, and the session could not be woken again.
+  - Esc fires no hook. It is read from the session's record.
+  - A headless run does not end while a hook waits, so it never gets one.
+  - At `Stop` a hook adds context and does not block: a block is shown to the person as a problem.
 - **`asyncRewake` wakes an idle session.** Tested on 2027-01-01 on Claude Code 2.1.358, in a real interactive session: in one
   to two seconds, again after the next turn, and before any first turn when `SessionStart` starts it. A half-typed draft
   stays in the box. The hook ends with the session. Not tried yet: past its `timeout`, and across a change of account.
@@ -531,7 +538,7 @@ rule has a place in the build plan and a test.
 | `channels` | Presence rows can describe an agent's session, not only a web socket |
 | `iam` | The one-time code that adds an agent, and a list of trusted issuers whose keys are fetched over HTTPS. Key proof and tokens made out to one service are there already. |
 | `agent-acl` | Nothing now. The service declares its own namespace type, actions and roles. Cross-customer grants later. |
-| `mcp` | The channel bridge becomes the connector |
+| `mcp` | The channel bridge stays. What it shares with the connector (`packages/connector`, **built in step 7**) is in `interfaces` |
 | `packages/messaging`, new | The service: wiring, the directory, sessions' claims, the rules in section 6.3, the page |
 | `services/messaging` | The Dockerfile and deployment files |
 

@@ -167,7 +167,7 @@ class Link:
             async with asyncio.timeout(seconds):
                 await self._again.wait()
         except TimeoutError:
-            return
+            return  # NOSILENT: the time is what was waited for
         finally:
             self._again.clear()
 

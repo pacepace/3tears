@@ -103,7 +103,7 @@ def run(tmp_path: Path) -> Run:
         at, answers = Driven(tmp_path), Answers()
         service = Service("http://localhost", new_holder_key(), transport=httpx.MockTransport(answers))
         link = Link(AgentRecord.of("http://localhost", AGENT), service, at.session)
-        beside = Beside(at, answers, link, Tools(link))
+        beside = Beside(at, answers, link, Tools(link, lost_after=0.1))
         running = asyncio.create_task(link.run())
         try:
             await beside.until(lambda: link.state is LinkState.CONNECTED)
@@ -131,9 +131,7 @@ async def test_a_question_is_stored_and_said_to_be_no_more_than_that(run: Run) -
     await run(body)
 
 
-async def test_what_cannot_be_sent_now_is_kept_and_sent_once(run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("threetears.connector.tools._LOST", 0.1)
-
+async def test_what_cannot_be_sent_now_is_kept_and_sent_once(run: Run) -> None:
     async def body(one: Beside) -> None:
         one.answers.down = True
         said = await one.does("send", to="bob/helper", kind="question", text="which port?")
@@ -271,7 +269,7 @@ async def test_the_server_speaks_mcp() -> None:
     server = McpStdio("messages", INSTRUCTIONS, TOOLS, call, met=met.append)
     meta = {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}
     await server.handle({"id": 0, "method": "server/discover", "params": meta}, write)
-    hello = {"protocolVersion": "2025-11-25", "clientInfo": {"name": "claude-code"}}
+    hello = {"protocolVersion": "2025-11-25", "clientInfo": {"name": "Claude Code"}}
     await server.handle({"id": 1, "method": "initialize", "params": hello}, write)
     await server.handle({"method": "notifications/initialized"}, write)
     await server.handle({"id": 2, "method": "tools/list"}, write)
@@ -281,7 +279,7 @@ async def test_the_server_speaks_mcp() -> None:
     assert sent[1]["result"]["protocolVersion"] == "2025-11-25"
     assert [one["name"] for one in sent[2]["result"]["tools"]] == [one["name"] for one in TOOLS]
     assert sent[3]["result"] == {"content": [{"type": "text", "text": "inbox {'id': 'a'}"}], "isError": False}
-    assert met == [{"name": "claude-code"}]
+    assert met == [{"name": "Claude Code"}]
 
 
 def _joined(places: Places, name: str, agent_id: str) -> AgentRecord:

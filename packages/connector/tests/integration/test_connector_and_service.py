@@ -165,7 +165,7 @@ async def _session(machine: Machine, folder: Path, **environ: str) -> AsyncItera
     )
     session = Session(machine, folder, process)
     session.record.touch()
-    await session.asks("initialize", protocolVersion="2025-11-25", clientInfo={"name": "claude-code", "version": "2"})
+    await session.asks("initialize", protocolVersion="2025-11-25", clientInfo={"name": "Claude Code", "version": "2"})
     try:
         yield session
     finally:

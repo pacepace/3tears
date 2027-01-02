@@ -3,13 +3,18 @@
     python -I -S hook.py hook     a step: answers at once, or not at all
     python -I -S hook.py wait     the waiting hook: stays until there is something to wake the session for, and exits 2 with it
 
-Copied into the plugin and run by itself, so it imports three built-in modules and nothing else: it runs at every step, and an
+Copied into the plugin and run by itself, so it imports the little it needs and nothing else: it runs at every step, and an
 import costs more than all it does. Whatever goes wrong here exits 0 and prints nothing. A message waits; Claude never does.
 """
 
-import _socket
+from __future__ import annotations
+
 import os
+import socket
 import sys
+from time import monotonic, sleep
+
+__all__ = ["main"]
 
 #: how long a step may take in all before it goes on without us, in seconds
 _STEP = 1.0
@@ -26,13 +31,13 @@ def _parent() -> str:
     return os.environ.get("CLAUDE_PID") or str(os.getppid())
 
 
-def _connect(pid: str) -> _socket.socket:
+def _connect(pid: str) -> socket.socket:
     """a connection to the connector beside a Claude Code process.
 
     :param pid: that process
     :ptype pid: str
     :return: the connection
-    :rtype: _socket.socket
+    :rtype: socket.socket
     :raises OSError: when none listens, or the directory is not this user's own
     """
     # as places.py makes it; held to its owner here
@@ -40,7 +45,7 @@ def _connect(pid: str) -> _socket.socket:
     found = os.lstat(folder)
     if found.st_uid != os.getuid() or found.st_mode & 0o077:
         raise OSError("not ours")
-    made = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    made = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     made.settimeout(_STEP)
     made.connect(f"{folder}/{int(pid)}.sock")
     return made
@@ -99,8 +104,6 @@ def _wait(pid: str, said: bytes) -> bytes:
     :return: what to wake it with; empty for nothing
     :rtype: bytes
     """
-    from time import monotonic, sleep
-
     gone = monotonic()
     while monotonic() - gone < _ABSENT and _alive(pid):
         began = monotonic()

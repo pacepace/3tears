@@ -351,5 +351,5 @@ def moment(said: str | None) -> float | None:
     try:
         found = datetime.fromisoformat(said)
     except ValueError:
-        return None
+        return None  # NOSILENT: what the return says: it is no time
     return (found if found.tzinfo is not None else found.replace(tzinfo=UTC)).timestamp()

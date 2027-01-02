@@ -17,7 +17,7 @@ from typing import Any, Final
 from threetears.connector.places import ConnectorError, Places
 from threetears.connector.program import SERVER_NAME
 
-__all__ = ["PLUGIN", "hooks_for", "install_plugin", "program_path", "server_for", "uninstall_plugin", "write_plugin"]
+__all__ = ["PLUGIN", "install_plugin", "program_path", "uninstall_plugin", "write_plugin"]
 
 #: the plugin's name, and its marketplace's
 PLUGIN: Final[str] = "3tears"
@@ -44,7 +44,7 @@ def program_path() -> Path:
     return here
 
 
-def server_for(program: Path) -> dict[str, Any]:
+def _server_for(program: Path) -> dict[str, Any]:
     """the tools' server, as an MCP configuration names it.
 
     :param program: this program
@@ -55,7 +55,7 @@ def server_for(program: Path) -> dict[str, Any]:
     return {"mcpServers": {SERVER_NAME: {"command": str(program), "args": ["mcp"]}}}
 
 
-def hooks_for(hook: str) -> dict[str, Any]:
+def _hooks_for(hook: str) -> dict[str, Any]:
     """the hooks, as Claude Code's settings and a plugin have them.
 
     :param hook: ``hook.py`` as the command names it, quoted
@@ -89,7 +89,8 @@ def write_plugin(places: Places, program: Path) -> Path:
     :rtype: Path
     """
     market = places.home / "plugin"
-    shutil.rmtree(market, ignore_errors=True)
+    if market.exists():
+        shutil.rmtree(market)
     plugin = market / PLUGIN
     about = {
         "name": PLUGIN,
@@ -103,8 +104,8 @@ def write_plugin(places: Places, program: Path) -> Path:
             "plugins": [about | {"source": f"./{PLUGIN}"}],
         },
         plugin / ".claude-plugin" / "plugin.json": about,
-        plugin / ".mcp.json": server_for(program),
-        plugin / "hooks" / "hooks.json": hooks_for('"${CLAUDE_PLUGIN_ROOT}/hook.py"'),
+        plugin / ".mcp.json": _server_for(program),
+        plugin / "hooks" / "hooks.json": _hooks_for('"${CLAUDE_PLUGIN_ROOT}/hook.py"'),
     }
     for path, said in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -157,4 +158,5 @@ def uninstall_plugin(places: Places) -> None:
     """
     _claude("plugin", "uninstall", f"{PLUGIN}@{PLUGIN}")
     _claude("plugin", "marketplace", "remove", PLUGIN)
-    shutil.rmtree(places.home / "plugin", ignore_errors=True)
+    if (places.home / "plugin").exists():
+        shutil.rmtree(places.home / "plugin")

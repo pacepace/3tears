@@ -59,7 +59,7 @@ def lifts_at(said: str, now: datetime) -> datetime | None:
             when = when.replace(month=_MONTHS.index(found["month"].lower()) + 1, day=int(found["day"]))
             when = when if when > here - timedelta(days=180) else when.replace(year=when.year + 1)
     except ValueError:
-        return None
+        return None  # NOSILENT: "99pm" is no time, and the caller waits by its own clock then
     if not found["month"] and when <= here:
         when += timedelta(days=1)
     return when.astimezone(UTC)

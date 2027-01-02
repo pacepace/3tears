@@ -169,17 +169,22 @@ TOOLS: Final[tuple[dict[str, Any], ...]] = (
 class Tools:
     """runs the tools."""
 
-    def __init__(self, link: Link, *, warning: Callable[[], str | None] = lambda: None) -> None:
+    def __init__(
+        self, link: Link, *, warning: Callable[[], str | None] = lambda: None, lost_after: float = _LOST
+    ) -> None:
         """act as an agent.
 
         :param link: its connection
         :ptype link: Link
         :param warning: what the agent has to know about this session, as that its hooks are silent; ``None`` for nothing
         :ptype warning: Callable[[], str | None]
+        :param lost_after: how long a send whose reply was lost is tried again before the agent is told, in seconds
+        :ptype lost_after: float
         """
         self._link = link
         self._session: Session = link.session
         self._warning = warning
+        self._lost_after = lost_after
         self._runs: dict[str, Callable[..., Awaitable[str]]] = {
             "contacts": self._contacts,
             "send": self._send,
@@ -329,13 +334,13 @@ class Tools:
         :rtype: dict[str, Any] | None
         :raises Refused: when it is refused
         """
-        until = time.monotonic() + _LOST
+        until = time.monotonic() + self._lost_after
         while True:
             wait = 1.0
             try:
                 return await self._link.service.call("POST", "/v1/messages", body)
             except NotReached:
-                pass
+                pass  # NOSILENT: tried again below, and told to the agent when the time is up
             except Refused as refused:
                 if refused.code in ("conversation_closed", "no_such_conversation") and body.pop(
                     "conversation_id", None
