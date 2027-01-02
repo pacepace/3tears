@@ -136,7 +136,8 @@ Not tried yet: across an account change.
   at their inboxes. To read an event is to have received it.
 - **A person signs in by a key of each machine**, as an agent does, so the first deployment needs no sign-in service. An administrator
   makes no code for somebody who has a working key, or they could become them unseen. Revoking a key ends the codes made before. A token
-  got for a person's key is for no agent to act by. The service does not start when nothing would keep its audit record.
+  got for a person's key is for no agent to act by. The audit record is in the service's own database, in the act's own
+  transaction where it has one. All of NATS may be lost at any time, and no one way to run NATS or the database is assumed.
 - **Messages are kept 90 days after they settle**, then the words go and the record stays. The period is a setting.
 - **Small installs wait.** The request tables do not run on SQLite as written, and key proof needs NATS. Not part of this step.
 

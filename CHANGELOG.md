@@ -93,9 +93,13 @@ key is revoked, its token runs out or another session takes over. Pods share not
 `docs/messaging-api.md` has every call and setting, and `services/messaging` the image and an example deployment.
 
 - `PersonKeys` proves people as `AgentKeys` proves agents. `python -m threetears.messaging person-code` prints the first code.
-- The service does not start without an audit stream, unless `THREETEARS_MESSAGING_AUDIT` is `off`. Its `migrate` declares one.
-- **agent-audit:** `ensure_audit_stream` declares the audit stream without running a persister.
-- **nats:** `NatsClient.jetstream_stream_exists`.
+- Who did what is recorded in `audit_events`, in the service's own schema and in the act's own transaction where it has one. It is kept
+  90 days, and so are the words of a settled message (`THREETEARS_MESSAGING_AUDIT_DAYS`, `_KEEP_DAYS`).
+- NATS may lose everything while it runs. What it keeps there is bounded, and `services/messaging/README.md` lists it.
+- **conversations:** `RequestBroker.forget_words` takes away the words of requests that settled long ago, and leaves who and when.
+  `ConversationRequest.date_words_gone` says when. A `RequestStore` of your own needs `forget_words` only if you call it.
+- **core, epoch:** `ReplayGuard(storage=, replicas=)` and `EpochChangeRetention(storage=)`, for NATS servers that give no memory. Memory
+  stays the default. A `ChangeLogLike` of your own takes `storage`.
 
 **Consumers:** nothing changes for who uses the package without the extra.
 
