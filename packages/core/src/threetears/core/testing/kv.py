@@ -633,6 +633,7 @@ class FakeKvBucket:
         heartbeat: timedelta = DEFAULT_KEY_WATCH_HEARTBEAT,
         retry: timedelta = DEFAULT_KEY_WATCH_RETRY,
         token_wildcards: bool = False,
+        on_open: Callable[[], None] | None = None,
     ) -> AsyncGenerator[KvKeyUpdate]:
         """the key's latest message, then every later write or delete of it, until iteration stops.
 
@@ -646,6 +647,8 @@ class FakeKvBucket:
         :ptype heartbeat: timedelta
         :param retry: accepted for signature parity; unused
         :ptype retry: timedelta
+        :param on_open: called once the watch is registered
+        :ptype on_open: Callable[[], None] | None
         :return: the key's messages, in order
         :rtype: AsyncGenerator[KvKeyUpdate]
         :raises ValueError: when ``key`` is empty or not literal, as the real watch refuses it
@@ -659,6 +662,8 @@ class FakeKvBucket:
         # registered and read with no await between, so no write can fall between the two.
         self._key_watchers = with_entry(self._key_watchers, key, (*self._key_watchers.get(key, ()), queue))
         try:
+            if on_open is not None:
+                on_open()
             latest = self._latest_message(key)
             if latest is not None:
                 yield latest
@@ -1912,11 +1917,13 @@ class FakeChangeLog:
         if not self._present:
             raise KvBucketNotFoundError(f"change log {self._bucket} is absent", bucket=self._bucket)
 
-    async def watch(self, key: str) -> AsyncGenerator[KvKeyUpdate]:
+    async def watch(self, key: str, *, on_open: Callable[[], None] | None = None) -> AsyncGenerator[KvKeyUpdate]:
         """the newest record under ``key``, then every later one.
 
         :param key: the key
         :ptype key: str
+        :param on_open: called once the watch is registered
+        :ptype on_open: Callable[[], None] | None
         :return: the records as key updates
         :rtype: AsyncGenerator[KvKeyUpdate]
         """
@@ -1924,6 +1931,8 @@ class FakeChangeLog:
         queue: asyncio.Queue[KvKeyUpdate] = asyncio.Queue()
         self._watchers = with_entry(self._watchers, key, (*self._watchers.get(key, ()), queue))
         try:
+            if on_open is not None:
+                on_open()
             latest = await self.last(key) if self._present else None
             if latest is not None:
                 yield KvKeyUpdate(key=key, value=latest.value, revision=latest.seq)

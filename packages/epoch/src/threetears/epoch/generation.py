@@ -785,6 +785,8 @@ class _ChangeLogReading:
         self._refused: Mapping[str, tuple[ChangeLogKeyRefusedError, str | None]] = EMPTY
         self._absent_log_poll = absent_log_poll
         self._epoch_run_gap = epoch_run_gap
+        # the keys of each watched table whose consumer NATS took, since its watch was last started
+        self._open: HashedMap[str, frozenset[str]] = hashed_map()
 
     def _table_tenants(self, pod: PodTenants, table_name: str) -> tuple[str, ...]:
         """the tenants this pod reads ``table_name`` under, by the table's declared tenancy.
@@ -1384,6 +1386,7 @@ class _ChangeLogReading:
         :raises GenerationUnavailableError: when the log cannot be read or watched
         :raises KvError: when the connection closes, so nothing can ever be delivered again
         """
+        self._open = self._open.set(table_name, frozenset())
         await self._until_declared(table_name)
         async with aclosing(self._watch_keys(table_name)) as updates:
             async for update in updates:
@@ -1391,6 +1394,30 @@ class _ChangeLogReading:
                 # one under a new one, and a push read against the old would look already applied
                 now = await self._state()
                 yield None if now is None else _token(now.incarnation, update.revision)
+
+    def watch_open(self, table_name: str) -> bool:
+        """whether the running watch of ``table_name`` had a consumer the server took, on every key it reads: a later
+        epoch would be pushed. A watch never raises for a consumer NATS refuses, so only this tells.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: ``True`` once each key's watch was open since :meth:`watch` was last called
+        :rtype: bool
+        """
+        opened: frozenset[str] = self._open.get(table_name, frozenset())
+        return opened.issuperset(self._keys(table_name))
+
+    def _opened(self, table_name: str, key: str) -> None:
+        """note that the watch of one key of a table has its consumer.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param key: the key
+        :ptype key: str
+        :return: nothing
+        :rtype: None
+        """
+        self._open = self._open.set(table_name, self._open.get(table_name, frozenset()) | {key})
 
     async def _until_declared(self, table_name: str) -> None:
         """return once the broker holds the change log, looking again every ``absent_log_poll`` while it is absent.
@@ -1442,14 +1469,16 @@ class _ChangeLogReading:
         """
         keys = self._keys(table_name)
         if len(keys) == 1:
-            async with aclosing(self._log().watch(keys[0])) as updates:
+            async with aclosing(
+                self._log().watch(keys[0], on_open=partial(self._opened, table_name, keys[0]))
+            ) as updates:
                 async for update in updates:
                     yield update
             return
         queue: asyncio.Queue[KvKeyUpdate] = asyncio.Queue()
 
         async def pump(key: str) -> None:
-            async with aclosing(self._log().watch(key)) as updates:
+            async with aclosing(self._log().watch(key, on_open=partial(self._opened, table_name, key))) as updates:
                 async for update in updates:
                     await queue.put(update)
 

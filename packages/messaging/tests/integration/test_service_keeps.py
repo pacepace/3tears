@@ -7,8 +7,10 @@ all of them restart.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -241,3 +243,44 @@ async def test_all_of_nats_may_be_emptied_while_it_runs(service: Service) -> Non
     # the last of them is made again by the next code
     await service.says("person-code", f"{service.administrator}", "--customer", f"{service.customer}")
     await _until(back)
+
+
+#: how long a pod may take from its start until it is ready, its imports included, on a machine that does much else
+_READY_WITHIN = 20
+
+
+async def test_a_pod_started_before_any_customer_is_ready_and_serves_the_first(
+    db_container: str, nats_container: str, tmp_path: Path
+) -> None:
+    async with running_service(db_container, nats_container, tmp_path, customer_added=False) as new:
+        began = time.monotonic()
+        await new.start()
+        assert time.monotonic() - began < _READY_WITHIN
+        await new.start()
+        await new.add_customer()
+        _, asks, helps = await _pair(new)
+        async with helps.stream() as events:
+            await event(events, "hello")
+            sent = await asks.sends(helps.name, "the first")
+            assert (await event(events, "delivery"))["message_id"] == sent
+
+
+async def test_a_pod_started_after_nats_was_emptied_is_ready_and_follows_rights(service: Service) -> None:
+    """nothing is written between the two: the new pod finds no buckets, or empty ones, and begins from there."""
+    owner, asks, _ = await _pair(service)
+    other = await service.person()
+    # signed in before: for about a minute after it no proof is taken
+    theirs = await other.agent("theirs")
+    let = {"who": other.name, "on": asks.name}
+    await _streams(service, emptied=True)
+    began = time.monotonic()
+    new = await service.start()
+    assert time.monotonic() - began < _READY_WITHIN
+    theirs.pod = new
+    for _ in range(3):
+        await owner.does("POST", "/v1/access", let | {"role": "MessageSender"})
+        await theirs.sends(asks.name, "let in")
+        await owner.does("POST", "/v1/access/remove", let)
+        refused = await theirs.call("POST", "/v1/messages", {"from": theirs.name, "to": asks.name, "text": "again"})
+        assert refused.status_code == 403, refused.text
+    await new.ready()

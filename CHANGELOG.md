@@ -113,6 +113,10 @@ key is revoked, its token runs out or another session takes over. Pods share not
   came back empty with the creation time it had, so each later change was taken for an old one: reported as done, and never stored.
   `RemovalMarkerPurger` notices the same restart and starts over (`NatsKvBucket.first_message`). Not covered: the epoch change log keeps its
   incarnation through such a restart, so a follower does not notice a change whose broadcast it missed. Restart one server at a time.
+- **epoch:** a follower of tables nobody wrote yet, or whose change log NATS lost, is healthy once it read that the log holds nothing of them
+  and NATS took its watches. `TableFollower.healthy` waited for a first write, so a new pod was never ready. A first read that fails is
+  tried again after seconds, not hours. **messaging:** the service makes its change log when it starts. A `ChangeLogLike` of your own takes
+  `on_open` in `watch`.
 - **core, epoch:** `ReplayGuard(storage=, replicas=)` and `EpochChangeRetention(storage=)`, for NATS servers that give no memory. Memory
   stays the default. A `ChangeLogLike` of your own takes `storage`.
 

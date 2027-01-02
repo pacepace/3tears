@@ -280,13 +280,16 @@ async def test_servers_may_stop_one_or_two_or_all_and_no_message_is_lost(db_cont
                         await asyncio.sleep(0.5)
                 assert all(status != 200 for status, _ in answers)
                 await talk.arrive(await sending, 60)
+                # a pod that starts now finds the log of changes empty, under the name it had, and begins from there
+                async with asyncio.timeout(40):
+                    await service.start()
                 renewing = asyncio.create_task(_renewed(asks, helps))
                 try:
                     await _until_tokens(asks, 150)
                 finally:
                     renewing.cancel()
                 await talk.arrive(await talk.sends(5), 30)
-                await _made_on_three(cluster, everything)
+                await _made_on_three(cluster, everything, pods=3)
                 assert talk.read == talk.sent
             finally:
                 reading.cancel()
@@ -313,7 +316,7 @@ async def _holds_proofs(cluster: _Cluster, credentials: Path) -> bool:
     return False
 
 
-async def _made_on_three(cluster: _Cluster, credentials: Path) -> dict[str, str]:
+async def _made_on_three(cluster: _Cluster, credentials: Path, *, pods: int = 2) -> dict[str, str]:
     """every stream there is: the five buckets, in memory on all three, with their limits; who leads each.
 
     Only the changes have consumers, no more for each pod than ``services/messaging/README.md`` says.
@@ -334,7 +337,7 @@ async def _made_on_three(cluster: _Cluster, credentials: Path) -> dict[str, str]
         }
         for name, info in found.items():
             assert (info.config.num_replicas, info.config.storage) == (3, StorageType.MEMORY)
-            most = 2 * _CONSUMERS if name == BUCKETS[Bucket.CHANGES].name else 0
+            most = pods * _CONSUMERS if name == BUCKETS[Bucket.CHANGES].name else 0
             assert consumers[info.config.name] <= most
         return {name: str(info.cluster.leader) for name, info in found.items()}
 

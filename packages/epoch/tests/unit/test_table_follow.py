@@ -8,13 +8,24 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 from datetime import timedelta
 from typing import Any
 
 import pytest
 
 from threetears.core.collections import CollectionRegistry
-from threetears.epoch import TableFollower, follow_tables, table_follow
+from threetears.core.testing.kv import FakeChangeLog, FakeNatsClient
+from threetears.epoch import (
+    EpochGenerationReader,
+    EpochGenerationSource,
+    TableFollower,
+    follow_tables,
+    table_follow,
+)
+from threetears.nats import KvError
+from threetears.nats.kv_watch import KvKeyUpdate
 
 #: any tables: the follower knows nothing about what they hold
 _TABLES = ("concepts", "playbook_entries", "groups")
@@ -22,8 +33,6 @@ _TABLES = ("concepts", "playbook_entries", "groups")
 
 async def _listening_registry() -> CollectionRegistry:
     """a registry whose invalidation listener runs, as a follower requires."""
-    from threetears.core.testing.kv import FakeNatsClient
-
     bus = FakeNatsClient()
     registry = CollectionRegistry()
     registry.configure(l2_client=bus, kv_key_scope="pod")
@@ -147,15 +156,108 @@ async def test_a_watch_on_a_key_never_written_is_watching_but_not_yet_healthy() 
 
 async def test_a_watch_on_a_change_log_not_yet_declared_is_watching_and_does_not_fail() -> None:
     """a pod starts before any write declares the log: that is a table with no epoch yet, not a failed watch."""
-    from threetears.core.testing.kv import FakeNatsClient
-    from threetears.epoch import EpochGenerationReader
-
     reader = EpochGenerationReader(FakeNatsClient(), absent_log_poll=timedelta(milliseconds=10))
     follower = follow_tables(await _listening_registry(), reader, _TABLES)
     try:
         await asyncio.sleep(0.1)
         assert follower.watching
         assert all(health.consecutive_failures == 0 for health in follower.health.values())
+    finally:
+        await follower.stop()
+
+
+class _Refused(FakeChangeLog):
+    """a log NATS lets read, and refuses a consumer of until told: a watch then says nothing and never ends."""
+
+    def __init__(self, bucket: str) -> None:
+        super().__init__(bucket)
+        self.takes_consumers = asyncio.Event()
+
+    async def watch(self, key: str, *, on_open: Callable[[], None] | None = None) -> AsyncGenerator[KvKeyUpdate]:
+        await self.takes_consumers.wait()
+        async with aclosing(super().watch(key, on_open=on_open)) as updates:
+            async for update in updates:
+                yield update
+
+
+class _OneLog(FakeNatsClient):
+    """a client whose change log is the one a test holds."""
+
+    def __init__(self, log: FakeChangeLog) -> None:
+        super().__init__()
+        self.log = log
+
+    def change_log(self, name: str) -> FakeChangeLog:
+        return self.log
+
+
+async def _within(held: Callable[[], bool], seconds: float = 2) -> None:
+    async with asyncio.timeout(seconds):
+        while not held():
+            await asyncio.sleep(0.005)
+
+
+async def test_a_table_nobody_ever_wrote_is_followed_once_the_log_says_so_and_its_first_change_is_not_missed() -> None:
+    """an empty log is a place to follow from: the first epoch after it, whose broadcast nobody heard, is applied."""
+    client = _OneLog(FakeChangeLog("epoch-changes"))
+    written = EpochGenerationSource(client)
+    await written.start_log()
+    registry = await _listening_registry()
+    follower = TableFollower(
+        registry,
+        EpochGenerationReader(client),
+        _TABLES,
+        grace=timedelta(milliseconds=5),
+        restart_delay=timedelta(milliseconds=5),
+    )
+    follower.start()
+    try:
+        await _within(lambda: follower.healthy)
+        assert all(health.pushes == 0 for health in follower.health.values())
+        first = await written.advance(_TABLES[0])
+        await _within(lambda: follower.health[_TABLES[0]].pushes == 1)
+        # nobody named its rows, so it cannot be applied: that it is known to be missed is what counts
+        await _within(lambda: registry.behind_on(_TABLES[0]))
+        assert registry.generation_marks.recorded(_TABLES[0]) != first
+    finally:
+        await follower.stop()
+
+
+async def test_a_quiet_table_is_not_followed_while_nats_refuses_its_consumer() -> None:
+    """the log can be read and the watch does not fail, and yet nothing written later would be pushed."""
+    log = _Refused("epoch-changes")
+    client = _OneLog(log)
+    await EpochGenerationSource(client).start_log()
+    follower = TableFollower(
+        await _listening_registry(), EpochGenerationReader(client), _TABLES, restart_delay=timedelta(milliseconds=5)
+    )
+    follower.start()
+    try:
+        await asyncio.sleep(0.1)
+        assert not follower.healthy
+        log.takes_consumers.set()
+        await _within(lambda: follower.healthy)
+    finally:
+        await follower.stop()
+
+
+async def test_a_log_that_could_not_be_read_at_first_is_read_again_soon() -> None:
+    """a pod that starts while NATS recovers does not wait out the quiet interval, which is hours."""
+    log = FakeChangeLog("epoch-changes")
+    client = _OneLog(log)
+    await EpochGenerationSource(client).start_log()
+    log.unreachable = KvError("no leader")
+    follower = TableFollower(
+        await _listening_registry(), EpochGenerationReader(client), _TABLES, restart_delay=timedelta(milliseconds=5)
+    )
+    follower.start()
+    try:
+        await _within(lambda: all(health.consecutive_failures for health in follower.health.values()))
+        assert not follower.watching
+        log.unreachable = None
+        # the log stays empty, so no push ever ends the failures
+        await _within(lambda: follower.healthy)
+        assert follower.watching
     finally:
         await follower.stop()
 

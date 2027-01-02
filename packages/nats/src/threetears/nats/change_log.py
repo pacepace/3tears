@@ -14,7 +14,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Callable
 
     from threetears.nats.kv_watch import KvKeyUpdate
 
@@ -270,4 +270,4 @@ class ChangeLogLike(Protocol):
 
     async def records_after(self, key: str, seq: int, upto: int) -> list[ChangeLogEntry]: ...
 
-    def watch(self, key: str) -> AsyncGenerator[KvKeyUpdate]: ...
+    def watch(self, key: str, *, on_open: Callable[[], None] | None = None) -> AsyncGenerator[KvKeyUpdate]: ...

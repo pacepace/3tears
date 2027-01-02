@@ -141,7 +141,8 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
         changes = EpochChangeRetention(
             max_bytes=kept.max_bytes(Bucket.CHANGES), replicas=kept.replicas, storage=kept.storage
         )
-        registry.set_generation_source(EpochGenerationSource(nats, change_retention=changes))
+        written = EpochGenerationSource(nats, change_retention=changes)
+        registry.set_generation_source(written)
         opened.push_async_callback(registry.close_collections)
 
         tables = DirectoryTables.over(registry, config, nats)
@@ -216,7 +217,9 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
             await registry.stop_invalidation_listener()
 
         opened.push_async_callback(stop_listening)
-        # a right taken away on one pod is taken away on all
+        # a right taken away on one pod is taken away on all. The log is made before it is followed, not by the first
+        # write: a pod then knows where it follows from while nothing was ever written, or NATS lost everything
+        await written.start_log()
         following = follow_access_tables(registry, cache, EpochGenerationReader(nats))
         opened.push_async_callback(following.stop)
         sender.follow_rows(registry)

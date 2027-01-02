@@ -385,6 +385,10 @@ class Service:
         await pod.ready()
         return pod
 
+    async def add_customer(self) -> None:
+        """set up its customer, by the command an operator runs."""
+        await self.run("add-customer", f"{self.customer}", "--administrator", f"{self.administrator}=root")
+
     async def run(self, *command: str) -> None:
         """a command of the service's that ends."""
         await self.says(*command)
@@ -418,11 +422,17 @@ class Service:
 
 @asynccontextmanager
 async def running_service(
-    database: str, nats: str, logs: Path, *, login: Callable[[str], dict[str, str]] = lambda namespace: {}
+    database: str,
+    nats: str,
+    logs: Path,
+    *,
+    login: Callable[[str], dict[str, str]] = lambda namespace: {},
+    customer_added: bool = True,
 ) -> AsyncIterator[Service]:
     """a service with its tables made, a customer set up and no pod yet; ended with everything it made.
 
-    ``login`` gives the settings its NATS asks for, for the namespace it has.
+    ``login`` gives the settings its NATS asks for, for the namespace it has. Without ``customer_added`` nothing was ever
+    written, until :meth:`Service.add_customer`.
     """
     tag = uuid4().hex[:12]
     customer, administrator = uuid7(), uuid7()
@@ -449,7 +459,8 @@ async def running_service(
             service = Service(environ, issuer, customer, administrator, http, logs)
             try:
                 await service.run("migrate")
-                await service.run("add-customer", f"{customer}", "--administrator", f"{administrator}=root")
+                if customer_added:
+                    await service.add_customer()
                 yield service
             finally:
                 for pod in service.pods:

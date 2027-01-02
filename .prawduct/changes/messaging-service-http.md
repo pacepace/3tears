@@ -15,7 +15,7 @@ title: The messaging service
 - **conversations:** `RequestBroker.forget_words`, `end_unread` and `forget_if_unread`. **core:** a replay guard without a NATS quorum
   says it cannot tell, not that a proof was used. **core, nats (security):** it refuses used proofs when a whole NATS cluster restarted
   (`NatsKvBucket.date_begun`). **core, nats:** after such a restart `l2_cas_mutate` stores its rows in L3 again, and removal markers are
-  purged again. **core, epoch, nats:** a replay guard's bucket and the change log may be in files.
+  purged again. **epoch:** a follower of an empty change log is healthy. **core, epoch, nats:** a replay guard's bucket and the change log may be in files.
 - **services/messaging:** its image and an example deployment.
 
 ## Consumer note

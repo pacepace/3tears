@@ -3163,6 +3163,7 @@ class NatsKvBucket:
         heartbeat: timedelta = DEFAULT_KEY_WATCH_HEARTBEAT,
         retry: timedelta = DEFAULT_KEY_WATCH_RETRY,
         token_wildcards: bool = False,
+        on_open: Callable[[], None] | None = None,
     ) -> AsyncGenerator[KvKeyUpdate]:
         """the key's latest message, then every later one, until the caller stops iterating.
 
@@ -3195,6 +3196,9 @@ class NatsKvBucket:
         :ptype heartbeat: timedelta
         :param retry: the pause after a consumer create failed
         :ptype retry: timedelta
+        :param on_open: called each time the watch has a consumer the server took. What hears nothing else of a quiet
+            key knows by it that a later message would come
+        :ptype on_open: Callable[[], None] | None
         :return: the key's messages, in order; a delete or purge arrives with ``value=None``
         :rtype: AsyncGenerator[KvKeyUpdate]
         :raises ValueError: when ``key`` is empty or not a literal subject token sequence
@@ -3225,6 +3229,8 @@ class NatsKvBucket:
                 await asyncio.sleep(retry.total_seconds())
                 continue
             try:
+                if on_open is not None:
+                    on_open()
                 async with aclosing(consumer.updates(key=key)) as updates:
                     async for update in updates:
                         unsequenced = 0
@@ -5800,18 +5806,20 @@ class NatsChangeLog:
             raise KvError(f"change log {self._stream} {what} failed: {exc}") from exc
         return self._entry(raw)
 
-    async def watch(self, key: str) -> AsyncGenerator[KvKeyUpdate]:
+    async def watch(self, key: str, *, on_open: Callable[[], None] | None = None) -> AsyncGenerator[KvKeyUpdate]:
         """``key``'s newest record, then every later one, through the bucket's key watch.
 
         :param key: the key
         :ptype key: str
+        :param on_open: called each time the watch has a consumer the server took
+        :ptype on_open: Callable[[], None] | None
         :return: the records, as key updates whose revision is the record's sequence
         :rtype: AsyncGenerator[KvKeyUpdate]
         :raises KvError: when the log cannot be bound
         """
         bucket = await self._client.kv_bucket(name=self._name, ttl=None, create_if_missing=False)
         # sender-posture: own-consumer -- a record counts only through the KV key watch, which takes an update only with its own consumer's ack reply
-        async with aclosing(bucket.watch_key(key=key, token_wildcards="*" in key)) as updates:
+        async with aclosing(bucket.watch_key(key=key, token_wildcards="*" in key, on_open=on_open)) as updates:
             async for update in updates:
                 yield update
 
