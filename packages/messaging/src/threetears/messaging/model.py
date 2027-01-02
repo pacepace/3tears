@@ -19,6 +19,7 @@ __all__ = [
     "DirectoryRefused",
     "Grant",
     "Inbox",
+    "KeyPurpose",
     "Limits",
     "Message",
     "OpenQuestion",
@@ -34,16 +35,44 @@ __all__ = [
 ]
 
 
+class KeyPurpose(StrEnum):
+    """what a person's key is for. Each may do what the one before it may, and more.
+
+    An agent that runs as its person's user can read the key beside it. So the key a machine gets by itself gives no approval.
+
+    :cvar ADD_AGENTS: adding the agents of their sessions, and nothing else: for a program that makes sessions
+    :cvar MANAGE: everything but answering approvals
+    :cvar APPROVE: everything
+    """
+
+    ADD_AGENTS = "add-agents"
+    MANAGE = "manage"
+    APPROVE = "approve"
+
+    def covers(self, other: KeyPurpose) -> bool:
+        """whether a key for this may do what one for the other may.
+
+        :param other: the other
+        :ptype other: KeyPurpose
+        :return: whether
+        :rtype: bool
+        """
+        each = list(KeyPurpose)
+        return each.index(self) >= each.index(other)
+
+
 @dataclass(frozen=True, slots=True)
 class Person:
     """a person, in the customer they signed in to. Whoever builds one has checked that it is them.
 
     :ivar customer_id: the customer
     :ivar user_id: the person
+    :ivar purpose: what the key they signed in with is for; everything, for who signed in another way. It is no part of who they are
     """
 
     customer_id: UUID
     user_id: UUID
+    purpose: KeyPurpose = field(default=KeyPurpose.APPROVE, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,11 +84,13 @@ class Speaker:
     :ivar customer_id: the customer
     :ivar user_id: the person; for a system agent, the one it acts for when a trusted issuer's token named them
     :ivar agent_id: the agent, or ``None`` for a person
+    :ivar approves: whether a person may answer approvals with what they signed in with
     """
 
     customer_id: UUID
     user_id: UUID | None = None
     agent_id: UUID | None = None
+    approves: bool = field(default=True, compare=False)
 
     def __post_init__(self) -> None:
         """refuse a speaker that is nobody.
@@ -324,6 +355,7 @@ class Agent:
     :ivar inbox_id: its first inbox
     :ivar removed: whether it was removed, with its person
     :ivar paused: whether it is given nothing for now, and nothing it sends is given to others
+    :ivar for_session: whether a program added it for a session it made: made again, that session is this agent
     """
 
     customer_id: UUID
@@ -334,6 +366,7 @@ class Agent:
     inbox_id: UUID
     removed: bool
     paused: bool = False
+    for_session: bool = False
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> Agent:
@@ -353,6 +386,7 @@ class Agent:
             inbox_id=row["inbox_id"],
             removed=row["date_removed"] is not None,
             paused=row["paused_by"] is not None,
+            for_session=bool(row.get("for_session")),
         )
 
 
@@ -391,6 +425,7 @@ class Refusal(StrEnum):
     UNDECIDED_GRANTS = "undecided_grants"
     LAST_ADMINISTRATOR = "last_administrator"
     HAS_A_KEY = "has_a_key"
+    KEY_MAY_NOT = "key_may_not"
 
 
 class RightsUnknown(Exception):

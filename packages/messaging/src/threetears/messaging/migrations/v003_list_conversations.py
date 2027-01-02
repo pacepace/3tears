@@ -1,4 +1,4 @@
-"""messaging v002: what lists conversations, and since when a conversation counts the same words.
+"""messaging v003: what lists conversations, and since when a conversation counts the same words.
 
 A column that may be empty and indexes, so a pod of the version before goes on working. Idempotent; forward-only.
 """
@@ -17,8 +17,8 @@ log = get_logger(__name__)
 _LISTED: Final[str] = "packages/messaging/src/threetears/messaging/service/overview.py::Overview"
 _PLANS: Final[str] = "packages/messaging/tests/integration/test_index_plans.py"
 
-#: v002's statements, each safe to run twice (FROZEN)
-_V002: Final[tuple[str, ...]] = (
+#: v003's statements, each safe to run twice (FROZEN)
+_V003: Final[tuple[str, ...]] = (
     "ALTER TABLE message_conversations ADD COLUMN IF NOT EXISTS date_words TIMESTAMPTZ",
     f"-- purpose: {_LISTED}._all; {_LISTED}._open\n"
     f"-- plan_test: {_PLANS}::test_conversations_are_listed_by_an_index\n"
@@ -51,13 +51,13 @@ _V002: Final[tuple[str, ...]] = (
 
 
 async def list_conversations(store: DataStore) -> None:
-    """add the column and the indexes (v002).
+    """add the column and the indexes (v003).
 
     :param store: the store bound to the target schema by search_path
     :ptype store: DataStore
     :return: nothing
     :rtype: None
     """
-    for statement in _V002:
+    for statement in _V003:
         await store.execute(statement)
-    log.info("messaging v002: conversations can be listed")
+    log.info("messaging v003: conversations can be listed")

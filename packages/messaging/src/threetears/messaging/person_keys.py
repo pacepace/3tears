@@ -16,6 +16,8 @@ It is what :mod:`~threetears.messaging.agent_keys` does for an agent, made of th
   ever taken for the other's.
 - **An administrator makes no code for somebody who has a working key,** or they could become anybody unseen. They revoke the
   keys first, and the person notices. Each key says who made its code.
+- **A key has a purpose** (:class:`~threetears.messaging.model.KeyPurpose`). What a machine gets by itself manages, and answers no
+  approval. A code makes a key for no more than the key it was made with, so an agent that reads one gets no further with it.
 - **Revoking any key of a person ends every code made for them before.** One made on a lost machine is no way back in.
 
 No code, proof, token or key is ever logged or recorded.
@@ -24,7 +26,7 @@ No code, proof, token or key is ever logged or recorded.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Self
 from uuid import UUID
@@ -39,7 +41,7 @@ from threetears.messaging.audit import Act, audited
 from threetears.messaging.directory import DirectoryTables, MessageDirectory
 from threetears.messaging.identity import IdentityRefusal, IdentityRefused
 from threetears.messaging.key_tokens import KeyToken, KeyTokens, bad_code, bad_token
-from threetears.messaging.model import DirectoryRefused, Person, Refusal
+from threetears.messaging.model import DirectoryRefused, KeyPurpose, Person, Refusal
 from threetears.messaging.rows import (
     add_row,
     again,
@@ -71,6 +73,7 @@ class PersonKey:
     :ivar thumbprint: the key
     :ivar name: the machine's name
     :ivar added_by: who made the code it was registered with; ``None`` for the service's own command
+    :ivar purpose: what it is for
     :ivar date_created: when it was registered
     :ivar date_revoked: when it was revoked, or ``None`` while it works
     """
@@ -78,6 +81,7 @@ class PersonKey:
     thumbprint: str
     name: str
     added_by: UUID | None
+    purpose: KeyPurpose
     date_created: datetime
     date_revoked: datetime | None
 
@@ -90,7 +94,9 @@ class PersonKey:
         :return: the key
         :rtype: Self
         """
-        return cls(row["thumbprint"], row["name"], row["added_by"], row["date_created"], row["date_revoked"])
+        return cls(
+            row["thumbprint"], row["name"], row["added_by"], _purpose(row), row["date_created"], row["date_revoked"]
+        )
 
 
 class PersonKeys:
@@ -151,22 +157,30 @@ class PersonKeys:
             token_lasts=_TOKEN_LASTS,
         )
 
-    async def make_code(self, caller: Person, user_id: UUID) -> str:
+    async def make_code(self, caller: Person, user_id: UUID, purpose: KeyPurpose = KeyPurpose.MANAGE) -> str:
         """a code that registers one machine of a person.
 
         :param caller: who makes it: the person, or an administrator when the person has no working key
         :ptype caller: Person
         :param user_id: the person
         :ptype user_id: UUID
+        :param purpose: what its key is for: no more than the caller's own
+        :ptype purpose: KeyPurpose
         :return: the code, which exists nowhere else
         :rtype: str
         :raises DirectoryRefused: when they may not, or the person is not in the directory
         """
         async with audited(self._audit, _act("make_person_code", caller, user_id)):
+            if not caller.purpose.covers(purpose):
+                raise DirectoryRefused(
+                    Refusal.KEY_MAY_NOT,
+                    f"this machine's key is for {caller.purpose}, and a code it makes is for no more than that. Make it on a"
+                    " machine that may approve, or have whoever runs the service print one",
+                )
             keys = await self._may_add(caller, user_id)
-            return await self._code(caller.customer_id, user_id, keys, made_by=caller.user_id)
+            return await self._code(caller.customer_id, user_id, keys, made_by=caller.user_id, purpose=purpose)
 
-    async def make_first_code(self, customer_id: UUID, user_id: UUID) -> str:
+    async def make_first_code(self, customer_id: UUID, user_id: UUID, purpose: KeyPurpose = KeyPurpose.MANAGE) -> str:
         """a code for anybody of the directory. The service's own step, for the first administrator and for one who has no
         machine left: no caller is asked about, so nothing a person can reach may call it.
 
@@ -174,6 +188,8 @@ class PersonKeys:
         :ptype customer_id: UUID
         :param user_id: the person
         :ptype user_id: UUID
+        :param purpose: what its key is for
+        :ptype purpose: KeyPurpose
         :return: the code, which exists nowhere else
         :rtype: str
         :raises DirectoryRefused: when the person is not in the directory
@@ -182,7 +198,7 @@ class PersonKeys:
             if await self._directory.person(customer_id, user_id) is None:
                 raise _nobody()
             keys = await person_key_rows(self._tables.person_keys, customer_id, user_id)
-            return await self._code(customer_id, user_id, keys, made_by=None)
+            return await self._code(customer_id, user_id, keys, made_by=None, purpose=purpose)
 
     async def register(self, code: str, proof: str, name: str) -> tuple[Person, PersonKey]:
         """register the key a proof was signed with, as a machine of the person a code is for.
@@ -246,6 +262,7 @@ class PersonKeys:
                     added_by=made_by,
                     public_key=dict(proven.public_jwk),
                     date_revoked=None,
+                    purpose=ticket["purpose"],
                 )
                 await recording.within(conn)
             made = await person_key_row(self._tables.person_keys, person.customer_id, person.user_id, proven.jkt)
@@ -305,8 +322,7 @@ class PersonKeys:
         if holder is None:
             raise bad_token()
         person = Person(holder.customer_id, holder.holder_id)
-        await self._live(person, holder.thumbprint)
-        return person
+        return replace(person, purpose=_purpose(await self._live(person, holder.thumbprint)))
 
     async def keys_of(self, caller: Person, user_id: UUID) -> list[PersonKey]:
         """a person's keys, the newest first, revoked ones too.
@@ -356,7 +372,15 @@ class PersonKeys:
             await again(once)
         log.info("a person's keys were revoked", extra={"extra_data": _ids(Person(caller.customer_id, user_id))})
 
-    async def _code(self, customer_id: UUID, user_id: UUID, keys: list[dict[str, Any]], *, made_by: UUID | None) -> str:
+    async def _code(
+        self,
+        customer_id: UUID,
+        user_id: UUID,
+        keys: list[dict[str, Any]],
+        *,
+        made_by: UUID | None,
+        purpose: KeyPurpose,
+    ) -> str:
         """a code for a person, good for as long as no key of theirs is revoked.
 
         :param customer_id: the customer
@@ -367,6 +391,8 @@ class PersonKeys:
         :ptype keys: list[dict[str, Any]]
         :param made_by: who makes it, or ``None`` for the service's own command
         :ptype made_by: UUID | None
+        :param purpose: what its key is for
+        :ptype purpose: KeyPurpose
         :return: the code
         :rtype: str
         """
@@ -376,6 +402,7 @@ class PersonKeys:
                 "user_id": f"{user_id}",
                 "made_by": "" if made_by is None else f"{made_by}",
                 "revoked": f"{_revoked(keys)}",
+                "purpose": purpose.value,
             }
         )
 
@@ -415,15 +442,15 @@ class PersonKeys:
             )
         return keys
 
-    async def _live(self, person: Person, thumbprint: str) -> None:
+    async def _live(self, person: Person, thumbprint: str) -> dict[str, Any]:
         """refuse unless a key and its person both still stand.
 
         :param person: the person
         :ptype person: Person
         :param thumbprint: the key
         :ptype thumbprint: str
-        :return: nothing
-        :rtype: None
+        :return: the key's row
+        :rtype: dict[str, Any]
         :raises IdentityRefused: when the key was revoked or never registered, or the person was removed
         """
         key = await person_key_row(self._tables.person_keys, person.customer_id, person.user_id, thumbprint)
@@ -431,6 +458,18 @@ class PersonKeys:
             raise _bad_key()
         if await self._directory.person(person.customer_id, person.user_id) is None:
             raise _bad_key()
+        return key
+
+
+def _purpose(row: Mapping[str, Any]) -> KeyPurpose:
+    """what a key is for.
+
+    :param row: its row
+    :ptype row: Mapping[str, Any]
+    :return: its purpose; the one a machine gets by itself when none was written down
+    :rtype: KeyPurpose
+    """
+    return KeyPurpose(row.get("purpose") or KeyPurpose.MANAGE)
 
 
 def _revoked(keys: list[dict[str, Any]]) -> int:

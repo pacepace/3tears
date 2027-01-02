@@ -188,3 +188,33 @@ async def test_an_administrator_takes_over_a_removed_person_s_space(service: Ser
     assert (await other.call("POST", "/v1/spaces/take-over", {"space": gone.name})).status_code == 403
     await service.admin.does("POST", "/v1/spaces/take-over", {"space": gone.name})
     assert (await service.admin.does("POST", f"/v1/inboxes/{agent.inbox}/retire"))["retired"] is True
+
+
+async def test_whoever_may_write_to_an_agent_sees_what_it_is_doing(service: Service) -> None:
+    owner, asks, helps = await _pair(service)
+
+    async def seen() -> dict[str, str]:
+        listed = (await asks.does("GET", "/v1/inboxes?may=send"))["inboxes"]
+        return {one["name"]: one["state"] for one in listed}
+
+    assert (await seen())[helps.name] == "connected"
+    renewed = await helps.does("POST", "/v1/claim/renew", {"state": "working"})
+    assert 0 < renewed["expires_in_seconds"] <= 90
+    assert (await seen())[helps.name] == "working"
+    await helps.does("POST", "/v1/claim/renew")
+    assert {one["name"]: one["state"] for one in (await owner.does("GET", "/v1/agents"))["agents"]} == {
+        asks.name: "connected",
+        helps.name: "working",
+    }
+    await helps.does("POST", "/v1/claim/end")
+    assert (await seen())[helps.name] == "away"
+
+
+async def test_an_agent_has_itself_sent_a_notice_of_nothing(service: Service) -> None:
+    _, asks, _ = await _pair(service)
+    async with asks.stream() as events:
+        await event(events, "hello")
+        sent = await asks.does("POST", "/v1/claim/check")
+        told = await event(events, "notice")
+        assert (told["event"], told["check"], told["wakes"]) == ("check", sent["check"], True)
+        assert await asks.does("POST", "/v1/read", asks.of(told)) == {"read": True}

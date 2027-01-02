@@ -208,6 +208,7 @@ agent = ["packages/agent/**"]
 platform = [
     "packages/backup/**",
     "packages/channels/**",
+    "packages/connector/**",
     "packages/conversations/**",
     "packages/datasources/**",
     "packages/epoch/**",
@@ -262,6 +263,7 @@ agent = ["packages/agent/**"]
 platform = [
     "packages/backup/**",
     "packages/channels/**",
+    "packages/connector/**",
     "packages/conversations/**",
     "packages/datasources/**",
     "packages/epoch/**",
@@ -448,6 +450,7 @@ default_selection = [
     "packages/langgraph/tests/integration",
     "packages/mcp/tests/integration",
     "packages/messaging/tests/integration",
+    "packages/connector/tests/integration",
     # nats' modules; the Docker lame-duck module drives containers itself and stays local (its scenarios run
     # here as test_lame_duck_handover_process_live.py)
     "packages/nats/tests/integration/test_a_large_request_round_trips_live.py",
@@ -741,6 +744,17 @@ inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/conversations/**", "packages/core/**",
     "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
+]
+
+[suites.integration.areas."connector"]
+tests = ["packages/connector/**"]
+inputs = [
+    "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
+    "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
@@ -1050,6 +1064,17 @@ inputs = [
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
+[suites.integration_timing.areas."connector"]
+tests = ["packages/connector/**"]
+inputs = [
+    "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
+    "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
+]
+
 [suites.integration_timing.areas."conversations"]
 tests = ["packages/conversations/**"]
 inputs = [
@@ -1354,6 +1379,17 @@ inputs = [
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
 ]
 
+[suites.integration_yugabyte.areas."connector"]
+tests = ["packages/connector/**"]
+inputs = [
+    "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
+    "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
+]
+
 [suites.integration_yugabyte.areas."conversations"]
 tests = ["packages/conversations/**"]
 inputs = [
@@ -1653,6 +1689,17 @@ inputs = [
     "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
     "packages/agent/tools/**", "packages/agent/wake/**", "packages/conversations/**", "packages/core/**",
     "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
+    "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
+    "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
+    "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",
+]
+
+[suites.integration_yugabyte_timing.areas."connector"]
+tests = ["packages/connector/**"]
+inputs = [
+    "packages/agent/acl/**", "packages/agent/audit/**", "packages/agent/memory/**", "packages/agent/skills/**",
+    "packages/agent/tools/**", "packages/agent/wake/**", "packages/channels/**", "packages/conversations/**",
+    "packages/core/**", "packages/datasources/**", "packages/epoch/**", "packages/iam/**", "packages/interfaces/**",
     "packages/langgraph/**", "packages/mcp/**", "packages/messaging/**", "packages/models/**", "packages/nats/**",
     "packages/observe/**", "packages/registry/**", "packages/scheduled-jobs/**", "packages/scrape/**",
     "packages/search/**", "packages/tool-contract/**", "packages/tool-schema/**",

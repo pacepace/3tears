@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Final, cast
 from uuid import UUID, uuid7
@@ -35,7 +35,7 @@ from threetears.messaging.claims import AgentClaims, Claim
 from threetears.messaging.control import MessageControl
 from threetears.messaging.directory import MessageDirectory
 from threetears.messaging.messenger import Messenger
-from threetears.messaging.model import Message, OpenQuestion, Person, Space, Speaker
+from threetears.messaging.model import KeyPurpose, Message, OpenQuestion, Person, Space, Speaker
 from threetears.messaging.permissions import MessageAction
 from threetears.messaging.person_keys import PersonKey, PersonKeys
 from threetears.messaging.service import wire
@@ -81,6 +81,7 @@ class _Who(StrEnum):
 
     :cvar NOBODY_YET: an agent, or a person's machine, that has no token: it brings a proof of its key
     :cvar PERSON: a person
+    :cvar SESSION_MAKER: a person, by a key that may be for no more than adding the agents of their sessions
     :cvar AGENT: an agent whose session holds its claim
     :cvar UNCLAIMED_AGENT: an agent, for the one call that makes a claim
     :cvar EITHER: a person or an agent with a claim
@@ -88,6 +89,7 @@ class _Who(StrEnum):
 
     NOBODY_YET = "nobody_yet"
     PERSON = "person"
+    SESSION_MAKER = "session_maker"
     AGENT = "agent"
     UNCLAIMED_AGENT = "unclaimed_agent"
     EITHER = "either"
@@ -171,7 +173,8 @@ class Call:
         """
         if isinstance(self.caller, AgentCaller):
             return self.caller.speaker
-        return Speaker(self.person.customer_id, self.person.user_id)
+        approves = self.person.purpose.covers(KeyPurpose.APPROVE)
+        return Speaker(self.person.customer_id, self.person.user_id, approves=approves)
 
     def id(self, name: str) -> UUID:
         """an id in the path.
@@ -258,6 +261,8 @@ class _Endpoint:
                 return None
             case _Who.PERSON:
                 return await api.door.person(request.headers, writes=writes)
+            case _Who.SESSION_MAKER:
+                return await api.door.person(request.headers, writes=writes, least=KeyPurpose.ADD_AGENTS)
             case _Who.EITHER:
                 return await api.door.either(request.headers, writes=writes)
             case _:
@@ -398,6 +403,7 @@ def _key(key: PersonKey) -> dict[str, Any]:
     return {
         "thumbprint": key.thumbprint,
         "name": key.name,
+        "purpose": key.purpose,
         "added_by": None if key.added_by is None else f"{key.added_by}",
         "added_at": key.date_created.isoformat(),
         "revoked_at": None if key.date_revoked is None else key.date_revoked.isoformat(),
@@ -417,7 +423,7 @@ def _whose(call: Call) -> UUID:
 
 async def _make_person_code(call: Call) -> dict[str, Any]:
     return {
-        "code": await call.api.people.make_code(call.person, _whose(call)),
+        "code": await call.api.people.make_code(call.person, _whose(call), call.body.purpose),
         "expires_in_seconds": int(CODE_LASTS.total_seconds()),
     }
 
@@ -451,11 +457,26 @@ def _claimed(claim: Claim) -> dict[str, Any]:
     :return: the JSON
     :rtype: dict[str, Any]
     """
-    return {"claim": claim.generation, "expires_at": claim.expires_at.isoformat()}
+    left = claim.expires_at - datetime.now(UTC)
+    return {
+        "claim": claim.generation,
+        "expires_at": claim.expires_at.isoformat(),
+        # for a machine whose clock is wrong
+        "expires_in_seconds": max(0, int(left.total_seconds())),
+    }
 
 
 async def _renew(call: Call) -> dict[str, Any]:
-    return _claimed(await call.api.claims.renew(call.agent.proven, call.agent.generation))
+    return _claimed(await call.api.claims.renew(call.agent.proven, call.agent.generation, state=call.body.state))
+
+
+async def _check(call: Call) -> dict[str, Any]:
+    """send the agent one notice of nothing, by the way every other goes, so that its connector sees it land."""
+    me, check = Address.agent(call.agent.proven.agent.agent_id), uuid7()
+    await call.api.messenger.broker.tell_of_conversation(
+        call.speaker.customer_id, check, "check", to=me, by=me, about={"check": f"{check}"}, wakes=True
+    )
+    return {"check": f"{check}"}
 
 
 async def _end(call: Call) -> dict[str, Any]:
@@ -501,6 +522,17 @@ async def _add_agent(call: Call) -> dict[str, Any]:
     return await call.api.reading.agent(
         await call.api.directory.add_agent(call.person, call.body.name, system=call.body.system)
     )
+
+
+async def _session_agent(call: Call) -> dict[str, Any]:
+    """the agent of a session somebody's program makes, and the code that session joins with."""
+    agent = await call.api.directory.session_agent(call.person, call.body.name)
+    doing = await call.api.reading.doing(agent.customer_id, [agent.agent_id])
+    return {
+        "agent": await call.api.reading.agent(agent) | {"state": doing[agent.agent_id]},
+        "code": await call.api.keys.make_code(call.person, agent.agent_id),
+        "expires_in_seconds": int(CODE_LASTS.total_seconds()),
+    }
 
 
 async def _make_code(call: Call) -> dict[str, Any]:
@@ -626,8 +658,8 @@ def _yes(said: str | None, name: str) -> bool:
 
 async def _agents(call: Call) -> dict[str, Any]:
     asked = call.request.query_params
-    waiting = _yes(asked.get("waiting"), "waiting")
-    return await call.api.overview.agents(call.person, waiting=waiting, cursor=asked.get("cursor"))
+    waiting, everyone = _yes(asked.get("waiting"), "waiting"), _yes(asked.get("everyone"), "everyone")
+    return await call.api.overview.agents(call.person, waiting=waiting, everyone=everyone, cursor=asked.get("cursor"))
 
 
 async def _conversations(call: Call) -> dict[str, Any]:
@@ -886,9 +918,10 @@ CALLS: Final[tuple[_Endpoint, ...]] = (
     _Endpoint("POST", "/v1/people/token", _Who.NOBODY_YET, _get_person_token, wire.PersonTokenBody),
     _Endpoint("GET", "/v1/me/keys", _Who.PERSON, _person_keys),
     _Endpoint("POST", "/v1/me/keys/revoke", _Who.PERSON, _revoke_person_key, wire.RevokePersonKeyBody),
-    _Endpoint("POST", "/v1/me/codes", _Who.PERSON, _make_person_code),
+    _Endpoint("POST", "/v1/me/codes", _Who.PERSON, _make_person_code, wire.PersonCodeBody),
     _Endpoint("POST", "/v1/claim", _Who.UNCLAIMED_AGENT, _claim, wire.ClaimBody),
-    _Endpoint("POST", "/v1/claim/renew", _Who.AGENT, _renew),
+    _Endpoint("POST", "/v1/claim/renew", _Who.AGENT, _renew, wire.RenewBody),
+    _Endpoint("POST", "/v1/claim/check", _Who.AGENT, _check),
     _Endpoint("POST", "/v1/claim/end", _Who.AGENT, _end),
     _Endpoint("GET", "/v1/stream", _Who.AGENT, _stream),
     _Endpoint("POST", "/v1/received", _Who.AGENT, _got, wire.ReceivedBody),
@@ -915,7 +948,7 @@ CALLS: Final[tuple[_Endpoint, ...]] = (
     _Endpoint("POST", "/v1/conversations/{conversation:uuid}/stop", _Who.PERSON, _stop_conversation, wire.StopBody),
     _Endpoint("POST", "/v1/people", _Who.PERSON, _add_me, wire.NameBody),
     _Endpoint("POST", "/v1/people/add", _Who.PERSON, _add_person, wire.NewPersonBody),
-    _Endpoint("POST", "/v1/people/{person:uuid}/codes", _Who.PERSON, _make_person_code),
+    _Endpoint("POST", "/v1/people/{person:uuid}/codes", _Who.PERSON, _make_person_code, wire.PersonCodeBody),
     _Endpoint("GET", "/v1/people/{person:uuid}/keys", _Who.PERSON, _person_keys),
     _Endpoint(
         "POST", "/v1/people/{person:uuid}/keys/revoke", _Who.PERSON, _revoke_person_key, wire.RevokePersonKeyBody
@@ -924,6 +957,7 @@ CALLS: Final[tuple[_Endpoint, ...]] = (
     _Endpoint("POST", "/v1/people/{person:uuid}/remove", _Who.PERSON, _remove_person, wire.RemovePersonBody),
     _Endpoint("GET", "/v1/agents", _Who.PERSON, _agents),
     _Endpoint("POST", "/v1/agents", _Who.PERSON, _add_agent, wire.AgentBody),
+    _Endpoint("POST", "/v1/agents/for-session", _Who.SESSION_MAKER, _session_agent, wire.NameBody),
     _Endpoint("POST", "/v1/agents/{agent:uuid}/codes", _Who.PERSON, _make_code),
     _Endpoint("POST", "/v1/agents/{agent:uuid}/revoke", _Who.PERSON, _revoke, wire.RevokeBody),
     _Endpoint("POST", "/v1/agents/{agent:uuid}/pause", _Who.PERSON, _pause_agent, wire.PausedBody),

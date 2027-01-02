@@ -39,7 +39,8 @@ __all__ = [
 #: ``stopped`` and ``closed``: it was ended by somebody in charge, or closed. ``turn_*``: the turn of the agent that has it
 #: was stopped by a person, failed, or ended with no answer, and it stays open. ``progress``, ``waiting`` (nobody has it
 #: yet), ``stuck`` (an agent has it and was silent) and ``landed`` (after either): it stays open. ``handed_on``: another
-#: agent has it now. ``conversation_closed`` and ``held`` are of a conversation
+#: agent has it now. ``conversation_closed`` and ``held`` are of a conversation. ``check`` is of nothing: an agent's program
+#: asked for it, to see that what it is sent arrives
 EventKind = Literal[
     "recorded",
     "answered",
@@ -59,6 +60,7 @@ EventKind = Literal[
     "handed_on",
     "conversation_closed",
     "held",
+    "check",
 ]
 
 #: the notices that wake an idle asker: its answer, or word that none is coming from what it asked, as things stand

@@ -14,7 +14,7 @@ from pydantic import AwareDatetime, Field, StrictBool, StrictInt, model_validato
 from threetears.conversations.requests import AnswerShape, AnswerShapeType, OnTimeout, RequestKind
 from threetears.core.wire import TolerantWireModel
 
-from threetears.messaging.model import Turn, TurnEnd, TurnOpener
+from threetears.messaging.model import KeyPurpose, Turn, TurnEnd, TurnOpener
 from threetears.messaging.permissions import MessageRole
 
 __all__ = [
@@ -37,6 +37,7 @@ __all__ = [
     "ReadBody",
     "ReceivedBody",
     "RemovePersonBody",
+    "RenewBody",
     "RevokeBody",
     "RevokePersonKeyBody",
     "SpaceBody",
@@ -81,6 +82,12 @@ class PersonKeyBody(_CallBody):
     name: str
 
 
+class PersonCodeBody(_CallBody):
+    """make a code for a machine of a person. ``purpose`` is what its key is for: no approvals unless it is said."""
+
+    purpose: KeyPurpose = KeyPurpose.MANAGE
+
+
 class PersonTokenBody(TolerantWireModel):
     """get a person's token: like :class:`TokenBody`, the proof decides whether it is them."""
 
@@ -96,8 +103,14 @@ class ClaimBody(_CallBody):
     capabilities: list[str] = Field(default_factory=list)
 
 
+class RenewBody(_CallBody):
+    """keep the claim. ``state`` is what the session is doing, a word its connector knows: whoever may write to it is shown it."""
+
+    state: str | None = Field(default=None, pattern=r"^[a-z_]{1,20}$")
+
+
 class NameBody(_CallBody):
-    """a person adding themselves, or an inbox's new name."""
+    """a person adding themselves, an inbox's new name, or the session an agent is for."""
 
     name: str
 

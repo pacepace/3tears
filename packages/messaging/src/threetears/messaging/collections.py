@@ -321,6 +321,7 @@ class MessageAgentsCollection(DirectoryCollection):
             Column("date_created", DATETIMETZ_TYPE, immutable=True),
             Column("date_updated", DATETIMETZ_TYPE),
             Column("date_removed", DATETIMETZ_TYPE, nullable=True),
+            Column("for_session", BOOL_TYPE, nullable=True, immutable=True),
         ],
         cas_column="date_updated",
         indexes=(
@@ -398,7 +399,7 @@ class MessagePersonKeysCollection(DirectoryCollection):
     """the public keys a person proves themselves with, one for each machine of theirs, by thumbprint.
 
     ``name`` is the machine's, and ``added_by`` whoever made the code: the person, an administrator, or nobody for the
-    service's own command. A revoked key stays, so it is never taken again.
+    service's own command. ``purpose`` is what it may be used for; empty is ``manage``. A revoked key stays, so it is never taken again.
     """
 
     tenancy = tenant_column("customer_id")
@@ -416,6 +417,7 @@ class MessagePersonKeysCollection(DirectoryCollection):
             Column("date_created", DATETIMETZ_TYPE, immutable=True),
             Column("date_updated", DATETIMETZ_TYPE),
             Column("date_revoked", DATETIMETZ_TYPE, nullable=True),
+            Column("purpose", STRING_TYPE, nullable=True, immutable=True),
         ],
         cas_column="date_updated",
         l1_eviction=_L1,
@@ -503,7 +505,7 @@ class MessageConversationsCollection(DirectoryCollection):
             Column("allowed", BIGINT_TYPE),
             Column("words", JSONB_TYPE),
             Column("date_last", DATETIMETZ_TYPE),
-            Column("date_words", DATETIMETZ_TYPE, nullable=True),  # v002
+            Column("date_words", DATETIMETZ_TYPE, nullable=True),  # v003
             Column("paused_by", UUID_TYPE, nullable=True),
             Column("closed_by", STRING_TYPE, nullable=True),
             Column("date_closed", DATETIMETZ_TYPE, nullable=True),
@@ -512,7 +514,7 @@ class MessageConversationsCollection(DirectoryCollection):
         ],
         cas_column="date_updated",
         indexes=(
-            # idx_message_conversations_last (v002) is left out on purpose. A keyed read names a declared index to
+            # idx_message_conversations_last (v003) is left out on purpose. A keyed read names a declared index to
             # YugabyteDB, and it cannot tell that the two below serve the held and the paused better: it would read
             # every conversation for them. Undeclared, the database chooses, and it chooses rightly for each list.
             Index(

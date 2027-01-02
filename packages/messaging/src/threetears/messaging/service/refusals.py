@@ -91,6 +91,7 @@ _DIRECTORY: Final[Mapping[Refusal, tuple[int, str | None]]] = MappingProxyType(
         Refusal.UNDECIDED_GRANTS: (409, None),
         Refusal.LAST_ADMINISTRATOR: (409, None),
         Refusal.HAS_A_KEY: (409, "the person, from a machine that is signed in"),
+        Refusal.KEY_MAY_NOT: (403, "the person, from a machine that may approve, or whoever runs this service"),
     }
 )
 
@@ -115,7 +116,15 @@ _IDENTITY: Final[Mapping[IdentityRefusal, tuple[int, str | None]]] = MappingProx
 
 #: the refusals of a message that are about a right, and those about what was sent. Any other is about how things stand: 409
 _RIGHTS: Final[frozenset[str]] = frozenset(
-    {"not_your_inbox", "may_not_send", "not_an_addressee", "not_a_party", "agent_cannot_approve", "asker_cannot_answer"}
+    {
+        "agent_cannot_approve",
+        "asker_cannot_answer",
+        "key_cannot_approve",
+        "may_not_send",
+        "not_a_party",
+        "not_an_addressee",
+        "not_your_inbox",
+    }
 )
 _WRONG: Final[frozenset[str]] = frozenset(
     {

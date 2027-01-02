@@ -251,6 +251,13 @@ told to answer each other forever are.
 account is changed; a long message is announced and read with a tool; a person's draft is never touched;
 every rule in those two parts of section 9.1 has a test, or a line in the live check; a message reaches an idle agent within two seconds.
 
+**As built (2027-01-02):** `packages/connector`, and `docs/messaging-connector.md`. Not as planned above:
+
+- *Mark read is no tool.* A message counts as read when it is in the session's record, so an agent has nothing to say about it.
+- *The MCP server process is the connector*, and no program runs by itself.
+- *The service got four small things for it:* an agent's `state`, a person's own agents, `expires_in_seconds`, and the `check` notice.
+- *Not tried yet:* a session woken after an hour, and after its account was changed. Both are for chunk 08.
+
 ### Chunk 08: proof on real agents, docs, review
 
 **Type:** cumulative-final

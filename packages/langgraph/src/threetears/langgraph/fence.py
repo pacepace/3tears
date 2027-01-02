@@ -21,6 +21,9 @@ memory block, the ledger, the tool-result previews, folded into a system prompt
 on every model call -- takes one derived from its own text (:func:`nonce_for`):
 the same material renders byte-identical, and a cached prompt stays cached.
 
+The fence itself is ``threetears.interfaces.fence``, for a program that must not
+install LangChain to have one.
+
 What is fenced here is what the platform itself places in a prompt: stored
 memories, media excerpts and chunk headlines, the ledger, tool-result previews,
 the memories the dream and extraction read, a document under analysis. A tool's
@@ -32,13 +35,12 @@ model's words, not fenced.
 
 from __future__ import annotations
 
-import hashlib
 import re
-import secrets
 from collections.abc import Iterable
 from typing import Any
 
 from langchain_core.messages import BaseMessage, SystemMessage
+from threetears.interfaces.fence import fence, mint_nonce, nonce_for, planted_tags
 from threetears.observe import get_logger
 
 __all__ = [
@@ -54,33 +56,13 @@ __all__ = [
     "with_fence_rules",
 ]
 
-#: A fence tag, opening or closing, however it is spaced or cased.
-_FENCE_TAG = re.compile(r"<(\s*/?\s*untrusted)", re.IGNORECASE)
+#: what a fence here is called
+_TAG = "untrusted"
 
 #: A fence's opener, as :func:`untrusted_fence` writes it, and the nonce it names.
 _OPENER = re.compile(r"<untrusted nonce=([\w-]+)>")
 
 log = get_logger(__name__)
-
-
-def mint_nonce() -> str:
-    """a random fence tag; one per turn, or per block a turn does not assemble.
-
-    :return: sixteen hex characters
-    :rtype: str
-    """
-    return secrets.token_hex(8)
-
-
-def nonce_for(text: str) -> str:
-    """a fence tag derived from the material, the same every time it is rendered.
-
-    :param text: the material the fence will carry
-    :ptype text: str
-    :return: sixteen hex characters
-    :rtype: str
-    """
-    return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
 def nonces_in(text: str) -> list[str]:
@@ -104,12 +86,12 @@ def untrusted_fence(nonce: str, text: str) -> str:
     :return: the fenced text, any fence tag inside it disarmed
     :rtype: str
     """
-    inert, disarmed = _FENCE_TAG.subn(r"&lt;\1", text)
+    disarmed = planted_tags(text, tag=_TAG)
     if disarmed:
         # A tag inside material is someone trying to end the fence early. Nothing
         # breaks, but the attempt is worth seeing.
         log.info("disarmed %d fence tag(s) inside material", disarmed)
-    return f"<untrusted nonce={nonce}>\n{inert}\n</untrusted nonce={nonce}>"
+    return fence(nonce, text, tag=_TAG)
 
 
 def is_fenced(text: str, nonce: str) -> bool:

@@ -23,6 +23,7 @@ classifiers = [
 # The base is the server, the tools, identity and PlatformHttpClient: what a host with its own
 # Authorizer needs. The floor is pinned in tests/enforcement/test_dependency_alignment.py.
 dependencies = [
+    "3tears-interfaces>=0.102.0,<0.103.0",  # dependency-free: the event-stream reader and the handshake the channel bridge uses
     "3tears-observe>=0.102.0,<0.103.0",
     "jsonschema>=4.20",  # McpServer checks arguments against inputSchema (the SDK's low-level server does not); mcp's own dependency
     "mcp>=2.0,<3",  # McpServer registers its handlers through the 2.x Server constructor; scripts/test-mcp-floor.sh tests the floor
@@ -61,6 +62,7 @@ packages = ["src/threetears"]
 [tool.uv.sources]
 3tears = { workspace = true }
 3tears-epoch = { workspace = true }
+3tears-interfaces = { workspace = true }
 3tears-nats = { workspace = true }
 3tears-observe = { workspace = true }
 

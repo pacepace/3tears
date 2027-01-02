@@ -119,11 +119,13 @@ async def test_agents_and_inboxes_that_wait_are_shown(service: Service) -> None:
     await owner.does("POST", f"/v1/agents/{asks.id}/pause", {"paused": True})
     await owner.does("POST", f"/v1/inboxes/{helps.inbox}/pause", {"paused": True})
     for who in (owner, service.admin):
-        [agent] = (await who.does("GET", "/v1/agents?waiting=true"))["agents"]
+        [agent] = (await who.does("GET", "/v1/agents?waiting=true&everyone=true"))["agents"]
         assert (agent["agent_id"], agent["why"], agent["paused_by_name"]) == (asks.id, "agent_paused", owner.name)
         [inbox] = (await who.does("GET", "/v1/inboxes?paused=true"))["inboxes"]
         assert (inbox["inbox"], inbox["paused_by_name"]) == (helps.inbox, owner.name)
+    # an administrator's own are none of them: their program looks for an agent of theirs by this list
+    assert (await service.admin.does("GET", "/v1/agents"))["agents"] == []
     stranger = await service.person()
-    assert (await stranger.does("GET", "/v1/agents"))["agents"] == []
+    assert (await stranger.does("GET", "/v1/agents?everyone=true"))["agents"] == []
     assert (await stranger.does("GET", "/v1/inboxes?paused=true"))["inboxes"] == []
     assert (await owner.call("GET", "/v1/agents?waiting=perhaps")).status_code == 422

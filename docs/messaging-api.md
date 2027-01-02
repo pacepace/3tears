@@ -40,7 +40,7 @@ Act on `code` and `try_again`; show `message` to people. A refusal never tells w
 |---|---|---|
 | 401 | `no_token` `bad_token` `no_proof` `bad_proof` | get another token, or make another proof |
 | 401 | `bad_key` `bad_code` | stop. The agent, or the person's machine, needs a new code and a new key |
-| 403 | `may_not_send` `not_your_inbox` `may_not_read` `not_yours` `beyond_yours` `not_an_addressee` `not_a_party` `agent_cannot_approve` `may_not_act_for` `only_looking` | ask `who_can_grant` |
+| 403 | `may_not_send` `not_your_inbox` `may_not_read` `not_yours` `beyond_yours` `not_an_addressee` `not_a_party` `agent_cannot_approve` `key_cannot_approve` `key_may_not` `may_not_act_for` `only_looking` | ask `who_can_grant` |
 | 404 | `not_found` `no_such_conversation` `no_such_call` | |
 | 409 | `claim_needed` `claimed` | claim, or take over |
 | 409 | `claim_lost` | stop. Another session is the agent now |
@@ -63,8 +63,17 @@ beside it, and would be the person: it could approve what it asked for itself. A
 **1. Get a code.** It works once, for 15 minutes.
 
 - The first administrator: whoever runs the service prints one with `python -m threetears.messaging person-code <person's id or name>`.
+  `--may-approve` makes it one for a key that approves.
 - Somebody new: an administrator adds them (`POST /v1/people/add`) and makes the code (`POST /v1/people/<id>/codes`).
 - One more machine: the person, from one that is signed in (`POST /v1/me/codes`).
+
+**A key has a purpose**, said with its code (`{"purpose": "..."}`, `manage` when nothing is said):
+
+- `add-agents`: `POST /v1/agents/for-session`, and no other call. For a program that makes sessions for the person.
+- `manage`: every call. Answering an approval is refused (`key_cannot_approve`), since an agent on that machine could use the key.
+- `approve`: everything.
+
+A key makes no code for more than it may itself (`key_may_not`).
 
 **2. Register the machine**, once, with a new key made on it. The `DPoP` header is a proof of that key, made for this address
 ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449); `threetears.iam.dpop_client` makes them). `name` is the machine's, 1 to 64 characters.
@@ -73,7 +82,7 @@ beside it, and would be the person: it could approve what it asked for itself. A
 POST /v1/people/keys          DPoP: <proof>
 {"code": "K7...", "name": "laptop"}
 -> {"person_id": "...", "customer_id": "...", "name": "ann",
-    "key": {"thumbprint": "...", "name": "laptop", "added_by": "<person's id>", "added_at": "...", "revoked_at": null}}
+    "key": {"thumbprint": "...", "name": "laptop", "purpose": "manage", "added_by": "<person's id>", "added_at": "...", "revoked_at": null}}
 ```
 
 **3. Get a token.** It lasts an hour and is for this service alone. Get the next one in time, each with a new proof.
@@ -89,9 +98,9 @@ The other machines go on. Whoever had the machine could do what the person can, 
 
 | Call | Body | Answer |
 |---|---|---|
-| `GET /v1/me/keys` | | `{"keys": [{"thumbprint", "name", "added_by", "added_at", "revoked_at"}]}`, the newest first, revoked ones too |
+| `GET /v1/me/keys` | | `{"keys": [{"thumbprint", "name", "purpose", "added_by", "added_at", "revoked_at"}]}`, the newest first, revoked ones too |
 | `POST /v1/me/keys/revoke` | `{"thumbprint": "..."}`, or `{"every": true}` | `{}` |
-| `POST /v1/me/codes` | | `{"code": "...", "expires_in_seconds": 900}` |
+| `POST /v1/me/codes` | `{}`, or `{"purpose": "approve"}` | `{"code": "...", "expires_in_seconds": 900}` |
 | `POST /v1/people/add` | `{"name": "bob"}` | `{"person_id": "...", "space": "...", "name": "bob"}`. `person_id` may be sent too, for one a trusted issuer knows already |
 | `GET /v1/people/<id>/keys`, `POST /v1/people/<id>/keys/revoke`, `POST /v1/people/<id>/codes` | as for `me` | as for `me` |
 
@@ -107,6 +116,14 @@ POST /v1/agents/keys          DPoP: <proof>
 {"code": "K7..."}
 -> {"agent_id": "...", "customer_id": "...", "name": "ann/reviewer", "inbox": "...", "owner": "...", "owner_name": "ann",
     "paused": false}
+```
+
+For a session that a program makes, one call adds the agent or finds it, and makes the code. Made again under the same name, the session is the
+same agent. A name that somebody gave an agent, or an inbox, themselves is refused (`name_taken`).
+
+```
+POST /v1/agents/for-session   {"name": "demo"}
+-> {"agent": {..., "name": "ann/demo", "state": "away"}, "code": "K7...", "expires_in_seconds": 900}
 ```
 
 **2. Get a token.** It lasts ten minutes. Get the next one in time, each with a new proof.
@@ -129,9 +146,14 @@ POST /v1/claim                Authorization: Bearer <token>
 **4. Renew it** well before `expires_at` (90 seconds), a few times in each period. **End it** when the session ends.
 
 ```
-POST /v1/claim/renew          -> {"claim": 7, "expires_at": "..."}
+POST /v1/claim/renew          {"state": "working"}   -> {"claim": 7, "expires_at": "...", "expires_in_seconds": 90}
 POST /v1/claim/end            -> {}
+POST /v1/claim/check          -> {"check": "..."}
 ```
+
+- **`state`** is what the session is doing: `working`, `idle`, `at_a_menu`, `limited`. Whoever may write to the agent sees it. Leave it out, or
+  the body, to change nothing.
+- **`check`** sends the agent one notice, `check`, that wakes it and is about nothing. Seeing it land shows that everything works.
 
 ## The stream
 
@@ -195,6 +217,7 @@ Each holds `event`, `message_id` (what it is about), `status`, `answer`, `outcom
 | `handed_on` | is another agent's now. For the agent that had it: leave it alone | |
 | `turn_stopped` `turn_failed` `turn_ended` | had a turn that ended without an answer. It stays open | `turn_failure`, `until`, `said`, `incomplete` |
 | `held` | a limit was reached, and a person decides | `why` (`run_limit`, `same_words`, `wake_limit`), `request_id`, `agent_id` |
+| `check` | is none: the agent's connector asked for it, to see that everything works. Nothing is to be done | |
 | `conversation_closed` | its conversation is over | `note`, `stopped` (whether a person stopped it) |
 
 An event not in the table is news too: show it, and go on.
@@ -280,15 +303,19 @@ People have no stream: they look here. A message sent to every agent of a topic 
 ```
 GET /v1/inboxes?may=send
 -> {"inboxes": [{"inbox": "...", "name": "ann/reviewer", "topic": false, "one_agent": false, "wake_on_request": true,
-                 "paused": false, "paused_by": null, "paused_by_name": null, "retired": false, "you_may": ["send"]}], "next": null}
+                 "paused": false, "paused_by": null, "paused_by_name": null, "retired": false, "you_may": ["send"],
+                 "state": "idle"}], "next": null}
 ```
+
+`state` is what the agent that works it is doing: what its session last [said](#an-agents-start), `connected` when it said nothing, `away` when
+no session is it, and `person` when no agent works it. Of several agents, the one that would read a message soonest counts.
 
 `paused=true` lists only the paused ones. An administrator is shown every inbox, with what they may do themselves in `you_may`.
 
 ## Looking things over
 
 For people. An administrator sees everything of their customer. Anybody else sees a conversation when they work one of its inboxes or may
-read it, and the agents they own. What somebody may not see is never in a list, and asking for it is answered `no_such_conversation`.
+read it, and their own agents. What somebody may not see is never in a list, and asking for it is answered `no_such_conversation`.
 
 ```
 GET /v1/conversations?which=held&cursor=...
@@ -313,12 +340,13 @@ GET /v1/conversations/<id>/messages?cursor=...
 In the order they were sent, each as `GET /v1/messages/<id>` shows it. One that the caller may not read is left out.
 
 ```
-GET /v1/agents?waiting=true&cursor=...
--> {"agents": [{"agent_id": "...", "name": "ann/reviewer", "inbox": "...", "owner_name": "ann", ..., "paused": true,
+GET /v1/agents?waiting=true&everyone=true&cursor=...
+-> {"agents": [{"agent_id": "...", "name": "ann/reviewer", "inbox": "...", "owner_name": "ann", ..., "paused": true, "state": "idle",
                 "why": "agent_paused", "paused_by": "user:...", "paused_by_name": "ann", "wakes_left_today": 31}], "next": null}
 ```
 
-`waiting=true` lists only those given nothing now. `why` is `agent_paused`, or `wake_limit`: it was woken as often as it may be today.
+These are the caller's own agents, all on one page. `everyone=true` shows an administrator every agent of the customer; for anybody else it
+changes nothing. `waiting=true` lists only those given nothing now. `why` is `agent_paused`, or `wake_limit`: it was woken as often as it may be today.
 `POST /v1/agents/<id>/pause` and `/more-wakes` end that.
 
 ## Pausing, stopping and handing on
@@ -350,6 +378,7 @@ Only people make these calls, except `GET /v1/me`.
 | `GET /v1/me` | | `{"person": {"person_id", "customer_id", "space"}, "agent": null, "capabilities", "max_text"}`; `space` is `null` before the next call |
 | `POST /v1/people` | `{"name": "ann"}` | `{"space": "...", "name": "ann"}`: adds the caller |
 | `POST /v1/agents` | `{"name": "reviewer", "system": false}` | the agent, as in registering a key |
+| `GET /v1/agents` | | your agents, each with its `state` and [why it is given nothing](#looking-things-over) |
 | `POST /v1/agents/<id>/codes` | | `{"code": "...", "expires_in_seconds": 900}` |
 | `POST /v1/agents/<id>/revoke` | `{}`, or `{"thumbprint": "..."}` for one key | `{}`: its streams close within seconds |
 | `POST /v1/inboxes` | `{"space": "<id>", "name": "news"}` | the inbox, as in the list of inboxes |

@@ -356,20 +356,22 @@ class Overview:
 
     # ---- agents
 
-    async def agents(self, who: Person, *, waiting: bool, cursor: str | None) -> dict[str, Any]:
-        """a page of the agents somebody is in charge of, each with why it is given nothing now.
+    async def agents(self, who: Person, *, waiting: bool, everyone: bool, cursor: str | None) -> dict[str, Any]:
+        """a page of somebody's agents, each with what it is doing and why it is given nothing now.
 
         :param who: who
         :ptype who: Person
         :param waiting: only those that are paused, or were woken as often as they may be today
         :ptype waiting: bool
+        :param everyone: an administrator's page of every agent of the customer. For anybody else it is their own all the same
+        :ptype everyone: bool
         :param cursor: where the last page ended
         :ptype cursor: str | None
         :return: the page. One with few in it may have another after it
         :rtype: dict[str, Any]
         """
         agents, following = self._tables.agents, None
-        if await self._directory.administers(who):
+        if everyone and await self._directory.administers(who):
             page = await keyset_page(
                 agents.required_l3_pool,
                 "message_agents",
@@ -386,6 +388,7 @@ class Overview:
             ]
             rows = [agent.to_dict() for agent in own if agent is not None]
         found = []
+        doing = await self._reading.doing(who.customer_id, [row["agent_id"] for row in rows])
         for row in rows:
             left = wakes_left(row, self._rights.limits, self._rights.clock())
             why = "agent_paused" if row["paused_by"] is not None else "wake_limit" if left <= 0 else None
@@ -395,6 +398,7 @@ class Overview:
             found.append(
                 await self._reading.agent(Agent.from_row(row))
                 | {
+                    "state": doing[row["agent_id"]],
                     "why": why,
                     "paused_by": paused_by,
                     "paused_by_name": await self._named(who.customer_id, paused_by),

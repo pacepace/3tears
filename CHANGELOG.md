@@ -97,7 +97,7 @@ key is revoked, its token runs out or another session takes over. Pods share not
   90 days, and so are the words of a settled message (`THREETEARS_MESSAGING_AUDIT_DAYS`, `_KEEP_DAYS`).
 - NATS may lose everything while it runs. What it keeps there is bounded, and `services/messaging/README.md` lists it.
 - People list conversations, those that are held or paused and why, a conversation's messages in order, and the agents that wait
-  (`GET /v1/conversations`, `/v1/conversations/<id>/messages`, `/v1/agents`).
+  (`GET /v1/conversations`, `/v1/conversations/<id>/messages`, `/v1/agents`). An administrator sees everybody's agents with `everyone=true`.
 - Nothing waits for good: a message nobody took in 90 days has failed and its sender is told, and a question or approval without a
   deadline gets one of 90 days (`Limits(kept=)`). The digests that tell the same words apart go with the words.
 - **conversations:** `RequestBroker.forget_words` takes away the words of requests that settled long ago, and leaves who and when.
