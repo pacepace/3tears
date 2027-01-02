@@ -258,15 +258,36 @@ class RequestStore(Protocol):
         """
         ...
 
-    async def open_requests(self, customer_id: UUID, conversation_id: UUID) -> list[ConversationRequest]:
+    async def asked_by(self, customer_id: UUID, asker: Address) -> list[ConversationRequest]:
         """
-        a conversation's pending requests, oldest first.
+        what somebody asked that is pending and not closed, oldest first.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param asker: who asked
+        :ptype asker: Address
+        :return: the requests
+        :rtype: list[ConversationRequest]
+        """
+        ...
+
+    async def open_requests(
+        self,
+        customer_id: UUID,
+        conversation_id: UUID,
+        *,
+        statuses: Collection[RequestStatus] = (RequestStatus.PENDING,),
+    ) -> list[ConversationRequest]:
+        """
+        a conversation's requests in these statuses, oldest first.
 
         :param customer_id: the tenant
         :ptype customer_id: UUID
         :param conversation_id: the conversation
         :ptype conversation_id: UUID
-        :return: the pending requests
+        :param statuses: the statuses wanted; only pending by default
+        :ptype statuses: Collection[RequestStatus]
+        :return: the requests
         :rtype: list[ConversationRequest]
         """
         ...
@@ -386,6 +407,19 @@ class RequestStore(Protocol):
         :param limit: the most to return
         :ptype limit: int
         :return: the sent, unread rows
+        :rtype: list[Delivery]
+        """
+        ...
+
+    async def silent_deliveries(self, now: datetime, limit: int) -> list[Delivery]:
+        """
+        rows whose ``look_at`` has passed, earliest first, every tenant.
+
+        :param now: the current instant
+        :ptype now: datetime
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the rows
         :rtype: list[Delivery]
         """
         ...
@@ -774,23 +808,50 @@ class MemoryRequestStore:
         self._deliveries = with_entry(self._deliveries, key, with_entry(rows, str(delivery.recipient), stored))
         return stored
 
-    async def open_requests(self, customer_id: UUID, conversation_id: UUID) -> list[ConversationRequest]:
+    async def asked_by(self, customer_id: UUID, asker: Address) -> list[ConversationRequest]:
         """
-        a conversation's pending requests, oldest first.
+        what somebody asked that is pending and not closed, oldest first.
 
         :param customer_id: the tenant
         :ptype customer_id: UUID
-        :param conversation_id: the conversation
-        :ptype conversation_id: UUID
-        :return: the pending requests
+        :param asker: who asked
+        :ptype asker: Address
+        :return: the requests
         :rtype: list[ConversationRequest]
         """
         found = [
             request
             for (customer, _), request in self._requests.items()
             if customer == customer_id
-            and request.conversation_id == conversation_id
+            and request.asker == asker
             and request.status is RequestStatus.PENDING
+            and not request.is_closed
+        ]
+        return sorted(found, key=lambda request: (request.date_created, request.request_id))
+
+    async def open_requests(
+        self,
+        customer_id: UUID,
+        conversation_id: UUID,
+        *,
+        statuses: Collection[RequestStatus] = (RequestStatus.PENDING,),
+    ) -> list[ConversationRequest]:
+        """
+        a conversation's requests in these statuses, oldest first.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param conversation_id: the conversation
+        :ptype conversation_id: UUID
+        :param statuses: the statuses wanted; only pending by default
+        :ptype statuses: Collection[RequestStatus]
+        :return: the requests
+        :rtype: list[ConversationRequest]
+        """
+        found = [
+            request
+            for (customer, _), request in self._requests.items()
+            if customer == customer_id and request.conversation_id == conversation_id and request.status in statuses
         ]
         return sorted(found, key=lambda request: request.date_created)
 
@@ -957,6 +1018,26 @@ class MemoryRequestStore:
         ]
         found.sort(key=lambda row: (row.date_sent or row.version, row.version))
         return found[:limit]
+
+    async def silent_deliveries(self, now: datetime, limit: int) -> list[Delivery]:
+        """
+        rows whose ``look_at`` has passed, earliest first, every tenant.
+
+        :param now: the current instant
+        :ptype now: datetime
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the rows
+        :rtype: list[Delivery]
+        """
+        found = [
+            (row.look_at, row)
+            for rows in self._deliveries.values()
+            for row in rows.values()
+            if row.look_at is not None and row.look_at <= now
+        ]
+        found.sort(key=lambda pair: (pair[0], pair[1].customer_id, pair[1].request_id, str(pair[1].recipient)))
+        return [row for _, row in found][:limit]
 
     async def taken_deliveries(self, customer_id: UUID, inbox: Address) -> list[Delivery]:
         """

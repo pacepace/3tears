@@ -255,6 +255,14 @@ class ConversationRequestsCollection(_RequestCollectionBase):
             SchemaIndex("idx_conv_requests_due", "status", "expires_at"),
             SchemaIndex("idx_conv_requests_addressed", "customer_id", "status", "date_created", "request_id"),  # v003
             SchemaIndex(
+                "idx_conv_requests_asked",
+                "customer_id",
+                "asker",
+                "date_created",
+                "request_id",
+                where="status = 'pending'",
+            ),  # v007
+            SchemaIndex(
                 PENDING_DEDUPE_INDEX,
                 "customer_id",
                 "dedupe_key",
@@ -361,6 +369,9 @@ class RequestDeliveriesCollection(_RequestCollectionBase):
             Column("taken_by", STRING_TYPE, nullable=True),  # v007
             Column("recipient_customer_id", UUID_TYPE, nullable=True, immutable=True),  # v007
             Column("needs_answer", BOOL_TYPE, nullable=True, immutable=True),  # v007
+            Column("attempts", INT_TYPE, nullable=True),  # v007
+            Column("look_at", DATETIMETZ_TYPE, nullable=True),  # v007
+            Column("told", STRING_TYPE, nullable=True),  # v007
         ],
         cas_column="date_updated",
         # a pod hearing that a row changed knows from it whether there is anything for its recipient's stream to do
@@ -393,6 +404,14 @@ class RequestDeliveriesCollection(_RequestCollectionBase):
                 "conversation_id",
                 "date_sent",
                 where="taken_by IS NOT NULL AND date_sent IS NOT NULL",
+            ),  # v007
+            SchemaIndex(
+                "idx_conv_request_deliveries_silent",
+                "look_at",
+                "customer_id",
+                "request_id",
+                "recipient",
+                where="look_at IS NOT NULL",
             ),  # v007
         ),
         l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
@@ -609,6 +628,9 @@ def _delivery_row(delivery: Delivery, *, date_created: datetime, conversation_id
         "taken_by": str(delivery.taken_by) if delivery.taken_by is not None else None,
         "recipient_customer_id": delivery.recipient_customer_id,
         "needs_answer": delivery.needs_answer,
+        "attempts": delivery.attempts,
+        "look_at": delivery.look_at,
+        "told": delivery.told,
     }
 
 
@@ -675,6 +697,9 @@ def _delivery_of(row: dict[str, Any]) -> Delivery:
         taken_by=Address.parse(taken_by) if taken_by else None,
         recipient_customer_id=UUID(str(recipient_customer_id)) if recipient_customer_id else None,
         needs_answer=row.get("needs_answer"),
+        attempts=int(row.get("attempts") or 0),
+        look_at=row.get("look_at"),
+        told=row.get("told"),
     )
 
 
@@ -1058,22 +1083,56 @@ class CollectionRequestStore:
         held = current.to_dict()
         return _delivery_row(delivery, date_created=held["date_created"], conversation_id=held.get("conversation_id"))
 
-    async def open_requests(self, customer_id: UUID, conversation_id: UUID) -> list[ConversationRequest]:
+    async def asked_by(self, customer_id: UUID, asker: Address) -> list[ConversationRequest]:
         """
-        a conversation's pending requests, oldest first, read from L3.
+        what somebody asked that is pending and not closed, oldest first, read from L3.
 
         :param customer_id: the tenant
         :ptype customer_id: UUID
-        :param conversation_id: the conversation
-        :ptype conversation_id: UUID
-        :return: the pending requests
+        :param asker: who asked
+        :ptype asker: Address
+        :return: the requests
         :rtype: list[ConversationRequest]
         """
         rows = await keyset_rows(
             self._requests.required_l3_pool,
             "conversation_requests",
             columns=_REQUEST_COLUMNS,
-            by={"customer_id": customer_id, "conversation_id": conversation_id, "status": RequestStatus.PENDING.value},
+            by={"customer_id": customer_id, "asker": str(asker)},
+            # literals, not parameters: the partial index's predicate is proved from them on every plan
+            where=[Fragment("t.\"status\" = 'pending'"), Fragment('t."closed_by" IS NULL')],
+            order=[Sort("date_created", cast="timestamptz"), Sort("request_id", cast="uuid")],
+        )
+        return [_request_of(row) for row in self._requests.coerced(rows)]
+
+    async def open_requests(
+        self,
+        customer_id: UUID,
+        conversation_id: UUID,
+        *,
+        statuses: Collection[RequestStatus] = (RequestStatus.PENDING,),
+    ) -> list[ConversationRequest]:
+        """
+        a conversation's requests in these statuses, oldest first, read from L3.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param conversation_id: the conversation
+        :ptype conversation_id: UUID
+        :param statuses: the statuses wanted; only pending by default
+        :ptype statuses: Collection[RequestStatus]
+        :return: the requests
+        :rtype: list[ConversationRequest]
+        """
+        rows = await keyset_rows(
+            self._requests.required_l3_pool,
+            "conversation_requests",
+            columns=_REQUEST_COLUMNS,
+            by={
+                "customer_id": customer_id,
+                "conversation_id": conversation_id,
+                "status": AnyOf([status.value for status in statuses]),
+            },
             order=[Sort("date_created", cast="timestamptz"), Sort("request_id", cast="uuid")],
         )
         return [_request_of(row) for row in self._requests.coerced(rows)]
@@ -1325,6 +1384,34 @@ class CollectionRequestStore:
                 Sort("date_sent", cast="timestamptz", nullable=True),
                 Sort("date_updated", cast="timestamptz"),
                 Sort("request_id", cast="uuid"),
+            ],
+            limit=limit,
+        )
+        return [_delivery_of(row) for row in self._deliveries.coerced(page.rows)]
+
+    async def silent_deliveries(self, now: datetime, limit: int) -> list[Delivery]:
+        """
+        rows whose ``look_at`` has passed, earliest first, every tenant, read from L3.
+
+        :param now: the current instant
+        :ptype now: datetime
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the rows
+        :rtype: list[Delivery]
+        """
+        # every tenant on purpose: one sweep looks at whichever has been silent longest
+        page = await keyset_page(
+            self._deliveries.required_l3_pool,
+            "conversation_request_deliveries",
+            columns=_DELIVERY_COLUMNS,
+            by={},
+            where=[Fragment('t."look_at" IS NOT NULL'), Fragment('t."look_at" <= $1', (now,))],
+            order=[
+                Sort("look_at", cast="timestamptz"),
+                Sort("customer_id", cast="uuid"),
+                Sort("request_id", cast="uuid"),
+                Sort("recipient"),
             ],
             limit=limit,
         )

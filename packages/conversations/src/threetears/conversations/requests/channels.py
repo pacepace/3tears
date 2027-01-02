@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from dataclasses import dataclass, field
+from typing import Any, Final, Literal, Protocol
 
 from threetears.observe import BuildOnce
 from threetears.conversations.requests.model import (
@@ -35,7 +35,36 @@ __all__ = [
     "register_channel",
 ]
 
-EventKind = Literal["recorded", "answered", "settled", "withdrawn", "expired", "failed"]
+#: what a notice tells. the first six are of the request itself, ``failed`` when a copy of it can never be delivered.
+#: ``stopped`` and ``closed``: it was ended by somebody in charge, or closed. ``turn_*``: the turn of the agent that has it
+#: was stopped by a person, failed, or ended with no answer, and it stays open. ``progress``, ``waiting`` (nobody has it
+#: yet), ``stuck`` (an agent has it and was silent) and ``landed`` (after either): it stays open. ``handed_on``: another
+#: agent has it now. ``conversation_closed`` and ``held`` are of a conversation
+EventKind = Literal[
+    "recorded",
+    "answered",
+    "settled",
+    "withdrawn",
+    "expired",
+    "failed",
+    "stopped",
+    "closed",
+    "turn_stopped",
+    "turn_failed",
+    "turn_ended",
+    "progress",
+    "waiting",
+    "stuck",
+    "landed",
+    "handed_on",
+    "conversation_closed",
+    "held",
+]
+
+#: the notices that wake an idle asker: its answer, or word that none is coming from what it asked, as things stand
+_WAKING: Final[frozenset[EventKind]] = frozenset(
+    {"answered", "settled", "expired", "failed", "stopped", "closed", "turn_stopped", "turn_failed", "turn_ended"}
+)
 
 
 @dataclass(frozen=True)
@@ -49,6 +78,7 @@ class Notice:
     :ivar answer: the answer, when one was given
     :ivar by: who answered or settled it
     :ivar failure: why it could not be delivered (``failed``)
+    :ivar about: more that the event says: why it waits, how a turn failed and until when
     """
 
     to: Address
@@ -57,6 +87,17 @@ class Notice:
     answer: Answer | None = None
     by: Address | None = None
     failure: str | None = None
+    about: Mapping[str, Any] = field(default_factory=dict)
+
+    @property
+    def wakes(self) -> bool:
+        """
+        whether it wakes its asker when that is idle. ``settled`` by an answer does not: ``answered`` told of it already.
+
+        :return: whether
+        :rtype: bool
+        """
+        return self.event in _WAKING and not (self.event == "settled" and self.answer is not None)
 
 
 class DeliveryRefused(Exception):
@@ -164,6 +205,9 @@ def delivery_body(request: ConversationRequest, delivery: Delivery) -> dict[str,
     ``inbox``; one the asker sent as an inbox names that in ``from_inbox``. ``to`` is always whose copy it is: the inbox
     for one an agent took from it, and what the agent names when it says it has it or read it.
 
+    ``sent_at`` is when it was sent, ``wakes`` whether it wakes an idle agent, and ``may_have_started`` whether a receiver was
+    given it before and may have acted on it.
+
     :param request: the request
     :ptype request: ConversationRequest
     :param delivery: the row
@@ -197,6 +241,11 @@ def delivery_body(request: ConversationRequest, delivery: Delivery) -> dict[str,
         body["inbox"] = str(sent_to.via)
     if request.asker_inbox is not None:
         body["from_inbox"] = str(request.asker_inbox)
+    body |= {
+        "sent_at": request.date_created.isoformat(),
+        "wakes": request.wakes,
+        "may_have_started": delivery.attempts > 1,
+    }
     if delivery.confirm_by is not None:
         body |= {"delivery_id": str(request.request_id), "handover": delivery.handover}
     return body
@@ -224,5 +273,7 @@ def notice_body(notice: Notice) -> dict[str, Any]:
         "answer": _answered(answer) if answer is not None else None,
         "outcome": notice.request.outcome,
         "conversation_id": str(notice.request.conversation_id) if notice.request.conversation_id else None,
+        "wakes": notice.wakes,
+        **notice.about,
     }
     return body if notice.failure is None else body | {"failure": notice.failure}
