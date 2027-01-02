@@ -157,6 +157,15 @@ ambiguous to take, or given after the question's deadline used to clear the old 
 - `ConversationRequestsCollection` has a new nullable column, `asker_inbox`, which v007 adds. Nothing else to do.
 - `threetears-mcp channel` confirms what came through an inbox, and passes on its `inbox`, `to` and `handover`. Nothing to do.
 
+### conversations: a typed refusal or condition no longer approves
+
+**Fixed (security):** `read_yes_no`, which reads a typed reply to an approval or a yes/no question, took any reply with a
+yes-word and no no-word for a yes. "don't run it", "not yes" and "yes, but only if the tests pass" approved. Every word must now
+be a yes-word or a no-word, or politeness beside one; anything else is unclear, changes nothing, and the person is asked again.
+
+**Consumers:** a reply that says more than yes or no ("no, use the other file") is unclear now, where it was a no. Pass `value`
+when your application has decided what the words mean.
+
 ### conversations: requests are delivered from any pod, confirmed by the receiver and in order
 
 **New.** The built-in request stream works across pods, and a receiver can say it has a delivery.
