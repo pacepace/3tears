@@ -369,10 +369,11 @@ class Service:
     def admin(self) -> Person:
         return Person(self, self.administrator, "root")
 
-    async def start(self, **changed: str) -> Pod:
+    async def start(self, *, port: int | None = None, **changed: str) -> Pod:
         """one more pod."""
-        with socket.create_server(("127.0.0.1", 0)) as free:
-            port = free.getsockname()[1]
+        if port is None:
+            with socket.create_server(("127.0.0.1", 0)) as free:
+                port = free.getsockname()[1]
         log = self.logs / f"pod-{len(self.pods)}.log"
         own = {"THREETEARS_MESSAGING_PORT": str(port), "THREETEARS_MESSAGING_HOST": "127.0.0.1", **changed}
         with log.open("wb") as out:

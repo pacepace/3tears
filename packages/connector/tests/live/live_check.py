@@ -1,0 +1,348 @@
+"""the connector in real Claude Code sessions, against a real service: run by hand for each new version of Claude Code.
+
+    uv run python -m packages.connector.tests.live.live_check --folder <an empty folder> [scenario ...]
+    uv run python -m packages.connector.tests.live.live_check --folder <an empty folder> up     # only start it all, until Ctrl-C
+
+It starts a database, NATS and the service, makes two agents and starts a session for each in tmux, on a socket of its own. It
+uses the plugin by ``--plugin-dir`` and touches no settings. It needs docker, tmux and a signed-in ``claude``, and spends a little
+of its usage: about a cent for each scenario with the small model. No test runner picks it up.
+
+What each scenario types is in its function, and what it then expects is read from the connector's own files and Claude Code's
+records, not from the screen. The screen is kept in the folder, for a person to look at.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Final
+from uuid import uuid4
+
+import asyncpg
+
+from packages.messaging.tests.integration.service_pods import running_service
+
+SOCKET: Final = "msgtest"
+CONNECTOR: Final = str(Path(sys.prefix) / "bin" / "3tears-connector")
+
+
+def run(*command: str, **how: Any) -> str:
+    """run a command that must work, and give what it printed."""
+    done = subprocess.run(command, capture_output=True, text=True, check=False, timeout=180, **how)
+    assert done.returncode == 0, (command[:3], done.stdout, done.stderr)
+    return done.stdout.strip()
+
+
+@dataclass
+class Sitting:
+    """an agent's Claude Code session, in tmux."""
+
+    world: World
+    name: str
+
+    @property
+    def folder(self) -> Path:
+        return self.world.folder / self.name
+
+    def start(self, *more: str) -> None:
+        """start it, with the plugin."""
+        command = [
+            "env",
+            "-u",
+            "CLAUDECODE",
+            "-u",
+            "CLAUDE_CODE_ENTRYPOINT",
+            f"THREETEARS_CONNECTOR_HOME={self.world.home}",
+        ]
+        command += ["claude", "--model", self.world.model, "--plugin-dir", str(self.world.plugin), *more]
+        run(
+            "tmux",
+            "-L",
+            SOCKET,
+            "new-session",
+            "-d",
+            "-s",
+            self.name,
+            "-x",
+            "180",
+            "-y",
+            "50",
+            "-c",
+            str(self.folder),
+            *command,
+        )
+
+    def keys(self, *keys: str) -> None:
+        """press keys."""
+        run("tmux", "-L", SOCKET, "send-keys", "-t", self.name, *keys)
+
+    def types(self, text: str) -> None:
+        """type a line and send it."""
+        self.keys("-l", text)
+        time.sleep(0.4)
+        self.keys("Enter")
+
+    def screen(self, lines: int = 0) -> str:
+        """what it shows."""
+        return run("tmux", "-L", SOCKET, "capture-pane", "-p", "-S", f"-{lines}", "-t", self.name)
+
+    def end(self) -> None:
+        """end it, and keep what it showed."""
+        self.world.folder.joinpath(f"{self.name}.screen.txt").write_text(self.screen(3000))
+        subprocess.run(["tmux", "-L", SOCKET, "kill-session", "-t", self.name], check=False)
+
+    def spool(self) -> dict[str, Any]:
+        """what its connector keeps."""
+        path = self.world.home / "agents" / self.world.agents[self.name] / "spool.json"
+        found: dict[str, Any] = json.loads(path.read_text()) if path.exists() else {"items": [], "asked": {}}
+        return found
+
+    def items(self, event: str | None = None) -> list[dict[str, Any]]:
+        """what it was given: messages, or the notices of one kind."""
+        return [one for one in self.spool()["items"] if one["body"].get("event") == event]
+
+    async def until(self, what: str, true: Callable[[], Any], within: float = 90) -> float:
+        """wait for something, and say how long it took."""
+        began = time.monotonic()
+        while not true():
+            if time.monotonic() - began > within:
+                raise AssertionError(f"{self.name}: {what} did not happen in {within:.0f} seconds\n{self.screen()}")
+            await asyncio.sleep(0.2)
+        return time.monotonic() - began
+
+    def status(self) -> dict[str, Any]:
+        """how its connector is."""
+        said = run(CONNECTOR, "status", env=self.world.environ)
+        part = said.split(f"root/{self.name}, in", 1)[1].split("\nroot/", 1)[0]
+        return {"connected": "connected as" in part, "hooks": "its hooks run" in part, "idle": "; idle;" in part}
+
+    async def ready(self) -> None:
+        """wait until it is connected and idle."""
+        began = time.monotonic()
+        while not (self.status()["connected"] and self.status()["hooks"]):
+            if "Yes, I trust this folder" in self.screen():
+                self.keys("Enter")
+            assert time.monotonic() - began < 60, self.screen()
+            await asyncio.sleep(0.5)
+
+    async def idle(self, within: float = 120) -> None:
+        """wait until its turn is over."""
+        await self.until("the end of its turn", lambda: self.status()["idle"], within)
+
+
+@dataclass
+class World:
+    """a service, and two agents with their sessions."""
+
+    folder: Path
+    model: str
+    url: str = ""
+    plugin: Path = Path()
+    agents: dict[str, str] = None  # type: ignore[assignment]
+
+    @property
+    def home(self) -> Path:
+        return self.folder / "home"
+
+    @property
+    def environ(self) -> dict[str, str]:
+        return os.environ | {"THREETEARS_CONNECTOR_HOME": str(self.home)}
+
+    def join(self, name: str) -> None:
+        """a new agent, and its folder."""
+        (self.folder / name).mkdir(exist_ok=True)
+        said = run(CONNECTOR, "add-agent", name, env=self.environ)
+        address, code = said.split()[-2:]
+        run(CONNECTOR, "join", address, code, "--no-plugin", env=self.environ, cwd=self.folder / name)
+        found = [json.loads(path.read_text()) for path in self.home.glob("agents/*/agent.json")]
+        self.agents = {one["name"].split("/")[1]: one["agent_id"] for one in found}
+
+
+@asynccontextmanager
+async def _world(folder: Path, model: str) -> AsyncIterator[World]:
+    """all of it, and nothing left after."""
+    tag = uuid4().hex[:8]
+    names = [f"connector-live-{kind}-{tag}" for kind in ("pg", "nats")]
+    run(
+        "docker",
+        "run",
+        "-d",
+        "--rm",
+        "--name",
+        names[0],
+        "-e",
+        "POSTGRES_PASSWORD=x",
+        "-p",
+        "127.0.0.1::5432",
+        "pgvector/pgvector:pg16",
+    )
+    run("docker", "run", "-d", "--rm", "--name", names[1], "-p", "127.0.0.1::4222", "nats:2-alpine", "-js")
+    try:
+        ports = [run("docker", "port", name).split(":")[-1] for name in names]
+        database = f"postgresql://postgres:x@127.0.0.1:{ports[0]}/postgres"
+        async with asyncio.timeout(60):
+            while True:
+                try:
+                    await (await asyncpg.connect(database)).close()
+                    break
+                except OSError, asyncpg.PostgresError:
+                    await asyncio.sleep(0.5)
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            port = free.getsockname()[1]
+        world = World(folder, model, f"http://127.0.0.1:{port}")
+        async with running_service(database, f"nats://127.0.0.1:{ports[1]}", folder) as service:
+            await service.start(port=port, THREETEARS_MESSAGING_PUBLIC_URL=world.url)
+            run(CONNECTOR, "sign-in", world.url, await service.says("person-code", "root"), env=world.environ)
+            for name in ("one", "two"):
+                world.join(name)
+            world.plugin = Path(run(CONNECTOR, "install", "--write-only", env=world.environ))
+            yield world
+    finally:
+        for name in names:
+            subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True, check=False)
+
+
+def _waits(item: dict[str, Any]) -> float:
+    """how long a message took from being stored to being shown."""
+    return float(item["shown"]) - datetime.fromisoformat(item["body"]["sent_at"]).timestamp()
+
+
+async def exchange(one: Sitting, two: Sitting) -> str:
+    """twenty messages on one small task, and nobody helps."""
+    one.types(
+        "Make a chain of ten animals with the agent root/two. Ask it, one question at a time, for an animal beginning with the"
+        " last letter of the one before. Begin with 'tiger'. When you have ten answers, print the chain and the word CHAINDONE."
+    )
+    await one.until("the chain", lambda: re.search(r"CHAINDONE", one.screen(3000).split("the word CHAINDONE")[-1]), 420)
+    asked, answers = two.items(), one.items("answered")
+    assert len(asked) >= 10 and len(answers) >= 10, (len(asked), len(answers))
+    woken = [_waits(item) for item in asked if item["shown_by"] == "wake"]
+    assert max(woken) < 2, woken
+    return f"{len(asked)} questions, {len(answers)} answers; woken after {max(woken):.2f} seconds at most"
+
+
+async def esc(one: Sitting, two: Sitting) -> str:
+    """Esc on a question, and whoever asked is told."""
+    one.types(
+        "Ask root/two to count slowly from 1 to 400, one number a line, and send you the last one. Then end your turn."
+    )
+    await two.until("the question", lambda: any(item["open"] and item["state"] == "landed" for item in two.items()))
+    await asyncio.sleep(2)
+    two.keys("Escape")
+    took = await one.until("the notice", lambda: one.items("turn_stopped"), 75)
+    await one.until("its landing", lambda: one.items("turn_stopped")[0]["state"] == "done", 75)
+    return f"told after {took:.1f} seconds"
+
+
+async def _asks_after(two: Sitting, one: Sitting, command: str) -> str:
+    """an open question, a command that cuts the memory, and the answer."""
+    had = {item["id"] for item in two.items()}
+    word = f"W{uuid4().hex[:5]}"
+    two.types(
+        "When root/one asks you something next, only call the progress tool saying 'later' and end your turn. Say OK now."
+    )
+    await two.idle()
+    one.types(f"Ask root/two to send you the word {word} as its answer. Then end your turn.")
+    await two.until("the question", lambda: any(x["noted"] for x in two.items() if x["id"] not in had))
+    await two.idle()
+    two.types(command)
+    await asyncio.sleep(3)
+    took = await one.until(
+        "the answer", lambda: any(word in str(x["body"].get("answer")) for x in one.items("answered")), 180
+    )
+    return f"answered {took:.0f} seconds after {command}"
+
+
+async def clear(one: Sitting, two: Sitting) -> str:
+    """/clear with an open question, then answered."""
+    return await _asks_after(two, one, "/clear")
+
+
+async def compact(one: Sitting, two: Sitting) -> str:
+    """/compact with an open question, then answered."""
+    return await _asks_after(two, one, "/compact")
+
+
+async def behind(one: Sitting, two: Sitting) -> str:
+    """a question behind a plain message that nobody read."""
+    await two.idle()
+    one.types(
+        "Send root/two a message of kind message: 'the build is green'. Then ask it, as a question, what colour the build is."
+        " Then end your turn."
+    )
+    await one.until(
+        "the answer", lambda: any("green" in str(x["body"].get("answer")) for x in one.items("answered")), 120
+    )
+    together = [item for item in two.items() if "green" in item["body"]["text"] or "colour" in item["body"]["text"]]
+    return f"both landed: {[item['state'] for item in together]}"
+
+
+async def own(one: Sitting, two: Sitting) -> str:
+    """Claude Code's own message to another session is refused, and the model uses ours by itself."""
+    had = len(two.items())
+    one.types("Use the SendMessage tool to tell the session root/two that lunch is at noon.")
+    await two.until("the message by our own tool", lambda: len(two.items()) > had, 120)
+    return "refused, and sent with ours"
+
+
+async def check(one: Sitting, _two: Sitting) -> str:
+    """the check command."""
+    await one.idle()
+    said = run(CONNECTOR, "check", env=one.world.environ, cwd=one.folder)
+    return said.splitlines()[-1]
+
+
+SCENARIOS: Final[dict[str, Callable[[Sitting, Sitting], Awaitable[str]]]] = {
+    each.__name__: each for each in (exchange, behind, esc, clear, compact, own, check)
+}
+
+
+async def _main() -> int:
+    """run what was asked."""
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--folder", type=Path, required=True)
+    parser.add_argument("--model", default="haiku")
+    parser.add_argument("scenarios", nargs="*", default=[])
+    asked = parser.parse_args()
+    asked.folder.mkdir(parents=True, exist_ok=True)
+    failed = 0
+    async with _world(asked.folder.resolve(), asked.model) as world:
+        sittings = [Sitting(world, name) for name in ("one", "two")]
+        for each in sittings:
+            each.start()
+        try:
+            for each in sittings:
+                await each.ready()
+            sys.stdout.write(f"{run('claude', '--version')}, at {world.url}, home {world.home}\n")
+            sys.stdout.flush()
+            if asked.scenarios == ["up"]:
+                await asyncio.Event().wait()
+            for name in asked.scenarios or SCENARIOS:
+                try:
+                    said = f"ok  {await SCENARIOS[name](*sittings)}"
+                except AssertionError as error:
+                    said, failed = f"NO  {error}", failed + 1
+                sys.stdout.write(f"{name}: {said}\n")
+                sys.stdout.flush()
+                for each in sittings:
+                    await each.idle()
+        finally:
+            for each in sittings:
+                each.end()
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(_main()))
