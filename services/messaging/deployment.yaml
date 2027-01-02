@@ -78,7 +78,8 @@ spec:
           startupProbe: {httpGet: {path: /healthz/live, port: http}, periodSeconds: 2, failureThreshold: 60}
           livenessProbe: {httpGet: {path: /healthz/live, port: http}, periodSeconds: 10, timeoutSeconds: 5}
           readinessProbe: {httpGet: {path: /healthz/ready, port: http}, periodSeconds: 5, timeoutSeconds: 5}
-          resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: "1", memory: 512Mi}}
+          # README.md has what these come from
+          resources: {requests: {cpu: 250m, memory: 320Mi}, limits: {cpu: "1", memory: 512Mi}}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
       volumes:
         - {name: secrets, secret: {secretName: messaging, defaultMode: 0440}}

@@ -21,7 +21,7 @@ title: Several agents can work one inbox, and each message is taken by one of th
 - **conversations:** an inbox's request is closed by the agent that has it, not by any that works the inbox.
 - **conversations:** audit events for a message taken from an inbox and for one that failed this way; every request event
   names who asked, as which inbox, and whom.
-- **conversations:** migration v007 of `conversation_requests`, additive: four nullable columns and two partial indexes that
+- **conversations:** migration v007 of `conversation_requests`, additive: nullable columns and partial indexes that
   only an inbox's rows enter.
 - **conversations:** a refused or ambiguous `revise` leaves the old answer standing; an inbox's question is reopened only by
   the agent that has it.

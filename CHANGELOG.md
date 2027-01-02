@@ -129,7 +129,7 @@ ambiguous to take, or given after the question's deadline used to clear the old 
 
 **Consumers:**
 
-- Run the `conversation_requests` migrations (`register_requests`, v007): nullable columns and two partial indexes,
+- Run the `conversation_requests` migrations (`register_requests`, v007): nullable columns and partial indexes,
   nothing rewritten. A pod not yet upgraded goes on working beside it, as long as no app names inboxes yet: upgrade every pod
   first, then pass `inboxes`.
 - To use inboxes, pass `inboxes`. A receiver of your own sends back an event's `to` with its `handover` when the event has an
