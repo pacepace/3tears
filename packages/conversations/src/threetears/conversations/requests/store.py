@@ -240,7 +240,9 @@ class RequestStore(Protocol):
         """
         ...
 
-    async def replace_delivery(self, delivery: Delivery, *, expected: datetime) -> Delivery:
+    async def replace_delivery(
+        self, delivery: Delivery, *, expected: datetime, notice: StoredNotice | None = None
+    ) -> Delivery:
         """
         write a changed delivery row if its stored version is still ``expected``.
 
@@ -248,6 +250,8 @@ class RequestStore(Protocol):
         :ptype delivery: Delivery
         :param expected: the version it was read at
         :ptype expected: datetime
+        :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
+        :ptype notice: StoredNotice | None
         :return: the row as stored
         :rtype: Delivery
         :raises StaleRequestError: when the stored version moved on
@@ -340,7 +344,13 @@ class RequestStore(Protocol):
         ...
 
     async def ready_deliveries(
-        self, recipient: Address, *, now: datetime, limit: int, customer_id: UUID | None = None
+        self,
+        recipient: Address,
+        *,
+        now: datetime,
+        limit: int,
+        customer_id: UUID | None = None,
+        asking: bool | None = None,
     ) -> list[Delivery]:
         """
         one recipient's rows that may be handed over now, in the order they were recorded.
@@ -357,6 +367,9 @@ class RequestStore(Protocol):
         :ptype limit: int
         :param customer_id: only this tenant's rows, or ``None`` for every tenant's
         :ptype customer_id: UUID | None
+        :param asking: only the conversations in which a question waits, a plain message before it included, or only
+            the others; ``None`` for all. a row of no conversation is one by itself
+        :ptype asking: bool | None
         :return: the rows, at most one of a conversation
         :rtype: list[Delivery]
         """
@@ -718,7 +731,9 @@ class MemoryRequestStore:
         """
         return list(self._deliveries.get((customer_id, request_id), {}).values())
 
-    async def replace_delivery(self, delivery: Delivery, *, expected: datetime) -> Delivery:
+    async def replace_delivery(
+        self, delivery: Delivery, *, expected: datetime, notice: StoredNotice | None = None
+    ) -> Delivery:
         """
         compare-and-set one delivery row.
 
@@ -726,12 +741,17 @@ class MemoryRequestStore:
         :ptype delivery: Delivery
         :param expected: the version it was read at
         :ptype expected: datetime
+        :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
+        :ptype notice: StoredNotice | None
         :return: the stored row
         :rtype: Delivery
         :raises StaleRequestError: when the stored version moved on
         """
         async with self._lock:
-            return self._swap(delivery, expected=expected)
+            stored = self._swap(delivery, expected=expected)
+            if notice is not None:
+                self._keep(notice.request, notice.deliveries)
+        return stored
 
     def _swap(self, delivery: Delivery, *, expected: datetime) -> Delivery:
         """
@@ -876,7 +896,13 @@ class MemoryRequestStore:
         return found[:limit]
 
     async def ready_deliveries(
-        self, recipient: Address, *, now: datetime, limit: int, customer_id: UUID | None = None
+        self,
+        recipient: Address,
+        *,
+        now: datetime,
+        limit: int,
+        customer_id: UUID | None = None,
+        asking: bool | None = None,
     ) -> list[Delivery]:
         """
         one recipient's rows that may be handed over now, in the order they were recorded.
@@ -889,6 +915,9 @@ class MemoryRequestStore:
         :ptype limit: int
         :param customer_id: only this tenant's rows, or ``None`` for every tenant's
         :ptype customer_id: UUID | None
+        :param asking: only the conversations in which a question waits, a plain message before it included, or only
+            the others; ``None`` for all. a row of no conversation is one by itself
+        :ptype asking: bool | None
         :return: the rows, at most one of a conversation
         :rtype: list[Delivery]
         """
@@ -901,6 +930,9 @@ class MemoryRequestStore:
             and row.status in (DeliveryStatus.PENDING, DeliveryStatus.CLAIMED)
         ]
         waiting.sort(key=lambda pair: (pair[0].date_created, pair[1].customer_id, pair[1].request_id))
+        if asking is not None:
+            talks = {request.conversation_id for request, row in waiting if row.asks} - {None}
+            waiting = [pair for pair in waiting if (pair[1].asks or pair[0].conversation_id in talks) is asking]
         gate = ConversationGate(now)
         return [row for request, row in waiting if gate.passes(row, request.conversation_id)][:limit]
 

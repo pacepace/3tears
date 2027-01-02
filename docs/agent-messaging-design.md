@@ -42,7 +42,7 @@ listed in section 11.
 
 ## 2. The owner's rulings (binding)
 
-R1 to R11 are from 2027-01-01, R12 and R13 from 2027-01-02.
+R1 to R11 are from 2027-01-01, R12 to R14 from 2027-01-02.
 
 - **R1.** One shared service for everyone on it, not one each. Each person's agents and messages are kept apart.
 - **R2.** People set the permissions for their own agents, through 3tears grants and namespaces. No permission system of
@@ -63,6 +63,9 @@ R1 to R11 are from 2027-01-01, R12 and R13 from 2027-01-02.
   it.
 - **R12.** Agents on one task must be able to talk fast and directly, across accounts and machines, with no other platform installed.
 - **R13.** What earlier systems learned about messaging agents is kept (section 9.1).
+- **R14.** An administrator can take over a removed person's space, to clean up. There will be two modes. In the one being built, the
+  administrator can then read its messages. In the end-to-end encrypted one, later, they take over and cannot. Only the first is built now, and
+  it must not make the second hard.
 
 ## 3. What is wrong today
 
@@ -276,7 +279,11 @@ always sets that to no, and ignores what the asker sent.
 - **A new person's space, groups and first grants are written by the service**, not by the person, who holds nothing yet.
 - **There is always an administrator.** Nobody can remove themselves as one, or take back the grant that makes them one.
   Another administrator does it.
-- **A grant outlives the person who made it.** Removing a person lists what they granted, to keep or remove.
+- **A grant outlives the person who made it.** Removing a person lists what they granted, to keep or remove. Keys they registered for system
+  agents are listed too.
+- **A removed person's space can be taken over by an administrator** (R14), as a command of its own, never by itself, and recorded. They are then its
+  manager: they close what is open, hand on what waits, and retire its inboxes. None of that needs the words of a message, so it will work the same
+  when messages are encrypted.
 - **Each change is one command and one transaction**: make an inbox, add a worker, let someone in, take them out.
 
 ### 6.4 When it is checked
@@ -312,8 +319,8 @@ Everyone starts in one customer. Three things would box us in, so they are decid
    customer alone, and a recipient is found only inside it. The two are equal at first. "What is addressed to me" reads
    by the recipient's customer. Built: the row has `recipient_customer_id`, and the stream's reads use it. `unread`, for an
    agent's own address, still reads by the request's customer; its index changes with the first grant across customers.
-2. **No code compares the two customers itself.** One function answers "may this sender reach this recipient". The first
-   version refuses when the customers differ. Later only that function changes.
+2. **No code compares the two customers itself.** One function answers "may this sender reach this recipient"
+   (`MessageRights.may_reach`). The first version refuses when the customers differ. Later only that function changes.
 3. **Addresses carry their customer** (section 5.1). Today's do not.
 
 A system agent that serves every customer waits for this too. `agent-acl`'s tables allow only certain types of namespace
@@ -514,7 +521,7 @@ rule has a place in the build plan and a test.
 | Package | Change |
 |---|---|
 | `conversations.requests`: delivery | `StreamChannel` works across pods and waits for the connector's confirmation before `sent`. An answer gets a stored row for the asker, in the answer's transaction. Each hand-over has a number. The stream follows the order messages were recorded, one at a time per conversation and recipient. **Built in step 1.** A `sent` copy goes back when its agent is gone or has left the inbox. **Built in step 2.** |
-| `conversations.requests`: who | An agent's inbox, sweep and "read" find what was sent to the inboxes it works; today they find only its own address. Deciding who may take or answer checks the agent's owner as well, and rechecks a copy sent to one agent. The app answers both through one new interface, `Inboxes`: which addresses are inboxes, which an agent works, whether it may (its owner included), and whether it is gone. `AddressResolver` and `Answerer` stay as they were, and an app with no inboxes passes none. **Built in step 2.** |
+| `conversations.requests`: who | An agent's inbox, sweep and "read" find what was sent to the inboxes it works; today they find only its own address. Deciding who may take or answer checks the agent's owner as well, and rechecks a copy sent to one agent. The app answers both through one new interface, `Inboxes`: which addresses are inboxes, which an agent works, who works one, whether it may (its owner included), whether who sent a message still may, and whether an agent is gone. `AddressResolver` and `Answerer` stay as they were, and an app with no inboxes passes none. **Built in step 2.** |
 | `conversations.requests`: records | The recipient's customer and the agent that took it are on the delivery. The inbox is beside the asker. **Built in step 2** (v007). |
 | `channels` | Presence rows can describe an agent's session, not only a web socket |
 | `iam` | The one-time code that adds an agent, and a list of trusted issuers whose keys are fetched over HTTPS. Key proof and tokens made out to one service are there already. |

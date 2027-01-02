@@ -581,8 +581,6 @@ packages/conversations/src/threetears/conversations/requests/__init__.py:HeldCal
 packages/conversations/src/threetears/conversations/requests/broker.py:HeldCallRunner  # defined here and re-exported from threetears.conversations.requests for the caller the __init__.py entry names
 packages/conversations/src/threetears/conversations/requests/__init__.py:MemoryRequestStore  # samhla: tests/fakes.py's FakeStore runs samhla's review queue and broker on it
 packages/conversations/src/threetears/conversations/requests/store.py:MemoryRequestStore  # defined here and re-exported from threetears.conversations.requests for the caller the __init__.py entry names
-packages/conversations/src/threetears/conversations/requests/__init__.py:SessionVerifier  # samhla: samhla/app/records/requesting.py proves answerers by the caller its doors already proved
-packages/conversations/src/threetears/conversations/requests/identity.py:SessionVerifier  # defined here and re-exported from threetears.conversations.requests for the caller the __init__.py entry names
 packages/conversations/src/threetears/conversations/requests/__init__.py:register_requests  # samhla: samhla/app/records/migrations/__init__.py registers the request tables in its agent schema
 packages/conversations/src/threetears/conversations/requests/migrations.py:register_requests  # defined here and re-exported from threetears.conversations.requests for the caller the __init__.py entry names
 packages/conversations/src/threetears/conversations/requests/__init__.py:stream_app  # samhla: samhla/app/delivery.py mounts each agent's request stream at /api/v1/requests/stream
@@ -843,3 +841,5 @@ packages/messaging/src/threetears/messaging/__init__.py:until_refused  # re-expo
 packages/iam/src/threetears/iam/trusted_issuers.py:TrustedIssuers  # the messaging service (python -m threetears.messaging, to come in this repo) accepts other issuers' tokens through it
 packages/iam/src/threetears/iam/trusted_issuers.py:TrustedIssuer  # the messaging service (python -m threetears.messaging, to come in this repo) builds one for each issuer in its configuration, for TrustedIssuers
 packages/iam/src/threetears/iam/trusted_issuers.py:IssuerKeysUnavailableError  # the messaging service (python -m threetears.messaging, to come in this repo) answers it with a refusal that says to try again
+packages/messaging/src/threetears/messaging/messenger.py:Messenger  # the messaging service (python -m threetears.messaging, to come in this repo) sends, answers and closes through it
+packages/messaging/src/threetears/messaging/__init__.py:Messenger  # re-exported from threetears.messaging, for the caller the messenger.py entry names

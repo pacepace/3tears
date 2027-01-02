@@ -1,0 +1,121 @@
+"""the audit trail: one event for every command of the directory and every refusal, with ids and never the words.
+
+What becomes of a message itself is the request broker's to record (``security.request.*``). Readable names are words people
+chose, so they are not here either.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Final
+from uuid import UUID, uuid7
+
+from threetears.agent.audit import AuditEvent
+
+from threetears.messaging.permissions import MESSAGE_NAMESPACE_TYPE
+
+__all__ = ["Act", "act_event"]
+
+#: an act was done; the event's ``action`` says which
+_EVENT_DONE: Final[str] = "messaging.done"
+
+#: an act was refused, and why is in its details
+_EVENT_REFUSED: Final[str] = "messaging.refused"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Act:
+    """something somebody asked for, as the audit trail names it.
+
+    :ivar name: what: ``let_in``, ``send``
+    :ivar customer_id: the customer
+    :ivar by_user: the person who asked; for an agent, the one it acts for, or ``None``
+    :ivar by_agent: the agent that asked, or ``None``
+    :ivar user_id: the person it is about
+    :ivar agent_id: the agent it is about
+    :ivar inbox_id: the inbox it is about
+    :ivar space_id: the space it is about
+    :ivar who: the space or inbox let in, or taken out
+    :ivar on: the space or inbox they are let in to
+    :ivar role: the role given
+    :ivar topic: whether the inbox sends to each
+    :ivar kept: a removed person's grants that stay
+    :ivar taken_back: a removed person's grants that go
+    :ivar from_inbox: the inbox a message is sent from
+    :ivar to_inbox: the inbox a message is sent to
+    :ivar request_id: the message answered or closed
+    """
+
+    name: str
+    customer_id: UUID
+    by_user: UUID | None = None
+    by_agent: UUID | None = None
+    user_id: UUID | None = None
+    agent_id: UUID | None = None
+    inbox_id: UUID | None = None
+    space_id: UUID | None = None
+    who: UUID | None = None
+    on: UUID | None = None
+    role: str | None = None
+    topic: bool | None = None
+    kept: Collection[UUID] = ()
+    taken_back: Collection[UUID] = ()
+    from_inbox: UUID | None = None
+    to_inbox: UUID | None = None
+    request_id: UUID | None = None
+
+
+def _text(of: UUID | None) -> str | None:
+    """an id as its event holds it.
+
+    :param of: the id, or ``None``
+    :ptype of: UUID | None
+    :return: its text, or ``None``
+    :rtype: str | None
+    """
+    return None if of is None else f"{of}"
+
+
+def act_event(act: Act, *, refusal: str | None = None) -> AuditEvent:
+    """the ``messaging.done`` or ``messaging.refused`` event of an act.
+
+    :param act: what was asked for
+    :ptype act: Act
+    :param refusal: why it was refused, for a program; ``None`` when it was done
+    :ptype refusal: str | None
+    :return: the event
+    :rtype: AuditEvent
+    """
+    about = act.on or act.inbox_id or act.to_inbox or act.space_id
+    event_id = uuid7()
+    return AuditEvent(
+        id=event_id,
+        timestamp=datetime.now(UTC),
+        event_type=_EVENT_DONE if refusal is None else _EVENT_REFUSED,
+        actor_user_id=act.by_user,
+        calling_agent_id=act.by_agent,
+        customer_id=act.customer_id,
+        resource_namespace_id=about,
+        resource_namespace_type=None if about is None else MESSAGE_NAMESPACE_TYPE,
+        action=act.name,
+        outcome="success" if refusal is None else "failure",
+        correlation_id=act.request_id or event_id,
+        details={
+            "refusal": refusal,
+            "user_id": _text(act.user_id),
+            "agent_id": _text(act.agent_id),
+            "inbox_id": _text(act.inbox_id),
+            "space_id": _text(act.space_id),
+            "who": _text(act.who),
+            "on": _text(act.on),
+            "role": act.role,
+            "topic": act.topic,
+            "kept": sorted(f"{grant}" for grant in act.kept),
+            "taken_back": sorted(f"{grant}" for grant in act.taken_back),
+            "from_inbox": _text(act.from_inbox),
+            "to_inbox": _text(act.to_inbox),
+            "request_id": _text(act.request_id),
+        },
+    )

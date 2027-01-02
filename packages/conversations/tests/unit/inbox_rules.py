@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from uuid import UUID
 
-from threetears.conversations.requests import Address, AddressKind, Inboxes
+from threetears.conversations.requests import Address, AddressKind, ConversationRequest, Inboxes
 
 __all__ = ["StaticInboxes", "inbox"]
 
@@ -39,6 +39,8 @@ class StaticInboxes(Inboxes):
         #: agents whose owner lost the right: still listed as working it, refused when asked
         self.owner_refused: frozenset[Address] = frozenset()
         self.gone: frozenset[Address] = frozenset()
+        #: senders that may send no more
+        self.shut_out: frozenset[Address] = frozenset()
         self.broken = False
         #: run once, as the next question about the right is answered
         self.meanwhile: Callable[[], Awaitable[object]] | None = None
@@ -66,6 +68,32 @@ class StaticInboxes(Inboxes):
         :rtype: Sequence[Address]
         """
         return [name for name, agents in self.workers.items() if agent in agents]
+
+    async def agents_of(self, customer_id: UUID, inbox: Address) -> Sequence[Address]:
+        """
+        the agents that work an inbox.
+
+        :param customer_id: the tenant (unused)
+        :ptype customer_id: UUID
+        :param inbox: the inbox
+        :ptype inbox: Address
+        :return: their addresses
+        :rtype: Sequence[Address]
+        """
+        return sorted(self.workers.get(inbox, frozenset()), key=str)
+
+    async def may_send(self, request: ConversationRequest, inbox: Address) -> bool:
+        """
+        whether who sent a message may still send.
+
+        :param request: the message
+        :ptype request: ConversationRequest
+        :param inbox: the inbox
+        :ptype inbox: Address
+        :return: whether
+        :rtype: bool
+        """
+        return request.asker not in self.shut_out
 
     async def may_work(self, customer_id: UUID, inbox: Address, agent: Address) -> bool:
         """

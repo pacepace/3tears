@@ -1,16 +1,31 @@
-"""what the directory holds and refuses, as its callers see it."""
+"""what the directory holds and refuses, who speaks and what they send, as callers see it."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
+from typing import Any
 from uuid import UUID
 
 from threetears.agent.acl import Namespace
+from threetears.conversations.requests import Address, AnswerShape, OnTimeout, RequestKind
 
 from threetears.messaging.permissions import MESSAGE_NAMESPACE_TYPE, MessageRole, stored_name
 
-__all__ = ["Agent", "DirectoryRefused", "Grant", "Inbox", "Person", "Refusal", "Space"]
+__all__ = [
+    "Agent",
+    "DirectoryRefused",
+    "Grant",
+    "Inbox",
+    "Message",
+    "Person",
+    "Refusal",
+    "RightsUnknown",
+    "Space",
+    "Speaker",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +38,76 @@ class Person:
 
     customer_id: UUID
     user_id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class Speaker:
+    """who sends, answers or closes: a person, or an agent. Whoever builds one has checked that it is them.
+
+    An agent's owner is not said here: the directory knows it, so leaving it out changes nothing.
+
+    :ivar customer_id: the customer
+    :ivar user_id: the person; for a system agent, the one it acts for when a trusted issuer's token named them
+    :ivar agent_id: the agent, or ``None`` for a person
+    """
+
+    customer_id: UUID
+    user_id: UUID | None = None
+    agent_id: UUID | None = None
+
+    def __post_init__(self) -> None:
+        """refuse a speaker that is nobody.
+
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when neither is named
+        """
+        if self.user_id is None and self.agent_id is None:
+            raise ValueError("a speaker is a person or an agent")
+
+    @property
+    def address(self) -> Address:
+        """who is recorded as having spoken: the agent, never the person behind it.
+
+        :return: the address
+        :rtype: Address
+        """
+        if self.agent_id is not None:
+            return Address.agent(self.agent_id)
+        assert self.user_id is not None
+        return Address.user(self.user_id)
+
+
+@dataclass(frozen=True, slots=True)
+class Message:
+    """what somebody sends. Who sends it, to where, and who may settle it are not theirs to say here.
+
+    :ivar kind: a message, a question or an approval
+    :ivar text: the words
+    :ivar conversation_id: the conversation it belongs to, or ``None``
+    :ivar payload: an approval's action requests
+    :ivar answer_shape: what an answer looks like; by kind when ``None``
+    :ivar policy: whose answers settle it, by the name of a registered policy
+    :ivar policy_args: that policy's arguments
+    :ivar details: fields of the sender's own
+    :ivar expires_at: when it runs out, or ``None``
+    :ivar on_timeout: what running out does; by kind when ``None``
+    :ivar dedupe_key: one pending question with this key at a time, or ``None``
+    :ivar request_id: an id of the sender's choosing, so a send tried again is one send; ``None`` for a new one
+    """
+
+    kind: RequestKind
+    text: str
+    conversation_id: UUID | None = None
+    payload: Mapping[str, Any] = field(default_factory=dict)
+    answer_shape: AnswerShape | None = None
+    policy: str = "any"
+    policy_args: Mapping[str, Any] = field(default_factory=dict)
+    details: Mapping[str, Any] = field(default_factory=dict)
+    expires_at: datetime | None = None
+    on_timeout: OnTimeout | None = None
+    dedupe_key: str | None = None
+    request_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +140,25 @@ class Space:
         """
         return _namespace(self.customer_id, self.space_id, stored_name(self.space_id))
 
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> Space:
+        """a space from its row.
+
+        :param row: the row
+        :ptype row: Mapping[str, Any]
+        :return: the space
+        :rtype: Space
+        """
+        return cls(
+            customer_id=row["customer_id"],
+            space_id=row["space_id"],
+            name=row["name"],
+            owner_user_id=row["owner_user_id"],
+            managers_group_id=row["managers_group_id"],
+            agents_group_id=row["agents_group_id"],
+            removed=row["date_removed"] is not None,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class Inbox:
@@ -65,6 +169,7 @@ class Inbox:
     :ivar space_id: the space it is in
     :ivar name: its readable name, ``ann/reviewer``
     :ivar workers_group_id: the group that works it
+    :ivar topic: whether a message to it goes to every agent working it, in place of the one that takes it
     :ivar people_added: the people added to work it themselves, and not only because an agent of theirs does
     """
 
@@ -73,6 +178,7 @@ class Inbox:
     space_id: UUID
     name: str
     workers_group_id: UUID
+    topic: bool
     people_added: frozenset[UUID]
 
     @property
@@ -83,6 +189,25 @@ class Inbox:
         :rtype: Namespace
         """
         return _namespace(self.customer_id, self.inbox_id, stored_name(self.space_id, self.inbox_id))
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> Inbox:
+        """an inbox from its row.
+
+        :param row: the row
+        :ptype row: Mapping[str, Any]
+        :return: the inbox
+        :rtype: Inbox
+        """
+        return cls(
+            customer_id=row["customer_id"],
+            inbox_id=row["inbox_id"],
+            space_id=row["space_id"],
+            name=row["name"],
+            workers_group_id=row["workers_group_id"],
+            topic=row["topic"],
+            people_added=frozenset(UUID(user_id) for user_id in row["people_added"]),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +230,25 @@ class Agent:
     space_id: UUID
     inbox_id: UUID
     removed: bool
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> Agent:
+        """an agent from its row.
+
+        :param row: the row
+        :ptype row: Mapping[str, Any]
+        :return: the agent
+        :rtype: Agent
+        """
+        return cls(
+            customer_id=row["customer_id"],
+            agent_id=row["agent_id"],
+            name=row["name"],
+            owner_user_id=row["owner_user_id"],
+            space_id=row["space_id"],
+            inbox_id=row["inbox_id"],
+            removed=row["date_removed"] is not None,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +284,10 @@ class Refusal(StrEnum):
     WHOLE_SPACE = "whole_space"
     UNDECIDED_GRANTS = "undecided_grants"
     LAST_ADMINISTRATOR = "last_administrator"
+
+
+class RightsUnknown(Exception):
+    """what somebody may do could not be read. It is not a no: nothing is taken from anyone for it."""
 
 
 class DirectoryRefused(Exception):

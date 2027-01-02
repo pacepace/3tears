@@ -20,8 +20,9 @@ A write to the access tables that is not one of these commands takes no part in 
 from __future__ import annotations
 
 import re
-from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterable, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Final, Self
 from uuid import UUID, uuid7
@@ -46,6 +47,7 @@ from threetears.agent.acl import (
 )
 from threetears.agent.acl.loaders import CollectionGrantLoader, CollectionMembershipLoader
 from threetears.agent.acl.write_eviction import evict_after_rbac_write
+from threetears.conversations.requests import AuditSink
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.schema_backed import SchemaBackedCollection
@@ -53,6 +55,7 @@ from threetears.core.config import CoreConfig
 from threetears.core.keyed import read_by
 from threetears.observe import get_logger
 
+from threetears.messaging.audit import Act, act_event
 from threetears.messaging.collections import (
     DirectoryCollection,
     MessageAgentKeysCollection,
@@ -64,7 +67,13 @@ from threetears.messaging.collections import (
     MessageSpacesCollection,
 )
 from threetears.messaging.model import Agent, DirectoryRefused, Grant, Inbox, Person, Refusal, Space
-from threetears.messaging.permissions import MESSAGE_NAMESPACE_TYPE, MessageAction, MessageRole, stored_name
+from threetears.messaging.permissions import (
+    MESSAGE_NAMESPACE_TYPE,
+    MessageAction,
+    MessageRole,
+    named_id,
+    stored_name,
+)
 from threetears.messaging.rows import add_row, again, change_row
 
 __all__ = ["DirectoryTables", "MessageDirectory"]
@@ -166,6 +175,21 @@ def _agent(agent_id: UUID) -> _Member:
     :rtype: _Member
     """
     return _Member(MemberType.AGENT, agent_id)
+
+
+def _act(name: str, caller: Person, **about: Any) -> Act:
+    """a command as the audit trail names it.
+
+    :param name: the command
+    :ptype name: str
+    :param caller: who gives it
+    :ptype caller: Person
+    :param about: the ids it is about, by :class:`~threetears.messaging.audit.Act`'s fields
+    :ptype about: Any
+    :return: it
+    :rtype: Act
+    """
+    return Act(name=name, customer_id=caller.customer_id, by_user=caller.user_id, **about)
 
 
 def _not_yours() -> DirectoryRefused:
@@ -278,7 +302,7 @@ class _CustomerReading:
         :rtype: Space | None
         """
         found = await _space_rows(self.tables, self.tables.spaces.required_l3_pool, self.customer_id, space_id)
-        return next(map(_space_of, found), None)
+        return next(map(Space.from_row, found), None)
 
     async def inbox(self, inbox_id: UUID) -> Inbox | None:
         """an inbox of this customer.
@@ -289,7 +313,7 @@ class _CustomerReading:
         :rtype: Inbox | None
         """
         found = await _inbox_rows(self.tables, self.tables.inboxes.required_l3_pool, self.customer_id, inbox_id)
-        return next(map(_inbox_of, found), None)
+        return next(map(Inbox.from_row, found), None)
 
     async def place(self, namespace_id: UUID) -> Space | Inbox | None:
         """the space or inbox an id names.
@@ -310,7 +334,7 @@ class _CustomerReading:
         :rtype: Agent | None
         """
         found = await _agent_rows(self.tables, self.tables.agents.required_l3_pool, self.customer_id, agent_id)
-        return next((agent for agent in map(_agent_of, found) if not agent.removed), None)
+        return next((agent for agent in map(Agent.from_row, found) if not agent.removed), None)
 
     async def person(self, user_id: UUID) -> Space | None:
         """a person's space, theirs even when they were removed.
@@ -324,7 +348,7 @@ class _CustomerReading:
         found = await read_by(
             spaces.required_l3_pool, "message_spaces", by={"customer_id": self.customer_id, "owner_user_id": user_id}
         )
-        return next(map(_space_of, spaces.coerced(found)), None)
+        return next(map(Space.from_row, spaces.coerced(found)), None)
 
     async def agents_of(self, user_id: UUID) -> list[Agent]:
         """the agents a person owns that were not removed.
@@ -338,7 +362,7 @@ class _CustomerReading:
         found = await read_by(
             agents.required_l3_pool, "message_agents", by={"customer_id": self.customer_id, "owner_user_id": user_id}
         )
-        return [agent for agent in map(_agent_of, agents.coerced(found)) if not agent.removed]
+        return [agent for agent in map(Agent.from_row, agents.coerced(found)) if not agent.removed]
 
     async def members(self, group_id: UUID) -> frozenset[_Member]:
         """who is in a group.
@@ -497,12 +521,8 @@ class _CustomerReading:
         :return: it, or ``None``
         :rtype: Space | Inbox | None
         """
-        try:
-            last = UUID(hex=(name or "").rpartition(".")[2])
-        except ValueError:
-            # NOSILENT: a grant may name any namespace, and a name that ends in no id is none of the directory's
-            return None
-        found = await self.place(last)
+        last = named_id(name)
+        found = None if last is None else await self.place(last)
         return found if found is not None and found.namespace.name == name else None
 
 
@@ -558,62 +578,6 @@ async def _agent_rows(tables: DirectoryTables, conn: Any, customer_id: UUID, age
     """
     found = await read_by(conn, "message_agents", by={"customer_id": customer_id, "agent_id": agent_id})
     return tables.agents.coerced(found)
-
-
-def _space_of(row: Mapping[str, Any]) -> Space:
-    """a space from its row.
-
-    :param row: the row
-    :ptype row: Mapping[str, Any]
-    :return: the space
-    :rtype: Space
-    """
-    return Space(
-        customer_id=row["customer_id"],
-        space_id=row["space_id"],
-        name=row["name"],
-        owner_user_id=row["owner_user_id"],
-        managers_group_id=row["managers_group_id"],
-        agents_group_id=row["agents_group_id"],
-        removed=row["date_removed"] is not None,
-    )
-
-
-def _inbox_of(row: Mapping[str, Any]) -> Inbox:
-    """an inbox from its row.
-
-    :param row: the row
-    :ptype row: Mapping[str, Any]
-    :return: the inbox
-    :rtype: Inbox
-    """
-    return Inbox(
-        customer_id=row["customer_id"],
-        inbox_id=row["inbox_id"],
-        space_id=row["space_id"],
-        name=row["name"],
-        workers_group_id=row["workers_group_id"],
-        people_added=frozenset(UUID(user_id) for user_id in row["people_added"]),
-    )
-
-
-def _agent_of(row: Mapping[str, Any]) -> Agent:
-    """an agent from its row.
-
-    :param row: the row
-    :ptype row: Mapping[str, Any]
-    :return: the agent
-    :rtype: Agent
-    """
-    return Agent(
-        customer_id=row["customer_id"],
-        agent_id=row["agent_id"],
-        name=row["name"],
-        owner_user_id=row["owner_user_id"],
-        space_id=row["space_id"],
-        inbox_id=row["inbox_id"],
-        removed=row["date_removed"] is not None,
-    )
 
 
 class _Writing:
@@ -852,6 +816,20 @@ class _Writing:
             await self.grant(space.agents_group_id, MessageRole.SENDER, space.namespace, beneath=True)
         return space
 
+    async def make_person(self, user_id: UUID, name: str) -> Space:
+        """write a person: their space, and an inbox of their own name in it that they work.
+
+        :param user_id: the person
+        :ptype user_id: UUID
+        :param name: their readable name
+        :ptype name: str
+        :return: their space
+        :rtype: Space
+        """
+        space = await self.make_space(name, user_id, (user_id,))
+        await self.make_inbox(space, f"{name}/{name}", _user(user_id))
+        return space
+
     async def make_inbox(self, space: Space, name: str, *workers: _Member) -> Inbox:
         """write an inbox: its namespace, its workers' group and that group's grant.
 
@@ -874,6 +852,7 @@ class _Writing:
             space_id=space.space_id,
             name=name,
             workers_group_id=await self.group(f"{stored_name(space.space_id, inbox_id)}.workers", *workers),
+            topic=False,
             people_added=people,
         )
         await self.name(name, inbox_id)
@@ -884,6 +863,7 @@ class _Writing:
             space_id=space.space_id,
             name=name,
             workers_group_id=inbox.workers_group_id,
+            topic=inbox.topic,
             people_added=sorted(f"{person}" for person in people),
         )
         await self.grant(inbox.workers_group_id, MessageRole.WORKER, inbox.namespace, beneath=False)
@@ -912,7 +892,13 @@ class MessageDirectory:
     """who has which inbox, who works it and who may contact it. See the module for what every command keeps to."""
 
     def __init__(
-        self, tables: DirectoryTables, roles: Mapping[MessageRole, UUID], cache: AclCache, *, tries: int = 30
+        self,
+        tables: DirectoryTables,
+        roles: Mapping[MessageRole, UUID],
+        cache: AclCache,
+        *,
+        audit: AuditSink | None = None,
+        tries: int = 30,
     ) -> None:
         """direct one database's directory.
 
@@ -922,6 +908,8 @@ class MessageDirectory:
         :ptype roles: Mapping[MessageRole, UUID]
         :param cache: the access cache the service decides with, told of each change once it is made
         :ptype cache: AclCache
+        :param audit: where each command, done or refused, is recorded; ``None`` for nowhere
+        :ptype audit: AuditSink | None
         :param tries: how often a command is tried when others of its customer's get in first. Each round lets at least
             one through
         :ptype tries: int
@@ -929,38 +917,51 @@ class MessageDirectory:
         self._tables = tables
         self._roles = roles
         self._cache = cache
+        self._audit = audit
         self._tries = tries
 
-    async def set_up_customer(self, customer_id: UUID, administrators: Collection[UUID]) -> Space:
-        """make a customer's directory and its ``system`` space. The service's own step: no caller is asked about, so
+    async def set_up_customer(self, customer_id: UUID, administrators: Mapping[UUID, str]) -> Space:
+        """make a customer's directory, its ``system`` space, and each administrator's own space and inbox. The service's own step: no caller is asked about, so
         nothing a person can reach may call it.
 
         A customer already set up is left as it is, its administrators included.
 
         :param customer_id: the customer
         :ptype customer_id: UUID
-        :param administrators: who is in charge of ``system``
-        :ptype administrators: Collection[UUID]
+        :param administrators: who is in charge of ``system``, each with their readable name. They are people of the
+            directory like any other, so another administrator can remove them
+        :ptype administrators: Mapping[UUID, str]
         :return: the ``system`` space
         :rtype: Space
         :raises ValueError: when nobody is named: nobody could ever change ``system``
+        :raises DirectoryRefused: when a name cannot be had, or two have the same
         """
         if not administrators:
             raise ValueError("a customer needs an administrator: without one nobody could change its system space")
+        names = [_checked(name) for name in administrators.values()]
+        for name in names:
+            if name == _SYSTEM or names.count(name) > 1:
+                raise _taken(name)
 
-        async def once() -> Space:
+        async def once() -> Space | None:
             reading = _CustomerReading(self._tables, customer_id)
             if await reading.customer() is not None:
-                return await self._system_space(reading)
+                return None
 
             async def work(writing: _Writing) -> Space:
-                space = await writing.make_space(_SYSTEM, None, administrators)
+                space = await writing.make_space(_SYSTEM, None, tuple(administrators))
+                for user_id, name in administrators.items():
+                    await writing.make_person(user_id, name)
                 await writing.add(self._tables.customers, system_space_id=space.space_id, commands=1)
                 return space
 
             return await self._write(customer_id, work)
 
-        return await again(once, tries=self._tries)
+        made = await again(once, tries=self._tries)
+        if made is None:
+            return await self._system_space(_CustomerReading(self._tables, customer_id))
+        await self._record(Act(name="set_up_customer", customer_id=customer_id, space_id=made.space_id))
+        return made
 
     async def add_person(self, person: Person, name: str) -> Space:
         """give a person their space, their groups and an inbox of their own name.
@@ -987,13 +988,11 @@ class MessageDirectory:
             async def work(writing: _Writing) -> Space:
                 if had is not None:
                     return had
-                space = await writing.make_space(name, person.user_id, (person.user_id,))
-                await writing.make_inbox(space, f"{name}/{name}", _user(person.user_id))
-                return space
+                return await writing.make_person(person.user_id, name)
 
             return work
 
-        return await self._command(person, plan)
+        return await self._command(person, plan, _act("add_person", person, user_id=person.user_id))
 
     async def add_agent(self, caller: Person, name: str, *, system: bool = False) -> Agent:
         """add an agent, with an inbox of its own name.
@@ -1041,7 +1040,7 @@ class MessageDirectory:
 
             return work
 
-        return await self._command(caller, plan)
+        return await self._command(caller, plan, _act("add_agent", caller))
 
     async def make_inbox(self, caller: Person, space_id: UUID, name: str) -> Inbox:
         """make an inbox nobody works yet.
@@ -1066,7 +1065,7 @@ class MessageDirectory:
             await self._free(reading, full)
             return lambda writing: writing.make_inbox(space, full)
 
-        return await self._command(caller, plan)
+        return await self._command(caller, plan, _act("make_inbox", caller, space_id=space_id))
 
     async def rename_inbox(self, caller: Person, inbox_id: UUID, name: str) -> Inbox:
         """change an inbox's readable name and nothing else. The old name is not given to another.
@@ -1094,13 +1093,36 @@ class MessageDirectory:
                     await writing.name(full, inbox_id)
                 if full != inbox.name:
                     await writing.change_inbox(inbox_id, name=full)
-                return Inbox(
-                    inbox.customer_id, inbox_id, inbox.space_id, full, inbox.workers_group_id, inbox.people_added
-                )
+                return replace(inbox, name=full)
 
             return work
 
-        return await self._command(caller, plan)
+        return await self._command(caller, plan, _act("rename_inbox", caller, inbox_id=inbox_id))
+
+    async def set_topic(self, caller: Person, inbox_id: UUID, topic: bool) -> Inbox:
+        """say where a message to an inbox goes unless its sender says otherwise: to every agent working it, or to one.
+
+        :param caller: who says so, in charge of it
+        :ptype caller: Person
+        :param inbox_id: the inbox
+        :ptype inbox_id: UUID
+        :param topic: ``True`` for a copy to each, ``False`` for one copy that one of them takes
+        :ptype topic: bool
+        :return: the inbox
+        :rtype: Inbox
+        :raises DirectoryRefused: when they may not
+        """
+
+        async def plan(reading: _CustomerReading, _system: Space) -> _Work[Inbox]:
+            inbox = await self._managed_inbox(reading, caller, inbox_id)
+
+            async def work(writing: _Writing) -> Inbox:
+                await writing.change_inbox(inbox_id, topic=topic)
+                return replace(inbox, topic=topic)
+
+            return work
+
+        return await self._command(caller, plan, _act("set_topic", caller, inbox_id=inbox_id, topic=topic))
 
     async def inbox_named(self, customer_id: UUID, name: str) -> Inbox | None:
         """the inbox that has a readable name now. Who may know of it is for the caller to decide.
@@ -1207,7 +1229,8 @@ class MessageDirectory:
 
             return work
 
-        await self._command(caller, plan)
+        act = _act("add_worker", caller, inbox_id=inbox_id, user_id=user_id, agent_id=agent_id)
+        await self._command(caller, plan, act)
 
     async def remove_worker(
         self, caller: Person, inbox_id: UUID, *, user_id: UUID | None = None, agent_id: UUID | None = None
@@ -1259,7 +1282,8 @@ class MessageDirectory:
 
             return work
 
-        await self._command(caller, plan)
+        act = _act("remove_worker", caller, inbox_id=inbox_id, user_id=user_id, agent_id=agent_id)
+        await self._command(caller, plan, act)
 
     async def let_in(self, caller: Person, *, who: UUID, on: UUID, role: MessageRole) -> None:
         """let somebody do something with an inbox, or with every inbox of a space, later ones included.
@@ -1302,7 +1326,7 @@ class MessageDirectory:
 
             return work
 
-        await self._command(caller, plan)
+        await self._command(caller, plan, _act("let_in", caller, who=who, on=on, role=role.value))
 
     async def take_out(self, caller: Person, *, who: UUID, on: UUID) -> None:
         """take back everything :meth:`let_in` let somebody do there, whoever let them in.
@@ -1354,7 +1378,7 @@ class MessageDirectory:
 
             return work
 
-        await self._command(caller, plan)
+        await self._command(caller, plan, _act("take_out", caller, who=who, on=on))
 
     async def grants_made_by(self, caller: Person, user_id: UUID) -> list[Grant]:
         """what a person let others do. It outlives them, so whoever removes them decides what is kept.
@@ -1368,8 +1392,9 @@ class MessageDirectory:
         :raises DirectoryRefused: when the caller is not an administrator
         """
         reading = _CustomerReading(self._tables, caller.customer_id)
-        if not await reading.manages(caller, await self._system_space(reading)):
-            raise _not_yours()
+        async with self._refusals(_act("grants_made_by", caller, user_id=user_id)):
+            if not await reading.manages(caller, await self._system_space(reading)):
+                raise _not_yours()
         return [grant for grant, _ in await self._grants_by(reading, user_id)]
 
     async def remove_person(
@@ -1441,17 +1466,50 @@ class MessageDirectory:
 
             return work
 
-        await self._command(caller, plan)
+        act = _act("remove_person", caller, user_id=user_id, kept=tuple(keep), taken_back=tuple(take_back))
+        await self._command(caller, plan, act)
 
     # ---- what the commands share
 
-    async def _command[T](self, caller: Person, plan: Callable[[_CustomerReading, Space], Awaitable[_Work[T]]]) -> T:
+    async def _record(self, act: Act, refusal: str | None = None) -> None:
+        """audit something done or refused.
+
+        :param act: what was asked for
+        :ptype act: Act
+        :param refusal: why it was refused; ``None`` when it was done
+        :ptype refusal: str | None
+        :return: nothing
+        :rtype: None
+        """
+        if self._audit is not None:
+            await self._audit.emit(act_event(act, refusal=refusal))
+
+    @asynccontextmanager
+    async def _refusals(self, act: Act) -> AsyncGenerator[None]:
+        """audit the refusal the block ends in, if it does.
+
+        :param act: what was asked for
+        :ptype act: Act
+        :return: nothing
+        :rtype: AsyncGenerator[None]
+        """
+        try:
+            yield
+        except DirectoryRefused as refused:
+            await self._record(act, refused.refusal.value)
+            raise
+
+    async def _command[T](
+        self, caller: Person, plan: Callable[[_CustomerReading, Space], Awaitable[_Work[T]]], act: Act
+    ) -> T:
         """run one command: read the customer's version, check, then write over that version, and again if it moved.
 
         :param caller: who gives it
         :ptype caller: Person
         :param plan: the checks, given what to read with and the ``system`` space; it answers what to write
         :ptype plan: Callable[[_CustomerReading, Space], Awaitable[_Work[T]]]
+        :param act: what the audit trail calls it; the ids of what it makes are added
+        :ptype act: Act
         :return: what the command answers
         :rtype: T
         :raises DirectoryRefused: when a check refuses it
@@ -1471,7 +1529,11 @@ class MessageDirectory:
 
             return await self._write(caller.customer_id, fenced)
 
-        return await again(once, tries=self._tries)
+        async with self._refusals(act):
+            answer = await again(once, tries=self._tries)
+        made = {name: getattr(answer, name) for name in ("agent_id", "inbox_id", "space_id") if hasattr(answer, name)}
+        await self._record(replace(act, **made))
+        return answer
 
     async def _write[T](self, customer_id: UUID, work: _Work[T]) -> T:
         """do a command's writes in one transaction, then tell the shared cache.

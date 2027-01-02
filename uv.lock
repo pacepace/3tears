@@ -1034,6 +1034,8 @@ source = { editable = "packages/messaging" }
 dependencies = [
     { name = "3tears" },
     { name = "3tears-agent-acl" },
+    { name = "3tears-agent-audit" },
+    { name = "3tears-conversations" },
     { name = "3tears-iam", extra = ["core"] },
     { name = "3tears-observe" },
     { name = "asyncpg" },
@@ -1043,6 +1045,8 @@ dependencies = [
 requires-dist = [
     { name = "3tears", editable = "packages/core" },
     { name = "3tears-agent-acl", editable = "packages/agent/acl" },
+    { name = "3tears-agent-audit", editable = "packages/agent/audit" },
+    { name = "3tears-conversations", editable = "packages/conversations" },
     { name = "3tears-iam", extras = ["core"], editable = "packages/iam" },
     { name = "3tears-observe", editable = "packages/observe" },
     { name = "asyncpg" },

@@ -28,6 +28,7 @@ __all__ = [
     "MessageAction",
     "MessageRole",
     "ensure_message_roles",
+    "named_id",
     "stored_name",
 ]
 
@@ -112,6 +113,22 @@ def stored_name(space_id: UUID, inbox_id: UUID | None = None) -> str:
     :rtype: str
     """
     return build_namespace_name(_NAME_PREFIX, space_id.hex, *(() if inbox_id is None else (inbox_id.hex,)))
+
+
+def named_id(name: str | None) -> UUID | None:
+    """the id a stored name ends in: the inbox's, or the space's for a space's own.
+
+    :param name: any namespace's name
+    :ptype name: str | None
+    :return: the id, or ``None`` for a name that is not one of these
+    :rtype: UUID | None
+    """
+    first, _, rest = (name or "").partition(".")
+    try:
+        return UUID(hex=rest.rpartition(".")[2]) if first == _NAME_PREFIX else None
+    except ValueError:
+        # NOSILENT: a grant may name any namespace, and a name that ends in no id is none of these
+        return None
 
 
 async def ensure_message_roles(roles: RoleCollection) -> Mapping[MessageRole, UUID]:

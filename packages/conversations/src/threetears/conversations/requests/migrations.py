@@ -45,11 +45,13 @@ version history:
   lapses. ``idx_conv_request_deliveries_waiting`` holds waiting rows alone, by recipient
   in recorded order. additive: an older pod's rows read as hand-over 0 with no
   conversation, so they are delivered, each on its own.
-- v007 -- inboxes several agents work. on deliveries, ``taken_by`` is the agent that has an inbox's message and
-  ``recipient_customer_id`` the recipient's tenant; on requests, ``asker_inbox`` is the inbox the asker spoke as.
+- v007 -- inboxes several agents work. on deliveries, ``taken_by`` is the agent that has an inbox's message,
+  ``recipient_customer_id`` the recipient's tenant and ``needs_answer`` whether an answer is expected, so questions and
+  plain messages are counted apart; on requests, ``asker_inbox`` is the inbox the asker spoke as.
   ``idx_conv_request_deliveries_taken`` holds what an inbox's agents have and have not read,
   ``idx_conv_request_deliveries_takers`` who last took each of its conversations. additive and nullable: a row
-  written before it, or by an older pod, was taken by nobody and its recipient is in the request's tenant. an app
+  written before it, or by an older pod, was taken by nobody, its recipient is in the request's tenant, and it is
+  taken to need an answer. an app
   with no inboxes never puts a row in either index.
 
 Forward-only: 3tears migrations do not declare downgrades.
@@ -311,6 +313,7 @@ _SHARE_INBOXES_SQL: tuple[str, ...] = (
     "ALTER TABLE conversation_requests ADD COLUMN IF NOT EXISTS asker_inbox TEXT",
     "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS taken_by TEXT",
     "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS recipient_customer_id UUID",
+    "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS needs_answer BOOLEAN",
     "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.taken_deliveries\n"
     "-- plan_test: packages/conversations/tests/integration/test_requests_inboxes.py::test_idx_conv_request_deliveries_taken\n"
     "-- reason: what an inbox's agents have and have not read, read each time one of them looks, without the inbox's "

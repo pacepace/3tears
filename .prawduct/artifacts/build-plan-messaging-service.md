@@ -75,8 +75,8 @@ its `timeout`, and across an account change. Chunk 07 tries both first. So the c
   is checked alone. Nor does the rule hold up adding an agent to a person's own agents. Decided in chunk 02.
 - **Whoever removes a person says of each grant they made whether it stays.** One not named is a refusal, so none is missed. A removed
   person cannot add themselves again. Decided in chunk 02.
-- **Nobody is put in charge of a removed person's space.** Managers they had let in stay. Whether administrators take it over is the
-  owner's to decide, as it would let them read that person's messages.
+- **Nobody is put in charge of a removed person's space by removing them.** An administrator takes it over as a step of its own. Ruled by the owner
+  2027-01-02 (design R14). Built in chunk 04.
 - **A second administrator is made by letting a person's space in to `system` as Manager.** No command of its own. Decided in chunk 02.
 - **What earlier systems learned is design section 9.1**, and each rule there is placed in a chunk below. Decided 2027-01-02, before chunk 03: an unread
   plain message no longer holds back a question, an answer wakes its asker, messages over a limit are held and not refused, and the limit is on a
@@ -89,6 +89,21 @@ its `timeout`, and across an account change. Chunk 07 tries both first. So the c
   - *Tokens are signed with a secret only this service has* (HS256), as nobody else has to verify them.
   - *An administrator may revoke anybody's key, and may make a code for system agents only.*
   - *A code is used up by a registration that is refused after it.* A bad proof is refused before it.
+- **Questions and plain messages are counted apart by conversation.** A plain message that waits in front of a question in its
+  conversation is taken with the questions, whatever the agent has unread. Decided in chunk 03: order would else have it hold the
+  question back.
+- **A queue sender is asked about again as its message is handed over,** for both inboxes: that they still work the one it is from, and
+  may send to the other. A system agent's message records the person it acted for, as nobody is at the door by then. An answer is
+  never asked about. Decided in chunk 03.
+- **An inbox's question is closed by who sent it, the agent that has it, or a person who works the inbox.** Decided in chunk 03: an agent
+  that only works the inbox could else end another's question.
+- **A queue message is refused when no agent but its sender works the inbox and no other person was added to it.** A person in the workers'
+  group only for an agent of theirs is not counted. Somebody who manages the inbox could answer it, and is not counted either.
+  Decided in chunk 03.
+- **Somebody works an inbox when they are in its workers' group and hold `message.work`.** So who takes from it and who gets a topic's copy
+  are the same agents. Decided in chunk 03.
+- **A sender says what, never who settles it.** `Message` has no field for who may close it or whether agents may approve. Decided in
+  chunk 03, in place of ignoring what was sent.
 - **Messages are kept 90 days after they settle**, then the words go and the record stays. The period is a setting.
 - **Small installs wait.** The request tables do not run on SQLite as written, and key proof needs NATS. Not part of this step.
 
@@ -150,6 +165,8 @@ index-plan tests pass on both databases; step 1's tests pass unchanged.
 - The run: what starts and ends it, held messages, letting them go on, the daily limit on wakes. The same words three times are held.
 - Five hand-overs without landing is a failure. `mark_failed` tells the sender. Expiry runs on a schedule.
 - An answer whose asker is gone goes to another agent that works the inbox.
+- Taking over a removed person's space (design 6.3, R14), and retiring an inbox: what is open in it is closed, and its senders are told.
+- An inbox limited to one connected agent (design 5.5). An approval is checked again for its sender when it is answered.
 - In `conversations.requests`: when it was sent, and whether it may have been started, are in the body. A text answer over the limit is refused; today it is
   cut at 8,000 characters without a word.
 

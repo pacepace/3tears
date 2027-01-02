@@ -50,7 +50,9 @@ from threetears.conversations.requests.audit import (
     EVENT_REQUEST_CREATED,
     EVENT_REQUEST_DENIED,
     EVENT_REQUEST_EXPIRED,
+    EVENT_REQUEST_FAILED,
     EVENT_REQUEST_REOPENED,
+    EVENT_REQUEST_TAKEN,
     EVENT_REQUEST_WITHDRAWN,
     AuditSink,
     legacy_decided_events,
@@ -191,9 +193,24 @@ def _delivery_rows(request: ConversationRequest, now: datetime) -> list[Delivery
             version=now,
             conversation_id=request.conversation_id,
             recipient_customer_id=request.customer_id,
+            needs_answer=request.kind is not RequestKind.MESSAGE,
         )
         for recipient in request.recipients
     ]
+
+
+def _sent_to(request: ConversationRequest, recipient: Address) -> Address:
+    """
+    the address on a request that named a recipient.
+
+    :param request: the request
+    :ptype request: ConversationRequest
+    :param recipient: whose copy
+    :ptype recipient: Address
+    :return: the address; the recipient's own when the request names none
+    :rtype: Address
+    """
+    return next((item.via for item in request.recipients if item.address == recipient), recipient)
 
 
 def _refused_duplicate(exc: DuplicatePendingError) -> RequestRefused:
@@ -623,7 +640,7 @@ class RequestBroker:
         )
         _check_shape_fits_kind(new.kind, shape)
         if recipients is None:
-            recipients = await self._expand(new.customer_id, new.to)
+            recipients = await self._expand(new)
         if not recipients:
             raise RequestRefused("no_recipients", "the addresses reach nobody")
         request_id = new.request_id or uuid7()
@@ -677,21 +694,24 @@ class RequestBroker:
         policy_for(request.policy, request.policy_args).check_request(request)
         return request
 
-    async def _expand(self, customer_id: UUID, to: Sequence[Address]) -> tuple[Recipient, ...]:
+    async def _expand(self, new: NewRequest) -> tuple[Recipient, ...]:
         """
         expand every address into recipients, each recipient once.
 
-        :param customer_id: the tenant
-        :ptype customer_id: UUID
-        :param to: the addresses
-        :ptype to: Sequence[Address]
+        :param new: what to record
+        :ptype new: NewRequest
         :return: the recipients, in the order first reached
         :rtype: tuple[Recipient, ...]
         """
         found: dict[Address, Recipient] = {}
-        for address in to:
+        for address in new.to:
             inbox = self.is_inbox(address)
-            for reached in await self._resolver.expand(customer_id, address):
+            if new.to_each and inbox and self._inboxes is not None:
+                working = await self._inboxes.agents_of(new.customer_id, address)
+                reaches: Sequence[Address] = [agent for agent in working if agent != new.asker]
+            else:
+                reaches = await self._resolver.expand(new.customer_id, address)
+            for reached in reaches:
                 found.setdefault(reached, Recipient(address=reached, via=address, inbox=inbox))
         return tuple(found.values())
 
@@ -774,7 +794,7 @@ class RequestBroker:
             raise RequestRefused("not_pending", f"the request is {request.status.value}")
         self._check_answerer(request, answerer)
         taken = await self._taken_copy(request, answerer.address, handover)
-        fills = taken.recipient if taken is not None else await self._fills(request, answerer.address, taking=True)
+        fills = taken.recipient if taken is not None else await self._fills(request, answerer.address)
         normalized_decisions: tuple[Mapping[str, Any], ...] | None = None
         stored_value: Any = None
         if request.kind is RequestKind.APPROVAL:
@@ -932,10 +952,26 @@ class RequestBroker:
         :return: whether; always, for a recipient reached any other way
         :rtype: bool
         """
-        via = next((item.via for item in request.recipients if item.address == recipient), recipient)
+        via = _sent_to(request, recipient)
         if not recipient.is_agent or not self.is_inbox(via):
             return True
         return await self._may_work(request.customer_id, via, recipient)
+
+    async def may_still_send(self, request: ConversationRequest, recipient: Address) -> bool:
+        """
+        whether who sent a request may still send to the inbox this copy of it waits in, asked of the app now.
+
+        :param request: the request
+        :ptype request: ConversationRequest
+        :param recipient: whose copy
+        :ptype recipient: Address
+        :return: whether; always, for a copy sent to no inbox, and for what the broker itself tells an asker
+        :rtype: bool
+        """
+        via = _sent_to(request, recipient)
+        if self._inboxes is None or not self.is_inbox(via) or "notice" in (request.payload.get("request") or {}):
+            return True
+        return await self._inboxes.may_send(request, via)
 
     async def _taken_copy(self, request: ConversationRequest, who: Address, handover: int | None) -> Delivery | None:
         """
@@ -1013,21 +1049,18 @@ class RequestBroker:
             return
         raise StaleRequestError(f"the copy of request {answer.request_id} kept changing while it was answered")
 
-    async def _fills(self, request: ConversationRequest, answerer: Address, *, taking: bool = False) -> Address:
+    async def _fills(self, request: ConversationRequest, answerer: Address) -> Address:
         """
         the address on the request the answerer answers under.
 
         a recorded recipient is matched by identity (groups were expanded when
         the request was sent); a ``right:`` recipient is checked live. an agent reached through an inbox must
-        still work it.
+        still work it. working an inbox is not having its message: :meth:`_taken_copy` finds one an agent has.
 
         :param request: the request
         :ptype request: ConversationRequest
         :param answerer: who answers
         :ptype answerer: Address
-        :param taking: whether an inbox's message must be had to count (:meth:`_taken_copy` finds one that is), so
-            working the inbox is not enough
-        :ptype taking: bool
         :return: the address it fills
         :rtype: Address
         :raises RequestRefused: ``not_an_addressee`` when it fills none
@@ -1039,10 +1072,8 @@ class RequestBroker:
             if recipient.address.kind is not AddressKind.RIGHT:
                 continue
             if answerer.is_agent and self.is_inbox(recipient.address):
-                may = not taking and await self._may_work(request.customer_id, recipient.address, answerer)
-            else:
-                may = await self._resolver.fills(request.customer_id, recipient.address, answerer)
-            if may:
+                continue
+            if await self._resolver.fills(request.customer_id, recipient.address, answerer):
                 return recipient.via
         raise RequestRefused("not_an_addressee", f"{answerer} is not one of the request's addressees")
 
@@ -1139,6 +1170,7 @@ class RequestBroker:
         now: datetime,
         by: Address | None,
         answer: Answer | None = None,
+        failure: str | None = None,
     ) -> StoredNotice | None:
         """
         what the asker is told of its request, as a message to store with the change it tells of.
@@ -1156,6 +1188,8 @@ class RequestBroker:
         :ptype by: Address | None
         :param answer: the answer given, if one was
         :ptype answer: Answer | None
+        :param failure: why it could not be delivered, when it could not
+        :ptype failure: str | None
         :return: the message and its delivery row; ``None`` when nothing is stored for this asker, or the asker did it
         :rtype: StoredNotice | None
         """
@@ -1163,7 +1197,7 @@ class RequestBroker:
         if self._stores_notices_for is None or by == asker or not self._stores_notices_for(asker):
             return None
         told = await self._told_of(request)
-        body = notice_body(Notice(to=asker, event=event, request=request, answer=answer, by=by))
+        body = notice_body(Notice(to=asker, event=event, request=request, answer=answer, by=by, failure=failure))
         message = await self._build(
             NewRequest(
                 customer_id=request.customer_id,
@@ -1186,6 +1220,8 @@ class RequestBroker:
         """
         who is told of a request's answer: the asker, or the inbox it asked from once it no longer works that inbox.
 
+        an app that cannot say leaves it the asker's: an answer already stored must still settle its request.
+
         :param request: the request
         :ptype request: ConversationRequest
         :return: the address
@@ -1194,7 +1230,13 @@ class RequestBroker:
         inbox = request.asker_inbox
         if inbox is None or not request.asker.is_agent or not self.is_inbox(inbox):  # a person is told in person
             return request.asker
-        return request.asker if await self._may_work(request.customer_id, inbox, request.asker) else inbox
+        try:
+            works = await self._may_work(request.customer_id, inbox, request.asker)
+        except Exception as exc:  # noqa: BLE001 -- recorded; not knowing is not a no
+            extra = {"request_id": str(request.request_id)}
+            contain(exc, log=log, what="could not ask whether an asker still works its inbox", extra=extra)
+            return request.asker
+        return request.asker if works else inbox
 
     async def _after_settled(
         self,
@@ -1543,7 +1585,7 @@ class RequestBroker:
             raise RequestRefused("not_reopenable", f"a {request.kind.value} is final once settled")
         self._check_answerer(request, answerer)
         if await self._taken_copy(request, answerer.address, handover) is None:
-            await self._fills(request, answerer.address, taking=True)
+            await self._fills(request, answerer.address)
         return answerer.address
 
     async def _reopen(self, customer_id: UUID, request_id: UUID, by: Address) -> AnswerResult:
@@ -1637,7 +1679,9 @@ class RequestBroker:
             customer_id, request_id, proof, value=value, text=text, details=details, handover=handover
         )
 
-    async def close(self, customer_id: UUID, request_id: UUID, proof: object, *, note: str) -> ConversationRequest:
+    async def close(
+        self, customer_id: UUID, request_id: UUID, proof: object, *, note: str, handover: int | None = None
+    ) -> ConversationRequest:
         """
         mark a request done, with what was done about it. closing again replaces the note.
 
@@ -1646,7 +1690,9 @@ class RequestBroker:
         it (nothing to resume): it then takes no answer, never expires and holds no
         ``dedupe_key``, until it is reopened (a reopen takes the key back, or is refused
         ``duplicate_pending`` when a newer request holds it). a party closes it: the asker,
-        an addressee, or one its ``closers`` name.
+        an addressee, or one its ``closers`` name. what came to an inbox is closed by the agent that has it, naming the
+        ``handover`` number it came with, as it is answered: working the inbox is not enough to end another agent's
+        question.
 
         :param customer_id: the tenant
         :ptype customer_id: UUID
@@ -1656,10 +1702,12 @@ class RequestBroker:
         :ptype proof: object
         :param note: what was done about it
         :ptype note: str
+        :param handover: the hand-over number the agent was given the request with; needed for one from an inbox
+        :ptype handover: int | None
         :return: the closed request
         :rtype: ConversationRequest
-        :raises RequestRefused: ``not_found``, ``no_note``, ``not_a_party``, ``paused_turn_waits``, or the
-            verifier's ``answerer_unproved``
+        :raises RequestRefused: ``not_found``, ``no_note``, ``not_a_party``, ``handover_needed``, ``old_handover``,
+            ``paused_turn_waits``, or the verifier's ``answerer_unproved``
         :raises StaleRequestError: when every attempt lost its race
         """
         words = note.strip()
@@ -1667,7 +1715,7 @@ class RequestBroker:
             raise RequestRefused("no_note", "a close says what was done")
         request = await self._require(customer_id, request_id)
         closer = await self._verifier.verify(proof, request)
-        if not await self._is_party(request, closer.address):
+        if not await self._is_party(request, closer.address, handover):
             raise RequestRefused("not_a_party", f"{closer.address} is not the asker, an addressee or a closer")
         for _ in range(_SETTLE_ATTEMPTS):
             request = await self._require(customer_id, request_id)
@@ -1684,7 +1732,7 @@ class RequestBroker:
             return stored
         raise StaleRequestError(f"request {request_id} kept changing while it closed")
 
-    async def _is_party(self, request: ConversationRequest, who: Address) -> bool:
+    async def _is_party(self, request: ConversationRequest, who: Address, handover: int | None) -> bool:
         """
         whether ``who`` is the asker, an addressee, or fills one of the request's closers.
 
@@ -1692,17 +1740,23 @@ class RequestBroker:
         :ptype request: ConversationRequest
         :param who: the would-be closer
         :ptype who: Address
+        :param handover: the hand-over number it names
+        :ptype handover: int | None
         :return: ``True`` for a party to the request
         :rtype: bool
+        :raises RequestRefused: ``handover_needed`` or ``old_handover`` when what it names is not what it has
         """
         if who == request.asker:
             return True
+        for address in request.closers:
+            if await self._resolver.fills(request.customer_id, address, who):
+                return True
         try:
-            await self._fills(request, who)
-        except RequestRefused:
-            for address in request.closers:
-                if await self._resolver.fills(request.customer_id, address, who):
-                    return True
+            if await self._taken_copy(request, who, handover) is None:
+                await self._fills(request, who)
+        except RequestRefused as refused:
+            if refused.code != "not_an_addressee":
+                raise
             return False
         return True
 
@@ -1774,6 +1828,10 @@ class RequestBroker:
                 )
             except StaleRequestError:
                 result = None
+        if result is not None and taken_by is not None and (taken := await self._audited(result)) is not None:
+            await self._emit(
+                request_event(event_type=EVENT_REQUEST_TAKEN, request=taken, now=self._clock(), by=taken_by)
+            )
         if row is not None and result is not None and row.status is DeliveryStatus.CLAIMED:
             log.warning(
                 "a delivery was not confirmed in time; it is handed over again",
@@ -1872,25 +1930,48 @@ class RequestBroker:
             taken_by=None,
         )
 
-    async def mark_failed(self, delivery: Delivery, *, failure: str) -> Delivery:
+    async def mark_failed(
+        self, delivery: Delivery, *, failure: str, tell: ConversationRequest | None = None
+    ) -> Delivery:
         """
-        record that a claimed copy can never go.
+        record that a claimed copy can never go, and tell its asker when asked to, in the same write.
 
         :param delivery: the row :meth:`claim_delivery` returned
         :ptype delivery: Delivery
         :param failure: why
         :ptype failure: str
+        :param tell: its request, for the asker to be told; ``None`` to tell nobody
+        :ptype tell: ConversationRequest | None
         :return: the row as stored
         :rtype: Delivery
         :raises RequestRefused: ``not_claimed`` when the row is not this claim's any more
         """
-        return await self._move(
+        notice = None
+        if tell is not None:
+            notice = await self._notice("failed", tell, now=self._clock(), by=None, failure=failure)
+        failed = await self._move(
             delivery,
             from_status=DeliveryStatus.CLAIMED,
             to_status=DeliveryStatus.FAILED,
+            notice=notice,
             failure=failure,
             confirm_by=None,
         )
+        if tell is not None:
+            await self._emit(request_event(event_type=EVENT_REQUEST_FAILED, request=tell, now=self._clock()))
+            await self._announce(RequestEvent(kind="failed", request=tell, notice=notice, failure=failure))
+        return failed
+
+    async def _audited(self, delivery: Delivery) -> ConversationRequest | None:
+        """
+        the request of a copy, when what becomes of the copy is audited.
+
+        :param delivery: the copy
+        :ptype delivery: Delivery
+        :return: the request, or ``None`` when nothing is audited
+        :rtype: ConversationRequest | None
+        """
+        return None if self._audit is None else await self._store.get(delivery.customer_id, delivery.request_id)
 
     async def mark_read(
         self,
@@ -2017,7 +2098,7 @@ class RequestBroker:
         return tuple(await self._inboxes.worked_by(customer_id, agent))
 
     async def ready_from(
-        self, customer_id: UUID, inbox: Address, agent: Address, *, page: int = 20
+        self, customer_id: UUID, inbox: Address, agent: Address, *, asking: bool | None = None, page: int = 20
     ) -> AsyncGenerator[tuple[ConversationRequest, Delivery]]:
         """
         what an agent may take from an inbox now, in the order it was recorded, each with its request.
@@ -2031,6 +2112,8 @@ class RequestBroker:
         :ptype inbox: Address
         :param agent: the agent
         :ptype agent: Address
+        :param asking: only the conversations in which a question waits, or only the others; ``None`` for all
+        :ptype asking: bool | None
         :param page: the rows read first; more are read only while every one of them is for others
         :ptype page: int
         :return: ``(request, delivery)`` pairs
@@ -2041,7 +2124,9 @@ class RequestBroker:
         seen: set[tuple[UUID, UUID]] = set()
         working: dict[Address, bool] = {}
         while True:
-            rows = await self._store.ready_deliveries(inbox, now=self._clock(), limit=page, customer_id=customer_id)
+            rows = await self._store.ready_deliveries(
+                inbox, now=self._clock(), limit=page, customer_id=customer_id, asking=asking
+            )
             fresh = [row for row in rows if (row.customer_id, row.request_id) not in seen]
             seen.update((row.customer_id, row.request_id) for row in fresh)
             # asked after the rows were read: a conversation's next message is ready only once the one before it was
@@ -2150,6 +2235,7 @@ class RequestBroker:
         *,
         from_status: DeliveryStatus,
         to_status: DeliveryStatus,
+        notice: StoredNotice | None = None,
         **changes: Any,
     ) -> Delivery:
         """
@@ -2161,6 +2247,8 @@ class RequestBroker:
         :ptype from_status: DeliveryStatus
         :param to_status: the status it moves to
         :ptype to_status: DeliveryStatus
+        :param notice: what its asker is told of it, stored with it; ``None`` for nothing
+        :ptype notice: StoredNotice | None
         :param changes: other fields to set
         :ptype changes: Any
         :return: the row as stored
@@ -2171,7 +2259,9 @@ class RequestBroker:
             raise RequestRefused("not_claimed", f"the delivery is {delivery.status.value}")
         try:
             return await self._store.replace_delivery(
-                replace(delivery, status=to_status, version=self._clock(), **changes), expected=delivery.version
+                replace(delivery, status=to_status, version=self._clock(), **changes),
+                expected=delivery.version,
+                **_with_notice(notice),
             )
         except StaleRequestError as exc:
             raise RequestRefused("not_claimed", "the delivery changed since it was claimed") from exc
