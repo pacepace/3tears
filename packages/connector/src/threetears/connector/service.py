@@ -18,12 +18,8 @@ from typing import Any, Final, cast
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
-from cryptography.hazmat.primitives.serialization import (
-    Encoding,
-    NoEncryption,
-    PrivateFormat,
-    load_pem_private_key,
-)
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
+from joserfc.jwk import ECKey
 
 from threetears.iam.dpop_client import new_holder_key, sign_dpop_proof
 
@@ -140,7 +136,7 @@ def key_as_pem(key: EllipticCurvePrivateKey) -> bytes:
     :return: it, as PEM
     :rtype: bytes
     """
-    return key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+    return ECKey.import_key(key).as_pem(private=True)
 
 
 def read_key(path: Path) -> EllipticCurvePrivateKey:

@@ -26,7 +26,8 @@ dependencies = [
     "3tears-iam>=0.102.0,<0.103.0",  # the agent's key and the proofs made with it
     "3tears-interfaces>=0.102.0,<0.103.0",  # the fence, the event-stream reader, the MCP handshake
     "3tears-observe>=0.102.0,<0.103.0",
-    "cryptography>=43.0",  # keeping the key in a file
+    "cryptography>=43.0",  # reading the key from its file
+    "joserfc>=1.0",  # writing it
     "httpx>=0.27",
 ]
 
