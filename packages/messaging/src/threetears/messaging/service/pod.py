@@ -28,7 +28,7 @@ from threetears.conversations.requests import (
     RequestDeliveriesCollection,
     StreamChannel,
 )
-from threetears.core.collections.bucket import bind_collections_bucket
+from threetears.core.collections.bucket import COLLECTIONS_BUCKET_SUFFIX
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.coordination import ReplayGuard
@@ -131,7 +131,8 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
             password=None if settings.nats_password is None else settings.nats_password.get_secret_value(),
         )
         opened.push_async_callback(nats.shutdown)
-        await bind_collections_bucket(nats, component=_SERVICE)
+        # this deployment's NATS namespace is the service's alone, so it declares the bucket its pods share
+        await nats.ensure_kv_bucket(name=COLLECTIONS_BUCKET_SUFFIX)
         config = DefaultCoreConfig(collection_flush="ALWAYS", collection_flush_tables="")
         registry = CollectionRegistry()
         # one scope for every pod: what one wrote is what another reads

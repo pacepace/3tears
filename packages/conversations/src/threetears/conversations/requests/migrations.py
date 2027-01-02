@@ -284,7 +284,7 @@ _HAND_OVER_IN_ORDER_SQL: tuple[str, ...] = (
     "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS conversation_id UUID",
     "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS handover INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS confirm_by TIMESTAMPTZ",
-    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.ready_deliveries; packages/messaging/src/threetears/messaging/service/reading.py::Reading._page\n"
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.ready_deliveries\n"
     "-- plan_test: packages/conversations/tests/integration/test_requests_ready_deliveries.py::test_idx_conv_request_deliveries_waiting\n"
     "-- reason: one recipient's waiting rows in recorded order, read each time its stream looks, without the rows "
     "that already went\n"
