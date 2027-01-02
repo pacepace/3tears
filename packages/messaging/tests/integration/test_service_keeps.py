@@ -21,7 +21,7 @@ import pytest_asyncio
 
 from threetears.messaging.service.buckets import BUCKETS
 
-from .service_pods import AgentSession, Machine, Person, Service, event, running_service
+from .service_pods import AgentSession, Machine, Person, Service, drop_schema, event, running_service
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="module")]
 
@@ -168,9 +168,9 @@ async def test_two_pods_may_migrate_at_once_and_a_running_one_goes_on(service: S
         await asyncio.gather(*(service.says("migrate") for _ in range(2)))
         assert len(set(await sending)) == 20
     finally:
-        conn = await asyncpg.connect(service.environ["THREETEARS_TEST_MESSAGING_DATABASE"])
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{new["THREETEARS_MESSAGING_DATABASE_SCHEMA"]}" CASCADE')
-        await conn.close()
+        await drop_schema(
+            service.environ["THREETEARS_TEST_MESSAGING_DATABASE"], new["THREETEARS_MESSAGING_DATABASE_SCHEMA"]
+        )
 
 
 async def _streams(service: Service, *, emptied: bool = False) -> dict[str, tuple[int, int]]:
@@ -267,6 +267,17 @@ async def test_a_pod_started_before_any_customer_is_ready_and_serves_the_first(
 
 async def test_a_pod_started_after_nats_was_emptied_is_ready_and_follows_rights(service: Service) -> None:
     """nothing is written between the two: the new pod finds no buckets, or empty ones, and begins from there."""
+
+    async def takes_proofs() -> bool:
+        """whether the minute without tokens is over, if another test emptied NATS just before."""
+        try:
+            await (await service.person()).agent("first")
+        except AssertionError as refused:
+            assert "try_again" in str(refused)
+            return False
+        return True
+
+    await _until(takes_proofs, within=90)
     owner, asks, _ = await _pair(service)
     other = await service.person()
     # signed in before: for about a minute after it no proof is taken

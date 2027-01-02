@@ -6,6 +6,8 @@ empty. Two that run at once take turns.
 
 from __future__ import annotations
 
+import asyncio
+import random
 from typing import Final
 
 import asyncpg
@@ -36,6 +38,9 @@ log = get_logger(__name__)
 
 #: the pool's name, in the logs
 _POOL: Final[str] = "messaging"
+
+#: how often the schema is tried to be made while the database refuses it for what another pod does
+_SCHEMA_TRIES: Final[int] = 10
 
 #: how long one look or write in a bucket may take. What is in NATS is in the database too, or is asked for again, so
 #: nothing waits long for servers that are choosing a leader or have no quorum: a call makes several such writes
@@ -89,6 +94,35 @@ async def open_nats(settings: ServiceSettings, name: str) -> NatsClient:
     )
 
 
+async def _make_schema(conn: asyncpg.Connection, schema: str) -> None:
+    """make the schema where it is not there. One that is there is left alone: YugabyteDB may refuse even a statement
+    that would change nothing, while another pod changes tables.
+
+    :param conn: the connection
+    :ptype conn: asyncpg.Connection
+    :param schema: its name
+    :ptype schema: str
+    :return: nothing
+    :rtype: None
+    :raises asyncpg.SerializationError: when the database went on refusing it
+    """
+    for tried in range(1, _SCHEMA_TRIES + 1):
+        if await conn.fetchval("SELECT 1 FROM pg_namespace WHERE nspname = $1", schema):
+            return
+        try:
+            await conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+            return
+        except asyncpg.UniqueViolationError, asyncpg.DuplicateSchemaError:
+            # two pods of a first install run this at once, and the other made it
+            log.info("the messaging service's schema was made by another pod just now")
+            return
+        except asyncpg.SerializationError:
+            # nothing was done: another pod's change was in the way
+            if tried == _SCHEMA_TRIES:
+                raise
+            await asyncio.sleep(random.uniform(0, 0.2 * tried))  # noqa: S311 - a wait, not a secret
+
+
 async def migrate(settings: ServiceSettings) -> int:
     """make the service's schema and its tables, or bring them up to date. Again, it changes nothing.
 
@@ -109,11 +143,7 @@ async def migrate(settings: ServiceSettings) -> int:
     pool = await open_pool(settings)
     try:
         async with pool.acquire() as conn:
-            try:
-                await conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{settings.schema}"')
-            except asyncpg.UniqueViolationError, asyncpg.DuplicateSchemaError:
-                # two pods of a first install run this at once, and the other made it
-                log.info("the messaging service's schema was made by another pod just now")
+            await _make_schema(conn, settings.schema)
             ran = await runner.apply_for_platform_schema(ConnectionSession(conn))
     finally:
         await pool.close()

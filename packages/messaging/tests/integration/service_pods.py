@@ -55,6 +55,7 @@ __all__ = [
     "Person",
     "Pod",
     "Service",
+    "drop_schema",
     "event",
     "running_service",
 ]
@@ -465,12 +466,20 @@ async def running_service(
             finally:
                 for pod in service.pods:
                     await pod.kill()
-                await _drop(database, f"msgsvc_{tag}")
+                await drop_schema(database, f"msgsvc_{tag}")
 
 
-async def _drop(database: str, schema: str) -> None:
+async def drop_schema(database: str, schema: str) -> None:
+    """take a schema away with all that is in it. YugabyteDB may refuse that while pods still write beside it."""
     conn = await asyncpg.connect(database)
     try:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        for tried in range(10):
+            try:
+                await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                return
+            except asyncpg.SerializationError:
+                if tried == 9:
+                    raise
+                await asyncio.sleep(0.2)
     finally:
         await conn.close()
