@@ -5,7 +5,8 @@ Each table is keyed on ``customer_id`` first. Ids of namespaces, groups and peop
 may reach a host's own tables.
 
 - v001: ``message_customers``, ``message_spaces``, ``message_names``, ``message_inboxes``, ``message_agents``,
-  ``message_agent_keys``, ``message_claims``, and the two indexes that find a person's space and their agents.
+  ``message_agent_keys``, ``message_claims``, ``message_conversations``,
+  and the two indexes that find a person's space and their agents.
 """
 
 from __future__ import annotations

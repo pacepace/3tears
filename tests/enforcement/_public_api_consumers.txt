@@ -843,3 +843,23 @@ packages/iam/src/threetears/iam/trusted_issuers.py:TrustedIssuer  # the messagin
 packages/iam/src/threetears/iam/trusted_issuers.py:IssuerKeysUnavailableError  # the messaging service (python -m threetears.messaging, to come in this repo) answers it with a refusal that says to try again
 packages/messaging/src/threetears/messaging/messenger.py:Messenger  # the messaging service (python -m threetears.messaging, to come in this repo) sends, answers and closes through it
 packages/messaging/src/threetears/messaging/__init__.py:Messenger  # re-exported from threetears.messaging, for the caller the messenger.py entry names
+packages/messaging/src/threetears/messaging/control.py:MessageControl  # the messaging service (python -m threetears.messaging, to come in this repo) lets people pause, let go on, stop, retire and hand on through it
+packages/messaging/src/threetears/messaging/__init__.py:MessageControl  # re-exported from threetears.messaging, for the caller the control.py entry names
+packages/messaging/src/threetears/messaging/upkeep.py:UPKEEP_JOB  # the messaging service (python -m threetears.messaging, to come in this repo) routes the kind in its scheduled-jobs tick
+packages/messaging/src/threetears/messaging/__init__.py:UPKEEP_JOB  # re-exported from threetears.messaging, for the caller the upkeep.py entry names
+packages/messaging/src/threetears/messaging/upkeep.py:upkeep_dispatch  # the messaging service (python -m threetears.messaging, to come in this repo) runs it for that kind in its scheduled-jobs tick
+packages/messaging/src/threetears/messaging/__init__.py:upkeep_dispatch  # re-exported from threetears.messaging, for the caller the upkeep.py entry names
+packages/messaging/src/threetears/messaging/upkeep.py:ensure_upkeep  # the messaging service (python -m threetears.messaging, to come in this repo) makes the job when it starts
+packages/messaging/src/threetears/messaging/__init__.py:ensure_upkeep  # re-exported from threetears.messaging, for the caller the upkeep.py entry names
+packages/messaging/src/threetears/messaging/model.py:Limits  # the messaging service (python -m threetears.messaging, to come in this repo) builds it from its settings, for MessageRights
+packages/messaging/src/threetears/messaging/__init__.py:Limits  # re-exported from threetears.messaging, for the caller the model.py entry names
+packages/messaging/src/threetears/messaging/model.py:Turn  # the messaging service (python -m threetears.messaging, to come in this repo) builds it from what a connector reports of the turn a message is sent in
+packages/messaging/src/threetears/messaging/__init__.py:Turn  # re-exported from threetears.messaging, for the caller the model.py entry names
+packages/messaging/src/threetears/messaging/model.py:TurnOpener  # the messaging service (python -m threetears.messaging, to come in this repo) reads it from what a connector reports of the turn a message is sent in
+packages/messaging/src/threetears/messaging/__init__.py:TurnOpener  # re-exported from threetears.messaging, for the caller the model.py entry names
+packages/messaging/src/threetears/messaging/model.py:TurnEnd  # the messaging service (python -m threetears.messaging, to come in this repo) reads it from what a connector reports when a turn ends
+packages/messaging/src/threetears/messaging/__init__.py:TurnEnd  # re-exported from threetears.messaging, for the caller the model.py entry names
+packages/messaging/src/threetears/messaging/model.py:OpenQuestion  # the messaging service (python -m threetears.messaging, to come in this repo) answers what an agent waits for with it: the return type of Messenger.waiting_for
+packages/messaging/src/threetears/messaging/__init__.py:OpenQuestion  # re-exported from threetears.messaging, for the caller the model.py entry names
+packages/messaging/src/threetears/messaging/model.py:Standing  # the messaging service (python -m threetears.messaging, to come in this repo) answers how far a message got with it: the type of OpenQuestion.standing
+packages/messaging/src/threetears/messaging/__init__.py:Standing  # re-exported from threetears.messaging, for the caller the model.py entry names

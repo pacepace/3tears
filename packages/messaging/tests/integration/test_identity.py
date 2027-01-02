@@ -18,6 +18,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
 
 from threetears.core.collections.caller_transaction import CallerTransaction
+from threetears.agent.audit import AuditEvent
 from threetears.core.coordination import ReplayGuard
 from threetears.core.security import CLIENT_ISSUE_TIME_FUTURE_TOLERANCE
 from threetears.core.testing.kv import FakeNatsClient
@@ -427,9 +428,9 @@ async def test_no_secret_is_logged(door: Door, caplog: pytest.LogCaptureFixture)
 # ---- one session at a time
 
 
-async def _claimed(door: Door, **lasts: timedelta) -> tuple[AgentClaims, ProvenAgent, Claim]:
+async def _claimed(door: Door, *, lasts: timedelta = timedelta(seconds=90)) -> tuple[AgentClaims, ProvenAgent, Claim]:
     """an agent and a session's claim on it."""
-    claims, proven = AgentClaims(door.world.tables, **lasts), await door.proven()
+    claims, proven = AgentClaims(door.world.tables, lasts=lasts), await door.proven()
     return claims, proven, await claims.claim(proven, {"machine": "one"})
 
 
@@ -541,3 +542,79 @@ async def test_a_removed_agent_is_not_claimed(door: Door) -> None:
     await w.directory.remove_person(w.admin, w.bob.user_id)
     with refused(IdentityRefusal.BAD_KEY):
         await AgentClaims(w.tables).claim(proven, {})
+
+
+# ---- the audit trail
+
+
+class _Recorded:
+    """keeps what is recorded."""
+
+    def __init__(self) -> None:
+        self.events: list[AuditEvent] = []
+
+    async def emit(self, event: AuditEvent) -> None:
+        self.events.append(event)
+
+    def took(self) -> list[tuple[str, str | None]]:
+        """each act and its refusal, and forgets them."""
+        acts = [(event.action, event.details["refusal"]) for event in self.events]
+        self.events = []
+        return acts
+
+
+async def test_codes_keys_and_tokens_are_recorded_with_ids_and_no_secret(door: Door) -> None:
+    """who made a code, which agent registered and got a token, who revoked, and a revoked key tried again."""
+    heard = _Recorded()
+    keys, ann = door.pod(audit=heard), door.world.ann
+    agent = await door.world.directory.add_agent(ann, "helper")
+    key = new_holder_key()
+    with pytest.raises(DirectoryRefused):
+        await keys.make_code(door.world.bob, agent.agent_id)
+    code = await keys.make_code(ann, agent.agent_id)
+    await keys.register(code, _proof(key, _REGISTER))
+    token = (await keys.token(agent.customer_id, agent.agent_id, _proof(key))).token
+    proven = await keys.prove(token)
+    with refused(IdentityRefusal.BAD_KEY):  # a key the agent never had says nothing about the agent
+        await keys.token(agent.customer_id, agent.agent_id, _proof(new_holder_key()))
+    await keys.revoke(ann, agent.agent_id)
+    with refused(IdentityRefusal.BAD_KEY):
+        await keys.token(agent.customer_id, agent.agent_id, _proof(key))
+    written = "".join(event.model_dump_json() for event in heard.events)
+    assert not [secret for secret in (code, token, proven.thumbprint, _SECRET) if secret in written]
+    assert {event.details["agent_id"] for event in heard.events} == {str(agent.agent_id)}
+    assert [event.calling_agent_id for event in heard.events[2:4]] == [agent.agent_id] * 2
+    assert heard.took() == [
+        ("make_code", "not_yours"),
+        ("make_code", None),
+        ("register_key", None),
+        ("token", None),
+        ("revoke_key", None),
+        ("token", "bad_key"),
+    ]
+
+
+async def test_claims_are_recorded_and_a_renewal_that_went_well_is_not(door: Door) -> None:
+    """a renewal comes every half minute; what matters is who took the agent over and what was refused since."""
+    heard = _Recorded()
+    claims, proven = AgentClaims(door.world.tables, audit=heard), await door.proven()
+    first = await claims.claim(proven, {"machine": "the secret machine"})
+    await claims.renew(proven, first.generation)
+    await claims.check(proven, first.generation)
+    with refused(IdentityRefusal.CLAIMED):
+        await claims.claim(proven, {})
+    second = await claims.claim(proven, {}, take_over=True)
+    for late in (claims.check, claims.renew):
+        with refused(IdentityRefusal.CLAIM_LOST):
+            await late(proven, first.generation)
+    await claims.end(proven, second.generation)
+    assert "secret" not in "".join(event.model_dump_json() for event in heard.events)
+    assert [event.details["generation"] for event in heard.events][-3:] == [1, 1, 2]
+    assert heard.took() == [
+        ("claim", None),
+        ("claim", "claimed"),
+        ("take_over_claim", None),
+        ("check_claim", "claim_lost"),
+        ("renew_claim", "claim_lost"),
+        ("end_claim", None),
+    ]

@@ -1,4 +1,5 @@
-"""the directory's tables as 3tears collections: customers, spaces, names, inboxes, agents, their keys, their sessions' claims.
+"""the directory's tables as 3tears collections: customers, spaces, names, inboxes, agents, their keys, their sessions' claims,
+and the conversations.
 
 Each row carries its customer, first in its key. A space's and an inbox's id is its namespace's id. Who may do what is not
 here: it is ``agent-acl``'s groups, roles and grants, which :mod:`threetears.messaging.directory` writes beside these.
@@ -29,6 +30,7 @@ __all__ = [
     "MessageAgentKeysCollection",
     "MessageAgentsCollection",
     "MessageClaimsCollection",
+    "MessageConversationsCollection",
     "MessageCustomersCollection",
     "MessageInboxesCollection",
     "MessageNamesCollection",
@@ -51,6 +53,12 @@ class DirectoryCollection(SchemaBackedCollection[Any]):
         :rtype: list[dict[str, Any]]
         """
         return [self._coerce_row(dict(row)) for row in rows]
+
+
+class _ConversationsRow(BaseEntity):
+    """one ``message_conversations`` row."""
+
+    primary_key_field: str = "conversation_id"
 
 
 class _CustomersRow(BaseEntity):
@@ -236,7 +244,8 @@ class MessageInboxesCollection(DirectoryCollection):
     """the inboxes, each in one space.
 
     ``people_added`` holds the people added to work the inbox themselves, who stay when their last agent leaves it.
-    ``topic`` is whether a message to it goes to every agent working it unless its sender says otherwise.
+    ``topic`` is whether a message to it goes to every agent working it unless its sender says otherwise. ``held_by`` is the
+    agent that works it now, of one only one agent works at a time (``one_agent``).
     """
 
     tenancy = tenant_column("customer_id")
@@ -252,6 +261,11 @@ class MessageInboxesCollection(DirectoryCollection):
             Column("workers_group_id", UUID_TYPE, immutable=True),
             Column("topic", BOOL_TYPE),
             Column("people_added", JSONB_TYPE),
+            Column("wake_on_request", BOOL_TYPE),
+            Column("one_agent", BOOL_TYPE),
+            Column("held_by", UUID_TYPE, nullable=True),
+            Column("paused_by", UUID_TYPE, nullable=True),
+            Column("date_retired", DATETIMETZ_TYPE, nullable=True),
             Column("date_created", DATETIMETZ_TYPE, immutable=True),
             Column("date_updated", DATETIMETZ_TYPE),
         ],
@@ -294,6 +308,9 @@ class MessageAgentsCollection(DirectoryCollection):
             Column("owner_user_id", UUID_TYPE, nullable=True, immutable=True),
             Column("space_id", UUID_TYPE, immutable=True),
             Column("inbox_id", UUID_TYPE, immutable=True),
+            Column("paused_by", UUID_TYPE, nullable=True),
+            Column("wakes_day", STRING_TYPE),
+            Column("wakes", BIGINT_TYPE),
             Column("date_created", DATETIMETZ_TYPE, immutable=True),
             Column("date_updated", DATETIMETZ_TYPE),
             Column("date_removed", DATETIMETZ_TYPE, nullable=True),
@@ -408,3 +425,54 @@ class MessageClaimsCollection(DirectoryCollection):
         :rtype: type[BaseEntity]
         """
         return _ClaimsRow
+
+
+class MessageConversationsCollection(DirectoryCollection):
+    """the conversations: who is in each, whether it goes on, and the run of messages agents sent each other without a person.
+
+    ``parties`` holds, for each inbox in it, who spoke as it and when last. A run that began in another conversation is
+    counted there: ``counts_in`` names it, and is the conversation itself for most. ``messages`` only ever goes up; what has
+    a number above ``allowed`` waits. ``words`` counts the same words of the run, by a digest and never as they are.
+    """
+
+    tenancy = tenant_column("customer_id")
+    primary_key_column: str | tuple[str, ...] = ("customer_id", "conversation_id")
+    schema = TableSchema(
+        name="message_conversations",
+        primary_key=("customer_id", "conversation_id"),
+        columns=[
+            Column("customer_id", UUID_TYPE, partition=True),
+            Column("conversation_id", UUID_TYPE),
+            Column("parties", JSONB_TYPE),
+            Column("counts_in", UUID_TYPE),
+            Column("messages", BIGINT_TYPE),
+            Column("allowed", BIGINT_TYPE),
+            Column("words", JSONB_TYPE),
+            Column("date_last", DATETIMETZ_TYPE),
+            Column("paused_by", UUID_TYPE, nullable=True),
+            Column("closed_by", STRING_TYPE, nullable=True),
+            Column("date_closed", DATETIMETZ_TYPE, nullable=True),
+            Column("date_created", DATETIMETZ_TYPE, immutable=True),
+            Column("date_updated", DATETIMETZ_TYPE),
+        ],
+        cas_column="date_updated",
+        l1_eviction=_L1,
+    )
+
+    @property
+    def table_name(self) -> str:
+        """the table.
+
+        :return: ``"message_conversations"``
+        :rtype: str
+        """
+        return "message_conversations"
+
+    @property
+    def entity_class(self) -> type[BaseEntity]:
+        """the row's entity.
+
+        :return: the row class
+        :rtype: type[BaseEntity]
+        """
+        return _ConversationsRow

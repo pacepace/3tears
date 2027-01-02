@@ -28,6 +28,8 @@ dependencies = [
     # an agent's one-time code, the proof of its key and the token it gets for it. [core] is the proof
     "3tears-iam[core]>=0.102.0,<0.103.0",
     "3tears-observe>=0.102.0,<0.103.0",
+    # what runs the upkeep on one pod at a time
+    "3tears-scheduled-jobs>=0.102.0,<0.103.0",
     # its errors: the loser of two commands making one row at once runs again, and rights that cannot be read are not a no
     "asyncpg",
 ]
@@ -50,6 +52,7 @@ packages = ["src/threetears"]
 3tears-conversations = { workspace = true }
 3tears-iam = { workspace = true }
 3tears-observe = { workspace = true }
+3tears-scheduled-jobs = { workspace = true }
 
 [tool.mypy]
 strict = true

@@ -18,6 +18,7 @@ from threetears.agent.tools.platform_migrations import register as register_tool
 from threetears.core.collections import init_connection
 from threetears.core.data.migrations import MigrationRunner
 from threetears.messaging import register_messaging
+from threetears.scheduled_jobs import register as register_scheduled_jobs
 
 from .world import FailingConnection, World, open_world
 
@@ -49,6 +50,7 @@ async def directory_schema(db_container: str) -> AsyncIterator[str]:
         register_acl(runner)
         register_tools_platform(runner, depends_on=("agent_acl",))
         register_messaging(runner)
+        register_scheduled_jobs(runner)
         await runner.apply_for_platform_schema(_Store(conn))
         yield schema
     finally:

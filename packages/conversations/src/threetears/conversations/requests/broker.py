@@ -36,7 +36,7 @@ the parameter existed keeps working for every caller that does not pass ``within
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Protocol
@@ -1665,7 +1665,8 @@ class RequestBroker:
         if request.kind is RequestKind.MESSAGE or self._stores_notices_for is None:
             return
         for row in await self._store.deliveries(request.customer_id, request.request_id):
-            if row.date_sent is not None and row.reader not in (by, request.asker):
+            told = row.date_sent is not None and self._stores_notices_for(row.reader)
+            if told and row.reader not in (by, request.asker):
                 await self.tell(request, event, to=row.reader, by=by, about=about)
 
     async def tell(
@@ -1693,13 +1694,13 @@ class RequestBroker:
         :ptype text: str | None
         :param about: more the event says
         :ptype about: Mapping[str, Any] | None
-        :return: whether it was stored: not for an address notices are not stored for
+        :return: whether it was stored: not for who did it, nor for an asker notices are not stored for
         :rtype: bool
         """
         now = self._clock()
         if to is None or to == request.asker:
             notice = await self._notice(event, request, now=now, by=by, text=text, about=about)
-        elif to == by or self._stores_notices_for is None or not self._stores_notices_for(to):
+        elif to == by:
             notice = None
         else:
             told = Notice(to=to, event=event, request=request, by=by, about=about or {})
@@ -1716,9 +1717,10 @@ class RequestBroker:
         by: Address,
         text: str | None = None,
         about: Mapping[str, Any] | None = None,
-    ) -> bool:
+        wakes: bool = False,
+    ) -> None:
         """
-        store what somebody is told of a whole conversation, and announce it. it wakes nobody.
+        store what somebody is told of a whole conversation, and announce it.
 
         :param customer_id: the tenant
         :ptype customer_id: UUID
@@ -1734,21 +1736,21 @@ class RequestBroker:
         :ptype text: str | None
         :param about: more the event says
         :ptype about: Mapping[str, Any] | None
-        :return: whether it was stored: not for an address notices are not stored for
-        :rtype: bool
+        :param wakes: whether it wakes them
+        :ptype wakes: bool
+        :return: nothing
+        :rtype: None
         """
-        if self._stores_notices_for is None or not self._stores_notices_for(to):
-            return False
         body: dict[str, Any] = {
             "type": "notice",
             "event": event,
             "to": str(to),
             "by": str(by),
             "conversation_id": str(conversation_id),
-            "wakes": False,
+            "wakes": wakes,
             **(about or {}),
         }
-        return await self._keep_notice(
+        await self._keep_notice(
             await self._stored_body(
                 customer_id, to, body, now=self._clock(), by=by, text=text or event, conversation_id=conversation_id
             )
@@ -3074,18 +3076,58 @@ class RequestBroker:
         """
         return await self._store.asked_by(customer_id, asker)
 
-    async def open_requests(self, customer_id: UUID, conversation_id: UUID) -> list[ConversationRequest]:
+    async def open_requests(
+        self,
+        customer_id: UUID,
+        conversation_id: UUID,
+        *,
+        statuses: Collection[RequestStatus] = (RequestStatus.PENDING,),
+    ) -> list[ConversationRequest]:
         """
-        a conversation's pending requests, oldest first.
+        a conversation's requests in these statuses, oldest first.
 
         :param customer_id: the tenant
         :ptype customer_id: UUID
         :param conversation_id: the conversation
         :ptype conversation_id: UUID
-        :return: the pending requests
+        :param statuses: the statuses wanted; only pending by default
+        :ptype statuses: Collection[RequestStatus]
+        :return: the requests
         :rtype: list[ConversationRequest]
         """
-        return await self._store.open_requests(customer_id, conversation_id)
+        return await self._store.open_requests(customer_id, conversation_id, statuses=statuses)
+
+    async def undelivered(self, customer_id: UUID, recipient: Address, *, limit: int = 100) -> list[Delivery]:
+        """
+        a recipient's copies that were not read and may still be, those an agent took from an inbox included.
+
+        :param customer_id: the recipient's tenant
+        :ptype customer_id: UUID
+        :param recipient: an inbox, or a reader
+        :ptype recipient: Address
+        :param limit: the most to return of those nobody has
+        :ptype limit: int
+        :return: the copies
+        :rtype: list[Delivery]
+        """
+        waiting = await self._store.pending_deliveries(limit=limit, recipient=recipient)
+        taken = await self._store.taken_deliveries(customer_id, recipient)
+        return [row for row in waiting if row.read_in == customer_id] + list(taken)
+
+    async def taker_of(self, customer_id: UUID, inbox: Address, conversation_id: UUID) -> Address | None:
+        """
+        the agent a conversation of an inbox is with: whoever was last given a message of it.
+
+        :param customer_id: the inbox's tenant
+        :ptype customer_id: UUID
+        :param inbox: the inbox
+        :ptype inbox: Address
+        :param conversation_id: the conversation
+        :ptype conversation_id: UUID
+        :return: the agent, or ``None``
+        :rtype: Address | None
+        """
+        return (await self._store.takers(customer_id, inbox, {conversation_id})).get(conversation_id)
 
     async def _require(
         self, customer_id: UUID, request_id: UUID, *, within: CallerTransaction | None = None

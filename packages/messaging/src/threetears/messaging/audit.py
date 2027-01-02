@@ -6,17 +6,21 @@ chose, so they are not here either.
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import AsyncGenerator, Collection
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final
 from uuid import UUID, uuid7
 
 from threetears.agent.audit import AuditEvent
+from threetears.conversations.requests import AuditSink, RequestRefused
 
+from threetears.messaging.identity import IdentityRefused
+from threetears.messaging.model import DirectoryRefused, RightsUnknown
 from threetears.messaging.permissions import MESSAGE_NAMESPACE_TYPE
 
-__all__ = ["Act", "act_event"]
+__all__ = ["Act", "act_event", "audited"]
 
 #: an act was done; the event's ``action`` says which
 _EVENT_DONE: Final[str] = "messaging.done"
@@ -46,6 +50,9 @@ class Act:
     :ivar from_inbox: the inbox a message is sent from
     :ivar to_inbox: the inbox a message is sent to
     :ivar request_id: the message answered or closed
+    :ivar conversation_id: the conversation it is about
+    :ivar generation: the number of an agent's claim
+    :ivar to: what something was set to
     """
 
     name: str
@@ -65,6 +72,9 @@ class Act:
     from_inbox: UUID | None = None
     to_inbox: UUID | None = None
     request_id: UUID | None = None
+    conversation_id: UUID | None = None
+    generation: int | None = None
+    to: bool | None = None
 
 
 def _text(of: UUID | None) -> str | None:
@@ -117,5 +127,40 @@ def act_event(act: Act, *, refusal: str | None = None) -> AuditEvent:
             "from_inbox": _text(act.from_inbox),
             "to_inbox": _text(act.to_inbox),
             "request_id": _text(act.request_id),
+            "conversation_id": _text(act.conversation_id),
+            "generation": act.generation,
+            "to": act.to,
         },
     )
+
+
+@asynccontextmanager
+async def audited(audit: AuditSink | None, act: Act, *, done: bool = True) -> AsyncGenerator[None]:
+    """record the act the block does, or the refusal it ends in, and make one of rights that could not be read.
+
+    :param audit: where it is recorded, or ``None`` for nowhere
+    :ptype audit: AuditSink | None
+    :param act: what was asked for
+    :ptype act: Act
+    :param done: whether it is recorded when it was done, and not only when it was refused
+    :ptype done: bool
+    :return: nothing
+    :rtype: AsyncGenerator[None]
+    :raises RequestRefused: the block's own, or ``try_again``
+    :raises DirectoryRefused: the block's own
+    :raises IdentityRefused: the block's own
+    """
+    try:
+        try:
+            yield
+        except RightsUnknown as unknown:
+            raise RequestRefused(
+                "try_again", "who may do this could not be read just now, so nothing was done: try again"
+            ) from unknown
+    except (RequestRefused, DirectoryRefused, IdentityRefused) as refused:
+        if audit is not None:
+            why = refused.code if isinstance(refused, RequestRefused) else refused.refusal.value
+            await audit.emit(act_event(act, refusal=why))
+        raise
+    if done and audit is not None:
+        await audit.emit(act_event(act))

@@ -104,6 +104,22 @@ its `timeout`, and across an account change. Chunk 07 tries both first. So the c
   are the same agents. Decided in chunk 03.
 - **A sender says what, never who settles it.** `Message` has no field for who may close it or whether agents may approve. Decided in
   chunk 03, in place of ignoring what was sent.
+- **Chunk 04, decided 2027-01-02:**
+  - *A conversation has a row, and a run is a number in it.* Each message keeps its number, and waits while that is over what its run is
+    allowed. So "let it go on" changes one number, what is held stays in order, and nothing is moved or marked.
+  - *A message sent in a turn that another message opened counts in that one's run,* so starting new conversations does not escape the limit.
+    The service believes only a message the agent was given.
+  - *What is held does not free itself after a pause.* A loop would only have to wait.
+  - *The same words are told by a digest* with the run in it. Once messages are encrypted the connector has to send it.
+  - *What would wake an agent over its daily limit waits. What would not still goes.*
+  - *A paused agent is given nothing, and what it sends waits too.* What it is told of its own questions waits with it.
+  - *Taking over a space grants the administrator that space and nothing else the removed person had been let in to.*
+  - *A conversation is paused and stopped by whoever works one of its inboxes.* An administrator who works none cannot. Not in the
+    design: put to the owner.
+  - *An inbox for one agent goes to the first that comes for its messages,* until its session ends. What that one had read it may
+    still answer.
+  - *An answer whose asker works the inbox no more goes to that inbox* at the next look of the upkeep, every half minute.
+  - *One job does the upkeep,* made by whichever pod starts first. Each look at what waits comes after as long again as it has waited.
 - **Messages are kept 90 days after they settle**, then the words go and the record stays. The period is a setting.
 - **Small installs wait.** The request tables do not run on SQLite as written, and key proof needs NATS. Not part of this step.
 

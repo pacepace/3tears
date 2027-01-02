@@ -139,6 +139,7 @@ _CONFIG = CacheEnforcementConfig(
         "message_agents": "MessageAgentsCollection",
         "message_agent_keys": "MessageAgentKeysCollection",
         "message_claims": "MessageClaimsCollection",
+        "message_conversations": "MessageConversationsCollection",
     },
     migration_table_allowlist=frozenset(
         {

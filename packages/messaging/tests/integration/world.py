@@ -46,6 +46,7 @@ TABLES = (
     "message_agents",
     "message_agent_keys",
     "message_claims",
+    "message_conversations",
     "namespaces",
     "groups",
     "group_members",

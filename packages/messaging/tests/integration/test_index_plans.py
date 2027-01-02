@@ -46,9 +46,9 @@ async def test_a_person_s_space_is_read_by_its_owner(pool: asyncpg.Pool) -> None
 async def test_a_person_s_agents_are_read_by_their_owner(pool: asyncpg.Pool) -> None:
     """Flips if a person's agents are looked for through every agent of their customer."""
     await pool.execute(
-        "INSERT INTO message_agents (customer_id, agent_id, kind, name, owner_user_id, space_id, inbox_id, date_created,"
-        " date_updated) SELECT $1, gen_random_uuid(), 'personal', 'n' || g, md5((g % 1000)::text)::uuid,"
-        " gen_random_uuid(), gen_random_uuid(), now(), now() FROM generate_series(1, 5000) g",
+        "INSERT INTO message_agents (customer_id, agent_id, kind, name, owner_user_id, space_id, inbox_id, wakes_day,"
+        " wakes, date_created, date_updated) SELECT $1, gen_random_uuid(), 'personal', 'n' || g, md5((g % 1000)::text)::uuid,"
+        " gen_random_uuid(), gen_random_uuid(), '', 0, now(), now() FROM generate_series(1, 5000) g",
         uuid.uuid4(),
     )
     plan = await _plan_of_one_owner_s(pool, "message_agents")

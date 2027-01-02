@@ -61,6 +61,7 @@ from threetears.messaging.collections import (
     MessageAgentKeysCollection,
     MessageAgentsCollection,
     MessageClaimsCollection,
+    MessageConversationsCollection,
     MessageCustomersCollection,
     MessageInboxesCollection,
     MessageNamesCollection,
@@ -112,6 +113,7 @@ class DirectoryTables:
     agents: MessageAgentsCollection
     keys: MessageAgentKeysCollection
     claims: MessageClaimsCollection
+    conversations: MessageConversationsCollection
     namespaces: NamespaceCollection
     groups: GroupCollection
     members: GroupMemberCollection
@@ -139,6 +141,7 @@ class DirectoryTables:
             agents=MessageAgentsCollection(registry, config, nats_client),
             keys=MessageAgentKeysCollection(registry, config, nats_client),
             claims=MessageClaimsCollection(registry, config, nats_client),
+            conversations=MessageConversationsCollection(registry, config, nats_client),
             namespaces=NamespaceCollection(registry, config, nats_client),
             groups=GroupCollection(registry, config, nats_client),
             members=GroupMemberCollection(registry, config, nats_client),
@@ -865,6 +868,11 @@ class _Writing:
             workers_group_id=inbox.workers_group_id,
             topic=inbox.topic,
             people_added=sorted(f"{person}" for person in people),
+            wake_on_request=inbox.wake_on_request,
+            one_agent=inbox.one_agent,
+            held_by=None,
+            paused_by=None,
+            date_retired=None,
         )
         await self.grant(inbox.workers_group_id, MessageRole.WORKER, inbox.namespace, beneath=False)
         return inbox
@@ -1034,6 +1042,9 @@ class MessageDirectory:
                     owner_user_id=owner,
                     space_id=space.space_id,
                     inbox_id=inbox.inbox_id,
+                    paused_by=None,
+                    wakes_day="",
+                    wakes=0,
                     date_removed=None,
                 )
                 return Agent(caller.customer_id, agent_id, name, owner, space.space_id, inbox.inbox_id, removed=False)
@@ -1112,17 +1123,208 @@ class MessageDirectory:
         :rtype: Inbox
         :raises DirectoryRefused: when they may not
         """
+        act = _act("set_topic", caller, inbox_id=inbox_id, topic=topic)
+        return await self._set_on_inbox(act, caller, inbox_id, {"topic": topic}, topic=topic)
+
+    async def set_wake_on_request(self, caller: Person, inbox_id: UUID, allowed: bool) -> Inbox:
+        """say whether a plain message to an inbox may wake an idle agent when its sender asks for that. At first it may.
+
+        :param caller: who says so, in charge of it
+        :ptype caller: Person
+        :param inbox_id: the inbox
+        :ptype inbox_id: UUID
+        :param allowed: whether it may
+        :ptype allowed: bool
+        :return: the inbox
+        :rtype: Inbox
+        :raises DirectoryRefused: when they may not
+        """
+        act = _act("set_wake_on_request", caller, inbox_id=inbox_id, to=allowed)
+        return await self._set_on_inbox(act, caller, inbox_id, {"wake_on_request": allowed}, wake_on_request=allowed)
+
+    async def set_one_agent(self, caller: Person, inbox_id: UUID, one_agent: bool) -> Inbox:
+        """limit an inbox to one connected agent at a time, for a job two must not do at once, or end that.
+
+        The first agent that comes for its messages works it, until its session ends or it works the inbox no more.
+
+        :param caller: who says so, in charge of it
+        :ptype caller: Person
+        :param inbox_id: the inbox
+        :ptype inbox_id: UUID
+        :param one_agent: whether it is limited
+        :ptype one_agent: bool
+        :return: the inbox
+        :rtype: Inbox
+        :raises DirectoryRefused: when they may not
+        """
+        act = _act("set_one_agent", caller, inbox_id=inbox_id, to=one_agent)
+        to = {"one_agent": one_agent, "held_by": None}
+        return await self._set_on_inbox(act, caller, inbox_id, to, one_agent=one_agent)
+
+    async def set_inbox_paused(self, caller: Person, inbox_id: UUID, paused: bool) -> Inbox:
+        """stop giving out an inbox's messages, or go on. They wait, in order, and it may still be sent to.
+
+        :param caller: who says so, in charge of it
+        :ptype caller: Person
+        :param inbox_id: the inbox
+        :ptype inbox_id: UUID
+        :param paused: whether it is paused
+        :ptype paused: bool
+        :return: the inbox
+        :rtype: Inbox
+        :raises DirectoryRefused: when they may not
+        """
+        act = _act("set_inbox_paused", caller, inbox_id=inbox_id, to=paused)
+        to = {"paused_by": caller.user_id if paused else None}
+        return await self._set_on_inbox(act, caller, inbox_id, to, paused=paused)
+
+    async def set_retired(self, caller: Person, inbox_id: UUID) -> Inbox:
+        """end an inbox for good: nothing is sent to it, from it or taken from it. Its name is given to no other.
+
+        What is open in it is ended by :meth:`~threetears.messaging.control.MessageControl.retire_inbox`, which calls this.
+
+        :param caller: who ends it, in charge of it
+        :ptype caller: Person
+        :param inbox_id: the inbox
+        :ptype inbox_id: UUID
+        :return: the inbox
+        :rtype: Inbox
+        :raises DirectoryRefused: when they may not
+        """
+        act = _act("set_retired", caller, inbox_id=inbox_id)
+        return await self._set_on_inbox(act, caller, inbox_id, {"date_retired": datetime.now(UTC)}, retired=True)
+
+    async def _set_on_inbox(self, act: Act, caller: Person, inbox_id: UUID, to: Mapping[str, Any], **now: Any) -> Inbox:
+        """change columns of an inbox the caller is in charge of.
+
+        :param act: what the audit trail calls it
+        :ptype act: Act
+        :param caller: who changes it
+        :ptype caller: Person
+        :param inbox_id: the inbox
+        :ptype inbox_id: UUID
+        :param to: the columns changed
+        :ptype to: Mapping[str, Any]
+        :param now: the same, as the inbox's fields
+        :ptype now: Any
+        :return: the inbox
+        :rtype: Inbox
+        :raises DirectoryRefused: when they are not
+        """
 
         async def plan(reading: _CustomerReading, _system: Space) -> _Work[Inbox]:
             inbox = await self._managed_inbox(reading, caller, inbox_id)
 
             async def work(writing: _Writing) -> Inbox:
-                await writing.change_inbox(inbox_id, topic=topic)
-                return replace(inbox, topic=topic)
+                await writing.change_inbox(inbox_id, **to)
+                return replace(inbox, **now)
 
             return work
 
-        return await self._command(caller, plan, _act("set_topic", caller, inbox_id=inbox_id, topic=topic))
+        return await self._command(caller, plan, act)
+
+    async def set_agent_paused(self, caller: Person, agent_id: UUID, paused: bool) -> Agent:
+        """give an agent nothing for now, and hold what it sends, or go on. Nothing is lost, and a restart changes nothing.
+
+        :param caller: who says so: its owner, or an administrator for anybody's
+        :ptype caller: Person
+        :param agent_id: the agent
+        :ptype agent_id: UUID
+        :param paused: whether it is paused
+        :ptype paused: bool
+        :return: the agent
+        :rtype: Agent
+        :raises DirectoryRefused: when they may not
+        """
+        to = {"paused_by": caller.user_id if paused else None}
+        act = _act("set_agent_paused", caller, agent_id=agent_id, to=paused)
+        return replace(await self._set_on_agent(act, caller, agent_id, to), paused=paused)
+
+    async def allow_more_wakes(self, caller: Person, agent_id: UUID) -> Agent:
+        """let an agent that was woken as often as it may be today be woken as often again: its count starts anew.
+
+        :param caller: who says so: its owner, or an administrator for anybody's
+        :ptype caller: Person
+        :param agent_id: the agent
+        :ptype agent_id: UUID
+        :return: the agent
+        :rtype: Agent
+        :raises DirectoryRefused: when they may not
+        """
+        act = _act("allow_more_wakes", caller, agent_id=agent_id)
+        return await self._set_on_agent(act, caller, agent_id, {"wakes": 0})
+
+    async def _set_on_agent(self, act: Act, caller: Person, agent_id: UUID, to: Mapping[str, Any]) -> Agent:
+        """change columns of an agent the caller owns, or any agent for an administrator.
+
+        :param act: what the audit trail calls it
+        :ptype act: Act
+        :param caller: who changes it
+        :ptype caller: Person
+        :param agent_id: the agent
+        :ptype agent_id: UUID
+        :param to: the columns changed
+        :ptype to: Mapping[str, Any]
+        :return: the agent as it was
+        :rtype: Agent
+        :raises DirectoryRefused: when they may not
+        """
+
+        async def plan(reading: _CustomerReading, system: Space) -> _Work[Agent]:
+            agent = await reading.agent(agent_id)
+            if agent is None:
+                raise _not_yours()
+            if agent.owner_user_id != caller.user_id and not await reading.manages(caller, system):
+                raise _not_yours()
+
+            async def work(writing: _Writing) -> Agent:
+                for row in await _agent_rows(self._tables, writing.conn, caller.customer_id, agent_id):
+                    await writing.change(self._tables.agents, row, **to)
+                return agent
+
+            return work
+
+        return await self._command(caller, plan, act)
+
+    async def take_over_space(self, caller: Person, space_id: UUID) -> None:
+        """be in charge of a removed person's space, to end what is open in it, hand on what waits and retire its inboxes.
+
+        It is a grant to the caller's own space's managers, like :meth:`let_in`, and :meth:`take_out` takes it back. They get
+        what the person had in that space, its messages included, and nothing others had let the person in to.
+
+        :param caller: who takes it over: an administrator
+        :ptype caller: Person
+        :param space_id: the space
+        :ptype space_id: UUID
+        :return: nothing
+        :rtype: None
+        :raises DirectoryRefused: when they are no administrator, or its person was not removed
+        """
+
+        async def plan(reading: _CustomerReading, system: Space) -> _Work[None]:
+            if not await reading.manages(caller, system):
+                raise _not_yours()
+            space = await reading.space(space_id)
+            own = await reading.person(caller.user_id)
+            if space is None or own is None:
+                raise _not_yours()
+            if not space.removed:
+                raise DirectoryRefused(
+                    Refusal.NOT_REMOVED, "that space is somebody's: only a removed person's is taken over"
+                )
+
+            async def work(writing: _Writing) -> None:
+                await writing.grant(
+                    own.managers_group_id,
+                    MessageRole.MANAGER,
+                    space.namespace,
+                    beneath=True,
+                    granted_by=caller.user_id,
+                )
+
+            return work
+
+        await self._command(caller, plan, _act("take_over_space", caller, space_id=space_id))
 
     async def inbox_named(self, customer_id: UUID, name: str) -> Inbox | None:
         """the inbox that has a readable name now. Who may know of it is for the caller to decide.

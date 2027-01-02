@@ -14,10 +14,10 @@ address (``AddressResolver``).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from typing import Final
+from typing import Any, Final
 from uuid import UUID
 
 import asyncpg
@@ -31,16 +31,19 @@ from threetears.agent.acl import (
 )
 from threetears.agent.acl.evaluator import read_group_grants
 from threetears.conversations.requests import Address, AddressKind, AddressResolver, ConversationRequest, Inboxes
+from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.exceptions import DataLayerUnavailableError, GenerationUnavailableError
 from threetears.core.keyed import read_by
 
 from threetears.messaging.directory import DirectoryTables
-from threetears.messaging.model import Agent, Inbox, RightsUnknown, Speaker
+from threetears.messaging.model import Agent, Inbox, Limits, RightsUnknown, Speaker
 from threetears.messaging.permissions import MessageAction, named_id, stored_name
+from threetears.messaging.rows import again, change_row, conversation_row
 
-__all__ = ["ACTS_FOR", "MessageRights", "inbox_address"]
+__all__ = ["ACTS_FOR", "MessageRights", "inbox_address", "wakes_left"]
 
-#: where a request's payload says which person a system agent acted for. Only the service writes it
+#: where a request's payload says which person a system agent acted for, and the run it is counted in and its number there.
+#: Only the service writes it
 ACTS_FOR: Final[str] = "messaging"
 
 #: what reading the directory or the grants fails with when they cannot be reached
@@ -82,13 +85,19 @@ def _reading() -> Generator[None]:
 
 
 class MessageRights(Inboxes, AddressResolver):
-    """who may do what with an inbox, as the grants say now."""
+    """who may do what with an inbox, as the grants say now, and what is held back.
+
+    :ivar tables: the directory's collections
+    :ivar limits: what messages and agents are held to
+    :ivar clock: the time source
+    """
 
     def __init__(
         self,
         tables: DirectoryTables,
         cache: AclCache,
         *,
+        limits: Limits = Limits(),  # noqa: B008 - frozen
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         """decide over one database's directory.
@@ -97,12 +106,15 @@ class MessageRights(Inboxes, AddressResolver):
         :ptype tables: DirectoryTables
         :param cache: the service's access cache, the one its directory was given
         :ptype cache: AclCache
+        :param limits: what messages and agents are held to
+        :ptype limits: Limits
         :param clock: the time source
         :ptype clock: Callable[[], datetime]
         """
-        self._tables = tables
+        self.tables = tables
+        self.limits = limits
+        self.clock = clock
         self._cache = cache
-        self._clock = clock
 
     # ---- the rules
 
@@ -122,7 +134,7 @@ class MessageRights(Inboxes, AddressResolver):
         user_id = speaker.user_id
         with _reading():
             if speaker.agent_id is not None:
-                row = await self._tables.agents.get((speaker.customer_id, speaker.agent_id))
+                row = await self.tables.agents.get((speaker.customer_id, speaker.agent_id))
                 agent = None if row is None else Agent.from_row(row.to_dict())
                 if agent is None or agent.removed or action is MessageAction.APPROVE:
                     return False
@@ -161,7 +173,7 @@ class MessageRights(Inboxes, AddressResolver):
         :raises RightsUnknown: when it cannot be read
         """
         with _reading():
-            row = await self._tables.inboxes.get((customer_id, inbox_id))
+            row = await self.tables.inboxes.get((customer_id, inbox_id))
         return None if row is None else Inbox.from_row(row.to_dict())
 
     async def _addressed(self, customer_id: UUID, address: Address) -> Inbox | None:
@@ -264,11 +276,47 @@ class MessageRights(Inboxes, AddressResolver):
         found: list[Address] = []
         for inbox_id, group_id in sorted(granted):
             inbox = await self.inbox(customer_id, inbox_id)
-            if inbox is None or inbox.workers_group_id != group_id:
+            if inbox is None or inbox.workers_group_id != group_id or inbox.retired:
                 continue
-            if await self.holds(speaker, MessageAction.WORK, inbox):
+            if not await self.holds(speaker, MessageAction.WORK, inbox):
+                continue
+            if not inbox.one_agent or await self._seated(inbox, agent):
                 found.append(inbox_address(inbox))
         return found
+
+    async def _seated(self, inbox: Inbox, agent: Address) -> bool:
+        """whether an agent is the one that works an inbox only one works at a time. It is from now on when nobody is.
+
+        Asked as an agent's stream looks for messages. Whoever lost the inbox this way may still answer what it has read.
+
+        :param inbox: the inbox
+        :ptype inbox: Inbox
+        :param agent: an agent that may work it, connected now
+        :ptype agent: Address
+        :return: whether
+        :rtype: bool
+        :raises RightsUnknown: when it cannot be read
+        """
+        inboxes = self.tables.inboxes
+        key = {"customer_id": inbox.customer_id, "inbox_id": inbox.inbox_id}
+
+        async def once() -> bool:
+            found = inboxes.coerced(await read_by(inboxes.required_l3_pool, "message_inboxes", by=key))
+            row = next(iter(found), None)
+            held_by = None if row is None else row["held_by"]
+            if row is None or held_by == agent.id:
+                return row is not None
+            if held_by is not None:
+                holder = Address.agent(held_by)
+                works = await self.holds(_speaker(inbox.customer_id, holder), MessageAction.WORK, inbox)
+                if works and not await self.is_gone(inbox.customer_id, holder):
+                    return False
+            async with inboxes.required_l3_pool.acquire() as conn, CallerTransaction(conn):
+                await change_row(conn, inboxes, row, held_by=agent.id)
+            return True
+
+        with _reading():
+            return await again(once)
 
     async def agents_of(self, customer_id: UUID, inbox: Address) -> Sequence[Address]:
         """the agents that work an inbox now, connected or not.
@@ -282,10 +330,10 @@ class MessageRights(Inboxes, AddressResolver):
         :raises RightsUnknown: when it cannot be read
         """
         of = await self._addressed(customer_id, inbox)
-        if of is None:
+        if of is None or of.retired:
             return []
         with _reading():
-            members = await self._tables.members.members_of_groups([of.workers_group_id])
+            members = await self.tables.members.members_of_groups([of.workers_group_id])
         agents = sorted({one.member_id for one in members if one.member_type == MemberType.AGENT})
         return [
             Address.agent(agent_id)
@@ -319,6 +367,32 @@ class MessageRights(Inboxes, AddressResolver):
         :rtype: bool
         :raises RightsUnknown: when it cannot be read
         """
+        return await self._may_still(request, inbox, MessageAction.SEND)
+
+    async def may_still_ask(self, request: ConversationRequest) -> bool:
+        """whether who asked for an approval could ask for it now. Asked as it is given: a yes to somebody shut out is none.
+
+        :param request: the approval
+        :ptype request: ConversationRequest
+        :return: whether
+        :rtype: bool
+        :raises RightsUnknown: when it cannot be read
+        """
+        return await self._may_still(request, request.to[0], MessageAction.ASK_APPROVAL)
+
+    async def _may_still(self, request: ConversationRequest, inbox: Address, action: MessageAction) -> bool:
+        """whether who sent something could send it now.
+
+        :param request: what they sent
+        :ptype request: ConversationRequest
+        :param inbox: the inbox it went to
+        :ptype inbox: Address
+        :param action: sending to it, or asking it for an approval
+        :ptype action: MessageAction
+        :return: whether
+        :rtype: bool
+        :raises RightsUnknown: when it cannot be read
+        """
         sender = _speaker(request.customer_id, request.asker)
         acts_for = (request.payload.get(ACTS_FOR) or {}).get("for")
         if acts_for is not None:
@@ -328,8 +402,110 @@ class MessageRights(Inboxes, AddressResolver):
             to is not None
             and request.asker_inbox is not None
             and await self.answers_for(sender, request.asker_inbox)
-            and await self.may_reach(sender, to, MessageAction.SEND)
+            and await self.may_reach(sender, to, action)
         )
+
+    async def holds_back(self, request: ConversationRequest, reader: Address) -> str | None:
+        """why a waiting message is not given to somebody now. It waits in its place, and nothing of it is lost.
+
+        :param request: the message, or a notice
+        :ptype request: ConversationRequest
+        :param reader: who would get it
+        :ptype reader: Address
+        :return: ``agent_paused``, ``wake_limit`` (the reader was woken as often as it may be today), ``conversation_paused``,
+            ``sender_paused``, ``inbox_paused``, ``held`` (its run was); ``None`` when it may go
+        :rtype: str | None
+        :raises RightsUnknown: when it cannot be read
+        """
+        customer_id, of = request.customer_id, request.conversation_id
+        with _reading():
+            agent = await self._agent_row(customer_id, reader)
+            if agent is not None and agent["paused_by"] is not None:
+                return "agent_paused"
+            if agent is not None and request.wakes and wakes_left(agent, self.limits, self.clock()) <= 0:
+                return "wake_limit"
+            row = None if of is None else await conversation_row(self.tables.conversations, customer_id, of)
+            if row is not None and row["paused_by"] is not None:
+                return "conversation_paused"
+            if request.notice is not None:
+                return None
+            asker = await self._agent_row(customer_id, request.asker)
+            if asker is not None and asker["paused_by"] is not None:
+                return "sender_paused"
+            for address in request.to:
+                inbox = await self._addressed(customer_id, address)
+                if inbox is not None and inbox.paused:
+                    return "inbox_paused"
+            counted = request.payload.get(ACTS_FOR) or {}
+            if "run" in counted:
+                run = UUID(counted["run"])
+                if row is None or run != of:
+                    row = await conversation_row(self.tables.conversations, customer_id, run)
+                if row is not None and counted["number"] > row["allowed"]:
+                    return "held"
+        return None
+
+    async def _agent_row(self, customer_id: UUID, who: Address) -> Mapping[str, Any] | None:
+        """an agent's row.
+
+        :param customer_id: the customer
+        :ptype customer_id: UUID
+        :param who: an address
+        :ptype who: Address
+        :return: the row, or ``None`` for who is no agent
+        :rtype: Mapping[str, Any] | None
+        """
+        row = await self.tables.agents.get((customer_id, who.id)) if who.is_agent else None
+        return None if row is None else row.to_dict()
+
+    async def in_charge_of(self, inbox: Inbox) -> list[Address]:
+        """the people who are told when something in an inbox needs a person: whoever's space it is in, and the
+        administrators for ``system``. For a space whose people are gone it is whoever is in charge of the inbox now.
+
+        :param inbox: the inbox
+        :ptype inbox: Inbox
+        :return: their addresses
+        :rtype: list[Address]
+        :raises RightsUnknown: when it cannot be read
+        """
+        customer_id, spaces = inbox.customer_id, self.tables.spaces
+        with _reading():
+            space = await spaces.get((customer_id, inbox.space_id))
+            if space is None:
+                return []
+            members = await self.tables.members.members_of_groups([space.to_dict()["managers_group_id"]])
+            people = {one.member_id for one in members if one.member_type == MemberType.USER}
+            if not people:
+                rows = spaces.coerced(
+                    await read_by(spaces.required_l3_pool, "message_spaces", by={"customer_id": customer_id})
+                )
+                owners = [row["owner_user_id"] for row in rows if row["owner_user_id"] and row["date_removed"] is None]
+                people = {
+                    owner
+                    for owner in owners
+                    if await self.holds(Speaker(customer_id, owner), MessageAction.MANAGE, inbox)
+                }
+        return sorted((Address.user(person) for person in people), key=str)
+
+    async def in_charge_of_agent(self, customer_id: UUID, agent_id: UUID) -> list[Address]:
+        """who is told when an agent needs a person: its owner, or the administrators for a system agent.
+
+        :param customer_id: the customer
+        :ptype customer_id: UUID
+        :param agent_id: the agent
+        :ptype agent_id: UUID
+        :return: their addresses
+        :rtype: list[Address]
+        :raises RightsUnknown: when it cannot be read
+        """
+        with _reading():
+            row = await self._agent_row(customer_id, Address.agent(agent_id))
+        if row is None:
+            return []
+        if row["owner_user_id"] is not None:
+            return [Address.user(row["owner_user_id"])]
+        inbox = await self.inbox(customer_id, row["inbox_id"])
+        return [] if inbox is None else await self.in_charge_of(inbox)
 
     async def is_gone(self, customer_id: UUID, agent: Address) -> bool:
         """whether no session is the agent now: its claim ran out, or it never had one.
@@ -344,14 +520,30 @@ class MessageRights(Inboxes, AddressResolver):
         :rtype: bool
         :raises RightsUnknown: when it cannot be read
         """
-        claims = self._tables.claims
+        claims = self.tables.claims
         with _reading():
             rows = claims.coerced(
                 await read_by(
                     claims.required_l3_pool, "message_claims", by={"customer_id": customer_id, "agent_id": agent.id}
                 )
             )
-        return all(row["expires_at"] <= self._clock() for row in rows)
+        return all(row["expires_at"] <= self.clock() for row in rows)
+
+
+def wakes_left(agent: Mapping[str, Any], limits: Limits, now: datetime) -> int:
+    """how often an agent may still be woken today, by UTC.
+
+    :param agent: its row
+    :ptype agent: Mapping[str, Any]
+    :param limits: the limits
+    :ptype limits: Limits
+    :param now: now
+    :ptype now: datetime
+    :return: how often
+    :rtype: int
+    """
+    today = agent["wakes_day"] == now.date().isoformat()
+    return limits.wakes - (int(agent["wakes"]) if today else 0)
 
 
 def _speaker(customer_id: UUID, address: Address) -> Speaker:

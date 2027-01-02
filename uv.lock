@@ -1038,6 +1038,7 @@ dependencies = [
     { name = "3tears-conversations" },
     { name = "3tears-iam", extra = ["core"] },
     { name = "3tears-observe" },
+    { name = "3tears-scheduled-jobs" },
     { name = "asyncpg" },
 ]
 
@@ -1049,6 +1050,7 @@ requires-dist = [
     { name = "3tears-conversations", editable = "packages/conversations" },
     { name = "3tears-iam", extras = ["core"], editable = "packages/iam" },
     { name = "3tears-observe", editable = "packages/observe" },
+    { name = "3tears-scheduled-jobs", editable = "packages/scheduled-jobs" },
     { name = "asyncpg" },
 ]
 

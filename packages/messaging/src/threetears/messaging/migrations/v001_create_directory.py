@@ -60,6 +60,11 @@ _V001: Final[tuple[str, ...]] = (
         workers_group_id UUID NOT NULL,
         topic BOOLEAN NOT NULL,
         people_added JSONB NOT NULL,
+        wake_on_request BOOLEAN NOT NULL,
+        one_agent BOOLEAN NOT NULL,
+        held_by UUID,
+        paused_by UUID,
+        date_retired TIMESTAMPTZ,
         date_created TIMESTAMPTZ NOT NULL,
         date_updated TIMESTAMPTZ NOT NULL,
         PRIMARY KEY (customer_id, inbox_id)
@@ -74,6 +79,9 @@ _V001: Final[tuple[str, ...]] = (
         owner_user_id UUID,
         space_id UUID NOT NULL,
         inbox_id UUID NOT NULL,
+        paused_by UUID,
+        wakes_day VARCHAR(10) NOT NULL,
+        wakes BIGINT NOT NULL,
         date_created TIMESTAMPTZ NOT NULL,
         date_updated TIMESTAMPTZ NOT NULL,
         date_removed TIMESTAMPTZ,
@@ -102,6 +110,24 @@ _V001: Final[tuple[str, ...]] = (
         date_created TIMESTAMPTZ NOT NULL,
         date_updated TIMESTAMPTZ NOT NULL,
         PRIMARY KEY (customer_id, agent_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS message_conversations (
+        customer_id UUID NOT NULL,
+        conversation_id UUID NOT NULL,
+        parties JSONB NOT NULL,
+        counts_in UUID NOT NULL,
+        messages BIGINT NOT NULL,
+        allowed BIGINT NOT NULL,
+        words JSONB NOT NULL,
+        date_last TIMESTAMPTZ NOT NULL,
+        paused_by UUID,
+        closed_by VARCHAR(64),
+        date_closed TIMESTAMPTZ,
+        date_created TIMESTAMPTZ NOT NULL,
+        date_updated TIMESTAMPTZ NOT NULL,
+        PRIMARY KEY (customer_id, conversation_id)
     )
     """,
     "-- purpose: packages/messaging/src/threetears/messaging/directory.py::_CustomerReading.person\n"

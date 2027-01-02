@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
 from threetears.agent.acl import Namespace
-from threetears.conversations.requests import Address, AnswerShape, OnTimeout, RequestKind
+from threetears.conversations.requests import Address, AnswerShape, ConversationRequest, OnTimeout, RequestKind
 
 from threetears.messaging.permissions import MESSAGE_NAMESPACE_TYPE, MessageRole, stored_name
 
@@ -19,12 +19,18 @@ __all__ = [
     "DirectoryRefused",
     "Grant",
     "Inbox",
+    "Limits",
     "Message",
+    "OpenQuestion",
     "Person",
     "Refusal",
     "RightsUnknown",
     "Space",
     "Speaker",
+    "Standing",
+    "Turn",
+    "TurnEnd",
+    "TurnOpener",
 ]
 
 
@@ -94,6 +100,7 @@ class Message:
     :ivar on_timeout: what running out does; by kind when ``None``
     :ivar dedupe_key: one pending question with this key at a time, or ``None``
     :ivar request_id: an id of the sender's choosing, so a send tried again is one send; ``None`` for a new one
+    :ivar wake: whether a plain message should wake an idle agent, which the inbox's managers may turn off. A question does
     """
 
     kind: RequestKind
@@ -108,6 +115,86 @@ class Message:
     on_timeout: OnTimeout | None = None
     dedupe_key: str | None = None
     request_id: UUID | None = None
+    wake: bool = False
+
+
+class TurnOpener(StrEnum):
+    """what opened an agent's turn, as its connector saw it."""
+
+    MESSAGE = "message"
+    PERSON = "person"
+    OTHER = "other"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class Turn:
+    """the turn an agent sends something in. Its connector says it, from evidence; never the agent itself.
+
+    :ivar opened_by: what opened it
+    :ivar request_id: the message that did, when one did
+    """
+
+    opened_by: TurnOpener = TurnOpener.UNKNOWN
+    request_id: UUID | None = None
+
+
+class TurnEnd(StrEnum):
+    """how a turn that had a question ended, short of an answer.
+
+    :cvar STOPPED: a person stopped it
+    :cvar FAILED: it broke off: a model error, a usage limit, a lost login, a turn limit
+    :cvar NO_ANSWER: it ended by itself and said nothing to whoever asked
+    """
+
+    STOPPED = "turn_stopped"
+    FAILED = "turn_failed"
+    NO_ANSWER = "turn_ended"
+
+
+class Standing(StrEnum):
+    """how far something somebody asked has got."""
+
+    WAITING = "waiting"
+    HANDED_OVER = "handed_over"
+    LANDED = "landed"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class OpenQuestion:
+    """a question somebody still waits for.
+
+    :ivar request: the question, as stored; ``date_created`` is when it was asked
+    :ivar standing: how far it got
+    :ivar why: why it waits or failed, for a program; ``None`` for one that landed or is on its way
+    """
+
+    request: ConversationRequest
+    standing: Standing
+    why: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Limits:
+    """what the service holds messages and agents to.
+
+    :ivar run: how many messages agents send each other before a person is asked
+    :ivar same_words: how often the same words may be sent in a run; the last of them is held
+    :ivar pause: how long nothing must happen for a run to be over, and how recent "a conversation going on" is
+    :ivar wakes: how often an agent is woken in a day
+    :ivar waiting: how long a question waits before whoever asked is told
+    :ivar stuck: how long an agent that has a question may be silent before people are told
+    :ivar hand_overs: how often a message is handed over without being read before it has failed
+    """
+
+    run: int = 100
+    same_words: int = 3
+    pause: timedelta = timedelta(minutes=15)
+    wakes: int = 500
+    waiting: timedelta = timedelta(minutes=10)
+    stuck: timedelta = timedelta(minutes=30)
+    hand_overs: int = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +258,10 @@ class Inbox:
     :ivar workers_group_id: the group that works it
     :ivar topic: whether a message to it goes to every agent working it, in place of the one that takes it
     :ivar people_added: the people added to work it themselves, and not only because an agent of theirs does
+    :ivar wake_on_request: whether a plain message to it wakes an idle agent when its sender asks for that
+    :ivar one_agent: whether one agent works it at a time, the others waiting
+    :ivar paused: whether nothing is taken from it for now
+    :ivar retired: whether it is over: nothing is sent to it, from it or taken from it
     """
 
     customer_id: UUID
@@ -180,6 +271,10 @@ class Inbox:
     workers_group_id: UUID
     topic: bool
     people_added: frozenset[UUID]
+    wake_on_request: bool = True
+    one_agent: bool = False
+    paused: bool = False
+    retired: bool = False
 
     @property
     def namespace(self) -> Namespace:
@@ -207,6 +302,10 @@ class Inbox:
             workers_group_id=row["workers_group_id"],
             topic=row["topic"],
             people_added=frozenset(UUID(user_id) for user_id in row["people_added"]),
+            wake_on_request=row["wake_on_request"],
+            one_agent=row["one_agent"],
+            paused=row["paused_by"] is not None,
+            retired=row["date_retired"] is not None,
         )
 
 
@@ -221,6 +320,7 @@ class Agent:
     :ivar space_id: the space its first inbox is in
     :ivar inbox_id: its first inbox
     :ivar removed: whether it was removed, with its person
+    :ivar paused: whether it is given nothing for now, and nothing it sends is given to others
     """
 
     customer_id: UUID
@@ -230,6 +330,7 @@ class Agent:
     space_id: UUID
     inbox_id: UUID
     removed: bool
+    paused: bool = False
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> Agent:
@@ -248,6 +349,7 @@ class Agent:
             space_id=row["space_id"],
             inbox_id=row["inbox_id"],
             removed=row["date_removed"] is not None,
+            paused=row["paused_by"] is not None,
         )
 
 
@@ -279,6 +381,7 @@ class Refusal(StrEnum):
     NOT_SET_UP = "not_set_up"
     NOBODY = "nobody"
     REMOVED = "removed"
+    NOT_REMOVED = "not_removed"
     WRONG_ROLE = "wrong_role"
     OWN_SPACE = "own_space"
     WHOLE_SPACE = "whole_space"
