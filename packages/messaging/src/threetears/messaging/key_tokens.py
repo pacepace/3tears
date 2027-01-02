@@ -37,7 +37,7 @@ from threetears.observe import get_logger
 
 from threetears.messaging.identity import IdentityRefusal, IdentityRefused
 
-__all__ = ["KeyToken", "KeyTokens", "TokenHolder", "bad_code", "bad_token"]
+__all__ = ["KeyToken", "KeyTokens", "bad_code", "bad_token"]
 
 log = get_logger(__name__)
 
@@ -66,7 +66,7 @@ class KeyToken:
 
 
 @dataclass(frozen=True, slots=True)
-class TokenHolder:
+class _TokenHolder:
     """who a token says it is from. That its key still stands is not checked yet.
 
     :ivar customer_id: the customer
@@ -215,13 +215,13 @@ class KeyTokens:
         )
         return KeyToken(mint_session_token(claims, signer=self._signer), datetime.fromtimestamp(expires, UTC))
 
-    def read(self, token: str) -> TokenHolder | None:
+    def read(self, token: str) -> _TokenHolder | None:
         """who a token says it is from.
 
         :param token: the token
         :ptype token: str
         :return: who, or ``None`` when it ran out or is not one this service made for this kind of holder
-        :rtype: TokenHolder | None
+        :rtype: _TokenHolder | None
         """
         try:
             claims = verify_session_token(token, verifier=self._verifier, expected_type=TokenType.ACCESS)
@@ -231,7 +231,7 @@ class KeyTokens:
             return None
         if claims.customer_id is None or claims.cnf is None:
             return None
-        return TokenHolder(
+        return _TokenHolder(
             UUID(claims.customer_id), UUID(claims.sub), claims.cnf, datetime.fromtimestamp(claims.exp, UTC)
         )
 

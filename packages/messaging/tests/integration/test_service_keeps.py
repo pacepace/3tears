@@ -40,7 +40,9 @@ async def service(
 async def rows(service: Service) -> AsyncIterator[asyncpg.Connection]:
     """the service's own tables."""
     schema = service.environ["THREETEARS_MESSAGING_DATABASE_SCHEMA"]
-    conn = await asyncpg.connect(service.environ["TEST_DATABASE"], server_settings={"search_path": f'"{schema}"'})
+    conn = await asyncpg.connect(
+        service.environ["THREETEARS_TEST_MESSAGING_DATABASE"], server_settings={"search_path": f'"{schema}"'}
+    )
     try:
         yield conn
     finally:
@@ -123,7 +125,7 @@ async def test_two_pods_may_migrate_at_once_and_a_running_one_goes_on(service: S
         await asyncio.gather(*(service.says("migrate") for _ in range(2)))
         assert len(set(await sending)) == 20
     finally:
-        conn = await asyncpg.connect(service.environ["TEST_DATABASE"])
+        conn = await asyncpg.connect(service.environ["THREETEARS_TEST_MESSAGING_DATABASE"])
         await conn.execute(f'DROP SCHEMA IF EXISTS "{new["THREETEARS_MESSAGING_DATABASE_SCHEMA"]}" CASCADE')
         await conn.close()
 

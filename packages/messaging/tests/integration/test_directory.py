@@ -28,7 +28,7 @@ from threetears.messaging import (
     Refusal,
     ensure_message_roles,
 )
-from threetears.messaging.audit import Act, act_event
+from threetears.messaging.audit import Act, Recording
 from threetears.messaging.audit_record import AuditRecord
 
 from .world import ALL, NONE, World
@@ -874,18 +874,18 @@ async def test_an_event_with_no_transaction_of_its_own_is_never_lost_silently(
     world: World, caplog: pytest.LogCaptureFixture
 ) -> None:
     """what it records is done already, so nothing is stopped: the log holds the whole event, as an error."""
-    event = act_event(Act(name="send", customer_id=world.ann.customer_id), refusal="may_not_send")
+    act = Act(name="send", customer_id=world.ann.customer_id, request_id=uuid.uuid4())
     closed = await asyncpg.create_pool("postgresql://nobody@127.0.0.1:1/none", min_size=0, timeout=1)
     with caplog.at_level("ERROR"):
-        await AuditRecord(closed).emit(event)
+        await Recording(AuditRecord(closed), act).refused("may_not_send")
     [said] = [record for record in caplog.records if "could not be written" in record.getMessage()]
-    assert str(event.id) in str(said.__dict__) and "may_not_send" in str(said.__dict__)
+    assert str(act.request_id) in str(said.__dict__) and "may_not_send" in str(said.__dict__)
 
 
 async def test_old_events_go_and_newer_ones_stay(world: World) -> None:
     record = AuditRecord(world.pool)
     for name in ("old", "new"):
-        await record.emit(act_event(Act(name=name, customer_id=world.ann.customer_id)))
+        await Recording(record, Act(name=name, customer_id=world.ann.customer_id)).done()
     await world.pool.execute(
         "UPDATE audit_events SET timestamp = now() - interval '91 days' WHERE action = 'old' AND customer_id = $1",
         world.ann.customer_id,

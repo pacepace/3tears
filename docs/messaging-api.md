@@ -339,7 +339,8 @@ Only people make these calls, except `GET /v1/me`.
    is an example for Kubernetes, and [`README.md`](../services/messaging/README.md) beside it says how to run one container without.
 
 It needs PostgreSQL or YugabyteDB, NATS with JetStream, and TLS in front. What is in front may speak HTTP/2 or HTTP/1.1 to callers; it must
-not hold an answer back, and not cut a connection that is silent for 15 seconds. NATS may lose everything at any time. `GET /healthz/live` and `GET /healthz/ready` need no token.
+not hold an answer back, and not cut a connection that is silent for 15 seconds. It may keep its own
+connections to the service open for a minute: the service closes one after 75 seconds unused. NATS may lose everything at any time. `GET /healthz/live` and `GET /healthz/ready` need no token.
 
 | Setting | | |
 |---|---|---|

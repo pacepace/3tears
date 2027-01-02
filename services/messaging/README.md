@@ -35,6 +35,20 @@ in all with one.
 - Its user must be allowed to publish and subscribe to `<ns>.>`, `threetears.cache.invalidate`, `$JS.API.>`, `_INBOX.>` and `$KV.<bucket>.>` for each of the five. Name them
   one by one: NATS has no wildcard for a part of a name.
 
+## How much it needs
+
+One pod, measured on a busy 24-core machine with PostgreSQL 16 and one NATS server beside it:
+
+| | CPU | Memory |
+|---|---|---|
+| nobody there | 0.002 of a core | 256 MiB |
+| 50 agents' streams, nothing sent | 0.06 | 268 MiB |
+| and 5 messages a second, each read by its agent | 0.3 | 272 MiB |
+| and 20 a second | 0.85 | 284 MiB |
+
+Python uses one core, so a pod takes a little over 20 messages a second; add pods for more. At 20 a second most arrived within about 0.1 s,
+and one in twenty took 2 s. A start takes 3 seconds of one core. NATS held 10 KB with nobody there and 5.6 MB after two minutes of messages.
+
 ## Without Kubernetes
 
 ```

@@ -16,6 +16,7 @@ import signal
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import FrameType
+from typing import Final
 from uuid import UUID
 
 import asyncpg
@@ -72,6 +73,11 @@ def _app(pod: Pod) -> Starlette:
     )
 
 
+#: how long a connection nobody uses stays open. Longer than a proxy keeps one, which is a minute as a rule: whoever closes
+#: first may cut off a request the other is just sending
+_IDLE_SECONDS: Final[int] = 75
+
+
 class _Server(uvicorn.Server):
     """a server that closes its streams as soon as it is told to stop: it would else wait for each agent to leave."""
 
@@ -123,6 +129,7 @@ async def _serve(settings: ServiceSettings) -> None:
             access_log=False,
             server_header=False,
             timeout_graceful_shutdown=settings.stops_within,
+            timeout_keep_alive=_IDLE_SECONDS,
         )
         await _Server(config, pod.api.streams.stop).serve()
     log.info("the messaging service is closed")

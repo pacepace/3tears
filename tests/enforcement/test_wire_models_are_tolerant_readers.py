@@ -50,7 +50,7 @@ _WIRE_MODELS: dict[str, str] = {
     "threetears.messaging.service.wire._CallBody": "the messaging service, from a connector or a page of any version",
     "threetears.messaging.service.wire.TokenBody": "the messaging service, from a connector asking for its token",
     "threetears.messaging.service.wire.PersonTokenBody": "the messaging service, from a person's machine asking for its token",
-    "threetears.messaging.service.wire._TurnBody": "the messaging service, inside what an agent's connector sends",
+    "threetears.messaging.service.wire._TurnBody": "the messaging service, inside a sent message's body",
     "threetears.messaging.service.wire._ShapeBody": "the messaging service, inside a sent question's body",
     "threetears.core.hub_readers.TolerantOwedFileWrittenRequest": "the hub, from a tool pod",
     "threetears.core.hub_readers.TolerantCacheIndexMovedRequest": "the hub, from a tool pod",

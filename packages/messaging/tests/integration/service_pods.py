@@ -429,9 +429,9 @@ async def running_service(
     with _over_https(logs) as (issuer, trusted):
         environ = {name: value for name, value in os.environ.items() if not name.startswith("THREETEARS_")} | {
             "SSL_CERT_FILE": str(trusted),
-            "TEST_DATABASE": database,
+            "THREETEARS_TEST_MESSAGING_DATABASE": database,
             "TEST_SECRET": SECRET,
-            "THREETEARS_MESSAGING_DATABASE_REF": "env://TEST_DATABASE",
+            "THREETEARS_MESSAGING_DATABASE_REF": "env://THREETEARS_TEST_MESSAGING_DATABASE",
             "THREETEARS_MESSAGING_DATABASE_SCHEMA": f"msgsvc_{tag}",
             "THREETEARS_MESSAGING_TOKEN_SECRET_REF": "env://TEST_SECRET",
             "THREETEARS_MESSAGING_PUBLIC_URL": PUBLIC,

@@ -84,3 +84,20 @@ async def test_a_pod_told_to_stop_closes_its_streams_at_once(
             assert await stopping < 10
         assert pod.process.returncode in (0, -15)
         assert "the messaging service is closed" in pod.log.read_text()
+
+
+async def test_a_proxy_may_keep_its_connection_between_two_calls(
+    db_container: str, nats_container: str, tmp_path: Path
+) -> None:
+    """a service that closes first cuts off the call a proxy is just sending on it."""
+    async with running_service(db_container, nats_container, tmp_path) as service:
+        pod = await service.start()
+        limits = httpx.Limits(keepalive_expiry=60)
+        async with httpx.AsyncClient(base_url=pod.base, limits=limits, trust_env=False) as proxy:
+            used = []
+            for wait in (0, 7):
+                await asyncio.sleep(wait)
+                answer = await proxy.get("/healthz/live")
+                assert answer.status_code == 200
+                used.append(answer.extensions["network_stream"].get_extra_info("client_addr"))
+        assert used[0] is not None and used[0] == used[1]
