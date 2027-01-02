@@ -161,7 +161,10 @@ class _Program:
             turn_file=folder / "turn.json",
         )
         self._service = Service(
-            agent.url, read_key(folder / "key.pem"), who={"customer_id": agent.customer_id, "agent_id": agent.agent_id}
+            agent.url,
+            read_key(folder / "key.pem"),
+            who={"customer_id": agent.customer_id, "agent_id": agent.agent_id},
+            settings=settings,
         )
         self._client: dict[str, Any] = {}
         self._link: Link = Link(
@@ -346,7 +349,9 @@ class _Program:
         began = time.monotonic()
         while time.monotonic() - began < 75:
             await asyncio.sleep(0.2)
-            item = self._session.spool.called(str(sent["message_id"]))
+            item = next(
+                (one for one in self._session.spool.items.values() if one.body.get("check") == sent["check"]), None
+            )
             if item is not None and item.state is State.DONE:
                 return {"landed": True, "seconds": round(time.monotonic() - began, 1)}
         return {

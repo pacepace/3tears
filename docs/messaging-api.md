@@ -120,9 +120,14 @@ POST /v1/claim                Authorization: Bearer <token>
 **4. Renew it** well before `expires_at` (90 seconds), a few times in each period. **End it** when the session ends.
 
 ```
-POST /v1/claim/renew          -> {"claim": 7, "expires_at": "..."}
+POST /v1/claim/renew          {"state": "working"}   -> {"claim": 7, "expires_at": "...", "expires_in_seconds": 90}
 POST /v1/claim/end            -> {}
+POST /v1/claim/check          -> {"check": "..."}
 ```
+
+- **`state`** is what the session is doing: `working`, `idle`, `at_a_menu`, `limited`. Whoever may write to the agent sees it. Leave it out, or
+  the body, to change nothing.
+- **`check`** sends the agent one notice, `check`, that wakes it and is about nothing. Seeing it land shows that everything works.
 
 ## The stream
 

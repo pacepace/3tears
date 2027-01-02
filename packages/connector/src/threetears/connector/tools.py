@@ -614,6 +614,7 @@ def _doing(one: Mapping[str, Any]) -> str:
     return {
         "working": "working now; reads at its next step",
         "idle": "idle; a question wakes it",
+        "connected": "connected",
         "at_a_menu": "stopped at a menu that needs its person",
         "limited": "out of usage for now; reads when it has some again",
         "away": "nobody is connected; it is read when somebody is",

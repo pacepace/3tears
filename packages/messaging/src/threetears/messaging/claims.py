@@ -104,19 +104,21 @@ class AgentClaims:
         async with audited(self._audit, _act("take_over_claim" if take_over else "claim", proven)):
             return await again(once)
 
-    async def renew(self, proven: ProvenAgent, generation: int) -> Claim:
+    async def renew(self, proven: ProvenAgent, generation: int, *, state: str | None = None) -> Claim:
         """keep a claim that is still this session's.
 
         :param proven: the agent
         :ptype proven: ProvenAgent
         :param generation: the claim's number
         :ptype generation: int
+        :param state: what the session is doing, for whoever may write to it; ``None`` leaves what was said before
+        :ptype state: str | None
         :return: the claim, with its new end
         :rtype: Claim
         :raises IdentityRefused: when it ran out, was ended or was taken over
         """
         async with audited(self._audit, _act("renew_claim", proven, generation), done=False):
-            to = await self._change(proven, generation, lambda now: now + self._lasts)
+            to = await self._change(proven, generation, lambda now: now + self._lasts, state=state)
         return Claim(generation, to)
 
     async def end(self, proven: ProvenAgent, generation: int) -> None:
@@ -166,7 +168,9 @@ class AgentClaims:
             )
         return held
 
-    async def _change(self, proven: ProvenAgent, generation: int, to: Callable[[datetime], datetime]) -> datetime:
+    async def _change(
+        self, proven: ProvenAgent, generation: int, to: Callable[[datetime], datetime], *, state: str | None = None
+    ) -> datetime:
         """move the end of a claim that stands.
 
         :param proven: the agent
@@ -175,6 +179,8 @@ class AgentClaims:
         :ptype generation: int
         :param to: its new end, given the time
         :ptype to: Callable[[datetime], datetime]
+        :param state: what the session is doing; ``None`` leaves it
+        :ptype state: str | None
         :return: its new end
         :rtype: datetime
         :raises IdentityRefused: when it does not stand
@@ -183,8 +189,9 @@ class AgentClaims:
         async def once() -> datetime:
             held = await self._current(proven, generation)
             expires_at = to(datetime.now(UTC))
+            session = held["session"] if state is None else held["session"] | {"state": state}
             async with self._tables.claims.required_l3_pool.acquire() as conn, CallerTransaction(conn):
-                await change_row(conn, self._tables.claims, held, expires_at=expires_at)
+                await change_row(conn, self._tables.claims, held, expires_at=expires_at, session=session)
             return expires_at
 
         return await again(once)

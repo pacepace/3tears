@@ -9,7 +9,8 @@ Everything is in one directory, ``~/.3tears-connector`` or what ``THREETEARS_CON
 
 **The key beside an agent is the agent's.** It can read it, so nothing that needs a person rests on it.
 
-The sockets are in ``/tmp``, as a path to one may have about 100 characters and a home folder may be shared between machines.
+The sockets are in ``/tmp/3tears-connector-<user id>`` or what ``THREETEARS_CONNECTOR_RUN`` names: a path to one may have about 100
+characters, and a home folder may be shared between machines.
 """
 
 from __future__ import annotations
@@ -78,7 +79,8 @@ def run_folder() -> Path:
     :rtype: Path
     :raises ConnectorError: when it is not this user's alone
     """
-    folder = Path(f"/tmp/3tears-connector-{os.getuid()}")  # noqa: S108 -- held to its owner below
+    # as hook.py finds it
+    folder = Path(os.environ.get("THREETEARS_CONNECTOR_RUN") or f"/tmp/3tears-connector-{os.getuid()}")  # noqa: S108
     folder.mkdir(mode=0o700, exist_ok=True)
     found = folder.lstat()
     if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.getuid() or found.st_mode & 0o077:
@@ -143,12 +145,18 @@ class Settings:
     :ivar headless: whether a session nobody sits at (``claude -p``) may be the agent
     :ivar deliver_command: a program that hands a message to the session in place of waking it: it gets JSON on its standard input
     :ivar deliver_url: an address on this machine that does the same
+    :ivar ca_file: a certificate authority the service has of its own
+    :ivar proxy: a proxy to the service; what the environment names when ``None``
+    :ivar allow_http: whether a service on another machine may be called without encryption
     """
 
     refuse_own_messages: bool = True
     headless: bool = False
     deliver_command: tuple[str, ...] = ()
     deliver_url: str | None = None
+    ca_file: str | None = None
+    proxy: str | None = None
+    allow_http: bool = False
 
 
 class Places:
@@ -262,6 +270,9 @@ class Places:
             headless=said.get("headless") is True,
             deliver_command=tuple(map(str, command)) if isinstance(command, list) else (),
             deliver_url=said.get("deliver_url"),
+            ca_file=said.get("ca_file"),
+            proxy=said.get("proxy"),
+            allow_http=said.get("allow_http") is True,
         )
 
     def choose(self, name: str, value: Any) -> None:

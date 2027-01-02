@@ -5,10 +5,13 @@ An inbox the caller can do nothing with is never listed, and asking for it by id
 
 from __future__ import annotations
 
+from collections.abc import Collection
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Final
 from uuid import UUID
 
+from threetears.agent.acl import MemberType
 from threetears.conversations.requests import (
     Address,
     ConversationRequest,
@@ -17,7 +20,7 @@ from threetears.conversations.requests import (
     RequestKind,
     RequestStatus,
 )
-from threetears.core.keyed import Fragment, KeyPage, Sort, keyset_page
+from threetears.core.keyed import AnyOf, Fragment, KeyPage, Sort, keyset_page, read_by
 
 from threetears.messaging.directory import DirectoryTables
 from threetears.messaging.model import Inbox, Speaker
@@ -125,12 +128,65 @@ class Reading:
             limit=_INBOXES,
             cursor=cursor,
         )
-        found = []
+        may_do = []
         for inbox in map(Inbox.from_row, inboxes.coerced(page.rows)):
             allowed = await self._may(who, inbox)
             if allowed and (may is None or may in allowed):
-                found.append(described_inbox(inbox) | {"you_may": allowed})
+                may_do.append((inbox, allowed))
+        states = await self._states(who.customer_id, [inbox for inbox, _ in may_do])
+        found = [
+            described_inbox(inbox) | {"you_may": allowed, "state": states[inbox.inbox_id]} for inbox, allowed in may_do
+        ]
         return {"inboxes": found, "next": page.next_cursor}
+
+    async def _states(self, customer_id: UUID, inboxes: list[Inbox]) -> dict[UUID, str]:
+        """what whoever works each inbox is doing. Of several agents, the one that would read a message soonest.
+
+        :param customer_id: the customer
+        :ptype customer_id: UUID
+        :param inboxes: the inboxes
+        :ptype inboxes: list[Inbox]
+        :return: the word for each, by its id: as :meth:`doing` has it, or ``person`` where no agent works it
+        :rtype: dict[UUID, str]
+        """
+        members = await self._tables.members.members_of_groups([inbox.workers_group_id for inbox in inboxes])
+        agents: dict[UUID, list[UUID]] = {}
+        for one in members:
+            if one.member_type == MemberType.AGENT:
+                agents.setdefault(one.group_id, []).append(one.member_id)
+        doing = await self.doing(customer_id, {each for those in agents.values() for each in those})
+        return {
+            inbox.inbox_id: min((doing[each] for each in agents.get(inbox.workers_group_id, ())), key=_soonest)
+            if agents.get(inbox.workers_group_id)
+            else "person"
+            for inbox in inboxes
+        }
+
+    async def doing(self, customer_id: UUID, agents: Collection[UUID]) -> dict[UUID, str]:
+        """what some agents are doing, as their connectors last said.
+
+        :param customer_id: the customer
+        :ptype customer_id: UUID
+        :param agents: the agents
+        :ptype agents: Collection[UUID]
+        :return: each agent's word: what its connector calls it, ``connected`` when that says nothing, ``away`` when no session
+            is it
+        :rtype: dict[UUID, str]
+        """
+        if not agents:
+            return {}
+        claims, now = self._tables.claims, datetime.now(UTC)
+        found = await read_by(
+            claims.required_l3_pool,
+            "message_claims",
+            by={"customer_id": customer_id, "agent_id": AnyOf(sorted(agents))},
+        )
+        said = {
+            row["agent_id"]: str(row["session"].get("state") or "connected")
+            for row in claims.coerced(found)
+            if row["expires_at"] > now
+        }
+        return {agent_id: said.get(agent_id, "away") for agent_id in agents}
 
     async def known(self, who: Speaker, inbox_id: UUID) -> bool:
         """whether somebody may know that an inbox exists: they can do something with it.
@@ -337,6 +393,18 @@ class Reading:
             else await self._names.of(customer_id, request.closed_by),
             "close_note": request.close_note,
         }
+
+
+def _soonest(state: str) -> int:
+    """how soon an agent reads a message, by what it is doing: a smaller number is sooner.
+
+    :param state: the word for it
+    :ptype state: str
+    :return: the number
+    :rtype: int
+    """
+    order = ("idle", "working", "connected")
+    return order.index(state) if state in order else len(order) + (state == "away")
 
 
 def described_inbox(inbox: Inbox) -> dict[str, Any]:

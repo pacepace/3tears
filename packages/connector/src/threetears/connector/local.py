@@ -41,17 +41,32 @@ def claude_process() -> int:
     """
     pid = os.getppid()
     for _ in range(4):
-        try:
-            found = subprocess.run(  # noqa: S603 -- fixed arguments
-                ["/bin/ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=True
-            ).stdout.split(None, 1)
-            above, name = int(found[0]), Path(found[1].strip()).name.lstrip("-")
-        except OSError, subprocess.SubprocessError, ValueError, IndexError:
-            return pid
+        above, name = _process(pid)
         if name not in _BETWEEN or above <= 1:
             return pid
         pid = above
     return pid
+
+
+def _process(pid: int) -> tuple[int, str]:
+    """what started a process, and what it is called. ``ps`` is asked only where there is no ``/proc``: a container may lack it.
+
+    :param pid: the process
+    :ptype pid: int
+    :return: its parent's id and its name; 0 and nothing when that cannot be known
+    :rtype: tuple[int, str]
+    """
+    try:
+        if Path("/proc/self").exists():
+            # "pid (name) state parent ...", and a name may hold spaces and brackets
+            head, _, rest = Path(f"/proc/{pid}/stat").read_text().rpartition(")")
+            return int(rest.split()[1]), head.partition("(")[2]
+        found = subprocess.run(  # noqa: S603 -- fixed arguments
+            ["/bin/ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=True
+        ).stdout.split(None, 1)
+        return int(found[0]), Path(found[1].strip()).name.lstrip("-")
+    except OSError, subprocess.SubprocessError, ValueError, IndexError:
+        return 0, ""
 
 
 class HookDoor:

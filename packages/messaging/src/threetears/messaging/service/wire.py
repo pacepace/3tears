@@ -37,6 +37,7 @@ __all__ = [
     "ReadBody",
     "ReceivedBody",
     "RemovePersonBody",
+    "RenewBody",
     "RevokeBody",
     "RevokePersonKeyBody",
     "SpaceBody",
@@ -94,6 +95,12 @@ class ClaimBody(_CallBody):
     take_over: StrictBool = False
     session: dict[str, Any] = Field(default_factory=dict)
     capabilities: list[str] = Field(default_factory=list)
+
+
+class RenewBody(_CallBody):
+    """keep the claim. ``state`` is what the session is doing, a word its connector knows: whoever may write to it is shown it."""
+
+    state: str | None = Field(default=None, pattern=r"^[a-z_]{1,20}$")
 
 
 class NameBody(_CallBody):

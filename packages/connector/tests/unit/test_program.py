@@ -20,7 +20,7 @@ from packages.connector.tests.unit.session_support import Driven
 from threetears.connector.cli import main
 from threetears.connector.link import Link, LinkState
 from threetears.connector.mcp_stdio import McpStdio
-from threetears.connector.places import AgentRecord, ConnectorError, Places
+from threetears.connector.places import AgentRecord, ConnectorError, Places, run_folder
 from threetears.connector.plugin import write_plugin
 from threetears.connector.service import Service, key_as_pem, new_holder_key, read_key, web_address
 from threetears.connector.spool import State
@@ -63,12 +63,13 @@ class Answers:
     @staticmethod
     def _usual(path: str) -> dict[str, Any]:
         later = (datetime.now(UTC) + timedelta(minutes=15)).isoformat()
-        return {
+        answers: dict[str, dict[str, Any]] = {
             "/v1/agents/token": {"token": "t", "expires_at": later},
             "/v1/claim": {"claim": 4, "agent": AGENT, "max_text": 5000, "expires_in_seconds": 90},
             "/v1/me/holding": {"deliveries": []},
             "/v1/me/waiting-for": {"messages": []},
-        }.get(path, {})
+        }
+        return answers.get(path, {})
 
 
 @dataclass
@@ -319,6 +320,21 @@ def test_an_address_that_would_send_tokens_in_the_clear_is_refused(address: str)
     with pytest.raises(ConnectorError):
         web_address(address)
     assert web_address("https://messages.example/") == "https://messages.example"
+    assert web_address("http://messages.example", allow_http=True) == "http://messages.example"
+
+
+def test_how_a_service_is_reached_is_a_setting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    places = Places(tmp_path)
+    places.choose("proxy", "http://proxy.example:3128")
+    places.choose("ca_file", str(tmp_path / "none.pem"))
+    with pytest.raises(ConnectorError, match="certificate authority"):
+        Service("https://messages.example", new_holder_key(), settings=places.settings())
+    places.choose("ca_file", None)
+    Service("https://messages.example", new_holder_key(), settings=places.settings())
+    monkeypatch.setenv("THREETEARS_CONNECTOR_RUN", str(tmp_path / "run"))
+    assert run_folder() == tmp_path / "run"
 
 
 def test_the_plugin_runs_this_installation_s_files(tmp_path: Path) -> None:

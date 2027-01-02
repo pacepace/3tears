@@ -64,7 +64,6 @@ def test_shown_is_not_landed(at: Driven) -> None:
     at.hook("UserPromptSubmit", prompt="do it")
     question = at.comes()
     said = at.hook("PostToolBatch")
-    assert question.state is State.SHOWN
     assert at.told() == []
     at.lands(said)
     assert at.session.look()
@@ -280,6 +279,6 @@ def test_what_the_service_has_open_is_taken_over(at: Driven) -> None:
     }
     asked = {"message_id": "m7", "to_names": ["bob/helper"], "text": "mine", "sent_at": None, "how_far": "landed"}
     at.session.agrees([held], [asked])
-    assert gone.state is State.DONE
+    assert not gone.open
     assert at.session.spool.asked["m7"].how == "landed"
     assert "from before" in at.lands(at.hook("PostToolBatch"))

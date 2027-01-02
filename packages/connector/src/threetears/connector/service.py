@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import ssl
 import time
 from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager
@@ -26,7 +27,7 @@ from cryptography.hazmat.primitives.serialization import (
 
 from threetears.iam.dpop_client import new_holder_key, sign_dpop_proof
 
-from threetears.connector.places import ConnectorError
+from threetears.connector.places import ConnectorError, Settings
 
 __all__ = [
     "NotReached",
@@ -39,6 +40,9 @@ __all__ = [
     "said_in",
     "web_address",
 ]
+
+#: this machine: what goes there needs no encryption, and no proxy
+_HERE: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
 
 #: seconds one call may take
 _CALL: Final[float] = 20
@@ -106,11 +110,13 @@ class NotReached(Exception):
     """the service could not be reached, or its answer was lost: nobody knows whether the call was carried out."""
 
 
-def web_address(said: str) -> str:
+def web_address(said: str, *, allow_http: bool = False) -> str:
     """the address of a service, as proofs are made for it.
 
     :param said: what somebody typed
     :ptype said: str
+    :param allow_http: whether a person said that the way to another machine is safe without encryption
+    :ptype allow_http: bool
     :return: the address, without a slash at its end
     :rtype: str
     :raises ConnectorError: when it is none, or would carry tokens in the clear to another machine
@@ -118,8 +124,11 @@ def web_address(said: str) -> str:
     url = httpx.URL(said.strip().rstrip("/"))
     if url.scheme not in ("http", "https") or not url.host:
         raise ConnectorError(f"{said} is not the address of a service. It begins with https://")
-    if url.scheme == "http" and url.host not in ("localhost", "127.0.0.1", "::1"):
-        raise ConnectorError(f"{said} is not encrypted. Only a service on this machine may be called with http://")
+    if url.scheme == "http" and url.host not in _HERE and not allow_http:
+        raise ConnectorError(
+            f"{said} is not encrypted, and only a service on this machine is called so. If the network between is closed to"
+            " others, `3tears-connector set allow_http on` allows it"
+        )
     return str(url)
 
 
@@ -151,6 +160,26 @@ def read_key(path: Path) -> EllipticCurvePrivateKey:
         raise ConnectorError(f"there is no key to read in {path}. Ask for a new code and join again") from exc
 
 
+def _trusted(ca_file: str | None) -> ssl.SSLContext:
+    """whose certificates are believed: the public authorities, those ``SSL_CERT_FILE`` names, and one more.
+
+    :param ca_file: the one more: a service may have an authority of its own
+    :ptype ca_file: str | None
+    :return: the context
+    :rtype: ssl.SSLContext
+    :raises ConnectorError: when it cannot be read
+    """
+    context = httpx.create_ssl_context()
+    if ca_file is not None:
+        try:
+            context.load_verify_locations(ca_file)
+        except (OSError, ssl.SSLError) as exc:
+            raise ConnectorError(
+                f"the certificate authority in {ca_file} cannot be read ({type(exc).__name__})"
+            ) from exc
+    return context
+
+
 class Service:
     """a service, and who calls it."""
 
@@ -161,6 +190,7 @@ class Service:
         *,
         token_path: str = "/v1/agents/token",
         who: Mapping[str, str] | None = None,
+        settings: Settings | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         """call a service.
@@ -173,6 +203,8 @@ class Service:
         :ptype token_path: str
         :param who: what that call says: who the key is of. ``None`` for a caller that only registers its key
         :ptype who: Mapping[str, str] | None
+        :param settings: how it is reached: a certificate authority of its own, a proxy
+        :ptype settings: Settings | None
         :param transport: what carries the calls instead of the network
         :ptype transport: httpx.AsyncBaseTransport | None
         """
@@ -184,8 +216,14 @@ class Service:
         self._token = ""
         self._token_ends = 0.0
         self._getting = asyncio.Lock()
+        chosen, here = settings or Settings(), httpx.URL(url).host in _HERE
         self._http = httpx.AsyncClient(
-            timeout=httpx.Timeout(_CALL, connect=10), headers={"user-agent": "3tears-connector"}, transport=transport
+            timeout=httpx.Timeout(_CALL, connect=10),
+            headers={"user-agent": "3tears-connector"},
+            transport=transport,
+            verify=_trusted(chosen.ca_file),
+            proxy=None if here else chosen.proxy,
+            trust_env=not here,  # HTTPS_PROXY and NO_PROXY, as other programs have them
         )
 
     async def close(self) -> None:

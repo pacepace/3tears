@@ -35,7 +35,8 @@ def _connect(pid: str) -> _socket.socket:
     :rtype: _socket.socket
     :raises OSError: when none listens, or the directory is not this user's own
     """
-    folder = f"/tmp/3tears-connector-{os.getuid()}"  # noqa: S108 -- held to its owner here, and made by it
+    # as places.py makes it; held to its owner here
+    folder = os.environ.get("THREETEARS_CONNECTOR_RUN") or f"/tmp/3tears-connector-{os.getuid()}"  # noqa: S108
     found = os.lstat(folder)
     if found.st_uid != os.getuid() or found.st_mode & 0o077:
         raise OSError("not ours")

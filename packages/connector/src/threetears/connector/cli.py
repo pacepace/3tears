@@ -37,6 +37,9 @@ _CHOICES: Final[dict[str, str]] = {
     "headless": "on or off: a session nobody sits at (claude -p) may be the agent (off)",
     "deliver_command": "a program and its arguments that hands messages to the session in place of waking it (none)",
     "deliver_url": "an address on this machine that does the same (none)",
+    "ca_file": "a file with the service's own certificate authority, believed beside the public ones (none)",
+    "proxy": "the address of a proxy to the service (HTTPS_PROXY and NO_PROXY, where they are set)",
+    "allow_http": "on or off: call a service on another machine without encryption, on a closed network (off)",
 }
 
 
@@ -59,6 +62,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         return int(asyncio.run(_RUNS[asked.command](places, asked)) or 0)
+    except FileNotFoundError as error:
+        sys.stderr.write(f"There is no file {error.filename}.\n")
     except (ConnectorError, Refused) as error:
         words = error.words if isinstance(error, Refused) else f"{error}"
         sys.stderr.write(f"{words[0].upper()}{words[1:].rstrip('.')}.\n")
@@ -211,12 +216,14 @@ async def _set(places: Places, asked: argparse.Namespace) -> None:
     name, said = asked.name, asked.value
     value: Any = None
     if said:
-        if name in ("refuse_own_messages", "headless"):
+        if name in ("refuse_own_messages", "headless", "allow_http"):
             if said not in (["on"], ["off"]):
                 raise ConnectorError(f"{name} is on or off")
             value = said == ["on"]
         else:
             value = said if name == "deliver_command" else said[0]
+            if name == "ca_file":  # sessions start in other folders
+                value = str(Path(value).expanduser().resolve(strict=True))
     places.choose(name, value)
     _say(f"{name} is {json.dumps(getattr(places.settings(), name))}. Sessions that start from now on go by it.")
 
@@ -323,6 +330,7 @@ async def _check(places: Places, _asked: argparse.Namespace) -> int:
         agent.url,
         read_key(places.agent_folder(agent.agent_id) / "key.pem"),
         who={"customer_id": agent.customer_id, "agent_id": agent.agent_id},
+        settings=places.settings(),
     )
     try:
         await service.headers()

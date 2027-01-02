@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Final, cast
 from uuid import UUID, uuid7
@@ -447,11 +447,26 @@ def _claimed(claim: Claim) -> dict[str, Any]:
     :return: the JSON
     :rtype: dict[str, Any]
     """
-    return {"claim": claim.generation, "expires_at": claim.expires_at.isoformat()}
+    left = claim.expires_at - datetime.now(UTC)
+    return {
+        "claim": claim.generation,
+        "expires_at": claim.expires_at.isoformat(),
+        # for a machine whose clock is wrong
+        "expires_in_seconds": max(0, int(left.total_seconds())),
+    }
 
 
 async def _renew(call: Call) -> dict[str, Any]:
-    return _claimed(await call.api.claims.renew(call.agent.proven, call.agent.generation))
+    return _claimed(await call.api.claims.renew(call.agent.proven, call.agent.generation, state=call.body.state))
+
+
+async def _check(call: Call) -> dict[str, Any]:
+    """send the agent one notice of nothing, by the way every other goes, so that its connector sees it land."""
+    me, check = Address.agent(call.agent.proven.agent.agent_id), uuid7()
+    await call.api.messenger.broker.tell_of_conversation(
+        call.speaker.customer_id, check, "check", to=me, by=me, about={"check": f"{check}"}, wakes=True
+    )
+    return {"check": f"{check}"}
 
 
 async def _end(call: Call) -> dict[str, Any]:
@@ -514,6 +529,12 @@ async def _add_person(call: Call) -> dict[str, Any]:
     person = Person(call.person.customer_id, call.body.person_id or uuid7())
     added = await call.api.directory.add_person(person, call.body.name, by=call.person)
     return {"person_id": f"{person.user_id}", **_space(added)}
+
+
+async def _agents(call: Call) -> dict[str, Any]:
+    mine = await call.api.directory.agents_of(call.person)
+    doing = await call.api.reading.doing(call.person.customer_id, [agent.agent_id for agent in mine])
+    return {"agents": [await _agent(call.api, one) | {"state": doing[one.agent_id]} for one in mine]}
 
 
 async def _add_agent(call: Call) -> dict[str, Any]:
@@ -870,7 +891,8 @@ CALLS: Final[tuple[_Endpoint, ...]] = (
     _Endpoint("POST", "/v1/me/keys/revoke", _Who.PERSON, _revoke_person_key, wire.RevokePersonKeyBody),
     _Endpoint("POST", "/v1/me/codes", _Who.PERSON, _make_person_code),
     _Endpoint("POST", "/v1/claim", _Who.UNCLAIMED_AGENT, _claim, wire.ClaimBody),
-    _Endpoint("POST", "/v1/claim/renew", _Who.AGENT, _renew),
+    _Endpoint("POST", "/v1/claim/renew", _Who.AGENT, _renew, wire.RenewBody),
+    _Endpoint("POST", "/v1/claim/check", _Who.AGENT, _check),
     _Endpoint("POST", "/v1/claim/end", _Who.AGENT, _end),
     _Endpoint("GET", "/v1/stream", _Who.AGENT, _stream),
     _Endpoint("POST", "/v1/received", _Who.AGENT, _got, wire.ReceivedBody),
@@ -902,6 +924,7 @@ CALLS: Final[tuple[_Endpoint, ...]] = (
     ),
     _Endpoint("GET", "/v1/people/{person:uuid}/grants", _Who.PERSON, _grants),
     _Endpoint("POST", "/v1/people/{person:uuid}/remove", _Who.PERSON, _remove_person, wire.RemovePersonBody),
+    _Endpoint("GET", "/v1/agents", _Who.PERSON, _agents),
     _Endpoint("POST", "/v1/agents", _Who.PERSON, _add_agent, wire.AgentBody),
     _Endpoint("POST", "/v1/agents/{agent:uuid}/codes", _Who.PERSON, _make_code),
     _Endpoint("POST", "/v1/agents/{agent:uuid}/revoke", _Who.PERSON, _revoke, wire.RevokeBody),

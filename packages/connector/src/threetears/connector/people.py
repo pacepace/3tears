@@ -34,8 +34,9 @@ async def join(places: Places, url: str, code: str) -> AgentRecord:
     :raises Refused: when the code does not work any more
     :raises NotReached: when the service could not be reached
     """
-    address, key = web_address(url), new_holder_key()
-    service = Service(address, key)
+    settings, key = places.settings(), new_holder_key()
+    address = web_address(url, allow_http=settings.allow_http)
+    service = Service(address, key, settings=settings)
     try:
         said = await service.proves("/v1/agents/keys", {"code": code})
     finally:
@@ -74,8 +75,9 @@ class People:
         :rtype: str
         :raises Refused: when the code does not work any more
         """
-        address, key = web_address(url), new_holder_key()
-        service = Service(address, key)
+        settings, key = self.places.settings(), new_holder_key()
+        address = web_address(url, allow_http=settings.allow_http)
+        service = Service(address, key, settings=settings)
         try:
             said = await service.proves("/v1/people/keys", {"code": code, "name": machine_name()})
         finally:
@@ -119,6 +121,7 @@ class People:
             read_key(self._folder / "key.pem"),
             token_path="/v1/people/token",  # noqa: S106 -- a path
             who={"customer_id": about["customer_id"], "person_id": about["person_id"]},
+            settings=self.places.settings(),
         )
         try:
             yield service
@@ -146,14 +149,8 @@ class People:
     @staticmethod
     async def _agents(service: Service) -> list[dict[str, Any]]:
         """the person's agents."""
-        found: list[dict[str, Any]] = []
-        cursor = ""
-        while True:
-            page = await service.call("GET", f"/v1/agents{cursor}")
-            found += page["agents"]
-            if page.get("next") is None:
-                return found
-            cursor = f"?cursor={page['next']}"
+        found: list[dict[str, Any]] = (await service.call("GET", "/v1/agents"))["agents"]
+        return found
 
     async def agents(self) -> list[dict[str, Any]]:
         """the person's agents, and what each is doing.
