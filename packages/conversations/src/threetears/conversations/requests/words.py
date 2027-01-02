@@ -11,6 +11,7 @@ round ("don't run it") or set a condition ("yes, if the tests pass").
 
 from __future__ import annotations
 
+import re
 from typing import Final
 
 __all__ = [
@@ -29,11 +30,11 @@ _DENY_WORDS: Final[frozenset[str]] = frozenset(
 
 #: words that change nothing beside a yes or a no. none may deny, doubt or set a condition.
 _FILLER_WORDS: Final[frozenset[str]] = frozenset(
-    {"please", "thanks", "thank", "you", "ahead", "and", "do", "it", "this", "that", "now"}
+    {"please", "thanks", "ahead", "and", "do", "it", "this", "that", "now"}
 )
 
-#: an ending that changes nothing either, and whose words alone could ("run it after that").
-_FILLER_ENDING: Final[str] = "after all"
+#: phrases that change nothing either, and whose words alone could ("run it after that", "you run it").
+_FILLER_PHRASES: Final[re.Pattern[str]] = re.compile(r"\bthank you\b|\bafter all\W*$")
 
 #: punctuation stripped from each word's ends before it is looked up.
 _STRIP: Final[str] = ".,!?:;\"'()"
@@ -50,7 +51,7 @@ def read_yes_no(text: str) -> bool | None:
     :return: ``True`` for only yes-words, ``False`` for only no-words, ``None`` for anything else
     :rtype: bool | None
     """
-    said = text.lower().strip().strip(_STRIP).removesuffix(_FILLER_ENDING)
+    said = _FILLER_PHRASES.sub(" ", text.lower())
     words = {word.strip(_STRIP) for word in said.split()} - _FILLER_WORDS - {""}
     result: bool | None = None
     if words and "?" not in text:

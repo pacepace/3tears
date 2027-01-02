@@ -162,6 +162,10 @@ class TestWordsAndShapes:
             "run it after that",
             "run it on staging",
             "don't stop",
+            "you run it",
+            "do you approve this",
+            "you approve it, thank you",
+            "after all that, run it",
             "ok?",
             "run it?",
             "go ahead? no",
@@ -170,7 +174,7 @@ class TestWordsAndShapes:
         ],
     )
     def test_a_negation_a_condition_or_a_question_is_unclear(self, text: str) -> None:
-        """each carries a yes-word or a no-word, and was taken for it: a refusal approved what it refused."""
+        """a yes-word among other words was taken for a yes: a refusal approved what it refused."""
         assert read_yes_no(text) is None
 
     @pytest.mark.parametrize(
@@ -180,6 +184,8 @@ class TestWordsAndShapes:
             ("yes, do it now. Thank you", True),
             ("ok, go ahead and run it", True),
             ("yes after all", True),
+            ("Yes, after all.", True),
+            ("thank you, approved", True),
             ("no, thanks", False),
             ("stop it now", False),
             ("No... cancel that.", False),

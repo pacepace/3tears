@@ -1,7 +1,7 @@
 ---
 schema: 1
 type: fix
-scope: typed-yes-no
+scope: typed-yes-no-is-strict
 date: 2027-01-02
 title: A typed refusal or condition no longer approves
 ---
