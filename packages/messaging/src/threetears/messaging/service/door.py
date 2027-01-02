@@ -20,7 +20,7 @@ from threetears.iam.trusted_issuers import TrustedIssuers
 from threetears.messaging.agent_keys import AgentKeys
 from threetears.messaging.claims import AgentClaims
 from threetears.messaging.identity import ProvenAgent
-from threetears.messaging.model import Person, Speaker
+from threetears.messaging.model import KeyPurpose, Person, Speaker
 from threetears.messaging.person_keys import PersonKeys
 from threetears.messaging.service.refusals import CallRefused
 
@@ -79,13 +79,17 @@ class Door:
         self._keys = keys
         self._claims = claims
 
-    async def person(self, headers: Mapping[str, str], *, writes: bool) -> Person:
+    async def person(
+        self, headers: Mapping[str, str], *, writes: bool, least: KeyPurpose = KeyPurpose.MANAGE
+    ) -> Person:
         """the person who calls.
 
         :param headers: the call's headers, their names in lower case
         :ptype headers: Mapping[str, str]
         :param writes: whether the call changes something
         :ptype writes: bool
+        :param least: what a key has to be for, at least
+        :ptype least: KeyPurpose
         :return: the person
         :rtype: Person
         :raises CallRefused: when there is no token, or it may not do this
@@ -94,7 +98,12 @@ class Door:
         """
         token = _bearer(headers.get("authorization"))
         if self._people.made(token):
-            return await self._people.prove(token)
+            person = await self._people.prove(token)
+            if not person.purpose.covers(least):
+                raise CallRefused(
+                    "key_may_not", f"this key is for {person.purpose}, and for nothing else of its person's", 403
+                )
+            return person
         return _person_of(await self._issuers.verify(token), writes=writes)
 
     async def agent(self, headers: Mapping[str, str], *, claimed: bool = True) -> AgentCaller:

@@ -58,7 +58,36 @@ class McpStdio:
         self._tools = list(tools)
         self._call = call
         self._met = met
+        self._client: Mapping[str, Any] | None = None
+        self._write: Write | None = None
         self._running: dict[Any, asyncio.Task[None]] = {}
+
+    async def offer(
+        self,
+        instructions: str,
+        tools: Sequence[Mapping[str, Any]],
+        call: Callable[[str, Mapping[str, Any]], Awaitable[tuple[str, bool]]],
+        *,
+        met: Callable[[Mapping[str, Any]], None] = lambda _client: None,
+    ) -> None:
+        """serve other tools from now on. A client that is there already is told, and asks for them.
+
+        :param instructions: what the model is told of them; a client that is there already does not ask again
+        :ptype instructions: str
+        :param tools: each as MCP lists it
+        :ptype tools: Sequence[Mapping[str, Any]]
+        :param call: runs one
+        :ptype call: Callable[[str, Mapping[str, Any]], Awaitable[tuple[str, bool]]]
+        :param met: told who the client is, at once when it said so already
+        :ptype met: Callable[[Mapping[str, Any]], None]
+        :return: nothing
+        :rtype: None
+        """
+        self._instructions, self._tools, self._call, self._met = instructions, list(tools), call, met
+        if self._client is not None:
+            met(self._client)
+            if self._write is not None:
+                await self._write({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
 
     async def handle(self, message: Mapping[str, Any], write: Write) -> None:
         """answer one message of the client.
@@ -86,10 +115,11 @@ class McpStdio:
             self._running[ident] = asyncio.create_task(self._run(ident, params, write))
             return
         if method == "initialize":
-            self._met(params.get("clientInfo") or {})
+            self._client = params.get("clientInfo") or {}
+            self._met(self._client)
             result: dict[str, Any] = {
                 "protocolVersion": negotiate(params.get("protocolVersion")),
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {"listChanged": True}},
                 "serverInfo": {"name": self._name, "version": "1"},
                 "instructions": self._instructions,
             }
@@ -153,6 +183,7 @@ class McpStdio:
                 writer.write((json.dumps(message, ensure_ascii=False) + "\n").encode())
                 await writer.drain()
 
+        self._write = write
         try:
             while line := await reader.readline():
                 try:
@@ -163,6 +194,7 @@ class McpStdio:
                 if isinstance(message, Mapping):
                     await self.handle(message, write)
         finally:
+            self._write = None
             for task in list(self._running.values()):
                 await cancel_and_wait(task)
 

@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import os
-import signal
 import time
 from collections.abc import Mapping
 from importlib.metadata import version
@@ -74,11 +73,11 @@ class _Line(logging.Formatter):
 class Beside:
     """an agent's connector."""
 
-    def __init__(self, name: str, places: Places, agent: AgentRecord) -> None:
+    def __init__(self, server: McpStdio, places: Places, agent: AgentRecord) -> None:
         """put it together.
 
-        :param name: what its server of tools is called
-        :ptype name: str
+        :param server: the session's server of tools, which offers this agent's while it runs
+        :ptype server: McpStdio
         :param places: where things are kept
         :ptype places: Places
         :param agent: the agent
@@ -126,9 +125,31 @@ class Beside:
         )
         self._met = asyncio.Event()
         self._tools = Tools(self._link, warning=self._warning)
-        self._server = McpStdio(
-            name, INSTRUCTIONS.replace("{name}", agent.name), TOOLS, self._tools.call, met=self._meet
-        )
+        self._server = server
+        self._key = folder / "key.pem"
+        self._had = self._key_now()
+        self._left = asyncio.Event()
+
+    def _key_now(self) -> tuple[int, int] | None:
+        """which key the agent has on this machine now.
+
+        :return: what tells one from another, or ``None`` for none
+        :rtype: tuple[int, int] | None
+        """
+        try:
+            found = self._key.stat()
+        except FileNotFoundError:
+            return None
+        return found.st_ino, found.st_mtime_ns
+
+    async def offer(self) -> None:
+        """have the server offer what this agent can do.
+
+        :return: nothing
+        :rtype: None
+        """
+        words = INSTRUCTIONS.replace("{name}", self._link.agent.name)
+        await self._server.offer(words, TOOLS, self._tools.call, met=self._meet)
 
     def _meet(self, client: Mapping[str, Any]) -> None:
         """the client said who it is: connect.
@@ -158,32 +179,32 @@ class Beside:
             "state": self._session.state,
         }
 
-    async def run(self) -> None:
-        """run until the session ends.
+    async def run(self, serving: asyncio.Task[None]) -> None:
+        """run until the session ends, or this machine is not the agent's any more.
 
+        :param serving: the server of tools, which ends with the session
+        :ptype serving: asyncio.Task[None]
         :return: nothing
         :rtype: None
         """
-        loop = asyncio.get_running_loop()
-        serving = asyncio.create_task(self._server.serve())
-        for each in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            loop.add_signal_handler(each, serving.cancel)
         await self._door.open()
         beside = [asyncio.create_task(self._tick()), asyncio.create_task(self._connect())]
         if self._deliverer is not None:
             beside.append(asyncio.create_task(self._deliverer.run()))
+        left = asyncio.create_task(self._left.wait())
         try:
-            await asyncio.wait([serving])
+            await asyncio.wait([serving, left], return_when=asyncio.FIRST_COMPLETED)
         finally:
             await self._door.close()
             if self._session.turn is not None:  # it was ended in the middle of one
                 self._session.heard({"hook_event_name": "SessionEnd"})
-            self._session.spool.save()
+            if self._key.exists():
+                self._session.spool.save()
             self._link.tell_soon()
             until = time.monotonic() + 3  # what is left then goes with the agent's next session
             while self._session.spool.outgoing and self._service.claim is not None and time.monotonic() < until:
                 await asyncio.sleep(0.05)
-            for task in beside:
+            for task in (*beside, left):
                 await cancel_and_wait(task)
             await self._link.end()
             await self._service.close()
@@ -206,6 +227,9 @@ class Beside:
         """
         while True:
             await asyncio.sleep(1)
+            if self._key_now() != self._had:  # taken away, or another: it joined again
+                self._left.set()
+                return
             if self._session.look():
                 self._session.spool.save()
                 self._session.changed()

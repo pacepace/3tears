@@ -388,11 +388,18 @@ class Messenger:
         :ptype handover: int | None
         :return: what the answer did
         :rtype: AnswerResult
-        :raises RequestRefused: ``not_found`` (also when it is not theirs to answer), ``asker_shut_out`` (an approval whose
+        :raises RequestRefused: ``not_found`` (also when it is not theirs to answer), ``key_cannot_approve`` (an approval, and the
+            person's key is not for those), ``asker_shut_out`` (an approval whose
             asker may ask no more, which ends it), ``try_again``, or the broker's own
         """
         async with self._asked(self._act("answer", speaker, request_id=request_id)):
             request = await self._theirs(speaker, request_id)
+            if request.kind is RequestKind.APPROVAL and not speaker.approves:
+                raise RequestRefused(
+                    "key_cannot_approve",
+                    "this machine's key answers no approvals, as an agent on it could use it. Answer on a machine that was signed"
+                    " in to approve",
+                )
             if (
                 request.kind is RequestKind.APPROVAL
                 and request.is_open

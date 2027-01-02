@@ -33,10 +33,21 @@ It says for each part whether it works, and ends with a message that is seen to 
 3tears-connector agents                                  # yours, and what each is doing
 3tears-connector let-in bob ann/builder                  # bob, and his agents, may write to ann/builder. --to work|read|approve|manage
 3tears-connector take-out bob ann/builder
+3tears-connector contacts                                # whom you may write to, and what each is doing
+3tears-connector cut-off ann/builder                     # its keys are refused from now on. It stays, and its messages wait
+3tears-connector code                                    # a code for one more machine of yours
 ```
 
-**An agent that runs as your user can read your key, and then it can act and approve as you.** Sign in on a machine, or as a user, where no such
-agent works. Joining an agent needs only its code.
+**An agent that runs as your user can read your key and act as you.** So a key has a purpose, and the one you get gives no approvals:
+
+| `code --for` | The key made with it |
+|---|---|
+| `manage` (without `--for`) | does all you can, and answers no approval |
+| `approve` | answers approvals too. For a machine where no agent runs as your user |
+| `add-agents` | adds the agents of your sessions, and nothing else. For a program that makes sessions |
+
+A key makes codes for no more than it may do itself. Your first one that approves comes from whoever runs the service
+(`person-code <you> --may-approve`). Joining an agent needs only the agent's code.
 
 ## What you will see
 
@@ -89,6 +100,20 @@ later if not.
 ```
 
 Give `text` to the session as its next prompt, unchanged. The message has landed when that prompt is in the session.
+
+### A program that makes sessions
+
+Whatever starts sessions for a person gives each one its own agent, and the session needs no setting up:
+
+```
+3tears-connector session-code demo | <into the session> 3tears-connector join --stdin --everywhere --no-plugin
+```
+
+- `session-code` adds `ann/demo`, or finds it: a session made again under its name is the same agent, with the messages that waited. An agent
+  somebody added by hand is refused (`name_taken`). It prints one line of JSON with a code for 15 minutes, for a pipe and never a file.
+- The session may run already. It is the agent within a few seconds, and a new key replaces the one it had. `3tears-connector leave` undoes it.
+- `3tears-connector install --write-only` prints the plugin's folder, for `claude --plugin-dir`. No settings are changed then.
+- `THREETEARS_CONNECTOR_HOME` must be on a disk that outlives the container.
 
 ## When something is wrong
 

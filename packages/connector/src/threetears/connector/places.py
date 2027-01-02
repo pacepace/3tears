@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -207,6 +208,21 @@ class Places:
         if key is not None:
             write_private(folder / "key.pem", key)
         write_private(folder / "agent.json", agent.as_json())
+
+    def forget_agent(self, agent_id: str) -> None:
+        """take an agent off this machine: its key, what it was given, and the folders it works in.
+
+        :param agent_id: the agent
+        :ptype agent_id: str
+        :return: nothing
+        :rtype: None
+        """
+        bound = {folder: agent for folder, agent in self.bound().items() if agent != agent_id}
+        write_private(self.home / "folders.json", json.dumps(bound, indent=2).encode())
+        folder = self.agent_folder(agent_id)
+        (folder / "key.pem").unlink(missing_ok=True)  # first, should the rest fail
+        if folder.exists():
+            shutil.rmtree(folder)
 
     def agent_called(self, called: str) -> AgentRecord:
         """an agent by its name or id.

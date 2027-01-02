@@ -42,6 +42,12 @@ async def _new(service: Service, root: Machine) -> Machine:
     return await Machine.registered(service, code, "laptop")
 
 
+async def _approver(service: Service, person: Machine) -> Machine:
+    """a machine of somebody's that may approve, by the command: none of theirs could make its code."""
+    code = await service.says("person-code", person.person, "--may-approve")
+    return await Machine.registered(service, code, "phone")
+
+
 async def test_people_sign_in_from_the_first_administrator_on(service: Service) -> None:
     root = await _root(service)
     me = await root.does("GET", "/v1/me")
@@ -83,7 +89,7 @@ async def test_an_agent_is_never_its_person(service: Service) -> None:
     decide = {"decisions": [{"type": "approve"}]}
     await _refused(await agent.pod.call("POST", f"/v1/messages/{asked}/answer", as_a_person, decide), 401, "bad_token")
     await _refused(await agent.call("POST", f"/v1/messages/{asked}/answer", decide), 404, "not_found")
-    await ann.does("POST", f"/v1/messages/{asked}/answer", decide)
+    await (await _approver(service, ann)).does("POST", f"/v1/messages/{asked}/answer", decide)
     added = await root.does("POST", "/v1/agents", {"name": f"s{uuid4().hex[:8]}", "system": True})
     system = AgentSession(service.pods[0], added, root.as_person())
     await system.register((await root.does("POST", f"/v1/agents/{system.id}/codes"))["code"])
@@ -101,3 +107,56 @@ async def test_no_secret_is_logged_and_the_command_says_who_is_nobody(service: S
         assert secret not in logged
     with pytest.raises(AssertionError, match="nobody in this directory"):
         await service.says("person-code", "nobody-here")
+
+
+async def test_a_machine_s_key_gives_no_approval_and_makes_no_key_that_does(service: Service) -> None:
+    """an agent that reads the key beside it is its person for everything but what needs a person."""
+    root = await _root(service)
+    ann = await _new(service, root)
+    added = await ann.does("POST", "/v1/agents", {"name": "helper"})
+    agent = AgentSession(service.pods[0], added, root.as_person())
+    await agent.register((await ann.does("POST", f"/v1/agents/{agent.id}/codes"))["code"])
+    await agent.sign_in()
+    await agent.claim()
+    asked = await agent.sends(
+        f"{ann.name}/{ann.name}", "May I?", kind="approval", action_requests=[{"name": "deploy", "args": {}}]
+    )
+    decide = {"decisions": [{"type": "approve"}]}
+    assert [key["purpose"] for key in (await ann.does("GET", "/v1/me/keys"))["keys"]] == ["manage"]
+    await _refused(await ann.call("POST", f"/v1/messages/{asked}/answer", decide), 403, "key_cannot_approve")
+    for machine, path in ((ann, "/v1/me/codes"), (root, f"/v1/people/{root.person}/codes")):
+        await _refused(await machine.call("POST", path, {"purpose": "approve"}), 403, "key_may_not")
+    approver = await _approver(service, ann)
+    await approver.does("POST", f"/v1/messages/{asked}/answer", decide)
+    # and that one makes another that may
+    await approver.does("POST", "/v1/me/codes", {"purpose": "approve"})
+
+
+async def test_a_key_that_adds_sessions_agents_does_nothing_else(service: Service) -> None:
+    root = await _root(service)
+    ann = await _new(service, root)
+    by_hand = await ann.does("POST", "/v1/agents", {"name": "helper"})
+    maker = await Machine.registered(
+        service, (await ann.does("POST", "/v1/me/codes", {"purpose": "add-agents"}))["code"], "server"
+    )
+    first = await maker.does("POST", "/v1/agents/for-session", {"name": "demo"})
+    assert (first["agent"]["name"], first["agent"]["state"]) == (f"{ann.name}/demo", "away")
+    session = AgentSession(service.pods[1], first["agent"], root.as_person())
+    await session.register(first["code"])
+    await session.sign_in()
+    await session.claim()
+    # made again, by either key, it is the same agent
+    for machine in (maker, ann):
+        again = await machine.does("POST", "/v1/agents/for-session", {"name": "demo"})
+        assert (again["agent"]["agent_id"], again["agent"]["state"]) == (session.id, "connected")
+    await _refused(await maker.call("POST", "/v1/agents/for-session", {"name": "helper"}), 409, "name_taken")
+    for method, path, body in (
+        ("GET", "/v1/me", None),
+        ("GET", "/v1/agents", None),
+        ("POST", f"/v1/agents/{by_hand['agent_id']}/codes", None),
+        ("POST", "/v1/agents", {"name": "other"}),
+        ("POST", "/v1/me/codes", {"purpose": "add-agents"}),
+        ("POST", "/v1/access", {"who": "root", "on": f"{ann.name}/demo", "role": "MessageSender"}),
+        ("GET", "/v1/inboxes", None),
+    ):
+        await _refused(await maker.call(method, path, body), 403, "key_may_not")

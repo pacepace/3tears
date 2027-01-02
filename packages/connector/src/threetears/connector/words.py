@@ -10,14 +10,14 @@ inside them is disarmed.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, Final
 
 from threetears.interfaces.fence import fence, mint_nonce
 
 from threetears.connector.spool import Item, moment
 
-__all__ = ["LONG", "ago", "clean_name", "framed", "line_of", "preview"]
+__all__ = ["LONG", "ago", "clean_name", "doing", "framed", "line_of", "preview"]
 
 #: a message longer than this is announced, and read with the ``inbox`` tool: a hook may add 10,000 characters in all
 LONG: Final[int] = 4000
@@ -61,6 +61,27 @@ def clean_name(name: Any) -> str:
     :rtype: str
     """
     return _NOT_IN_A_NAME.sub("", str(name or ""))[:100] or "somebody"
+
+
+def doing(one: Mapping[str, Any]) -> str:
+    """what somebody one may write to is doing.
+
+    :param one: their inbox, as the service lists it
+    :ptype one: Mapping[str, Any]
+    :return: the words
+    :rtype: str
+    """
+    topic = ", for everybody who works there" if one.get("topic") else ""
+    state = str(one.get("state") or "")
+    return {
+        "working": "working now; reads at its next step",
+        "idle": "idle; a question wakes it",
+        "connected": "connected",
+        "at_a_menu": "stopped at a menu that needs its person",
+        "limited": "out of usage for now; reads when it has some again",
+        "away": "nobody is connected; it is read when somebody is",
+        "person": "a person",
+    }.get(state, "may be written to") + topic
 
 
 def preview(text: Any, length: int = 70) -> str:

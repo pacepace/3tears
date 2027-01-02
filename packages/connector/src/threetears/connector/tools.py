@@ -17,7 +17,7 @@ from threetears.connector.places import ConnectorError
 from threetears.connector.service import NotReached, Refused
 from threetears.connector.session import Session, how_it_is
 from threetears.connector.spool import Asked, Item, Outgoing, State, moment
-from threetears.connector.words import ago, clean_name, framed, preview
+from threetears.connector.words import ago, clean_name, doing, framed, preview
 
 __all__ = ["INSTRUCTIONS", "TOOLS", "Tools"]
 
@@ -248,7 +248,7 @@ class Tools:
         if not others:
             return f"You are {mine}. There is nobody you may write to yet. Your person can let you in somewhere."
         listed = "\n".join(
-            f"- {clean_name(one['name'])}: {_doing(one)}" for one in sorted(others, key=lambda one: one["name"])
+            f"- {clean_name(one['name'])}: {doing(one)}" for one in sorted(others, key=lambda one: one["name"])
         )
         cut = "\nThere are more than are listed here." if cursor is not None else ""
         return f"You are {mine}. You may write to:\n{listed}{cut}"
@@ -611,27 +611,6 @@ class Tools:
                 if self._link.service.claim is not None:
                     break
         return f"This session is {self._link.sentence()}."
-
-
-def _doing(one: Mapping[str, Any]) -> str:
-    """what somebody one may write to is doing.
-
-    :param one: their inbox, as the service lists it
-    :ptype one: Mapping[str, Any]
-    :return: the words
-    :rtype: str
-    """
-    topic = ", for everybody who works there" if one.get("topic") else ""
-    state = str(one.get("state") or "")
-    return {
-        "working": "working now; reads at its next step",
-        "idle": "idle; a question wakes it",
-        "connected": "connected",
-        "at_a_menu": "stopped at a menu that needs its person",
-        "limited": "out of usage for now; reads when it has some again",
-        "away": "nobody is connected; it is read when somebody is",
-        "person": "a person",
-    }.get(state, "may be written to") + topic
 
 
 _WHY: Final[dict[str, str]] = {

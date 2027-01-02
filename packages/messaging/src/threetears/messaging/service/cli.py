@@ -29,7 +29,7 @@ from starlette.routing import Route
 from threetears.observe import configure_logging, get_logger
 from threetears.observe.health import HealthTier
 
-from threetears.messaging.model import DirectoryRefused
+from threetears.messaging.model import DirectoryRefused, KeyPurpose
 from threetears.messaging.service.api import CALLS
 from threetears.messaging.service.pod import Pod, open_pod
 from threetears.messaging.service.refusals import CallRefused
@@ -152,7 +152,7 @@ async def _add_customer(settings: ServiceSettings, customer_id: UUID, administra
     log.info("the customer is set up", extra={"extra_data": {"customer_id": f"{customer_id}"}})
 
 
-async def _person_code(settings: ServiceSettings, called: str, customer_id: UUID | None) -> str:
+async def _person_code(settings: ServiceSettings, called: str, customer_id: UUID | None, purpose: KeyPurpose) -> str:
     """a code for a machine of a person.
 
     :param settings: the settings
@@ -161,6 +161,8 @@ async def _person_code(settings: ServiceSettings, called: str, customer_id: UUID
     :ptype called: str
     :param customer_id: their customer; ``None`` for the only one there is
     :ptype customer_id: UUID | None
+    :param purpose: what its key is for
+    :ptype purpose: KeyPurpose
     :return: the code, which nothing else holds
     :rtype: str
     :raises SettingRefused: when it is not said which customer, and there is not exactly one
@@ -170,7 +172,7 @@ async def _person_code(settings: ServiceSettings, called: str, customer_id: UUID
         customer = customer_id or await directory.only_customer()
         if customer is None:
             raise SettingRefused("there is no customer yet, or more than one: say which with --customer <id>")
-        return await pod.api.people.make_first_code(customer, await directory.person_called(customer, called))
+        return await pod.api.people.make_first_code(customer, await directory.person_called(customer, called), purpose)
 
 
 def _administrator(text: str) -> tuple[UUID, str]:
@@ -204,6 +206,9 @@ def _arguments(given: Sequence[str] | None) -> argparse.Namespace:
     coding = commands.add_parser("person-code", help="print a code with which a machine of a person signs in, once")
     coding.add_argument("person", help="the person's id or readable name")
     coding.add_argument("--customer", type=UUID, help="their customer's id, when there is more than one")
+    coding.add_argument(
+        "--may-approve", action="store_true", help="the machine may answer approvals too: one where no agent works"
+    )
     return parser.parse_args(given)
 
 
@@ -224,7 +229,8 @@ def main(given: Sequence[str] | None = None) -> None:
         elif asked.command == "add-customer":
             asyncio.run(_add_customer(settings, asked.customer, dict(asked.administrator)))
         elif asked.command == "person-code":
-            code = asyncio.run(_person_code(settings, asked.person, asked.customer))
+            purpose = KeyPurpose.APPROVE if asked.may_approve else KeyPurpose.MANAGE
+            code = asyncio.run(_person_code(settings, asked.person, asked.customer, purpose))
             # the code alone, and only here: the log goes to the other stream and never has it
             sys.stdout.write(f"{code}\n")
         else:

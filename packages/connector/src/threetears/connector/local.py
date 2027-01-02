@@ -80,6 +80,7 @@ class HookDoor:
         after: Callable[[], None] = lambda: None,
         asked: Mapping[str, Callable[[], Awaitable[dict[str, Any]]]] | None = None,
         wakes: bool = True,
+        keeps: bool = False,
     ) -> None:
         """answer for a session.
 
@@ -93,12 +94,16 @@ class HookDoor:
         :ptype asked: Mapping[str, Callable[[], Awaitable[dict[str, Any]]]] | None
         :param wakes: whether the waiting hook wakes the session: not when another program hands it its messages
         :ptype wakes: bool
+        :param keeps: whether the waiting hook of a session that is no agent is kept, for it may become one: when this door
+            closes, the hook goes to the next, and the session can be woken
+        :ptype keeps: bool
         """
         self.path = run_folder() / f"{pid}.sock"
         self._session = session
         self._after = after
         self._asked = dict(asked or {})
         self._wakes = wakes
+        self._keeps = keeps
         self._waiter: asyncio.StreamWriter | None = None
         self._changed = asyncio.Event()
         self._server: asyncio.Server | None = None
@@ -123,6 +128,8 @@ class HookDoor:
         """
         if self._server is not None:
             self._server.close()  # which takes the socket away, unless another has put its own there
+        if self._waiter is not None:
+            self._waiter.close()
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """answer one caller.
@@ -175,6 +182,13 @@ class HookDoor:
         :rtype: None
         """
         session = self._session
+        if session is None and self._keeps and self._waiter is None and not event.get("agent_id"):
+            self._waiter = writer
+            try:
+                await reader.read()
+            finally:
+                self._waiter = None
+            return
         if session is not None and not event.get("agent_id") and session.missed_start(event):
             session.heard(event)
             self._settle()

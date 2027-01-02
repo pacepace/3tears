@@ -52,17 +52,18 @@ class Machine:
     def run(self) -> Path:
         return Path(f"/tmp/3tc-{os.getpid()}-{self.folder.name[-12:]}")  # noqa: S108 -- a socket's path is short
 
-    async def does(self, *command: str, at: Path | None = None, status: int = 0) -> str:
+    async def does(self, *command: str, at: Path | None = None, status: int = 0, given: str | None = None) -> str:
         """a command of the connector's."""
         process = await asyncio.create_subprocess_exec(
             CONNECTOR,
             *command,
             env=self.environ,
             cwd=at or self.folder,
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
-        said, _ = await process.communicate()
+        said, _ = await process.communicate(b"" if given is None else given.encode())
         assert process.returncode == status, said.decode()
         return said.decode()
 
@@ -83,6 +84,7 @@ class Session:
     folder: Path
     process: asyncio.subprocess.Process
     calls: int = 1
+    told: list[str] = field(default_factory=list)
 
     @property
     def record(self) -> Path:
@@ -95,7 +97,8 @@ class Session:
         said = {"jsonrpc": "2.0", "id": self.calls, "method": method, "params": params}
         self.process.stdin.write(json.dumps(said).encode() + b"\n")
         async with asyncio.timeout(60):
-            answer = json.loads(await self.process.stdout.readline())
+            while "method" in (answer := json.loads(await self.process.stdout.readline())):
+                self.told.append(answer["method"])
         assert answer["id"] == self.calls
         result: dict[str, Any] = answer["result"]
         return result
@@ -301,3 +304,61 @@ async def test_a_person_lets_somebody_in_and_lists_what_is_theirs(machine: Machi
     assert "root/open: away" in await machine.does("agents")
     said = await machine.does("let-in", "nobody/here", "root/open", status=1)
     assert said.strip() and "Traceback" not in said
+
+
+async def test_a_session_that_runs_joins_leaves_and_joins_again(machine: Machine, tmp_path: Path) -> None:
+    """with what another program made for it, and neither its Claude Code nor anybody doing anything there."""
+    inside = Machine(tmp_path, machine.url)  # as a container is: nobody signed in
+    folder = tmp_path / "work"
+    folder.mkdir()
+    sender = await machine.joins("sends6")
+    try:
+        async with _session(machine, sender) as sends, _session(inside, folder) as session:
+            await sends.status()
+            assert (await session.asks("tools/list"))["tools"] == []
+            await session.hook("SessionStart", source="startup")
+            waits = asyncio.create_task(session.wakes())
+            await asyncio.sleep(0.5)
+            ticket = await machine.does("session-code", "later")
+            assert json.loads(ticket)["agent"] == "root/later"
+            assert "is root/later now" in await inside.does(
+                "join", "--stdin", "--everywhere", "--no-plugin", at=folder, given=ticket
+            )
+            async with asyncio.timeout(20):
+                while not (await session.asks("tools/list"))["tools"]:
+                    await asyncio.sleep(0.3)
+            assert session.told == ["notifications/tools/list_changed"]
+            assert "connected as root/later" in await session.status()
+            await sends.tool("send", to="root/later", kind="question", text="there now?")
+            assert "there now?" in await waits
+
+            assert "root/later: idle" in await machine.does("contacts") or "root/later:" in await machine.does(
+                "contacts"
+            )
+            await inside.does("leave", at=folder)
+            async with asyncio.timeout(20):
+                while (await session.asks("tools/list"))["tools"]:
+                    await asyncio.sleep(0.3)
+            assert not list((tmp_path / "home" / "agents").glob("*/key.pem"))
+            # the same agent, and what it was asked is given back to it
+            ticket = await machine.does("session-code", "later")
+            await inside.does("join", "--stdin", "--everywhere", "--no-plugin", at=folder, given=ticket)
+            async with asyncio.timeout(20):
+                while not (await session.asks("tools/list"))["tools"]:
+                    await asyncio.sleep(0.3)
+            assert "connected as root/later" in await session.status()
+            # every key of it refused, by its person
+            await machine.does("cut-off", "later")
+            assert "refuses" in await inside.does("check", at=folder, status=1)
+    finally:
+        shutil.rmtree(inside.run, ignore_errors=True)
+
+
+async def test_what_a_key_is_for_is_said_and_held_to(machine: Machine, tmp_path: Path) -> None:
+    said = await machine.does("code", "--for", "approve", status=1)
+    assert "no more than that" in said
+    maker = Machine(tmp_path, machine.url)
+    code = (await machine.does("code", "--for", "add-agents", "--only")).strip()
+    assert "does nothing else" in await maker.does("sign-in", machine.url, code)
+    assert json.loads(await maker.does("session-code", "made"))["agent"] == "root/made"
+    assert "add-agents" in await maker.does("agents", status=1)

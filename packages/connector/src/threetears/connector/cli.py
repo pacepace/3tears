@@ -64,12 +64,14 @@ def _parser() -> argparse.ArgumentParser:
     def add(name: str, words: str, *arguments: str) -> argparse.ArgumentParser:
         made = commands.add_parser(name, help=words, description=words)
         for each in arguments:
-            made.add_argument(each)
+            made.add_argument(each.removesuffix("?"), nargs="?" if each.endswith("?") else None)
         return made
 
-    joining = add("join", "be an agent in this folder, with the code its person was given", "address", "code")
+    joining = add("join", "be an agent in this folder, with the code its person was given", "address?", "code?")
+    joining.add_argument("--stdin", action="store_true", help="read what `session-code` printed, in place of both")
     joining.add_argument("--everywhere", action="store_true", help="in every folder that has no agent of its own")
     joining.add_argument("--no-plugin", action="store_true", help="do not hand the hooks and tools to Claude Code")
+    add("leave", "take this folder's agent off this machine. Its messages wait for the next session that joins as it")
     add("check", "see whether all of it works, ending with a message that lands")
     add("status", "show the agents of this machine and how their sessions are")
     add("take-over", "make this folder's running session the agent, and end another's part").add_argument(
@@ -87,7 +89,22 @@ def _parser() -> argparse.ArgumentParser:
     add("sign-out", "a person: forget your key on this machine")
     adding = add("add-agent", "a person: add an agent, or make a new code for one", "name")
     adding.add_argument("--here", action="store_true", help="and join it in this folder at once")
+    coding = add("code", "a person: make a code that signs another machine of yours in")
+    coding.add_argument(
+        "--for",
+        dest="purpose",
+        choices=("manage", "approve", "add-agents"),
+        default="manage",
+        help="what it may do: manage agents and give no approvals (manage), approve too (approve), or only add agents for"
+        " sessions, as a program that makes them needs (add-agents)",
+    )
+    coding.add_argument("--only", action="store_true", help="print the code alone, for a program")
+    add(
+        "session-code", "a program: add the agent of a session, or find it, and print what `join --stdin` takes", "name"
+    )
     add("agents", "a person: list your agents")
+    add("contacts", "a person: list whom you may write to, and what each is doing")
+    add("cut-off", "a person: refuse every key of an agent of yours. It stays, and its messages wait", "agent")
     letting = add("let-in", "a person: let somebody write to an agent of yours", "who", "agent")
     letting.add_argument(
         "--to", choices=("approve", "manage", "read", "work", "write"), default="write", help="what they may do (write)"

@@ -7,12 +7,14 @@ may reach a host's own tables.
 - v001: ``message_customers``, ``message_spaces``, ``message_names``, ``message_inboxes``, ``message_agents``,
   ``message_agent_keys``, ``message_person_keys``, ``message_claims``, ``message_conversations``,
   and the two indexes that find a person's space and their agents.
+- v002: what a person's key is for, and which agents were added for sessions.
 """
 
 from __future__ import annotations
 
 from threetears.core.data.migrations import MigrationRunner, MigrationScope, PackageMigrations
 from threetears.messaging.migrations.v001_create_directory import create_directory_tables
+from threetears.messaging.migrations.v002_key_purposes import add_key_purposes
 
 __all__ = ["register_messaging"]
 
@@ -31,5 +33,6 @@ def register_messaging(
     """
     package = PackageMigrations(name="messaging", scope=scope)
     package.version(1)(create_directory_tables)
+    package.version(2)(add_key_purposes)
     runner.register(package)
     return package

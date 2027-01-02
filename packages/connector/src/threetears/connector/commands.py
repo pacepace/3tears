@@ -14,10 +14,11 @@ from typing import Any, Final
 from threetears.observe import get_logger
 
 from threetears.connector.local import ask
-from threetears.connector.people import People, join
+from threetears.connector.people import People, Ticket, join
 from threetears.connector.places import ConnectorError, Places, run_folder
 from threetears.connector.plugin import PLUGIN, install_plugin, program_path, uninstall_plugin, write_plugin
 from threetears.connector.service import NotReached, Refused, Service, read_key
+from threetears.connector.words import doing
 
 __all__ = ["run"]
 
@@ -48,6 +49,12 @@ def _say(*lines: str) -> None:
 
 async def _join(places: Places, asked: argparse.Namespace) -> None:
     """``join``."""
+    if asked.stdin:
+        ticket = Ticket.read(sys.stdin.read())
+        ticket.choose(places)
+        asked.address, asked.code = ticket.url, ticket.code
+    elif asked.address is None or asked.code is None:
+        raise ConnectorError("join needs the service's address and a code, or --stdin")
     await _joined(places, asked.address, asked.code, everywhere=asked.everywhere, plugin=not asked.no_plugin)
 
 
@@ -104,6 +111,15 @@ def _stays() -> None:
             "it could not be installed. Run `uv tool install 3tears-connector`, then `3tears-connector install`"
         ) from exc
     raise SystemExit(done.returncode)
+
+
+async def _leave(places: Places, _asked: argparse.Namespace) -> None:
+    """``leave``."""
+    agent = places.agent_for(Path.cwd())
+    if agent is None:
+        raise ConnectorError("no agent works in this folder")
+    places.forget_agent(agent.agent_id)
+    _say(f"{agent.name} is not on this machine any more. Messages to it wait for its next session.")
 
 
 async def _install(places: Places, asked: argparse.Namespace) -> None:
@@ -286,12 +302,8 @@ async def _check(places: Places, _asked: argparse.Namespace) -> int:
 
 async def _sign_in(places: Places, asked: argparse.Namespace) -> None:
     """``sign-in``."""
-    name = await People(places).sign_in(asked.address, asked.code)
-    _say(
-        f"Signed in as {name}. Your key is in {places.home / 'person'}.",
-        "An agent that runs as your user here can read it and act as you, and give approvals as you. If that is not what you",
-        "want, sign in on another machine, or keep your agents in containers.",
-    )
+    about = await People(places).sign_in(asked.address, asked.code)
+    _say(f"Signed in as {about['name']}. Your key is in {places.home / 'person'}.", *_PURPOSES[about["purpose"]])
 
 
 async def _sign_out(places: Places, _asked: argparse.Namespace) -> None:
@@ -313,6 +325,29 @@ async def _add_agent(places: Places, asked: argparse.Namespace) -> None:
         "",
         f"  uvx 3tears-connector join {url} {code}",
     )
+
+
+async def _code(places: Places, asked: argparse.Namespace) -> None:
+    """``code``."""
+    code = await People(places).code(asked.purpose)
+    _say(f"{code}" if asked.only else f"It works once, for 15 minutes: {code}")
+
+
+async def _session_code(places: Places, asked: argparse.Namespace) -> None:
+    """``session-code``."""
+    _say((await People(places).session_code(asked.name)).as_json())
+
+
+async def _cut_off(places: Places, asked: argparse.Namespace) -> None:
+    """``cut-off``."""
+    await People(places).cut_off(asked.agent)
+    _say(f"No session is {asked.agent} any more, until one joins again. Messages to it wait.")
+
+
+async def _who(places: Places, _asked: argparse.Namespace) -> None:
+    """``contacts``."""
+    found = await People(places).contacts()
+    _say(*(f"{one['name']}: {doing(one)}" for one in found) if found else ("There is nobody you may write to yet.",))
 
 
 async def _agents(places: Places, _asked: argparse.Namespace) -> None:
@@ -337,7 +372,25 @@ async def _take_out(places: Places, asked: argparse.Namespace) -> None:
     _say(f"{asked.who} has nothing to do with {asked.agent} any more.")
 
 
+#: what somebody who signed in has to know of their key, by what it is for
+_PURPOSES: Final[dict[str, tuple[str, ...]]] = {
+    "manage": (
+        "It manages your agents and who may write to them, and it gives no approvals: an agent that runs as your user here could",
+        "use it. To approve from a machine, sign in there with a code made for that: `3tears-connector code --for approve`.",
+    ),
+    "approve": (
+        "It may do all you may, approvals too. An agent that runs as your user here can read it, act as you and approve as you. If",
+        "that is not what you want, sign in with another code, or keep your agents in containers.",
+    ),
+    "add-agents": ("It adds the agents of your sessions, and does nothing else.",),
+}
+
 _RUNS: Final = {
+    "leave": _leave,
+    "code": _code,
+    "session-code": _session_code,
+    "cut-off": _cut_off,
+    "contacts": _who,
     "join": _join,
     "check": _check,
     "status": _status,

@@ -31,7 +31,7 @@ Act on `code` and `try_again`; show `message` to people. A refusal never tells w
 |---|---|---|
 | 401 | `no_token` `bad_token` `no_proof` `bad_proof` | get another token, or make another proof |
 | 401 | `bad_key` `bad_code` | stop. The agent, or the person's machine, needs a new code and a new key |
-| 403 | `may_not_send` `not_your_inbox` `may_not_read` `not_yours` `beyond_yours` `not_an_addressee` `not_a_party` `agent_cannot_approve` `may_not_act_for` `only_looking` | ask `who_can_grant` |
+| 403 | `may_not_send` `not_your_inbox` `may_not_read` `not_yours` `beyond_yours` `not_an_addressee` `not_a_party` `agent_cannot_approve` `key_cannot_approve` `key_may_not` `may_not_act_for` `only_looking` | ask `who_can_grant` |
 | 404 | `not_found` `no_such_conversation` `no_such_call` | |
 | 409 | `claim_needed` `claimed` | claim, or take over |
 | 409 | `claim_lost` | stop. Another session is the agent now |
@@ -54,8 +54,17 @@ beside it, and would be the person: it could approve what it asked for itself. A
 **1. Get a code.** It works once, for 15 minutes.
 
 - The first administrator: whoever runs the service prints one with `python -m threetears.messaging person-code <person's id or name>`.
+  `--may-approve` makes it one for a key that approves.
 - Somebody new: an administrator adds them (`POST /v1/people/add`) and makes the code (`POST /v1/people/<id>/codes`).
 - One more machine: the person, from one that is signed in (`POST /v1/me/codes`).
+
+**A key has a purpose**, said with its code (`{"purpose": "..."}`, `manage` when nothing is said):
+
+- `add-agents`: `POST /v1/agents/for-session`, and no other call. For a program that makes sessions for the person.
+- `manage`: every call. Answering an approval is refused (`key_cannot_approve`), since an agent on that machine could use the key.
+- `approve`: everything.
+
+A key makes no code for more than it may itself (`key_may_not`).
 
 **2. Register the machine**, once, with a new key made on it. The `DPoP` header is a proof of that key, made for this address
 ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449); `threetears.iam.dpop_client` makes them). `name` is the machine's, 1 to 64 characters.
@@ -64,7 +73,7 @@ beside it, and would be the person: it could approve what it asked for itself. A
 POST /v1/people/keys          DPoP: <proof>
 {"code": "K7...", "name": "laptop"}
 -> {"person_id": "...", "customer_id": "...", "name": "ann",
-    "key": {"thumbprint": "...", "name": "laptop", "added_by": "<person's id>", "added_at": "...", "revoked_at": null}}
+    "key": {"thumbprint": "...", "name": "laptop", "purpose": "manage", "added_by": "<person's id>", "added_at": "...", "revoked_at": null}}
 ```
 
 **3. Get a token.** It lasts an hour and is for this service alone. Get the next one in time, each with a new proof.
@@ -80,9 +89,9 @@ The other machines go on. Whoever had the machine could do what the person can, 
 
 | Call | Body | Answer |
 |---|---|---|
-| `GET /v1/me/keys` | | `{"keys": [{"thumbprint", "name", "added_by", "added_at", "revoked_at"}]}`, the newest first, revoked ones too |
+| `GET /v1/me/keys` | | `{"keys": [{"thumbprint", "name", "purpose", "added_by", "added_at", "revoked_at"}]}`, the newest first, revoked ones too |
 | `POST /v1/me/keys/revoke` | `{"thumbprint": "..."}`, or `{"every": true}` | `{}` |
-| `POST /v1/me/codes` | | `{"code": "...", "expires_in_seconds": 900}` |
+| `POST /v1/me/codes` | `{}`, or `{"purpose": "approve"}` | `{"code": "...", "expires_in_seconds": 900}` |
 | `POST /v1/people/add` | `{"name": "bob"}` | `{"person_id": "...", "space": "...", "name": "bob"}`. `person_id` may be sent too, for one a trusted issuer knows already |
 | `GET /v1/people/<id>/keys`, `POST /v1/people/<id>/keys/revoke`, `POST /v1/people/<id>/codes` | as for `me` | as for `me` |
 
@@ -98,6 +107,14 @@ POST /v1/agents/keys          DPoP: <proof>
 {"code": "K7..."}
 -> {"agent_id": "...", "customer_id": "...", "name": "ann/reviewer", "inbox": "...", "owner": "...", "owner_name": "ann",
     "paused": false}
+```
+
+For a session that a program makes, one call adds the agent or finds it, and makes the code. Made again under the same name, the session is the
+same agent. A name that somebody gave an agent, or an inbox, themselves is refused (`name_taken`).
+
+```
+POST /v1/agents/for-session   {"name": "demo"}
+-> {"agent": {..., "name": "ann/demo", "state": "away"}, "code": "K7...", "expires_in_seconds": 900}
 ```
 
 **2. Get a token.** It lasts ten minutes. Get the next one in time, each with a new proof.

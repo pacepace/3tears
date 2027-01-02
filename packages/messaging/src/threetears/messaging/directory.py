@@ -1010,7 +1010,7 @@ class MessageDirectory:
 
         return await self._command(caller, plan, _act("add_person", caller, user_id=person.user_id))
 
-    async def add_agent(self, caller: Person, name: str, *, system: bool = False) -> Agent:
+    async def add_agent(self, caller: Person, name: str, *, system: bool = False, for_session: bool = False) -> Agent:
         """add an agent, with an inbox of its own name.
 
         The caller's own agent goes in their space and among their agents. A system agent is nobody's, goes in
@@ -1022,6 +1022,8 @@ class MessageDirectory:
         :ptype name: str
         :param system: whether it is a system agent
         :ptype system: bool
+        :param for_session: whether a program adds it for a session it makes
+        :ptype for_session: bool
         :return: the agent
         :rtype: Agent
         :raises DirectoryRefused: when they may not, or the name cannot be had
@@ -1054,12 +1056,49 @@ class MessageDirectory:
                     wakes_day="",
                     wakes=0,
                     date_removed=None,
+                    for_session=for_session,
                 )
-                return Agent(caller.customer_id, agent_id, name, owner, space.space_id, inbox.inbox_id, removed=False)
+                return Agent(
+                    caller.customer_id,
+                    agent_id,
+                    name,
+                    owner,
+                    space.space_id,
+                    inbox.inbox_id,
+                    removed=False,
+                    for_session=for_session,
+                )
 
             return work
 
         return await self._command(caller, plan, _act("add_agent", caller))
+
+    async def session_agent(self, caller: Person, name: str) -> Agent:
+        """the caller's agent for a session of that name: the one the session had before, or a new one.
+
+        An agent that was not added this way is never given out: whoever makes sessions would get at every agent of the person.
+
+        :param caller: whose session it is
+        :ptype caller: Person
+        :param name: the session's name
+        :ptype name: str
+        :return: the agent
+        :rtype: Agent
+        :raises DirectoryRefused: when the name is another agent's or inbox's, or cannot be one
+        """
+
+        async def had() -> Agent | None:
+            return next((one for one in await self.agents_of(caller) if one.for_session and one.name == name), None)
+
+        found = await had()
+        if found is None:
+            try:
+                return await self.add_agent(caller, name, for_session=True)
+            except DirectoryRefused as refused:
+                # two that ask at once get the same one
+                if refused.refusal is not Refusal.NAME_TAKEN or (found := await had()) is None:
+                    raise
+        return found
 
     async def make_inbox(self, caller: Person, space_id: UUID, name: str) -> Inbox:
         """make an inbox nobody works yet.
