@@ -187,7 +187,7 @@ class Link:
             return
         self.state, self.why = state, why
         log.warning("this session is not the agent", extra={"extra_data": {"state": state.value}})
-        self.session.notes.append(f"Messages: {self.sentence()}")
+        self.session.note(f"Messages: {self.sentence()}")
 
     async def _after_claim(self) -> None:
         """the claim does not stand any more: it ran out while this machine slept, or another session took over.
@@ -223,7 +223,7 @@ class Link:
         self._keep(self.agent)
         self.session.name, self.session.owner = self.agent.name, self.agent.owner
         if self.state in (LinkState.ELSEWHERE, LinkState.LOST, LinkState.KEY_REFUSED):
-            self.session.notes.append(f"Messages: this session is {self.agent.name} now")
+            self.session.note(f"Messages: this session is {self.agent.name} now")
         self.state, self.why = LinkState.CONNECTED, ""
         self.session.takes_up()
         await self._agree()
@@ -302,7 +302,8 @@ class Link:
         :raises Refused: when the service closed it and said why
         :raises NotReached: when it just ended
         """
-        async with self.service.stream(await self.service.headers(fresh=True), self._silence) as answer:
+        headers = await self.service.headers(fresh=True)
+        async with self.service.stream(headers, self._silence) as answer:
             if answer.status_code != 200:
                 said_in(answer.status_code, await answer.aread())
             async for event, data in sse_events(answer.aiter_lines()):
@@ -315,11 +316,22 @@ class Link:
                     continue
                 if event == "closed":
                     raise Refused.of(body)
-                if event == "hello" and (most := body.get("silent_for_at_most_seconds")):
-                    self._silence = max(10.0, 3.0 * float(most))  # for the next stream: this one's is set
+                if event == "hello":
+                    self._hello(body)
                 elif event in ("delivery", "notice"):
                     await self._take(body)
         raise NotReached("the stream ended")
+
+    def _hello(self, body: Mapping[str, Any]) -> None:
+        """note how long a stream may be silent. It is for the next one: this one's is set.
+
+        :param body: the stream's first event
+        :ptype body: Mapping[str, Any]
+        :return: nothing
+        :rtype: None
+        """
+        if most := body.get("silent_for_at_most_seconds"):
+            self._silence = max(10.0, 3.0 * float(most))
 
     async def _take(self, body: Mapping[str, Any]) -> None:
         """keep an event, and then say that it is here.
@@ -386,8 +398,7 @@ class Link:
                     log.info("the service did not take a call", extra={"extra_data": {"code": refused.code}})
                 except Exception as exc:  # noqa: BLE001 -- recorded; one call must not keep the rest from going
                     contain(exc, log=log, what="a call to the service failed and is not made again")
-                if spool.outgoing and spool.outgoing[0] is one:
-                    del spool.outgoing[0]
+                spool.told(one)
                 spool.save()
 
     # ---- what people ask of it

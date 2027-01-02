@@ -12,6 +12,8 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Final
 from uuid import uuid7
 
+from threetears.observe.text_block import one_line
+
 from threetears.connector.link import Link, LinkState
 from threetears.connector.places import ConnectorError
 from threetears.connector.service import NotReached, Refused
@@ -296,14 +298,14 @@ class Tools:
         if (going_on := spool.talking(to, now)) is not None:
             body["conversation_id"] = going_on
         if question:
-            spool.asked[message_id] = Asked(to, text, now)
+            spool.asks(message_id, Asked(to, text, now))
         try:
             sent = await self._store(body)
         except Refused:
-            spool.asked.pop(message_id, None)
+            spool.asks_no_more(message_id)
             raise
         if sent is None:
-            spool.outgoing.append(Outgoing("/v1/messages", body, what=text))
+            spool.tells(Outgoing("/v1/messages", body, what=text))
             return (
                 "Not known yet: the service cannot be reached. What you wrote is kept on this machine and sent once it can be,"
                 f" and only once. Do not send it again. Its id is {message_id}."
@@ -452,7 +454,7 @@ class Tools:
                     f"It was not understood as one of the answers {who} can use. Answer {item.id} again, with just that."
                 )
         except NotReached:
-            self._session.spool.outgoing.append(Outgoing(path, body, item=item.id, what=text))
+            self._session.spool.tells(Outgoing(path, body, item=item.id, what=text))
             kept = True
         except Refused as refused:
             if refused.code in ("old_handover", "already_answered", "closed", "not_found"):
@@ -486,8 +488,8 @@ class Tools:
         spool = self._session.spool
         for one in spool.outgoing:
             if one.body.get("message_id") == message_id:  # it never left this machine, as far as anybody knows
-                spool.outgoing.remove(one)
-                spool.asked.pop(message_id, None)
+                spool.told(one)
+                spool.asks_no_more(message_id)
                 break
         try:
             said = await self._link.service.call("POST", f"/v1/messages/{message_id}/take-back", {})
@@ -495,10 +497,10 @@ class Tools:
             return "Not known: the service cannot be reached. It may still be read. Trying again in a while may help."
         result = str(said.get("outcome"))
         if result == "taken_back":
-            spool.asked.pop(message_id, None)
+            spool.asks_no_more(message_id)
             return "Taken back: nobody had seen it, and nobody will."
         if result == "landed":
-            spool.asked.pop(message_id, None)
+            spool.asks_no_more(message_id)
             return "Too late to unsend: they have read it. They are told that you took it back."
         return "Not known whether they have read it. They are told that you took it back."
 
@@ -566,8 +568,10 @@ class Tools:
             now = time.time()
             said.append("Not answered by you yet:")
             said += [
-                f"- {one.id} from {clean_name(one.body.get('from_name'))}, {ago(now - (moment(one.body.get('sent_at')) or one.got))}"
-                f" ago: {preview(one.body.get('text'))!r}"
+                one_line(
+                    f"- {one.id} from {clean_name(one.body.get('from_name'))},"
+                    f" {ago(now - (moment(one.body.get('sent_at')) or one.got))} ago: {preview(one.body.get('text'))!r}"
+                )
                 for one in open_ones
             ]
         return (

@@ -10,6 +10,7 @@ import asyncio
 import json
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from types import MappingProxyType
 from typing import Any, Final
 
 from threetears.interfaces.mcp_handshake import HANDSHAKE_REVISIONS, MODERN_META_KEY, negotiate
@@ -60,7 +61,7 @@ class McpStdio:
         self._met = met
         self._client: Mapping[str, Any] | None = None
         self._write: Write | None = None
-        self._running: dict[Any, asyncio.Task[None]] = {}
+        self._running: Mapping[Any, asyncio.Task[None]] = MappingProxyType({})
 
     async def offer(
         self,
@@ -112,7 +113,8 @@ class McpStdio:
             await write(_error(ident, _BAD_VERSION, "this server speaks the initialize handshake", data))
             return
         if method == "tools/call":
-            self._running[ident] = asyncio.create_task(self._run(ident, params, write))
+            task = asyncio.create_task(self._run(ident, params, write))
+            self._running = MappingProxyType({**self._running, ident: task})
             return
         if method == "initialize":
             self._client = params.get("clientInfo") or {}
@@ -156,7 +158,7 @@ class McpStdio:
                 True,
             )
         finally:
-            self._running.pop(ident, None)
+            self._running = MappingProxyType({name: task for name, task in self._running.items() if name != ident})
         await write(
             {
                 "jsonrpc": "2.0",

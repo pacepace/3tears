@@ -78,5 +78,5 @@ class Driven:
     def told(self) -> list[tuple[str, dict[str, Any]]]:
         """what the service is to be told, and forget it."""
         found = [(one.path, one.body) for one in self.session.spool.outgoing]
-        self.session.spool.outgoing.clear()
+        self.session.spool.outgoing = ()
         return found

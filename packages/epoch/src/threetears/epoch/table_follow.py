@@ -530,6 +530,7 @@ class TableFollower:
                 )
             if all(health.healthy for health in self._health.values()):
                 unproven = 0
+                # NOSILENT: the time simply passed, and the next pass is due
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._unproven.wait(), interval.total_seconds())
             if not all(health.healthy for health in self._health.values()):

@@ -226,7 +226,7 @@ def test_a_message_taken_back_before_it_was_seen_is_never_shown(at: Driven) -> N
 
 
 def test_what_it_asked_is_called_to_mind_and_forgotten_with_the_answer(at: Driven) -> None:
-    at.session.spool.asked["m1"] = Asked("bob/helper", "which port?", at.clock - 300)
+    at.session.spool.asks("m1", Asked("bob/helper", "which port?", at.clock - 300))
     said = at.hook("UserPromptSubmit", prompt="go on")
     assert said is not None
     assert "bob/helper, asked 5 minutes ago" in said["hookSpecificOutput"]["additionalContext"]

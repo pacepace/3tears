@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from importlib.metadata import version
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final
 
 from threetears.observe import cancel_and_wait
@@ -106,7 +107,7 @@ class Beside:
             who={"customer_id": agent.customer_id, "agent_id": agent.agent_id},
             settings=settings,
         )
-        self._client: dict[str, Any] = {}
+        self._client: Mapping[str, Any] = MappingProxyType({})
         self._link: Link = Link(
             agent, self._service, self._session, facts=self._facts, keep=lambda said: places.keep_agent(said)
         )
@@ -139,7 +140,7 @@ class Beside:
         try:
             found = self._key.stat()
         except FileNotFoundError:
-            return None
+            return None  # NOSILENT: what the return says: there is no key
         return found.st_ino, found.st_mtime_ns
 
     async def offer(self) -> None:
@@ -159,7 +160,7 @@ class Beside:
         :return: nothing
         :rtype: None
         """
-        self._client = dict(client)
+        self._client = MappingProxyType(dict(client))
         self._session.version = str(client.get("version") or "")
         self._met.set()
 

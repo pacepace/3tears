@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final
 
 from threetears.connector.places import read_json, write_private
@@ -155,10 +156,10 @@ class Spool:
     """
 
     path: Path | None
-    items: dict[str, Item] = field(default_factory=dict)
-    asked: dict[str, Asked] = field(default_factory=dict)
-    talks: dict[str, tuple[str, float]] = field(default_factory=dict)
-    outgoing: list[Outgoing] = field(default_factory=list)
+    items: Mapping[str, Item] = MappingProxyType({})
+    asked: Mapping[str, Asked] = MappingProxyType({})
+    talks: Mapping[str, tuple[str, float]] = MappingProxyType({})
+    outgoing: tuple[Outgoing, ...] = ()
     held: bool = False
     _written: bytes = field(default=b"", init=False, repr=False)
 
@@ -174,12 +175,11 @@ class Spool:
         """
         said = read_json(path)
         made = cls(path)
-        for each in said.get("items", ()):
-            item = Item(**each | {"state": State(each["state"])})
-            made.items[item.id] = item
-        made.asked = {name: Asked(**each) for name, each in said.get("asked", {}).items()}
-        made.talks = {name: (each[0], each[1]) for name, each in said.get("talks", {}).items()}
-        made.outgoing = [Outgoing(**each) for each in said.get("outgoing", ())]
+        items = [Item(**each | {"state": State(each["state"])}) for each in said.get("items", ())]
+        made.items = MappingProxyType({item.id: item for item in items})
+        made.asked = MappingProxyType({name: Asked(**each) for name, each in said.get("asked", {}).items()})
+        made.talks = MappingProxyType({name: (each[0], each[1]) for name, each in said.get("talks", {}).items()})
+        made.outgoing = tuple(Outgoing(**each) for each in said.get("outgoing", ()))
         return made
 
     def take_up(self) -> bool:
@@ -193,8 +193,8 @@ class Spool:
         if self.path is not None:
             now = Spool.load(self.path)
             if not was:  # what was sent before the connection was there
-                now.outgoing += [one for one in self.outgoing if one not in now.outgoing]
-                now.asked = self.asked | now.asked
+                now.outgoing += tuple(one for one in self.outgoing if one not in now.outgoing)
+                now.asked = MappingProxyType({**self.asked, **now.asked})
             self._written = b""
             self.items, self.asked, self.talks, self.outgoing = now.items, now.asked, now.talks, now.outgoing
         return not was
@@ -209,12 +209,12 @@ class Spool:
         if self.path is None or not self.held:
             return
         done = [one for one in self.items.values() if one.state is State.DONE]
-        for old in done[:-_REMEMBERED]:
-            del self.items[old.id]
+        if old := {one.id for one in done[:-_REMEMBERED]}:
+            self.items = MappingProxyType({name: one for name, one in self.items.items() if name not in old})
         said = {
             "items": [asdict(one) for one in self.items.values()],
             "asked": {name: asdict(one) for name, one in self.asked.items()},
-            "talks": self.talks,
+            "talks": dict(self.talks),
             "outgoing": [asdict(one) for one in self.outgoing],
         }
         content = json.dumps(said, ensure_ascii=False).encode()
@@ -254,7 +254,7 @@ class Spool:
                 return had if had.state is State.WAITING else None
         item = Item(self._short(whole), dict(body), now)
         item.open = not item.is_notice and body.get("expects_answer", body.get("kind") != "message") is True
-        self.items[item.id] = item
+        self.items = MappingProxyType({**self.items, item.id: item})
         return item
 
     def _short(self, whole: str) -> str:
@@ -306,6 +306,48 @@ class Spool:
         found = [one for one in self.items.values() if one.state in states]
         return iter(sorted(found, key=lambda one: not one.first))
 
+    def asks(self, message_id: str, one: Asked) -> None:
+        """keep a question of the agent's own.
+
+        :param message_id: its id
+        :ptype message_id: str
+        :param one: the question
+        :ptype one: Asked
+        :return: nothing
+        :rtype: None
+        """
+        self.asked = MappingProxyType({**self.asked, message_id: one})
+
+    def asks_no_more(self, message_id: str) -> None:
+        """let go of a question of the agent's own, when there is one.
+
+        :param message_id: its id
+        :ptype message_id: str
+        :return: nothing
+        :rtype: None
+        """
+        self.asked = MappingProxyType({name: one for name, one in self.asked.items() if name != message_id})
+
+    def tells(self, one: Outgoing) -> None:
+        """have the service told something, after what it is to be told already.
+
+        :param one: the call
+        :ptype one: Outgoing
+        :return: nothing
+        :rtype: None
+        """
+        self.outgoing = (*self.outgoing, one)
+
+    def told(self, one: Outgoing) -> None:
+        """a call is not to be made any more.
+
+        :param one: the call itself, and not one like it
+        :ptype one: Outgoing
+        :return: nothing
+        :rtype: None
+        """
+        self.outgoing = tuple(each for each in self.outgoing if each is not one)
+
     def talked(self, inbox: str, conversation_id: str | None, now: float) -> None:
         """remember the conversation that goes on with an inbox.
 
@@ -318,11 +360,10 @@ class Spool:
         :return: nothing
         :rtype: None
         """
-        self.talks = {name: each for name, each in self.talks.items() if now - each[1] < _TALKING}
-        if conversation_id is None:
-            self.talks.pop(inbox, None)
-        else:
-            self.talks[inbox] = (conversation_id, now)
+        talks = {name: each for name, each in self.talks.items() if name != inbox and now - each[1] < _TALKING}
+        if conversation_id is not None:
+            talks[inbox] = (conversation_id, now)
+        self.talks = MappingProxyType(talks)
 
     def talking(self, inbox: str, now: float) -> str | None:
         """the conversation that goes on with an inbox.

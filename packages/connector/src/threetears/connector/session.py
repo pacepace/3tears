@@ -14,9 +14,10 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final
 
 from threetears.observe import get_logger
@@ -91,7 +92,7 @@ class Turn:
     opened_by: str
     began: float
     message_id: str | None = None
-    holds: list[str] = field(default_factory=list)
+    holds: tuple[str, ...] = ()
 
 
 class Session:
@@ -130,13 +131,13 @@ class Session:
         self.owner = owner
         self.speaks = False
         self.turn: Turn | None = None
-        self.heard_at: dict[str, float] = {}
+        self.heard_at: Mapping[str, float] = MappingProxyType({})
         self.began = now()
         self.session_id: str | None = None
         self.version: str | None = None
         self.at_a_menu = False
         self.limited_until = 0.0
-        self.notes: list[str] = []
+        self._notes: tuple[str, ...] = ()
         self.changed: Callable[[], None] = lambda: None
         self._now = now
         self._refuse = refuse_own_messages
@@ -147,10 +148,20 @@ class Session:
         self._limits = 0
         self._over = False
         self._prompted = False
-        self._lines: list[str] = []
-        self._subagents: set[str] = set()
+        self._lines: tuple[str, ...] = ()
+        self._subagents: frozenset[str] = frozenset()
         self._started = ("", ""), 0.0
         self._recall("session")
+
+    def note(self, line: str) -> None:
+        """have people shown a line, with the next hook that can show one.
+
+        :param line: the line
+        :ptype line: str
+        :return: nothing
+        :rtype: None
+        """
+        self._notes += (line,)
 
     # ---- from the service
 
@@ -180,7 +191,7 @@ class Session:
         event, about = str(item.body.get("event")), item.message_id
         asked = self.spool.asked.get(about)
         if event in {"answered", "settled", "expired", "failed", "stopped", "closed", "withdrawn"}:
-            self.spool.asked.pop(about, None)
+            self.spool.asks_no_more(about)
         elif asked is not None:
             asked.how = event
         if event == "answered" and asked is not None:
@@ -255,7 +266,7 @@ class Session:
             if name not in spool.asked:
                 to = ", ".join(str(each) for each in one.get("to_names") or ())
                 at = moment(one.get("sent_at")) or self._now()
-                spool.asked[name] = Asked(to, str(one.get("text") or ""), at, str(one.get("how_far") or "sent"))
+                spool.asks(name, Asked(to, str(one.get("text") or ""), at, str(one.get("how_far") or "sent")))
         spool.save()
         self.changed()
 
@@ -283,14 +294,14 @@ class Session:
         """
         name = str(event.get("hook_event_name"))
         if name == "PreToolUse":
-            self.heard_at[name] = self._now()
+            self.heard_at = MappingProxyType({**self.heard_at, name: self._now()})
             self._transcript.follow(event.get("transcript_path"))
             return self._before_tool(event)
         if event.get("agent_id"):  # a subagent's step is none of the session's
-            self._subagents.add(str(event["agent_id"]))
+            self._subagents |= {str(event["agent_id"])}
             return None
         now = self._now()
-        self.heard_at[name] = now
+        self.heard_at = MappingProxyType({**self.heard_at, name: now})
         self.session_id = event.get("session_id") or self.session_id
         self._transcript.follow(event.get("transcript_path"))
         # Claude Code runs tools beside a session too, after its turn, and their hooks look the same. What is shown to those is lost
@@ -382,9 +393,9 @@ class Session:
         elif by == "person":  # somebody at the keyboard is in it now
             self.turn.opened_by, self.turn.message_id = by, None
         self._quiet_until, self._over, self._prompted = 0.0, False, True
-        self.turn.holds += [item.id for item in woke if item.id not in self.turn.holds]
+        self.turn.holds += tuple(item.id for item in woke if item.id not in self.turn.holds)
         self._write_turn()
-        self._lines += [line_of(item) for item in woke]
+        self._lines += tuple(line_of(item) for item in woke)
         return self._says("UserPromptSubmit", self._show("step"), self._waits_for())
 
     def _on_step(self, event: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -463,7 +474,7 @@ class Session:
         tool, said = str(event.get("tool_name")), event.get("tool_input") or {}
         inside = bool(event.get("agent_id"))
         if inside:
-            self._subagents.add(str(event["agent_id"]))
+            self._subagents |= {str(event["agent_id"])}
         if _OURS.match(tool):
             if inside:
                 return _decides(
@@ -474,7 +485,7 @@ class Session:
             return _decides("allow", "a tool of the messages connector")
         if tool in ("Agent", "Task"):
             if name := said.get("name"):
-                self._subagents.add(str(name))
+                self._subagents |= {str(name)}
             return None
         if tool == "SendMessage" and self._refuse and self.speaks and not self._is_own(str(said.get("to") or "")):
             return _decides(
@@ -507,7 +518,7 @@ class Session:
         except OSError:
             return False
         if known:
-            self._subagents.add(plain)
+            self._subagents |= {plain}
         return known
 
     # ---- the waiting hook
@@ -569,9 +580,9 @@ class Session:
             said.append(text)
             item.state, item.shown, item.shown_by, item.steps, item.first = State.SHOWN, now, by, 0, False
             if by == "step":  # one that wakes is named when its prompt comes
-                self._lines.append(line_of(item))
+                self._lines += (line_of(item),)
             if self.turn is not None and by == "step":
-                self.turn.holds.append(item.id)
+                self.turn.holds += (item.id,)
         if not said:
             return None
         if more := len(waiting) - len(said):
@@ -590,7 +601,7 @@ class Session:
             item.shown, item.shown_by = self._now(), "tool"
             self._landed(item)
             if self.turn is not None and item.id not in self.turn.holds:
-                self.turn.holds.append(item.id)
+                self.turn.holds += (item.id,)
 
     def _waits_for(self) -> str | None:
         """what the agent is reminded of when a turn begins: without it, agents ask again.
@@ -619,8 +630,7 @@ class Session:
         :return: it, or ``None`` for nothing
         :rtype: dict[str, Any] | None
         """
-        lines, self._lines = self.notes + self._lines, []
-        self.notes = []
+        lines, self._notes, self._lines = self._notes + self._lines, (), ()
         added = "\n\n".join(filter(None, context))
         said: dict[str, Any] = {}
         if lines:
@@ -678,7 +688,7 @@ class Session:
         item.noted = False
         if item.body.get("handover") is not None:
             woke = {"woke": True} if item.shown_by == "wake" else {}
-            self.spool.outgoing.append(Outgoing("/v1/read", item.of() | woke, item=item.id))
+            self.spool.tells(Outgoing("/v1/read", item.of() | woke, item=item.id))
         if not item.is_notice and item.body.get("conversation_id"):
             name = item.body.get("from_inbox_name") or item.body.get("from_name")
             self.spool.talked(str(name), item.body["conversation_id"], self._now())
@@ -718,7 +728,7 @@ class Session:
         for item in self._unanswered():
             if item.noted and how == "turn_ended":  # it said that it is at it
                 continue
-            self.spool.outgoing.append(
+            self.spool.tells(
                 Outgoing(
                     f"/v1/messages/{item.message_id}/turn-ended",
                     {"end": how, "handover": item.body.get("handover"), **about},
