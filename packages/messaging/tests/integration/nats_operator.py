@@ -8,8 +8,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import os
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -23,9 +21,13 @@ _README = Path(__file__).parents[4] / "services" / "messaging" / "README.md"
 _OPEN_ENDED = {"subs": -1, "data": -1, "payload": -1, "imports": -1, "exports": -1, "wildcards": True, "conn": -1}
 
 
-def _key(kind: int) -> nkeys.KeyPair:
-    """a new key of an operator, an account or a user."""
-    return nkeys.from_seed(nkeys.encode_seed(os.urandom(32), kind))
+#: when every token was signed: NATS takes any moment that has passed, and none of them runs out
+_SIGNED_AT = 1_700_000_000
+
+
+def _key(kind: int, whose: str) -> nkeys.KeyPair:
+    """the key of an operator, an account or a user: the same each time, as only this test's own servers trust it."""
+    return nkeys.from_seed(nkeys.encode_seed(hashlib.sha256(whose.encode()).digest(), kind))
 
 
 def _name(key: nkeys.KeyPair) -> str:
@@ -39,7 +41,7 @@ def _signed(by: nkeys.KeyPair, subject: str, said: dict[str, Any]) -> str:
     def part(raw: bytes) -> str:
         return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
-    claims = {"iat": int(time.time()), "iss": _name(by), "sub": subject, "name": subject[:8], "nats": said}
+    claims = {"iat": _SIGNED_AT, "iss": _name(by), "sub": subject, "name": subject[:8], "nats": said}
     claims["jti"] = base64.b32encode(hashlib.sha256(json.dumps(claims).encode()).digest()).decode().rstrip("=")
     head = part(json.dumps({"typ": "JWT", "alg": "ed25519-nkey"}).encode())
     body = f"{head}.{part(json.dumps(claims).encode())}"
@@ -66,12 +68,12 @@ class Operator:
         :ptype memory: int
         """
         operator, self._account, system, self._user = (
-            _key(kind)
-            for kind in (
-                nkeys.PREFIX_BYTE_OPERATOR,
-                nkeys.PREFIX_BYTE_ACCOUNT,
-                nkeys.PREFIX_BYTE_ACCOUNT,
-                nkeys.PREFIX_BYTE_USER,
+            _key(kind, whose)
+            for kind, whose in (
+                (nkeys.PREFIX_BYTE_OPERATOR, "operator"),
+                (nkeys.PREFIX_BYTE_ACCOUNT, "the service's account"),
+                (nkeys.PREFIX_BYTE_ACCOUNT, "the system's account"),
+                (nkeys.PREFIX_BYTE_USER, "the service"),
             )
         )
         small = {"mem_storage": memory, "disk_storage": 0, "streams": 5, "consumer": -1, "max_bytes_required": True}

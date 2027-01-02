@@ -21,4 +21,4 @@ title: What becomes of a message is told, loops are held, and people can pause a
 
 - An `Inboxes` of your own needs `holds_back`. A `RequestStore` of your own needs `silent_deliveries`, `asked_by` and
   `statuses` on `open_requests`, and stores `Delivery.attempts`, `look_at` and `told`.
-- A service on `3tears-messaging` runs the `scheduled_jobs` migrations and routes `UPKEEP_JOB` in its tick.
+- A service on `3tears-messaging` runs the `scheduled_jobs` migrations and serves inside `looking_after(...)`.

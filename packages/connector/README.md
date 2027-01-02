@@ -21,6 +21,7 @@ Installing, settings, what you will see and what to do when something is wrong:
 | `words` | every word an agent or its person reads |
 | `spool` | what was delivered, what landed and what the service was not told yet, on disk |
 | `link`, `service` | the claim, the stream, and the calls |
+| `lasting` | the tasks that live as long as the connector: one that fails is shown in `status` and started again |
 | `tools`, `mcp_stdio` | what the agent can do, and the server that offers it |
 | `deliver` | handing messages to a session through another program |
 | `program`, `plugin`, `people`, `cli` | the process, the plugin for Claude Code, a person's side, and the commands |

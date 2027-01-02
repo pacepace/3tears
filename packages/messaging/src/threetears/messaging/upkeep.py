@@ -1,8 +1,7 @@
 """what the service does by itself every half minute, on one pod: end what ran out of time, say what was not heard of, and
 take away what was kept long enough.
 
-It is a job of ``threetears.scheduled_jobs``. A service routes :data:`UPKEEP_JOB` to :func:`upkeep_dispatch` in its tick, and
-calls :func:`ensure_upkeep` when it starts.
+It is a job of ``threetears.scheduled_jobs``. :func:`looking_after` has it run, and :func:`upkeep_dispatch` is what it does.
 """
 
 from __future__ import annotations
@@ -31,12 +30,12 @@ from threetears.messaging.messenger import Messenger
 from threetears.messaging.permissions import named_id
 from threetears.messaging.rights import ACTS_FOR
 
-__all__ = ["UPKEEP_JOB", "ensure_upkeep", "forget_runs", "looking_after", "upkeep_dispatch"]
+__all__ = ["forget_runs", "looking_after", "upkeep_dispatch"]
 
 log = get_logger(__name__)
 
 #: the kind of the job, which a service's tick routes by
-UPKEEP_JOB: Final[str] = "messaging.look_after"
+_UPKEEP_JOB: Final[str] = "messaging.look_after"
 
 #: the job's own ids: there is one for the whole service, whichever pod starts first
 _PARTITION: Final[UUID] = UUID("0c5d6ad0-6f0b-5a3f-9f0e-6a1f5f6c2b11")
@@ -87,7 +86,7 @@ async def _end_overdue(messenger: Messenger) -> None:
 def upkeep_dispatch(
     messenger: Messenger, *, sweeps: Mapping[str, Callable[[], Awaitable[object]]] | None = None
 ) -> DispatchCallback:
-    """the handler a service's tick runs for :data:`UPKEEP_JOB`.
+    """the handler a service's tick runs each time.
 
     :param messenger: the messenger
     :ptype messenger: Messenger
@@ -121,7 +120,7 @@ def upkeep_dispatch(
     return dispatch
 
 
-async def ensure_upkeep(jobs: ScheduledJobCollection, *, every: timedelta = timedelta(seconds=30)) -> None:
+async def _ensure_upkeep(jobs: ScheduledJobCollection, *, every: timedelta) -> None:
     """have the job there, as often as asked. Every pod may call it as it starts.
 
     :param jobs: the scheduled jobs
@@ -139,7 +138,7 @@ async def ensure_upkeep(jobs: ScheduledJobCollection, *, every: timedelta = time
     row = {
         "partition_key": _PARTITION,
         "job_id": _JOB,
-        "kind": UPKEEP_JOB,
+        "kind": _UPKEEP_JOB,
         "payload": {},
         "schedule_type": "interval",
         "schedule_config": config,
@@ -196,12 +195,12 @@ async def looking_after(
     :return: nothing
     :rtype: AsyncGenerator[None]
     """
-    await ensure_upkeep(jobs, every=every)
+    await _ensure_upkeep(jobs, every=every)
 
     async def ticking() -> None:
         while True:
             try:
-                await scheduled_tick_job(jobs, fires, {UPKEEP_JOB: dispatch}, nats_client=nats)
+                await scheduled_tick_job(jobs, fires, {_UPKEEP_JOB: dispatch}, nats_client=nats)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # prawduct:allow prawduct/broad-except -- outlives a database that is away

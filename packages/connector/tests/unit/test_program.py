@@ -6,8 +6,12 @@ The made-up service answers by the documented shapes. The integration tests hold
 from __future__ import annotations
 
 import asyncio
+import logging
+import errno
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+import shutil
+import tempfile
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,13 +21,16 @@ import httpx
 import pytest
 
 from packages.connector.tests.unit.session_support import Driven
+from threetears.connector import beside
 from threetears.connector.cli import main
 from threetears.connector.link import Link, LinkState
+from threetears.connector.local import ask
 from threetears.connector.mcp_stdio import McpStdio
 from threetears.connector.people import Ticket
-from threetears.connector.places import AgentRecord, ConnectorError, Places, run_folder
+from threetears.connector.places import AgentRecord, ConnectorError, Places, run_folder, write_private
 from threetears.connector.plugin import write_plugin
 from threetears.connector.service import Service, key_as_pem, new_holder_key, read_key, web_address
+from threetears.connector.session import Session
 from threetears.connector.spool import State
 from threetears.connector.tools import INSTRUCTIONS, TOOLS, Tools
 
@@ -38,6 +45,11 @@ class Answers:
     got: list[tuple[str, Any]] = field(default_factory=list)
     down: bool = False
     closes: asyncio.Event = field(default_factory=asyncio.Event)
+    events: list[Mapping[str, Any]] = field(default_factory=list)
+
+    def sent(self, path: str) -> list[Any]:
+        """what was sent there."""
+        return [body for each, body in self.got if each == path]
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -47,7 +59,9 @@ class Answers:
         self.got.append((path, body))
         if path == "/v1/stream":
             return httpx.Response(200, content=self._quiet())
-        found = self.says.get(path, self._usual(path))
+        found = self.says.get(path, self.usual(path))
+        if callable(found):
+            found = found(body)
         if isinstance(found, tuple):
             code, again = found
             refusal = {"code": code, "message": f"because {code}", "try_again": again}
@@ -55,14 +69,19 @@ class Answers:
         return httpx.Response(200, json=found)
 
     async def _quiet(self) -> AsyncIterator[bytes]:
-        """a stream with nothing in it, until another session takes over."""
+        """a stream with what is put in ``events``, until another session takes over or the service is down."""
         yield b": still here\n\n"
-        await self.closes.wait()
+        while not self.closes.is_set():
+            if self.down:
+                raise httpx.ReadError("down")
+            while self.events:
+                yield f"event: delivery\ndata: {json.dumps(self.events.pop(0))}\n\n".encode()
+            await asyncio.sleep(0.01)
         refusal = {"refusal": {"code": "claim_lost", "message": "another took over", "try_again": False}}
         yield f"event: closed\ndata: {json.dumps(refusal)}\n\n".encode()
 
     @staticmethod
-    def _usual(path: str) -> dict[str, Any]:
+    def usual(path: str) -> dict[str, Any]:
         later = (datetime.now(UTC) + timedelta(minutes=15)).isoformat()
         answers: dict[str, dict[str, Any]] = {
             "/v1/agents/token": {"token": "t", "expires_at": later},
@@ -157,6 +176,254 @@ async def test_a_refusal_says_whether_to_try_again(run: Run) -> None:
     await run(body)
 
 
+def _old(number: int) -> Callable[[Mapping[str, Any]], Any]:
+    """a service that refuses what is said by this hand-over number."""
+    return lambda body: ("old_handover", False) if body["handover"] == number else {}
+
+
+def _question(text: str = "why?") -> dict[str, Any]:
+    """a question to an inbox several agents work."""
+    return {
+        "type": "delivery",
+        "delivery_id": "0199a",
+        "message_id": "0199a",
+        "handover": 1,
+        "to": "right:team",
+        "from_name": "bob/helper",
+        "kind": "question",
+        "expects_answer": True,
+        "text": text,
+        "wakes": True,
+    }
+
+
+@pytest.mark.parametrize("comes", ["before", "during", "after"])
+async def test_a_question_that_comes_again_is_shown_and_answered_by_its_new_number(run: Run, comes: str) -> None:
+    """whenever it comes: before its old number is refused, while that is being refused, or after."""
+
+    async def body(one: Beside) -> None:
+        question = one.at.comes("why?")
+        refuses = _old(1)
+
+        def read(said: Mapping[str, Any]) -> Any:
+            if comes == "during" and said["handover"] == 1:
+                one.at.again(question, 2)
+            return refuses(said)
+
+        one.answers.says["/v1/read"] = read
+        one.at.hook("UserPromptSubmit", prompt=one.at.session.wake())
+        assert question.state is State.LANDED
+        if comes == "before":
+            one.at.again(question, 2)
+        one.link.tell_soon()
+        await asyncio.sleep(0.05)
+        await one.until(lambda: not one.at.session.spool.outgoing)
+        if comes == "after":
+            assert not question.open
+            one.at.again(question, 2)
+        assert "was handed over before" in one.at.lands(one.at.hook("PostToolBatch"))
+        assert "has your answer" in await one.does("answer", id=question.id, text="because")
+        assert one.answers.sent(f"/v1/messages/{question.message_id}/answer") == [{"text": "because", "handover": 2}]
+
+    await run(body)
+
+
+async def test_what_another_agent_took_before_it_was_shown_is_shown_when_it_comes_again(run: Run) -> None:
+    async def body(one: Beside) -> None:
+        one.answers.says["/v1/received"] = _old(1)
+        one.answers.events.append(_question())
+        await one.until(lambda: len(one.answers.sent("/v1/received")) == 1)
+        await one.until(lambda: one.at.session.wake() is None)
+        one.answers.events.append(_question() | {"handover": 3})
+        await one.until(lambda: len(one.answers.sent("/v1/received")) == 2)
+        assert "why?" in (one.at.session.wake() or "")
+
+    await run(body)
+
+
+async def test_an_answer_that_waits_goes_with_the_number_its_question_has_then(run: Run) -> None:
+    async def body(one: Beside) -> None:
+        question = one.at.comes("why?")
+        one.at.hook("UserPromptSubmit", prompt=one.at.session.wake())
+        one.answers.says[path := f"/v1/messages/{question.message_id}/answer"] = _old(1)
+        one.answers.down = True
+        assert "kept on this machine" in await one.does("answer", id=question.id, text="because")
+        assert one.at.again(question, 2) is None
+        one.answers.down = False
+        await one.until(lambda: bool(one.answers.sent(path)))
+        await one.until(lambda: not one.at.session.spool.outgoing)
+        assert one.answers.sent(path) == [{"text": "because", "handover": 2}]
+        assert one.at.session.wake() is None  # neither asked again nor told that it was not sent
+
+    await run(body)
+
+
+@pytest.fixture
+def disk(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, bool]]:
+    """a disk that is full as long as ``full`` is set."""
+    how = {"full": False}
+
+    def writes(path: Path, content: bytes, *, sync: bool = True) -> None:
+        if how["full"]:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        write_private(path, content, sync=sync)
+
+    monkeypatch.setattr("threetears.connector.spool.write_private", writes)
+    monkeypatch.setattr("threetears.connector.session.write_private", writes)
+    yield how
+
+
+async def test_a_full_disk_is_said_to_be_that_and_nothing_is_confirmed_until_it_is_kept(
+    run: Run, disk: dict[str, bool]
+) -> None:
+    async def body(one: Beside) -> None:
+        disk["full"] = True
+        one.answers.events.append(_question())
+        await one.until(lambda: not one.link.sentence().startswith("connected"))
+        said = one.link.sentence()
+        assert "spool.json cannot be written (No space left on device)" in said
+        assert "service" not in said
+        assert one.answers.sent("/v1/received") == []
+        assert one.at.session.wake() is None
+        disk["full"] = False
+        one.link.connect(take_over=False)
+        await one.until(lambda: one.link.sentence() == "connected as ann/builder")
+        one.answers.events.append(_question() | {"handover": 2})
+        await one.until(lambda: bool(one.answers.sent("/v1/received")))
+        assert "why?" in (one.at.session.wake() or "")
+
+    await run(body)
+
+
+async def test_a_write_that_fails_ends_nothing_that_is_still_to_be_told(run: Run, disk: dict[str, bool]) -> None:
+    async def body(one: Beside) -> None:
+        one.at.comes("one", kind="message")
+        one.at.lands(one.at.hook("UserPromptSubmit", prompt="hi"))
+        one.at.hook("PostToolBatch")
+        disk["full"] = True
+        one.link.tell_soon()
+        await one.until(lambda: len(one.answers.sent("/v1/read")) == 1)
+        await asyncio.sleep(0.05)
+        assert "cannot be written" in one.link.sentence()
+        disk["full"] = False
+        one.at.comes("two", kind="message")
+        one.at.lands(one.at.hook("UserPromptSubmit", prompt="hi"))
+        one.at.hook("PostToolBatch")
+        one.link.tell_soon()
+        await one.until(lambda: len(one.answers.sent("/v1/read")) == 2)
+        assert one.link.sentence() == "connected as ann/builder"
+
+    await run(body)
+
+
+async def test_an_outage_is_over_when_the_stream_is_there_again(run: Run) -> None:
+    async def body(one: Beside) -> None:
+        def offline() -> bool:
+            one.link.connect(take_over=False)  # without the waits
+            return one.link.state is LinkState.OFFLINE
+
+        one.answers.down = True
+        await one.until(offline)
+        one.answers.down = False
+        one.link.connect(take_over=False)
+        await one.until(lambda: one.link.sentence() == "connected as ann/builder")
+        assert len(one.answers.sent("/v1/claim")) == 1  # the claim stood all the while
+
+    await run(body)
+
+
+async def test_a_file_that_cannot_be_understood_is_named_and_left_as_it_is(tmp_path: Path) -> None:
+    at, answers = Driven(tmp_path), Answers()
+    at.session.spool.held = False  # as when another session had it
+    (tmp_path / "spool.json").write_text('{"items": [{"what": "is this?"}]}')
+    service = Service("http://localhost", new_holder_key(), transport=httpx.MockTransport(answers))
+    link = Link(AgentRecord.of("http://localhost", AGENT), service, at.session)
+    running = asyncio.create_task(link.run())
+    try:
+        async with asyncio.timeout(5):
+            while "spool.json cannot be understood" not in link.sentence():
+                await asyncio.sleep(0.01)
+        assert answers.sent("/v1/claim/end")  # another session may have the agent meanwhile
+        at.session.spool.save()
+        assert "is this?" in (tmp_path / "spool.json").read_text()
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+        await service.close()
+
+
+@pytest.fixture
+async def whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[beside.Beside, Answers]]:
+    """an agent's connector, whole, whose client said who it is; not running yet."""
+    monkeypatch.setenv("THREETEARS_CONNECTOR_RUN", str(run_dir := Path(tempfile.mkdtemp(prefix="3tc-"))))
+    monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "cli")
+    # its log is a file of the agent's, and the test run keeps its own
+    monkeypatch.setattr(logging, "basicConfig", lambda **_how: None)
+    answers, places = Answers(), Places(tmp_path)
+    monkeypatch.setattr(
+        beside, "Service", lambda *what, **how: Service(*what, **how, transport=httpx.MockTransport(answers))
+    )
+    agent = AgentRecord.of("http://localhost", AGENT)
+    places.keep_agent(agent, key_as_pem(new_holder_key()))
+    server = McpStdio("messages", "", (), lambda _name, _given: _nothing())
+    made = beside.Beside(server, places, agent)
+    await made.offer()
+
+    async def write(_message: Mapping[str, Any]) -> None:
+        return
+
+    await server.handle({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "Claude Code"}}}, write)
+    yield made, answers
+    shutil.rmtree(run_dir)
+
+
+async def _nothing() -> tuple[str, bool]:
+    return "", False
+
+
+async def _status(of: Path) -> dict[str, Any]:
+    """what the connector says of itself, asked as a person's command does."""
+    [door] = of.glob("*.sock")
+    return await ask(door, "status")
+
+
+@pytest.mark.parametrize("breaks", ["the look at the session", "the connection"])
+async def test_a_part_that_fails_is_shown_and_started_again_and_the_claim_is_ended_all_the_same(
+    whole: tuple[beside.Beside, Answers], monkeypatch: pytest.MonkeyPatch, breaks: str
+) -> None:
+    made, answers = whole
+    broken = {"now": True}
+    if breaks == "the connection":
+        answers.says["/v1/claim"] = lambda _body: {} if broken["now"] else answers.usual("/v1/claim")
+    else:
+        looks = Session.look
+
+        def look(self: Session, *, step: bool = False) -> bool:
+            if broken["now"]:
+                raise KeyError("what nobody thought of")
+            return looks(self, step=step)
+
+        monkeypatch.setattr(Session, "look", look)
+    ends = asyncio.Event()
+    serving = asyncio.create_task(_until(ends))
+    running = asyncio.create_task(made.run(serving))
+    door = run_folder()
+    async with asyncio.timeout(10):
+        while not list(door.glob("*.sock")) or "KeyError" not in (said := await _status(door))["says"]:
+            await asyncio.sleep(0.05)
+        assert said["link"] == "failed" and "does not work as it should" in said["says"]
+        broken["now"] = False
+        while not answers.sent("/v1/me/holding"):  # it is the agent now
+            await asyncio.sleep(0.05)
+        ends.set()
+        await running
+    assert answers.sent("/v1/claim/end") == [{}]
+
+
+async def _until(ends: asyncio.Event) -> None:
+    await ends.wait()
+
+
 async def test_an_answer_settles_what_was_asked(run: Run) -> None:
     async def body(one: Beside) -> None:
         question = one.at.comes("why?")
@@ -233,6 +500,28 @@ async def test_a_session_that_was_taken_over_stops_and_says_so(run: Run) -> None
         assert one.at.session.wake() is None
         said, failed = await one.tools.call("send", {"to": "a/b", "kind": "message", "text": "x"})
         assert failed and "another session took over" in said
+
+    await run(body)
+
+
+async def test_a_claim_that_ran_out_is_made_again_though_the_service_is_not_there_at_first(run: Run) -> None:
+    """as when a machine wakes up before its network does."""
+
+    async def body(one: Beside) -> None:
+        tries = 0
+
+        def claim(_body: Any) -> Any:
+            nonlocal tries
+            tries += 1
+            one.answers.closes.clear()
+            if tries == 1:
+                raise httpx.ConnectError("no network yet")
+            return one.answers.usual("/v1/claim")
+
+        one.answers.says["/v1/claim"] = claim
+        one.answers.closes.set()
+        await one.until(lambda: tries == 2)
+        await one.until(lambda: one.link.sentence() == "connected as ann/builder" and one.link.service.claim == 4)
 
     await run(body)
 

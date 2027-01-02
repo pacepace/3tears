@@ -3,7 +3,7 @@
 - :class:`MessageDirectory` -- the commands, each refused to whoever is not in charge, each all or nothing
 - :class:`Messenger` -- sending, answering and closing, each checked and each refusal recorded
 - :class:`MessageControl` -- what people in charge do: pause, let go on, stop, retire, hand on
-- :func:`upkeep_dispatch` -- what the service does by itself: time limits, and telling who waits
+- :func:`looking_after` with :func:`upkeep_dispatch` -- what the service does by itself: time limits, and telling who waits
 - :class:`MessageRights` -- who may send, take, answer and approve; what the request broker asks
 - :class:`DirectoryTables` -- the collections they read and write
 - :class:`AgentKeys` -- how an agent proves who it is: a one-time code, a key of its own, a ten-minute token
@@ -43,7 +43,6 @@ from threetears.messaging.model import (
     TurnOpener,
 )
 from threetears.messaging.permissions import (
-    MESSAGE_CATALOG,
     MESSAGE_NAMESPACE_TYPE,
     MessageAction,
     MessageRole,
@@ -52,12 +51,10 @@ from threetears.messaging.permissions import (
 )
 from threetears.messaging.person_keys import PersonKey, PersonKeys
 from threetears.messaging.rights import MessageRights, inbox_address
-from threetears.messaging.upkeep import UPKEEP_JOB, ensure_upkeep, upkeep_dispatch
+from threetears.messaging.upkeep import looking_after, upkeep_dispatch
 
 __all__ = [
-    "MESSAGE_CATALOG",
     "MESSAGE_NAMESPACE_TYPE",
-    "UPKEEP_JOB",
     "Agent",
     "AgentClaims",
     "AgentKeys",
@@ -92,8 +89,8 @@ __all__ = [
     "TurnEnd",
     "TurnOpener",
     "ensure_message_roles",
-    "ensure_upkeep",
     "inbox_address",
+    "looking_after",
     "register_messaging",
     "stored_name",
     "until_refused",

@@ -42,7 +42,7 @@ from threetears.core.collections.epoch_change import (
     walk_by_count,
 )
 from threetears.core.exceptions import GenerationUnavailableError
-from threetears.core.collections.registry import CollectionRegistry
+from threetears.core.collections.registry import OWED_FILE_WAIT, CollectionRegistry
 from threetears.observe import contain, get_logger
 
 from threetears.epoch.generation_tick import (
@@ -88,12 +88,26 @@ def _reader_closed(reader: object) -> bool:
     return getattr(reader, "closed", False) is True
 
 
+#: why a table can be behind and be brought up to date with no restart, whether or not a keeper restores a lost log: the
+#: next pass reads the record again, or the table's owner or writer puts the file there
+_ENDS_BY_ITSELF: Final[frozenset[str]] = frozenset({"record_unreadable", OWED_FILE_WAIT, "restored"})
+
+
 @runtime_checkable
 class _TellsOpen(Protocol):
     """a watcher that says whether a table's watch could be pushed a value now: a quiet table's is pushed none."""
 
     def watch_open(self, table_name: str) -> bool:
         """whether NATS took the consumer of the table's running watch."""
+        ...
+
+
+@runtime_checkable
+class _TellsConsumerChange(Protocol):
+    """a watcher that says when a watch of it lost its consumer or has one again: the log may be gone, or another one."""
+
+    def tell_consumer_change(self, tell: Callable[[], None]) -> Callable[[], None]:
+        """call ``tell`` each time, until what this returns is called."""
         ...
 
 
@@ -278,6 +292,9 @@ class TableFollower:
         self._restart_delay = restart_delay
         self._max_restart_delay = max_restart_delay
         self._stop_timeout = stop_timeout
+        # whether the last pass found no change log, or one that lost what it held
+        self._log_lost = False
+        self._not_told: Callable[[], None] | None = None
         self._health = {table: WatchHealth() for table in self._tables}
         self._source = reader
         self._reader = _ObservedWatcher(reader, self._health)
@@ -286,6 +303,8 @@ class TableFollower:
         self._attempts: Mapping[str, int] = MappingProxyType({})
         # set when a watch fails, so that the pass that proves it again does not wait out the quiet interval
         self._unproven = asyncio.Event()
+        # set when a watch lost its consumer or has one again, so that a pass looks at the log at once
+        self._consumer_changed = asyncio.Event()
         # table -> what this follower registered with the registry, withdrawn by stop(); replaced whole
         self._watching_by_table: Mapping[str, Callable[[], bool]] = MappingProxyType({})
 
@@ -359,6 +378,28 @@ class TableFollower:
         """
         return self.running and all(h.healthy for h in self._health.values())
 
+    @property
+    def needs_restart(self) -> str | None:
+        """why only a restart of this process brings it up to date, where nothing restores a lost change log.
+
+        The change log was lost, or a table is behind for a reason that no later pass ends. What was missed cannot be
+        named then, and the tables go on being served as they are held. A process whose stale rows are a danger, such
+        as who may do what, ends when this says so and is started again: it holds nothing then, and follows from the
+        log's head. In a deployment whose log keeper restores the log, most of these end without a restart.
+
+        :return: the reason, or ``None``
+        :rtype: str | None
+        """
+        if not self.running:
+            return None
+        if self._log_lost:
+            return "the change log was lost, and with it whatever was not heard of"
+        for table in self._tables:
+            reason = self._registry.behind_reason(table)
+            if reason is not None and reason not in _ENDS_BY_ITSELF:
+                return f"behind on {table}: {reason}"
+        return None
+
     def start(self) -> None:
         """follow every table on the registry now and start its watch; a no-op while running.
 
@@ -385,6 +426,14 @@ class TableFollower:
         for table in self._tables:
             self._registry.follow_generation(table)
             self._registry.watched_by(table, self._watching_by_table[table])
+        if isinstance(self._source, _TellsConsumerChange):
+            self._not_told = self._source.tell_consumer_change(self._look_again)
+        if not (isinstance(self._source, QuietReader) and isinstance(self._source, _TellsOpen)):
+            log.info(
+                "the follower's reader cannot say how far the change log goes or whether its watches are open, so a table "
+                "counts as followed only once a write of it was pushed",
+                extra={"extra_data": {"tables": self._tables, "reader": type(self._source).__name__}},
+            )
         # one quiet pass for every table, where the reader can read the log's head
         quiet = (
             [asyncio.create_task(self._run_quiet_passes(self._source), name="generation-quiet-pass")]
@@ -407,6 +456,9 @@ class TableFollower:
         :rtype: None
         """
         tasks, self._tasks = self._tasks, []
+        if self._not_told is not None:
+            self._not_told()
+            self._not_told = None
         watching_by_table, self._watching_by_table = self._watching_by_table, MappingProxyType({})
         for table, watching in watching_by_table.items():
             self._registry.not_watched_by(table, watching)
@@ -424,6 +476,15 @@ class TableFollower:
                         }
                     },
                 )
+
+    def _look_again(self) -> None:
+        """have a pass look at the log now, whatever it waits for.
+
+        :return: nothing
+        :rtype: None
+        """
+        self._unproven.set()
+        self._consumer_changed.set()
 
     def _delay_after(self, failures: int) -> float:
         """the wait before the next attempt, after ``failures`` failures in a row.
@@ -490,6 +551,8 @@ class TableFollower:
         retention with it, so the next one follows the log's declared retention. While a table is not proven followed
         (:attr:`healthy`: the log could not be read, is not there yet, or a watch failed), the next pass runs after the
         wait of a failed watch instead, doubled up to its longest: never a tight retry, and never an interval of hours.
+        So it does while the log is lost, and a pass runs at once when a watch loses its consumer and when it has one again:
+        a log that was lost pushes nothing that would say so.
         Nothing is buffered: each pass reads the log and judges every table there and then.
 
         Why at once (owner's ruling 2026-12-16; cobalt dev: a fresh hub answered the access-shape prewarm 503 for
@@ -513,29 +576,36 @@ class TableFollower:
         unproven = 0
         while True:
             self._unproven.clear()
+            self._consumer_changed.clear()
             beside = self._attempts
+            found = True
             try:
                 done = await quiet_marks_tick(self._registry, reader, self._tables)
-                interval = done.interval
+                interval, found = done.interval, done.log_found
+                self._log_lost = not found
                 self._judged(beside, done.behind)
             except asyncio.CancelledError:
                 raise
             # prawduct:allow prawduct/broad-except -- a failed pass is run again; stopping would leave quiet tables to age out
             except Exception as exc:  # noqa: BLE001
+                found = False
                 contain(
                     exc,
                     log=log,
                     what="a quiet pass failed; tables it did not sight stay unstamped until the next one",
                     level="error",
                 )
-            if all(health.healthy for health in self._health.values()):
+            if found and all(health.healthy for health in self._health.values()):
                 unproven = 0
                 # NOSILENT: the time simply passed, and the next pass is due
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._unproven.wait(), interval.total_seconds())
-            if not all(health.healthy for health in self._health.values()):
+            if not found or not all(health.healthy for health in self._health.values()):
                 unproven += 1
-                await asyncio.sleep(min(self._delay_after(unproven), interval.total_seconds()))
+                # NOSILENT: the time simply passed, and the next pass is due
+                with contextlib.suppress(TimeoutError):
+                    delay = min(self._delay_after(unproven), interval.total_seconds())
+                    await asyncio.wait_for(self._consumer_changed.wait(), delay)
 
     def _judged(self, beside: Mapping[str, int], behind: Sequence[str]) -> None:
         """note the tables a pass judged: each whose mark it found or took, and whose watch ran from before it to now
@@ -552,9 +622,10 @@ class TableFollower:
         for table, attempt in beside.items():
             if self._attempts.get(table) != attempt or table in behind or marks.recorded(table) is None:
                 continue
-            if not (isinstance(self._source, _TellsOpen) and self._source.watch_open(table)):
-                continue
             health = self._health[table]
+            if not (isinstance(self._source, _TellsOpen) and self._source.watch_open(table)):
+                health.judged = False
+                continue
             health.judged, health.consecutive_failures = True, 0
 
 

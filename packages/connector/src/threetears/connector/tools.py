@@ -444,7 +444,8 @@ class Tools:
                 f"Nothing was sent: the answer has {len(text)} characters, and {self._link.max_text} is the most. Answer shorter,"
                 " or say where the rest can be read."
             )
-        body = {"text": text, "handover": item.body.get("handover")}
+        number = item.handover  # it may come again with another while this is sent
+        body = {"text": text, "handover": number}
         path = f"/v1/messages/{item.message_id}/answer"
         kept = False
         try:
@@ -454,13 +455,15 @@ class Tools:
                     f"It was not understood as one of the answers {who} can use. Answer {item.id} again, with just that."
                 )
         except NotReached:
-            self._session.spool.tells(Outgoing(path, body, item=item.id, what=text))
+            self._session.spool.tells(Outgoing(path, body | {"handover": item.handover}, item=item.id, what=text))
             kept = True
         except Refused as refused:
-            if refused.code in ("old_handover", "already_answered", "closed", "not_found"):
-                self._session.dropped(item.id)
+            if refused.code == "old_handover":
+                self._session.spool.refused(item.id, number)
+            elif refused.code in ("already_answered", "closed", "not_found"):
+                item.settle()
             raise
-        item.open, item.state = False, State.DONE
+        item.settle()
         if kept:
             return (
                 f"Not known yet: the service cannot be reached. Your answer to {who} is kept on this machine and sent once it can"
@@ -475,8 +478,8 @@ class Tools:
         if not item.open:
             raise ConnectorError(f"Nothing was sent: {item.id} needs no answer any more.")
         path = f"/v1/messages/{item.message_id}/progress"
-        await self._link.service.call("POST", path, {"text": text, "handover": item.body.get("handover")})
-        item.noted = True
+        await self._link.service.call("POST", path, {"text": text, "handover": item.handover})
+        item.note()
         return f"{who} is told. The question {item.id} stays open: answer it with the answer tool when you are done."
 
     # ---- taking back, ending
@@ -519,7 +522,7 @@ class Tools:
         spool.talks = {name: each for name, each in spool.talks.items() if each[0] != conversation_id}
         for one in spool.items.values():
             if one.body.get("conversation_id") == conversation_id and one.open:
-                one.open, one.state = False, State.DONE
+                one.settle()
         return "The conversation is ended, and the other side is told once. What was open in it is closed."
 
     def _whole(self, called: str) -> str:

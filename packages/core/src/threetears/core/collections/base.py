@@ -7039,8 +7039,16 @@ class BaseCollection(ABC, Generic[EntityT]):
         if ours is None or kv is None:
             return 0
         key = self._l2_access_key(entity_id)
+        # the base's own answers None for every row, which here would read as superseded and lose the swap
+        reads_in_transaction = (
+            type(self).fetch_from_store_in_transaction is not BaseCollection.fetch_from_store_in_transaction
+        )
         for _ in range(_EARLIER_LIFE_ATTEMPTS):
-            stored = await self.fetch_from_store(entity_id)
+            if conn is not None and reads_in_transaction:
+                # what stands in the way may be this transaction's own, which no other connection sees
+                stored = await self.fetch_from_store_in_transaction(entity_id, conn=conn)
+            else:
+                stored = await self.fetch_from_store(entity_id)
             theirs = None if stored is None else l2_order_of(stored)
             if stored is None or theirs is None or theirs < ours or theirs.epoch != ours.epoch:
                 return 0

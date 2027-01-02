@@ -6,6 +6,7 @@ Two agents, Ann's and Bob's, may message each other. A clock that only the test 
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -29,7 +30,6 @@ from threetears.conversations.requests import (
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.messaging import (
-    UPKEEP_JOB,
     Agent,
     DirectoryRefused,
     DirectoryTables,
@@ -47,11 +47,11 @@ from threetears.messaging import (
     Turn,
     TurnEnd,
     TurnOpener,
-    ensure_upkeep,
     inbox_address,
+    looking_after,
     upkeep_dispatch,
 )
-from threetears.scheduled_jobs import JobFireCollection, JobTrigger, ScheduledJobCollection, scheduled_tick_job
+from threetears.scheduled_jobs import JobFireCollection, JobTrigger, ScheduledJobCollection
 
 from .office import APPROVAL, Office, refused, speaker_of
 from .world import World, directory_on
@@ -729,17 +729,19 @@ async def test_the_upkeep_runs_as_a_job_and_tells_who_waits_why(world: World) ->
     config = DefaultCoreConfig(collection_flush="ALWAYS", collection_flush_tables="")
     jobs = ScheduledJobCollection(registry=registry, config=config, nats_client=None)
     fires = JobFireCollection(registry=registry, config=config, nats_client=None)
-    for _ in range(2):
-        await ensure_upkeep(jobs)
-    assert len((await jobs.list_jobs(limit=10)).jobs) == 1
-
     await talk.claim(talk.taker)
     had = await talk.say(talk.mine, "0", QUESTION)
     await talk.read(talk.taker)
     waits = await talk.say(talk.mine, "1", QUESTION)
     runs_out = await talk.say(talk.mine, "2", QUESTION, expires_at=talk.now + _MINUTE)
     talk.now += 12 * _MINUTE
-    await scheduled_tick_job(jobs, fires, {UPKEEP_JOB: upkeep_dispatch(talk.messenger)})
+    # two pods that start make one job of it, and the run that is due is one run
+    for _ in range(2):
+        async with looking_after(jobs, fires, upkeep_dispatch(talk.messenger), None, every=timedelta(minutes=5)):
+            async with asyncio.timeout(30):
+                while not await world.pool.fetchval("SELECT count(*) FROM job_fires WHERE status <> 'dispatching'"):
+                    await asyncio.sleep(0.02)
+    assert len((await jobs.list_jobs(limit=10)).jobs) == 1
     assert [dict(row) for row in await world.pool.fetch("SELECT status, error FROM job_fires")] == [
         {"status": "succeeded", "error": None}
     ]
@@ -751,7 +753,7 @@ async def test_the_upkeep_runs_as_a_job_and_tells_who_waits_why(world: World) ->
     again = JobTrigger(
         job_id=uuid.uuid4(),
         partition_key=uuid.uuid4(),
-        kind=UPKEEP_JOB,
+        kind="messaging.look_after",
         payload={},
         schedule_type="interval",
         fired_at=talk.now,

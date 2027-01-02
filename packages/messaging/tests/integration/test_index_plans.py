@@ -66,7 +66,7 @@ async def test_a_person_s_agents_are_read_by_their_owner(pool: asyncpg.Pool) -> 
     assert plan_uses_index(plan, "idx_message_agents_owner"), json.dumps(plan.plan)[:2500]
 
 
-_CUSTOMER = uuid.uuid4()
+_CUSTOMER = uuid.UUID("00000000-0000-4000-8000-00000000c001")
 
 
 class _Conversations:

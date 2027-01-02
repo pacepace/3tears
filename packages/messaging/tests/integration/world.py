@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import asyncpg
@@ -29,7 +30,7 @@ from threetears.messaging import (
     ensure_message_roles,
 )
 
-__all__ = ["ALL", "NONE", "FailingConnection", "HalfWay", "World", "directory_on", "open_world"]
+__all__ = ["ALL", "NONE", "FailingConnection", "HalfWay", "World", "directory_on", "new_id", "now", "open_world"]
 
 _WRITE = re.compile(r"\s*(?:/\*.*?\*/\s*)?(?:INSERT|UPDATE|DELETE|WITH)\b", re.IGNORECASE | re.DOTALL)
 
@@ -53,6 +54,24 @@ TABLES = (
     "group_members",
     "role_assignments",
 )
+
+
+def new_id() -> uuid.UUID:
+    """an id no other test has: they share one database, where a repeated one would show a test another's rows.
+
+    :return: the id
+    :rtype: uuid.UUID
+    """
+    return uuid.uuid4()  # prawduct:allow prawduct/test-scope -- tests share a database that outlives a run
+
+
+def now() -> datetime:
+    """the time by which the code under test judges what has run out.
+
+    :return: the time
+    :rtype: datetime
+    """
+    return datetime.now(UTC)  # prawduct:allow prawduct/test-scope -- the code compares it with its own real clock
 
 
 class HalfWay(Exception):
@@ -118,7 +137,7 @@ class World:
         :return: the person
         :rtype: Person
         """
-        return Person(self.admin.customer_id, uuid.uuid4())
+        return Person(self.admin.customer_id, new_id())
 
     async def inbox(self, name: str) -> Inbox:
         """the inbox of a readable name.
@@ -213,7 +232,7 @@ async def directory_on(pool: asyncpg.Pool) -> tuple[DirectoryTables, Any, AclCac
     :rtype: tuple[DirectoryTables, Any, AclCache, MessageDirectory]
     """
     registry = CollectionRegistry()
-    registry.configure(l3_pool=pool, kv_key_scope=f"messaging-{uuid.uuid4().hex[:8]}")
+    registry.configure(l3_pool=pool, kv_key_scope=f"messaging-{new_id().hex[-8:]}")
     config = DefaultCoreConfig(collection_flush="ALWAYS", collection_flush_tables="")
     tables = DirectoryTables.over(registry, config)
     roles = await ensure_message_roles(tables.roles)
@@ -230,8 +249,8 @@ async def open_world(pool: asyncpg.Pool) -> World:
     :rtype: World
     """
     tables, roles, cache, directory = await directory_on(pool)
-    customer = uuid.uuid4()
-    admin, ann, bob = (Person(customer, uuid.uuid4()) for _ in range(3))
+    customer = new_id()
+    admin, ann, bob = (Person(customer, new_id()) for _ in range(3))
     system = await directory.set_up_customer(customer, {admin.user_id: "root"})
     ann_space = await directory.add_person(ann, "ann")
     bob_space = await directory.add_person(bob, "bob")

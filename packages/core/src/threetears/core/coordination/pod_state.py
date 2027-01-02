@@ -295,6 +295,14 @@ class PodStateBucket:
         """
         return await self._state.date_created()
 
+    async def date_begun(self) -> datetime:
+        """since when the pod-state bucket has held what was written to it. Nothing here decides by it.
+
+        :return: the time
+        :rtype: datetime
+        """
+        return await self._state.date_begun()
+
     async def list_keys(self, *, prefix: str = "") -> list[str]:
         """every key under ``prefix`` in either bucket, once each (an operator's listing; nothing on a pass lists).
 

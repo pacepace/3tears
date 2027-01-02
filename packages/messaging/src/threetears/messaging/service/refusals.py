@@ -49,6 +49,7 @@ class CallRefused(PicklesWhole, Exception):
     :ivar who_can_grant: who can give what was missing, where somebody can
     :ivar retry_after: seconds after which the same call may work, or ``None`` when trying again is no use
     :ivar message_id: the message that is in the way, where one is
+    :ivar request_id: what the call is found by in this service's log, where the service is at fault
     """
 
     code: str
@@ -57,6 +58,7 @@ class CallRefused(PicklesWhole, Exception):
     who_can_grant: str | None = None
     retry_after: int | None = None
     message_id: str | None = None
+    request_id: str | None = None
 
     def body(self) -> dict[str, Any]:
         """what the caller is sent.
@@ -71,7 +73,8 @@ class CallRefused(PicklesWhole, Exception):
             "try_again": self.retry_after is not None,
             "retry_after_seconds": self.retry_after,
         }
-        return {"refusal": said if self.message_id is None else said | {"message_id": self.message_id}}
+        also = {"message_id": self.message_id, "request_id": self.request_id}
+        return {"refusal": said | {name: value for name, value in also.items() if value is not None}}
 
 
 #: the status of each refusal of a directory command, and who can grant it

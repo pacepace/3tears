@@ -812,9 +812,3 @@ packages/langgraph/src/threetears/langgraph/corrections.py:without_corrections  
 packages/langgraph/src/threetears/langgraph/__init__.py:without_corrections  # re-exported from threetears.langgraph with mark_correction, which scriob imports from there
 packages/registry/src/threetears/registry/rbac_stack.py:registry_l3_backend  # bluelabsio/14-eng-ai-bot: the hub's tools/registry_auth.py builds the spend guard's and the audit reader's L3 pools with it, beside the RBAC stack's own
 packages/registry/src/threetears/registry/rbac_stack.py:require_registry_identity  # bluelabsio/14-eng-ai-bot: the hub's tools/registry_auth.py usage_emitter_factory refuses to start without the registry's identity
-packages/messaging/src/threetears/messaging/permissions.py:MESSAGE_CATALOG  # a host merging its applications' catalogs for its role page, as it merges agent-acl's own
-packages/messaging/src/threetears/messaging/__init__.py:MESSAGE_CATALOG  # re-exported from threetears.messaging, for the caller the permissions.py entry names
-packages/messaging/src/threetears/messaging/upkeep.py:UPKEEP_JOB  # a host that has the package without the service and ticks scheduled jobs of its own, as packages/messaging/README.md shows; the service uses looking_after
-packages/messaging/src/threetears/messaging/__init__.py:UPKEEP_JOB  # re-exported from threetears.messaging, for the caller the upkeep.py entry names
-packages/messaging/src/threetears/messaging/upkeep.py:ensure_upkeep  # a host that has the package without the service and ticks scheduled jobs of its own, as packages/messaging/README.md shows; the service uses looking_after
-packages/messaging/src/threetears/messaging/__init__.py:ensure_upkeep  # re-exported from threetears.messaging, for the caller the upkeep.py entry names

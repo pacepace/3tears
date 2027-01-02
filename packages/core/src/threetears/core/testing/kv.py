@@ -104,6 +104,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, TypeVar
 
@@ -190,6 +191,16 @@ class _Refill:
     owed: bool = False
 
 
+def _utc_now() -> datetime:
+    """the clock of a fake nobody gave one.
+
+    :return: the time
+    :rtype: datetime
+    """
+    # prawduct:allow prawduct/test-scope -- code under test compares a bucket's times with its own real clock
+    return datetime.now(UTC)
+
+
 def _without_one[T](held: tuple[T, ...], gone: T) -> tuple[T, ...]:
     """``held`` without its first ``gone`` (by equality, as ``list.remove``).
 
@@ -224,6 +235,7 @@ class FakeKvBucket:
         subject_delete_marker_ttl: timedelta | None = None,
         *,
         granted_key_scope: str | None = None,
+        now: Callable[[], datetime] = _utc_now,
     ) -> None:
         """initialize empty fake bucket with zero revision counter.
 
@@ -264,6 +276,8 @@ class FakeKvBucket:
             ungranted double and was refused on the real pod, each read costing the call's deadline (2026-12-09).
             ``None`` grants every key
         :ptype granted_key_scope: str | None
+        :param now: the server's clock, by which the bucket is made and its first message dated
+        :ptype now: Callable[[], datetime]
         :return: None
         :rtype: None
         :raises ValueError: when ``subject_delete_marker_ttl`` is under one second, as the real declaration refuses;
@@ -275,6 +289,7 @@ class FakeKvBucket:
         ):
             raise ValueError(f"granted_key_scope must be one literal subject token, got {granted_key_scope!r}")
         self._granted_key_scope = granted_key_scope
+        self._now = now
         # every key or prefix the grant refused, in order: read-only, replaced whole
         self._refused_keys: tuple[str, ...] = ()
         self._marker_ttl = subject_delete_marker_ttl
@@ -302,7 +317,10 @@ class FakeKvBucket:
         # ``marker_ttl``), by key; a marker absent here lives as long as the bucket.
         self._marker_expiry: Mapping[str, timedelta] = hashed_map()
         self._revision = 0
-        self._date_created = datetime.now(UTC)
+        self._date_created = self._now()
+        # when what it holds began: as it was made, unless it was emptied since (:meth:`empty_as_it_was`), and then
+        # with its next message; None until that one
+        self._date_begun: datetime | None = self._date_created
         # set by vanish(): the stream is gone until the next operation recreates it.
         self._vanished = False
         # set by become_unreachable(): every operation raises it until become_reachable().
@@ -388,7 +406,7 @@ class FakeKvBucket:
             )
         if self._vanished:
             self._vanished = False
-            self._date_created = datetime.now(UTC)
+            self._date_created = self._date_begun = self._now()
             self._revision = 0
             self._markers = hashed_map()
             self._marker_expiry = hashed_map()
@@ -444,6 +462,7 @@ class FakeKvBucket:
         if self._marker_ttl is None:
             return
         self._revision += 1
+        self._date_begun = self._date_begun or self._now()
         size = len(f"$KV.{self._bucket_name}.{key}") + len(_MAX_AGE_MARKER_HEADERS) + _STORED_MESSAGE_OVERHEAD
         self._stored_bytes += size
         self._sizes = with_entry(self._sizes, key, size)
@@ -480,6 +499,7 @@ class FakeKvBucket:
         expires_at = self._expiry(ttl)
         self._store_size(key, len(value))
         self._revision += 1
+        self._date_begun = self._date_begun or self._now()
         self._entries = with_entry(
             self._entries, key, _Entry(value=value, revision=self._revision, expires_at=expires_at)
         )
@@ -504,6 +524,7 @@ class FakeKvBucket:
         expires_at = self._expiry(ttl)
         self._store_size(key, len(_DELETE_MARKER_HEADERS))
         self._revision += 1
+        self._date_begun = self._date_begun or self._now()
         self._markers = with_entry(self._markers, key, self._revision)
         if expires_at is None:
             self._marker_expiry = without_entry(self._marker_expiry, key)
@@ -634,6 +655,7 @@ class FakeKvBucket:
         retry: timedelta = DEFAULT_KEY_WATCH_RETRY,
         token_wildcards: bool = False,
         on_open: Callable[[], None] | None = None,
+        on_gone: Callable[[], None] | None = None,
     ) -> AsyncGenerator[KvKeyUpdate]:
         """the key's latest message, then every later write or delete of it, until iteration stops.
 
@@ -649,6 +671,8 @@ class FakeKvBucket:
         :ptype retry: timedelta
         :param on_open: called once the watch is registered
         :ptype on_open: Callable[[], None] | None
+        :param on_gone: called once it is not any more
+        :ptype on_gone: Callable[[], None] | None
         :return: the key's messages, in order
         :rtype: AsyncGenerator[KvKeyUpdate]
         :raises ValueError: when ``key`` is empty or not literal, as the real watch refuses it
@@ -894,6 +918,16 @@ class FakeKvBucket:
         await self._arrive()
         return self._date_created
 
+    async def date_begun(self) -> datetime:
+        """since when this bucket has held what was written to it: :meth:`date_created`, unless it was emptied since
+        (:meth:`empty_as_it_was`); then the time of its first message after that, and now while there is none.
+
+        :return: timezone-aware UTC time
+        :rtype: datetime
+        """
+        await self._arrive()
+        return self._date_begun or self._now()
+
     def keys(self) -> tuple[str, ...]:
         """every live key in the bucket, for a test asserting on what was stored.
 
@@ -942,10 +976,21 @@ class FakeKvBucket:
         self._marker_expiry = hashed_map()
         self._sizes = hashed_map()
         self._stored_bytes = 0
-        self._date_created = date_created if date_created is not None else datetime.now(UTC)
+        self._date_created = date_created if date_created is not None else self._now()
+        self._date_begun = self._date_created
         self._vanished = False
         # the revision is the stream sequence, and a recreated stream starts it again.
         self._revision = 0
+
+    def empty_as_it_was(self) -> None:
+        """empty the bucket and restart its revisions under the creation time it has, as a memory bucket is once every
+        server of its cluster restarted with its disk kept: only :meth:`date_begun` tells.
+
+        :return: None
+        :rtype: None
+        """
+        self.wipe(date_created=self._date_created)
+        self._date_begun = None
 
     def vanish(self) -> None:
         """lose the bucket the way a broker restart does, leaving it absent until next used.
@@ -1364,6 +1409,10 @@ class FakeChangeLog:
         """
         self._bucket = bucket
         self._present = False
+        #: whether a declare found a record in it and labelled it, and whether it was emptied since
+        #: (:meth:`empty_as_it_was`)
+        self._labelled = False
+        self._emptied = False
         self._incarnation = ""
         self._continues: tuple[str, int | None] | None = None
         self._restoring: str | None = None
@@ -1394,7 +1443,12 @@ class FakeChangeLog:
         self._bytes = 0
         #: both read-only snapshots, replaced whole
         self._seen_ids: Mapping[str, int] = frozen()
-        self._watchers: Mapping[str, tuple[asyncio.Queue[KvKeyUpdate], ...]] = frozen()
+        self._watchers: Mapping[str, tuple[asyncio.Queue[KvKeyUpdate | None], ...]] = frozen()
+        #: set, and replaced, when every watch loses its consumer (:meth:`lose_consumers`)
+        self._consumers_lost = asyncio.Event()
+        #: a test clears it to have the server refuse every new consumer, which a watch never raises for
+        self.takes_consumers = asyncio.Event()
+        self.takes_consumers.set()
         self.unreachable: Exception | None = None
         #: a test sets it to fail appends: called with each msg_id, it returns the error to raise, or None
         self.refuse_append: Callable[[str], Exception | None] | None = None
@@ -1437,12 +1491,13 @@ class FakeChangeLog:
         continues: tuple[str, int | None] | None = None,
         restoring: str | None = None,
         anchor: tuple[str, bytes] | None = None,
-        storage: str = "memory",
     ) -> ChangeLogState:
         """create the log when absent, and say what it holds; a live log is kept as it is.
 
         With ``anchor`` the log is created open only to the anchor's key, the anchor appended, then the log opened to
         every key, as the real log does; a live log still open only to that key is finished the same way.
+
+        A log emptied under its old settings is begun again under another incarnation, keeping what was appended since.
 
         :param max_age: how long a record is kept; recorded
         :ptype max_age: timedelta
@@ -1460,12 +1515,16 @@ class FakeChangeLog:
         :ptype restoring: str | None
         :param anchor: the log's first record, ``(key, value)``; ``None`` opens it to every key at once
         :ptype anchor: tuple[str, bytes] | None
-        :param storage: ignored by the fake
-        :ptype storage: str
         :return: what it holds
         :rtype: ChangeLogState
         """
         self._reachable()
+        if self._emptied:
+            self._open_to = None if anchor is None else anchor[0]
+            self._continues = continues
+            self._restoring = restoring
+            self._incarnation = incarnation or f"{self._incarnation}-again"
+            self._emptied = self._labelled = False
         if not self._present:
             self._open_to = None if anchor is None else anchor[0]
             self._present = True
@@ -1483,6 +1542,7 @@ class FakeChangeLog:
             self._bytes = 0
             self._seen_ids = frozen()
             self._next_seq = first_seq or 1
+            self._labelled = False
         if anchor is not None and self._open_to is not None:
             key, value = anchor
             if await self.last(key) is None:
@@ -1490,18 +1550,19 @@ class FakeChangeLog:
             if self.refuse_open is not None:
                 raise self.refuse_open
             self._open_to = None
+        self._labelled = self._labelled or self._next_seq > 1
         state = await self.state()
         assert state is not None
         return state
 
     async def state(self) -> ChangeLogState | None:
-        """what the log holds, or ``None`` when absent.
+        """what the log holds, or ``None`` when absent, or emptied under its old settings and not declared since.
 
         :return: the state
         :rtype: ChangeLogState | None
         """
         self._reachable()
-        if not self._present:
+        if not self._present or self._emptied:
             return None
         first = self._entries[0].seq if self._entries else self._next_seq
         return ChangeLogState(
@@ -1514,6 +1575,7 @@ class FakeChangeLog:
             covered_from=None if self._continues is None else self._continues[1],
             max_age=self._max_age,
             restoring=self._restoring,
+            tells_its_loss=self._labelled,
             cleanup_floor=self._floor[1] if self._floor is not None and self._floor[0] == self._incarnation else None,
             open_to_writers=self._open_to is None,
             keeps_records=self._keeps,
@@ -1917,18 +1979,52 @@ class FakeChangeLog:
         if not self._present:
             raise KvBucketNotFoundError(f"change log {self._bucket} is absent", bucket=self._bucket)
 
-    async def watch(self, key: str, *, on_open: Callable[[], None] | None = None) -> AsyncGenerator[KvKeyUpdate]:
+    async def watch(
+        self,
+        key: str,
+        *,
+        on_open: Callable[[], None] | None = None,
+        on_gone: Callable[[], None] | None = None,
+    ) -> AsyncGenerator[KvKeyUpdate]:
         """the newest record under ``key``, then every later one.
 
         :param key: the key
         :ptype key: str
         :param on_open: called once the watch is registered
         :ptype on_open: Callable[[], None] | None
+        :param on_gone: called once it is not any more
+        :ptype on_gone: Callable[[], None] | None
         :return: the records as key updates
         :rtype: AsyncGenerator[KvKeyUpdate]
         """
         self._granted(key)
-        queue: asyncio.Queue[KvKeyUpdate] = asyncio.Queue()
+        last: KvKeyUpdate | None = None
+        while True:
+            lost = self._consumers_lost
+            async with aclosing(self._one_consumer(key, lost, on_open, on_gone)) as updates:
+                async for update in updates:
+                    if update != last:
+                        last = update
+                        yield update
+
+    async def _one_consumer(
+        self, key: str, lost: asyncio.Event, on_open: Callable[[], None] | None, on_gone: Callable[[], None] | None
+    ) -> AsyncGenerator[KvKeyUpdate]:
+        """what one consumer of a watch delivers, until ``lost``: the newest record under ``key``, then later ones.
+
+        :param key: the key
+        :ptype key: str
+        :param lost: set when the consumer is lost
+        :ptype lost: asyncio.Event
+        :param on_open: called once it is registered
+        :ptype on_open: Callable[[], None] | None
+        :param on_gone: called once it is not any more
+        :ptype on_gone: Callable[[], None] | None
+        :return: the records as key updates
+        :rtype: AsyncGenerator[KvKeyUpdate]
+        """
+        await self.takes_consumers.wait()
+        queue: asyncio.Queue[KvKeyUpdate | None] = asyncio.Queue()
         self._watchers = with_entry(self._watchers, key, (*self._watchers.get(key, ()), queue))
         try:
             if on_open is not None:
@@ -1936,10 +2032,23 @@ class FakeChangeLog:
             latest = await self.last(key) if self._present else None
             if latest is not None:
                 yield KvKeyUpdate(key=key, value=latest.value, revision=latest.seq)
-            while True:
-                yield await queue.get()
+            while not lost.is_set():
+                update = await queue.get()
+                if update is not None:
+                    yield update
         finally:
+            if on_gone is not None:
+                on_gone()
             self._watchers = with_entry(self._watchers, key, _without_one(self._watchers[key], queue))
+
+    def lose_consumers(self) -> None:
+        """end every watch's consumer, as a restart of the servers does: each watch makes another, which is handed the
+        key's newest record again. A record appended in between is not missed; that the log is empty is not told."""
+        self._consumers_lost.set()
+        self._consumers_lost = asyncio.Event()
+        for queues in self._watchers.values():
+            for queue in queues:
+                queue.put_nowait(None)
 
     def age_out(self, upto: int) -> None:
         """drop every record up to and including sequence ``upto``, oldest first, as retention does; a kept record
@@ -1959,9 +2068,21 @@ class FakeChangeLog:
     def vanish(self) -> None:
         """take the log away, as a broker restart on memory storage does."""
         self._present = False
+        self._labelled = self._emptied = False
         self._entries = []
         self._kept = frozenset()
         self._bytes = 0
+
+    def empty_as_it_was(self) -> None:
+        """empty the log and number from one again under the settings and the incarnation it had, as a memory stream is
+        once every server of its cluster restarted. Whether it is known for lost is the label's to say, as on the real
+        one: a log no declare labelled goes on as if nothing had happened."""
+        self._entries = []
+        self._kept = frozenset()
+        self._bytes = 0
+        self._next_seq = 1
+        self._seen_ids = frozen()
+        self._emptied = self._labelled
 
 
 # parity-with: threetears.nats.capabilities.SubscriptionHandle
@@ -2040,7 +2161,12 @@ class FakeNatsClient:
     """
 
     def __init__(
-        self, *, bucket_age: timedelta | None = None, declared_buckets: Iterable[str] = (), namespace: str = "test"
+        self,
+        *,
+        bucket_age: timedelta | None = None,
+        declared_buckets: Iterable[str] = (),
+        namespace: str = "test",
+        now: Callable[[], datetime] = _utc_now,
     ) -> None:
         """initialize with a bucket registry holding only what a declarer already created.
 
@@ -2069,6 +2195,8 @@ class FakeNatsClient:
         :param namespace: what :attr:`namespace` answers, as the real client answers the namespace it
             connected with; bucket names here are never prefixed with it
         :ptype namespace: str
+        :param now: the clock of every bucket this client makes
+        :ptype now: Callable[[], datetime]
         :return: None
         :rtype: None
         :raises ValueError: when ``bucket_age`` is negative
@@ -2076,6 +2204,7 @@ class FakeNatsClient:
         if bucket_age is not None and bucket_age < timedelta(0):
             raise ValueError(f"FakeNatsClient bucket_age must not be negative, got {bucket_age}")
         self._bucket_age = bucket_age
+        self._now = now
         # every map and set below is a read-only snapshot replaced whole
         # declared by ANOTHER identity: this client only binds them, so it never recreates one
         self._buckets: Mapping[str, FakeKvBucket] = frozen(
@@ -2714,9 +2843,10 @@ class FakeNatsClient:
             may_create=may_create,
             max_bytes=max_bytes,
             subject_delete_marker_ttl=subject_delete_marker_ttl,
+            now=self._now,
         )
         if self._bucket_age is not None:
             # `wipe` is how a creation time is placed, and on a bucket with no entries it
             # removes nothing -- so this ages the bucket without pretending anything was lost.
-            bucket.wipe(date_created=datetime.now(UTC) - self._bucket_age)
+            bucket.wipe(date_created=self._now() - self._bucket_age)
         return bucket

@@ -131,6 +131,34 @@ async def test_a_second_anchor_is_written_after_a_quiet_pass_interval() -> None:
     assert [record.table for record in await _records(source)].count(_ANCHOR) == 2
 
 
+async def test_a_log_with_no_label_gets_one_so_that_the_next_pass_sees_it_come_back_empty() -> None:
+    """a log from before there were labels. Its writers label nothing where a keeper runs, so the keeper alone can: a log
+    back empty under its old settings is else taken for the one it was, and never restored."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus, restored_from_l3=True)
+    incarnation = await source.start_log()
+    for _ in range(3):
+        await source.advance_with_change(_TABLE, [ChangedRow(ids=["CA", "r1", "ann"])], tenant="rpt")
+    state = await source.log_state()
+    assert state is not None and not state.tells_its_loss
+    now = datetime.now(UTC)
+    pool = _Pool(incarnation, now, [{"log_incarnation": incarnation, "seq": 3, "at": now, "id": 1}])
+    keeper = _keeper(pool, source)
+
+    done = await keeper.run_pass()
+
+    state = await source.log_state()
+    assert done.restored is None and state is not None and state.tells_its_loss
+    assert state.incarnation == incarnation, "only the label is new"
+
+    bus.change_log(EPOCH_CHANGES_BUCKET).empty_as_it_was()
+    done = await keeper.run_pass()
+
+    assert done.restored is not None, done
+    state = await source.log_state()
+    assert state is not None and state.incarnation != incarnation
+
+
 async def test_a_reset_rolling_up_the_oldest_record_leaves_a_quiet_follower_complete() -> None:
     """The central case. Flips if, once a reset's rollup removes the table that held the log's oldest record, the log's
     first sequence moves past the oldest anchor, so a quiet follower of another table is walked ``aged_out`` (a false

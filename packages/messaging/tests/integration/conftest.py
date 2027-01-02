@@ -6,7 +6,6 @@ YugabyteDB) is built once.
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -21,7 +20,7 @@ from threetears.core.data.migrations import MigrationRunner
 from threetears.messaging import register_messaging
 from threetears.scheduled_jobs import register as register_scheduled_jobs
 
-from .world import FailingConnection, World, open_world
+from .world import FailingConnection, World, new_id, open_world
 
 __all__ = ["directory_schema", "pool", "world"]
 
@@ -42,7 +41,7 @@ class _Store:
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
 async def directory_schema(db_container: str) -> AsyncIterator[str]:
     """a schema holding the access tables and the directory's, dropped after the module."""
-    schema = f"messaging_{uuid.uuid4().hex[:12]}"
+    schema = f"messaging_{new_id().hex[-12:]}"
     conn = await asyncpg.connect(db_container)
     try:
         await conn.execute(f'CREATE SCHEMA "{schema}"')

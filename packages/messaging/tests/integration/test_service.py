@@ -209,6 +209,8 @@ async def test_a_stream_closes_when_its_claim_is_taken_over_or_its_key_revoked(s
         closed = (await event(first, "closed", within=5))["refusal"]
         assert (closed["code"], closed["try_again"]) == ("claim_lost", False)
         assert [each async for each in first] == []
+    (over,) = [line for line in service.said().splitlines() if "stream closed" in line and agent.id in line]
+    assert "claim_lost" in over
     async with agent.stream() as second:
         await event(second, "hello")
         await owner.does("POST", f"/v1/agents/{agent.id}/revoke", {})
@@ -271,7 +273,11 @@ async def test_it_is_ready_and_its_logs_hold_no_secret(service: Service) -> None
     await asks.call(
         "POST", "/v1/messages", {"from": asks.name, "to": helps.name, "text": "x", "kind": "the wrong words"}
     )
+    found = await asks.pod.call("POST", "/v1/claim/renew", asks.headers | {"x-correlation-id": "the-call-i-made"}, [])
+    assert found.headers["x-correlation-id"] == "the-call-i-made"
     logged = service.said()
     assert "a call was refused" in logged
+    (line,) = [line for line in logged.splitlines() if "the-call-i-made" in line and "a call was refused" in line]
+    assert asks.id in line and f"{service.customer}" in line
     for secret in ("the words of a message", "the wrong words", "a secret", SECRET, asks.token, "eyJ"):
         assert secret not in logged, secret

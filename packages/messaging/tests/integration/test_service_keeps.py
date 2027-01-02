@@ -7,6 +7,7 @@ all of them restart.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -15,6 +16,7 @@ from typing import Any
 from uuid import uuid4
 
 import asyncpg
+import httpx
 import nats
 import pytest
 import pytest_asyncio
@@ -33,8 +35,8 @@ async def service(
     """two pods that look after things every second."""
     async with running_service(db_container, nats_container, tmp_path_factory.mktemp("keeps")) as running:
         running.environ["THREETEARS_MESSAGING_UPKEEP_SECONDS"] = "1"
-        await running.start()
-        await running.start()
+        await running.start(restarts=True)
+        await running.start(restarts=True)
         yield running
 
 
@@ -193,9 +195,29 @@ async def _streams(service: Service, *, emptied: bool = False) -> dict[str, tupl
         await connection.close()
 
 
+#: how long a pod may take to end by itself after NATS lost everything: services/messaging/README.md says so
+_ENDS_WITHIN = 30
+
+
+async def _delivered(agent: AgentSession, wanted: set[str]) -> None:
+    """read what comes until all that is wanted came, over a new stream when one ends. What was read before counts."""
+    while wanted:
+        try:
+            async with agent.stream() as events:
+                async for name, body in events:
+                    if name == "delivery":
+                        await agent.does("POST", "/v1/read", agent.of(body))
+                        wanted = wanted - {body["message_id"]}
+                    if not wanted:
+                        return
+        except httpx.TransportError, AssertionError:
+            pass  # the pod is away: it is connected to again
+        await asyncio.sleep(0.2)
+
+
 async def test_all_of_nats_may_be_emptied_while_it_runs(service: Service) -> None:
-    """no message is lost, a right taken away is gone on every pod, every bucket is back with its limit, and a proof or a
-    code from before is no good."""
+    """each pod ends once and is started again. No message is lost, a right taken away is gone on every pod, every bucket is
+    back with its limit, and a proof or a code from before is no good."""
     owner, asks, helps = await _pair(service)
     away = await service.says("person-code", f"{service.administrator}", "--customer", f"{service.customer}")
     other = await service.person()
@@ -211,16 +233,31 @@ async def test_all_of_nats_may_be_emptied_while_it_runs(service: Service) -> Non
     async with helps.stream() as events:
         await event(events, "hello")
         assert (await event(events, "delivery"))["message_id"] == waiting
+        ended = [pod.outdated for pod in service.pods]
         await _streams(service, emptied=True)
-        # the one not read yet comes again, and the next one comes too
-        after = await asks.sends(helps.name, "after")
-        seen: set[str] = set()
-        async with asyncio.timeout(30):
-            while seen < {waiting, after}:
-                name, body = await anext(events)
+        sending = asyncio.create_task(asks.sends_however(helps.name, "after"))
+        read: set[str] = set()
+        # the stream is closed as by any pod that stops, and not cut off. Until then it goes on
+        async with asyncio.timeout(_ENDS_WITHIN):
+            async for name, body in events:
                 if name == "delivery":
-                    seen.add(body["message_id"])
                     await helps.does("POST", "/v1/read", helps.of(body))
+                    read.add(body["message_id"])
+                if name == "closed":
+                    assert (body["refusal"]["code"], body["refusal"]["try_again"]) == ("stopping", True)
+                    # it says so or takes no call any more: it is never ready again before it is started anew
+                    with contextlib.suppress(httpx.TransportError):
+                        assert (await helps.pod.call("GET", "/readyz")).status_code == 503
+                    break
+            else:
+                raise AssertionError("the stream ended without a word")
+    # the one not read yet came again, and the next ones come too
+    wanted = {waiting, await sending, await asks.sends_however(helps.name, "and then")}
+    async with asyncio.timeout(60):
+        await _delivered(helps, wanted - read)
+    for pod, before in zip(service.pods, ended, strict=True):
+        await pod.ended_and_back(before + 1, within=_ENDS_WITHIN)
+        assert pod.outdated == before + 1
     for proof in (used, unused):
         answer = await asks.pod.call("POST", "/v1/agents/token", proof, who)
         # neither is taken: for about a minute none is, and by then these are too old
@@ -243,6 +280,11 @@ async def test_all_of_nats_may_be_emptied_while_it_runs(service: Service) -> Non
     # the last of them is made again by the next code
     await service.says("person-code", f"{service.administrator}", "--customer", f"{service.customer}")
     await _until(back)
+    # once, and not in a loop; and each time with one line that says why
+    for pod, before in zip(service.pods, ended, strict=True):
+        assert pod.outdated == before + 1
+        lines = [line for line in pod.log.read_text().splitlines() if "this pod may have missed" in line]
+        assert len(lines) == pod.outdated
 
 
 #: how long a pod may take from its start until it is ready, its imports included, on a machine that does much else
@@ -283,10 +325,13 @@ async def test_a_pod_started_after_nats_was_emptied_is_ready_and_follows_rights(
     # signed in before: for about a minute after it no proof is taken
     theirs = await other.agent("theirs")
     let = {"who": other.name, "on": asks.name}
+    ended = [pod.outdated for pod in service.pods]
     await _streams(service, emptied=True)
     began = time.monotonic()
-    new = await service.start()
+    new = await service.start(restarts=True)
     assert time.monotonic() - began < _READY_WITHIN
+    for pod, before in zip(service.pods, ended, strict=False):
+        await pod.ended_and_back(before + 1, within=_ENDS_WITHIN)
     theirs.pod = new
     for _ in range(3):
         await owner.does("POST", "/v1/access", let | {"role": "MessageSender"})
@@ -295,3 +340,4 @@ async def test_a_pod_started_after_nats_was_emptied_is_ready_and_follows_rights(
         refused = await theirs.call("POST", "/v1/messages", {"from": theirs.name, "to": asks.name, "text": "again"})
         assert refused.status_code == 403, refused.text
     await new.ready()
+    assert new.outdated == 0, "it began after the loss, so it missed nothing"

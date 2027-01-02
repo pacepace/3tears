@@ -1,7 +1,7 @@
 """what the service keeps in NATS: every stream by its name, how large it may grow, and what its loss costs.
 
 All of it can be lost. Each is made again by the first pod that misses it, and nothing of a message is ever only here. So
-memory is right for all of them, and files only where the servers give no memory. A full one refuses what is new: each says
+all of it is in memory. A full one refuses what is new: each says
 below what happens then. NATS sets the whole of a stream's limit aside when it is made, once for each of its replicas.
 """
 
@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
-from typing import Final, Literal
+from typing import Final
 
 from threetears.core.collections.bucket import COLLECTIONS_BUCKET_SUFFIX
 from threetears.nats import NatsClient
@@ -74,12 +74,10 @@ BUCKETS: Final[Mapping[Bucket, _Made]] = {
 class Kept:
     """how this deployment keeps them.
 
-    :ivar storage: in memory, or in files
     :ivar replicas: how many servers hold each
     :ivar sizes: the most bytes a bucket holds, where it is not the one in :data:`BUCKETS`
     """
 
-    storage: Literal["memory", "file"]
     replicas: int
     sizes: Mapping[Bucket, int]
 
@@ -106,16 +104,14 @@ async def declare_buckets(nats: NatsClient, kept: Kept, *, codes_last: timedelta
     :return: nothing
     :rtype: None
     """
-    in_memory = kept.storage == "memory"
     for bucket in (Bucket.CACHE, Bucket.CODES, Bucket.LOCK):
         made = BUCKETS[bucket]
         await nats.ensure_kv_bucket(
             name=made.name,
             ttl=codes_last if bucket is Bucket.CODES else made.ttl,
-            storage=kept.storage,
-            # only a bucket in memory has an owner that brings a live one to its limits
-            owns_bucket=in_memory,
-            drop_file_storage=in_memory,
+            storage="memory",
+            owns_bucket=True,
+            drop_file_storage=True,
             max_bytes=kept.max_bytes(bucket),
             replicas=kept.replicas,
         )

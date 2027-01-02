@@ -8,14 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncGenerator, Callable
-from contextlib import aclosing
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 
 import pytest
 
 from threetears.core.collections import CollectionRegistry
+from threetears.core.collections.epoch_change import ChangedRow
 from threetears.core.testing.kv import FakeChangeLog, FakeNatsClient
 from threetears.epoch import (
     EpochGenerationReader,
@@ -25,7 +25,6 @@ from threetears.epoch import (
     table_follow,
 )
 from threetears.nats import KvError
-from threetears.nats.kv_watch import KvKeyUpdate
 
 #: any tables: the follower knows nothing about what they hold
 _TABLES = ("concepts", "playbook_entries", "groups")
@@ -166,20 +165,6 @@ async def test_a_watch_on_a_change_log_not_yet_declared_is_watching_and_does_not
         await follower.stop()
 
 
-class _Refused(FakeChangeLog):
-    """a log NATS lets read, and refuses a consumer of until told: a watch then says nothing and never ends."""
-
-    def __init__(self, bucket: str) -> None:
-        super().__init__(bucket)
-        self.takes_consumers = asyncio.Event()
-
-    async def watch(self, key: str, *, on_open: Callable[[], None] | None = None) -> AsyncGenerator[KvKeyUpdate]:
-        await self.takes_consumers.wait()
-        async with aclosing(super().watch(key, on_open=on_open)) as updates:
-            async for update in updates:
-                yield update
-
-
 class _OneLog(FakeNatsClient):
     """a client whose change log is the one a test holds."""
 
@@ -225,7 +210,8 @@ async def test_a_table_nobody_ever_wrote_is_followed_once_the_log_says_so_and_it
 
 async def test_a_quiet_table_is_not_followed_while_nats_refuses_its_consumer() -> None:
     """the log can be read and the watch does not fail, and yet nothing written later would be pushed."""
-    log = _Refused("epoch-changes")
+    log = FakeChangeLog("epoch-changes")
+    log.takes_consumers.clear()
     client = _OneLog(log)
     await EpochGenerationSource(client).start_log()
     follower = TableFollower(
@@ -260,6 +246,137 @@ async def test_a_log_that_could_not_be_read_at_first_is_read_again_soon() -> Non
         assert follower.watching
     finally:
         await follower.stop()
+
+
+async def _stale(registry: CollectionRegistry, table: str) -> list[str]:
+    """what a cache derived from ``table`` holds: one answer, gone once the table is dropped."""
+    held = ["an answer from before"]
+    registry.register_derived_cache(
+        table, on_row=lambda _message: None, on_partition=lambda _reach: None, on_table_dropped=held.clear
+    )
+    return held
+
+
+def _following(client: _OneLog, registry: CollectionRegistry) -> TableFollower:
+    """one process's follower, started."""
+    follower = TableFollower(
+        registry,
+        EpochGenerationReader(client, absent_log_poll=timedelta(milliseconds=5)),
+        _TABLES,
+        grace=timedelta(milliseconds=5),
+        restart_delay=timedelta(milliseconds=5),
+    )
+    follower.start()
+    return follower
+
+
+@pytest.mark.parametrize("written_after", [0, 1, 9])
+@pytest.mark.parametrize("gone", ["emptied", "vanished"])
+async def test_a_lost_log_needs_a_restart_which_ends_it_and_nothing_is_dropped(gone: str, written_after: int) -> None:
+    """the new log's numbers pass the old mark, stay below it, or there are none yet: what was missed is unknown each
+    time. The tables are kept as they are, and a process that starts again begins from the log's head."""
+    log = FakeChangeLog("epoch-changes")
+    client = _OneLog(log)
+    written = EpochGenerationSource(client)
+    await written.start_log()
+    for _ in range(5):
+        await written.advance_with_change(_TABLES[0], [ChangedRow(ids=["x"])])
+    registry = await _listening_registry()
+    held = {table: await _stale(registry, table) for table in _TABLES}
+    follower = _following(client, registry)
+    try:
+        await _within(lambda: follower.healthy)
+        assert follower.needs_restart is None
+        if gone == "emptied":
+            log.empty_as_it_was()
+        else:
+            log.vanish()
+        # the broadcasts of these are heard by nobody here
+        for _ in range(written_after):
+            await written.advance_with_change(_TABLES[0], [ChangedRow(ids=["x"])])
+        log.lose_consumers()
+        await _within(lambda: follower.needs_restart is not None)
+        assert all(held.values()), "a missed epoch never drops a table"
+    finally:
+        await follower.stop()
+    assert follower.needs_restart is None, "it follows nothing any more"
+
+    await EpochGenerationSource(client).start_log()
+    again = _following(client, await _listening_registry())
+    try:
+        await _within(lambda: again.healthy)
+        await written.advance_with_change(_TABLES[1], [ChangedRow(ids=["y"])])
+        await _within(lambda: again.health[_TABLES[1]].pushes > 0)
+        log.lose_consumers()
+        await asyncio.sleep(0.05)
+        assert again.needs_restart is None and again.healthy
+    finally:
+        await again.stop()
+
+
+async def test_a_lost_log_is_seen_when_the_watch_loses_its_consumer_and_never_has_one_again() -> None:
+    """a log that is gone takes no consumer, so waiting for one would leave the loss unseen for hours."""
+    log = FakeChangeLog("epoch-changes")
+    client = _OneLog(log)
+    await EpochGenerationSource(client).start_log()
+    follower = _following(client, await _listening_registry())
+    try:
+        await _within(lambda: follower.healthy)
+        log.takes_consumers.clear()
+        log.vanish()
+        log.lose_consumers()
+        await _within(lambda: follower.needs_restart is not None)
+    finally:
+        await follower.stop()
+
+
+async def test_a_server_that_is_only_away_needs_no_restart() -> None:
+    """nothing was lost: the log is read again once it answers."""
+    log = FakeChangeLog("epoch-changes")
+    client = _OneLog(log)
+    written = EpochGenerationSource(client)
+    await written.advance_with_change(_TABLES[0], [ChangedRow(ids=["x"])])
+    follower = _following(client, await _listening_registry())
+    try:
+        await _within(lambda: follower.healthy)
+        log.unreachable = KvError("no leader")
+        log.lose_consumers()
+        await asyncio.sleep(0.05)
+        assert follower.needs_restart is None
+        log.unreachable = None
+        await _within(lambda: follower.healthy)
+        assert follower.needs_restart is None
+    finally:
+        await follower.stop()
+
+
+async def test_a_watch_that_lost_its_consumer_is_not_open_until_it_has_one_again() -> None:
+    log = FakeChangeLog("epoch-changes")
+    client = _OneLog(log)
+    await EpochGenerationSource(client).start_log()
+    reader = EpochGenerationReader(client)
+    follower = TableFollower(await _listening_registry(), reader, _TABLES, restart_delay=timedelta(milliseconds=5))
+    follower.start()
+    try:
+        await _within(lambda: follower.healthy)
+        log.takes_consumers.clear()
+        log.lose_consumers()
+        await _within(lambda: not any(reader.watch_open(table) for table in _TABLES))
+        log.takes_consumers.set()
+        await _within(lambda: all(reader.watch_open(table) for table in _TABLES))
+    finally:
+        await follower.stop()
+
+
+async def test_a_reader_that_cannot_say_how_far_the_log_goes_is_named_in_the_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """a table nobody writes never counts as followed through one, and nothing else would say why."""
+    follower = TableFollower(await _listening_registry(), _Silent(), _TABLES)
+    with caplog.at_level("INFO"):
+        follower.start()
+    await follower.stop()
+    assert any("counts as followed only once" in record.getMessage() for record in caplog.records)
 
 
 class _FailsWhenTold:

@@ -58,6 +58,10 @@ class Driven:
         assert item is not None
         return item
 
+    def again(self, item: Item, handover: int) -> Item | None:
+        """it went back to its inbox, and is handed over again."""
+        return self.session.arrived(item.body | {"handover": handover})
+
     def hook(self, name: str, **more: Any) -> dict[str, Any] | None:
         """a hook runs."""
         event = {"hook_event_name": name, "session_id": "s", "transcript_path": str(self.record)}

@@ -5,22 +5,28 @@ from __future__ import annotations
 import json
 import pickle
 from pathlib import Path
-from uuid import uuid4
+from types import SimpleNamespace
+from typing import Any, cast
 
+import httpx
 import pytest
 from pydantic import ValidationError
+from starlette.applications import Starlette
 
 from threetears.conversations.requests import RequestRefused
 from threetears.iam.tokens import TokenError
 from threetears.messaging import IdentityRefused
 from threetears.messaging.identity import IdentityRefusal
+from threetears.messaging.service.api import CALLS, MessagingApi
 from threetears.messaging.service.buckets import Bucket
 from threetears.messaging.service.refusals import CallRefused, refusal_of
 from threetears.messaging.service.settings import ServiceSettings, SettingRefused
 from threetears.messaging.service.stream import hidden
 from threetears.messaging.service.wire import MessageBody
+from threetears.observe.middleware import CorrelationMiddleware
 
 _SECRET = "a secret long enough to sign a token with"
+_CUSTOMER = "00000000-0000-4000-8000-00000000c001"
 _GOOD = {
     "THREETEARS_NATS_URL": "nats://nats:4222",
     "THREETEARS_NATS_SUBJECT_NAMESPACE": "one",
@@ -28,7 +34,7 @@ _GOOD = {
     "THREETEARS_MESSAGING_TOKEN_SECRET_REF": "env://TEST_SECRET",
     "THREETEARS_MESSAGING_PUBLIC_URL": "https://messages.example/",
     "THREETEARS_MESSAGING_TRUSTED_ISSUERS": json.dumps(
-        [{"issuer": "https://a.example", "jwks_url": "https://a.example/keys", "customers": [f"{uuid4()}"]}]
+        [{"issuer": "https://a.example", "jwks_url": "https://a.example/keys", "customers": [_CUSTOMER]}]
     ),
 }
 
@@ -73,7 +79,6 @@ def test_it_trusts_no_issuer_and_keeps_its_record_when_nothing_else_is_said() ->
         ("AUDIT_STREAM", "false"),
         ("AUDIT_DAYS", "0"),
         ("KEEP_DAYS", "0"),
-        ("NATS_STORAGE", "disk"),
         ("NATS_REPLICAS", "0"),
         ("NATS_CACHE_BYTES", "1"),
         ("TRUSTED_ISSUERS", "[{}]"),
@@ -108,12 +113,11 @@ def test_nats_is_reached_with_any_one_login_and_any_number_of_servers(tmp_path: 
 
 def test_what_it_keeps_in_nats_is_bounded_and_every_limit_is_a_setting() -> None:
     kept = ServiceSettings.read(_GOOD).nats.kept
-    assert (kept.storage, kept.replicas) == ("memory", 1)
+    assert kept.replicas == 1
     assert sum(kept.max_bytes(bucket) for bucket in Bucket) < 16 * 1024 * 1024
     set_to = {f"THREETEARS_MESSAGING_NATS_{bucket.upper()}_BYTES": "99000" for bucket in Bucket}
-    other = {"THREETEARS_MESSAGING_NATS_STORAGE": "file", "THREETEARS_MESSAGING_NATS_REPLICAS": "3"}
-    kept = ServiceSettings.read(_GOOD | set_to | other).nats.kept
-    assert (kept.storage, kept.replicas) == ("file", 3)
+    kept = ServiceSettings.read(_GOOD | set_to | {"THREETEARS_MESSAGING_NATS_REPLICAS": "3"}).nats.kept
+    assert kept.replicas == 3
     assert {kept.max_bytes(bucket) for bucket in Bucket} == {99_000}
 
 
@@ -152,3 +156,27 @@ def test_a_refusal_crosses_a_process_whole() -> None:
     refused = CallRefused("busy", "not now", 503, "an administrator", retry_after=3)
     again = pickle.loads(pickle.dumps(refused))  # noqa: S301 - its own bytes
     assert (again.code, again.body()) == ("busy", refused.body())
+
+
+class _BrokenDoor:
+    """stands in for who is let in: asking it fails as no refusal does, in words nobody may read."""
+
+    async def person(self, _headers: Any, **_asked: Any) -> Any:
+        raise RuntimeError(_SECRET)
+
+
+async def test_a_mistake_of_the_service_s_own_is_found_in_its_log_by_what_the_caller_was_told(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    api = cast("MessagingApi", SimpleNamespace(door=_BrokenDoor(), max_text=100))
+    app = CorrelationMiddleware(Starlette(routes=[endpoint.route(api) for endpoint in CALLS]))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=_GOOD["THREETEARS_MESSAGING_PUBLIC_URL"]) as http:
+        with caplog.at_level("ERROR"):
+            mine = await http.get("/v1/me/keys", headers={"x-correlation-id": "the-call-i-made"})
+            other = await http.get("/v1/me/keys")
+    said = mine.json()["refusal"]
+    assert (mine.status_code, said["code"], said["try_again"]) == (500, "failed", False)
+    assert said["request_id"] == mine.headers["x-correlation-id"] == "the-call-i-made"
+    assert other.json()["refusal"]["request_id"] == other.headers["x-correlation-id"] != "the-call-i-made"
+    assert len(caplog.records) == 2 and _SECRET not in caplog.text + mine.text

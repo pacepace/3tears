@@ -119,7 +119,7 @@ from threetears.nats.errors import (
     KvRollupRefusedError,
     KvValueTooLargeError,
 )
-from threetears.observe import BuildOnce, get_logger
+from threetears.observe import BuildOnce, contain, get_logger
 from threetears.observe.metrics import counter, gauge
 from threetears.observe.resilience import retry_until_done
 from uuid_utils import uuid7
@@ -267,14 +267,15 @@ class EpochChangeRetention:
     :ivar replicas: how many servers hold it; ``None`` creates on one (a local single-node broker). A
         platform declares three: durable state is never in a one-replica bucket, and the hub's source
         passes them (its start and reconnect sweep raises any stream it finds below three as well).
-    :ivar storage: ``"memory"``, or ``"file"`` where the broker gives no memory
     """
 
     max_age: timedelta = EPOCH_CHANGE_MAX_AGE
     max_bytes: int = 64 * 1024 * 1024
     replicas: int | None = None
-    storage: str = "memory"
 
+
+#: how long a source waits before it has a log labelled again that has no label yet
+_LABEL_EVERY_SECONDS: Final = 60.0
 
 #: what a source keeps unless told otherwise.
 _DEFAULT_EPOCH_CHANGE_RETENTION: Final = EpochChangeRetention()
@@ -785,8 +786,12 @@ class _ChangeLogReading:
         self._refused: Mapping[str, tuple[ChangeLogKeyRefusedError, str | None]] = EMPTY
         self._absent_log_poll = absent_log_poll
         self._epoch_run_gap = epoch_run_gap
-        # the keys of each watched table whose consumer NATS took, since its watch was last started
+        # the keys of each watched table whose consumer NATS took and that has it still, and those that had one since
+        # the table's watch was last started
         self._open: HashedMap[str, frozenset[str]] = hashed_map()
+        self._seen_open: HashedMap[str, frozenset[str]] = hashed_map()
+        # what is told of a watch that lost its consumer, or has one again (:meth:`tell_consumer_change`); replaced whole
+        self._on_consumer_change: tuple[Callable[[], None], ...] = ()
 
     def _table_tenants(self, pod: PodTenants, table_name: str) -> tuple[str, ...]:
         """the tenants this pod reads ``table_name`` under, by the table's declared tenancy.
@@ -1387,6 +1392,7 @@ class _ChangeLogReading:
         :raises KvError: when the connection closes, so nothing can ever be delivered again
         """
         self._open = self._open.set(table_name, frozenset())
+        self._seen_open = self._seen_open.set(table_name, frozenset())
         await self._until_declared(table_name)
         async with aclosing(self._watch_keys(table_name)) as updates:
             async for update in updates:
@@ -1401,7 +1407,7 @@ class _ChangeLogReading:
 
         :param table_name: the table
         :ptype table_name: str
-        :return: ``True`` once each key's watch was open since :meth:`watch` was last called
+        :return: ``True`` while each key's watch has its consumer
         :rtype: bool
         """
         opened: frozenset[str] = self._open.get(table_name, frozenset())
@@ -1417,7 +1423,44 @@ class _ChangeLogReading:
         :return: nothing
         :rtype: None
         """
+        again = key in self._seen_open.get(table_name, frozenset())
         self._open = self._open.set(table_name, self._open.get(table_name, frozenset()) | {key})
+        self._seen_open = self._seen_open.set(table_name, self._seen_open.get(table_name, frozenset()) | {key})
+        if again:
+            for tell in self._on_consumer_change:
+                tell()
+
+    def _gone(self, table_name: str, key: str) -> None:
+        """note that the watch of one key of a table has no consumer until it is opened again.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param key: the key
+        :ptype key: str
+        :return: nothing
+        :rtype: None
+        """
+        self._open = self._open.set(table_name, self._open.get(table_name, frozenset()) - {key})
+        for tell in self._on_consumer_change:
+            tell()
+
+    def tell_consumer_change(self, tell: Callable[[], None]) -> Callable[[], None]:
+        """call ``tell`` each time a watch loses its consumer, and each time it has one again.
+
+        The log may be what was lost: one that is gone never gives the watch a consumer again, and one that is back empty
+        pushes nothing that would say so.
+
+        :param tell: what to call; it must not block
+        :ptype tell: Callable[[], None]
+        :return: what ends it
+        :rtype: Callable[[], None]
+        """
+        self._on_consumer_change = (*self._on_consumer_change, tell)
+
+        def stop() -> None:
+            self._on_consumer_change = tuple(each for each in self._on_consumer_change if each is not tell)
+
+        return stop
 
     async def _until_declared(self, table_name: str) -> None:
         """return once the broker holds the change log, looking again every ``absent_log_poll`` while it is absent.
@@ -1470,7 +1513,11 @@ class _ChangeLogReading:
         keys = self._keys(table_name)
         if len(keys) == 1:
             async with aclosing(
-                self._log().watch(keys[0], on_open=partial(self._opened, table_name, keys[0]))
+                self._log().watch(
+                    keys[0],
+                    on_open=partial(self._opened, table_name, keys[0]),
+                    on_gone=partial(self._gone, table_name, keys[0]),
+                )
             ) as updates:
                 async for update in updates:
                     yield update
@@ -1478,7 +1525,11 @@ class _ChangeLogReading:
         queue: asyncio.Queue[KvKeyUpdate] = asyncio.Queue()
 
         async def pump(key: str) -> None:
-            async with aclosing(self._log().watch(key, on_open=partial(self._opened, table_name, key))) as updates:
+            async with aclosing(
+                self._log().watch(
+                    key, on_open=partial(self._opened, table_name, key), on_gone=partial(self._gone, table_name, key)
+                )
+            ) as updates:
                 async for update in updates:
                     await queue.put(update)
 
@@ -1754,7 +1805,7 @@ class EpochGenerationSource(_ChangeLogReading):
     append); a read of the generation fails at once, so its caller asks L3. The keeper alone starts the log
     (:meth:`begin_restore` and :meth:`finish_restore`, or :meth:`start_log` when its ring has never seen one). Elsewhere a lost
     log is declared again under a new incarnation, and every follower is behind (``replaced``) until it
-    restarts.
+    restarts (:attr:`~threetears.epoch.table_follow.TableFollower.needs_restart`).
     """
 
     def __init__(
@@ -1803,6 +1854,8 @@ class EpochGenerationSource(_ChangeLogReading):
         self._restored_from_l3 = restored_from_l3
         self._restore_wait = restore_wait
         self._declared: ChangeLogState | None = None
+        # when this source last had the log labelled (:meth:`_label_log`)
+        self._labelled_at: float | None = None
         # each key this source appended to: the log's incarnation and the sequence of the key's last record it appended
         # (plan 2 T7b, option B). The next record of the key names it and the log checks it, so an append reads nothing
         # while this holds. A persistent map replaced on each append (log32 of the keys a change), one entry a key
@@ -1875,7 +1928,6 @@ class EpochGenerationSource(_ChangeLogReading):
                 max_age=retention.max_age,
                 max_bytes=retention.max_bytes,
                 replicas=retention.replicas,
-                storage=retention.storage,
                 anchor=_anchor_record(self._database, anchor_s_min) if anchored else None,
             )
         except KvError as exc:
@@ -2199,6 +2251,67 @@ class EpochGenerationSource(_ChangeLogReading):
         # a reset voids every older record of its table (each follower already reloads on it), so it replaces them
         # on the log and frees their room; nothing else does: any other record may be a follower's only news of a row
         supersedes = reason == "reset" and rows is None and not keys_unknown
+        cleanup = cleanup_floor is not None
+        # each part of a commit that names a file says where the first went (EpochChange.part_from)
+        chained = named_file and len(bodies) > 1
+        seq, state = await self._append_commit(
+            table_name, bodies, state, supersedes=supersedes, keep=keep, cleanup=cleanup, chained=chained
+        )
+        # the log this source last declared may have been put back since by another process (the keeper's
+        # restore, under a new incarnation): the append landed in whichever log is there now, so its token
+        # names that log's incarnation, read after the append
+        after = await self._state()
+        if after is None:
+            # lost between the append and this read. One back empty under its old settings took the append, and keeps
+            # it as it is begun again; one that is gone took it with it, so it is appended again either way
+            state = await self._declare()
+            seq, state = await self._append_commit(
+                table_name, bodies, state, supersedes=supersedes, keep=keep, cleanup=cleanup, chained=chained
+            )
+            after = await self._state()
+        if after is None:
+            raise GenerationUnavailableError(f"the epoch change log vanished as {table_name!r} advanced")
+        if after.incarnation != state.incarnation:
+            log.info(
+                "the epoch change log is under a new incarnation since this source last read it",
+                extra={"extra_data": {"was": state.incarnation, "now": after.incarnation}},
+            )
+        self._declared = after
+        if not after.tells_its_loss and not self._restored_from_l3:
+            await self._label_log()
+        return _token(after.incarnation, seq)
+
+    async def _append_commit(
+        self,
+        table_name: str,
+        bodies: Sequence[tuple[str | None, bytes]],
+        state: ChangeLogState,
+        *,
+        supersedes: bool,
+        keep: bool,
+        cleanup: bool,
+        chained: bool,
+    ) -> tuple[int, ChangeLogState]:
+        """append every record of one write in order, declaring the log again where it went meanwhile.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param bodies: each record's tenant and stored change
+        :ptype bodies: Sequence[tuple[str | None, bytes]]
+        :param state: the log as last seen
+        :ptype state: ChangeLogState
+        :param supersedes: whether each replaces its key's older records (a reset)
+        :ptype supersedes: bool
+        :param keep: whether each is kept until it is listed, where the log keeps records
+        :ptype keep: bool
+        :param cleanup: whether the write is quiet-time cleanup's own delete
+        :ptype cleanup: bool
+        :param chained: whether each later record names where the first one went
+        :ptype chained: bool
+        :return: the last record's sequence, and the log as last declared
+        :rtype: tuple[int, ChangeLogState]
+        :raises GenerationUnavailableError: when a record could not be appended
+        """
         # kept only where the log takes it: a stream without allow_msg_ttl refuses the header (10166), and the log a write
         # last saw says so (allow_msg_ttl is never turned off, so a log that kept records still does)
         kept = keep and state.keeps_records
@@ -2209,35 +2322,35 @@ class EpochGenerationSource(_ChangeLogReading):
             # commit's earlier records between the two by key
             body = stored if first is None else epoch_body_from(stored, first)
             try:
-                seq = await self._append(
-                    table_name, body, owner, supersedes=supersedes, keep=kept, cleanup=cleanup_floor is not None
-                )
+                seq = await self._append(table_name, body, owner, supersedes=supersedes, keep=kept, cleanup=cleanup)
             except KvBucketNotFoundError:
                 state = await self._declare()
                 kept = keep and state.keeps_records
                 try:
-                    seq = await self._append(
-                        table_name, body, owner, supersedes=supersedes, keep=kept, cleanup=cleanup_floor is not None
-                    )
+                    seq = await self._append(table_name, body, owner, supersedes=supersedes, keep=kept, cleanup=cleanup)
                 except KvBucketNotFoundError as exc:
                     raise GenerationUnavailableError(
                         f"the epoch change log vanished as {table_name!r} advanced"
                     ) from exc
-            if first is None and named_file and len(bodies) > 1:
+            if first is None and chained:
                 first = seq
-        # the log this source last declared may have been put back since by another process (the keeper's
-        # restore, under a new incarnation): the append landed in whichever log is there now, so its token
-        # names that log's incarnation, read after the append
-        after = await self._state()
-        if after is None:
-            raise GenerationUnavailableError(f"the epoch change log vanished as {table_name!r} advanced")
-        if after.incarnation != state.incarnation:
-            log.info(
-                "the epoch change log is under a new incarnation since this source last read it",
-                extra={"extra_data": {"was": state.incarnation, "now": after.incarnation}},
-            )
-        self._declared = after
-        return _token(after.incarnation, seq)
+        return seq, state
+
+    async def _label_log(self) -> None:
+        """have the log labelled with its first record, now that it holds one; tried at most once in
+        :data:`_LABEL_EVERY_SECONDS`, since a server that refuses it answers nothing and costs the call's deadline.
+
+        :return: nothing
+        :rtype: None
+        """
+        if self._labelled_at is not None and time.monotonic() - self._labelled_at < _LABEL_EVERY_SECONDS:
+            return
+        self._labelled_at = time.monotonic()
+        try:
+            await self._declare_now()
+        except GenerationUnavailableError as exc:
+            # the write's epoch is appended; only the label waits
+            contain(exc, log=log, what="the change log could not be labelled with its first record; tried again later")
 
     async def advance_continuing(self, table_name: str, rows: Sequence[ChangedRow]) -> str:
         """append one epoch that IS a write's commit, never declaring a log: an L2-first collection's commit.
@@ -2536,8 +2649,8 @@ class EpochGenerationSource(_ChangeLogReading):
         exact = entry_newest_data(entry.seq, entry.value) if entry is not None else 0
         state = await change_log.state()
         if state is None:
-            # the log went: the append meets its absence and says so
-            return held, held, exact
+            # not left to the append: one back empty under its old settings would take it, as the lost log's
+            raise KvBucketNotFoundError(f"change log {EPOCH_CHANGES_BUCKET} is lost", bucket=EPOCH_CHANGES_BUCKET)
         start = held + 1 if entry is not None else state.first_seq
         gone: int | None = None
         try:
@@ -2625,7 +2738,6 @@ class EpochGenerationSource(_ChangeLogReading):
                 max_age=retention.max_age,
                 max_bytes=retention.max_bytes,
                 replicas=retention.replicas,
-                storage=retention.storage,
                 incarnation=restored,
                 restoring=lost,
                 anchor=_anchor_record(self._database, anchor_s_min),

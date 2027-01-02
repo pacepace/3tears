@@ -42,6 +42,8 @@ spec:
     metadata: {labels: {app: messaging}}
     spec:
       automountServiceAccountToken: false
+      # a pod that may have missed a right taken away, as when NATS lost what it held, ends with 75 to be started again
+      restartPolicy: Always
       # a pod closes its streams at once and is gone within seconds
       terminationGracePeriodSeconds: 30
       securityContext:

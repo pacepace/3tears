@@ -77,6 +77,15 @@ def _guard(client: KvDeclaringClient, *, bucket_name: str = "pop_nonces", ttl_se
     return ReplayGuard(client, bucket_name=bucket_name, ttl_seconds=ttl_seconds, verifier_future_tolerance=_SKEW)
 
 
+async def _a_beginning() -> tuple[str, ...]:
+    """the keys of a bucket a guard bound and recorded no artifact in: its own first message."""
+    client = FakeNatsClient()
+    await _guard(client).bind()
+    keys = (await client.kv_bucket(name="pop_nonces")).keys()
+    assert len(keys) == 1
+    return keys
+
+
 @pytest.fixture
 def client() -> FakeNatsClient:
     return FakeNatsClient()
@@ -142,7 +151,7 @@ class TestReplayGuard:
         # that must deny, never admit.
         bucket = AsyncMock()
         bucket.create = AsyncMock(return_value=1)
-        bucket.date_created = AsyncMock(side_effect=KvError("no creation time"))
+        bucket.date_begun = AsyncMock(side_effect=KvError("no creation time"))
         failing_client = AsyncMock()
         failing_client.ensure_kv_bucket = AsyncMock(return_value=bucket)
         guard = _guard(failing_client, bucket_name="b")
@@ -153,7 +162,7 @@ class TestReplayGuard:
     async def test_bucket_opened_memory_backed_with_the_accept_window_ttl(self) -> None:
         bucket = AsyncMock()
         bucket.create = AsyncMock(return_value=1)
-        bucket.date_created = AsyncMock(return_value=datetime.now(UTC))
+        bucket.date_begun = AsyncMock(return_value=datetime.now(UTC))
         spy_client = AsyncMock()
         spy_client.ensure_kv_bucket = AsyncMock(return_value=bucket)
         guard = _guard(spy_client, bucket_name="b", ttl_seconds=90)
@@ -168,7 +177,7 @@ class TestReplayGuard:
     async def test_bucket_bound_once_across_calls(self) -> None:
         bucket = AsyncMock()
         bucket.create = AsyncMock(return_value=1)
-        bucket.date_created = AsyncMock(return_value=datetime.now(UTC))
+        bucket.date_begun = AsyncMock(return_value=datetime.now(UTC))
         spy_client = AsyncMock()
         spy_client.ensure_kv_bucket = AsyncMock(return_value=bucket)
         guard = _guard(spy_client, bucket_name="b")
@@ -181,12 +190,12 @@ class TestReplayGuard:
         # a present nonce is already a refusal; paying a second round trip for it is waste.
         bucket = AsyncMock()
         bucket.create = AsyncMock(return_value=None)
-        bucket.date_created = AsyncMock(return_value=datetime.now(UTC))
+        bucket.date_begun = AsyncMock(return_value=datetime.now(UTC))
         spy_client = AsyncMock()
         spy_client.ensure_kv_bucket = AsyncMock(return_value=bucket)
         guard = _guard(spy_client, bucket_name="b")
         assert await guard.record_unique("x", issued_at=_later()) is False
-        bucket.date_created.assert_not_awaited()
+        bucket.date_begun.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_concurrent_record_of_same_nonce_has_one_winner(self, client: FakeNatsClient) -> None:
@@ -435,7 +444,7 @@ class TestRefusingUntil:
         await guard.refusing_until()
         await guard.refusing_until()
         bucket = await client.kv_bucket(name="pop_nonces")
-        assert bucket.keys() == ()
+        assert bucket.keys() == await _a_beginning()
 
     @pytest.mark.asyncio
     async def test_a_first_run_with_an_anchor_is_not_refusing(self, client: FakeNatsClient) -> None:
@@ -470,8 +479,8 @@ class TestRefusingUntil:
 
     @pytest.mark.asyncio
     async def test_a_bucket_that_cannot_be_read_fails_closed(self) -> None:
-        bucket = MagicMock()
-        bucket.date_created = AsyncMock(side_effect=KvError("stream info unavailable"))
+        bucket = AsyncMock()
+        bucket.date_begun = AsyncMock(side_effect=KvError("stream info unavailable"))
         nats_client = MagicMock()
         nats_client.ensure_kv_bucket = AsyncMock(return_value=bucket)
         with pytest.raises(KvError):
@@ -659,7 +668,7 @@ class TestBind:
         await _guard(client, bucket_name="pop_nonces").bind()
         # a bind-only open raises on an absent bucket, so this proves bind created it.
         bucket = await client.kv_bucket(name="pop_nonces", create_if_missing=False)
-        assert bucket.keys() == ()
+        assert bucket.keys() == await _a_beginning()
 
     @pytest.mark.asyncio
     async def test_bind_hands_out_nothing(self, client: FakeNatsClient) -> None:
@@ -706,12 +715,12 @@ class TestBind:
     async def test_record_unique_binds_an_unbound_guard(self) -> None:
         bucket = AsyncMock()
         bucket.create = AsyncMock(return_value=1)
-        bucket.date_created = AsyncMock(return_value=datetime.now(UTC))
+        bucket.date_begun = AsyncMock(return_value=datetime.now(UTC))
         spy_client = AsyncMock()
         spy_client.ensure_kv_bucket = AsyncMock(return_value=bucket)
         guard = _guard(spy_client, bucket_name="b")
         assert await guard.record_unique("x", issued_at=_later()) is True
-        bucket.create.assert_awaited_once()
+        assert bucket.create.await_count == 2, "the guard's own first message, and the artifact"
         # the record bound it, so a later bind opens nothing more.
         await guard.bind()
         spy_client.ensure_kv_bucket.assert_awaited_once()
@@ -1183,7 +1192,7 @@ class TestTheGuardOwnsItsBucket:
         guard = _guard(client)
         await guard.bind()
         bucket = await client.kv_bucket(name="pop_nonces")
-        assert (bucket.storage, bucket.keys()) == ("memory", ())
+        assert (bucket.storage, bucket.keys()) == ("memory", await _a_beginning())
 
     @pytest.mark.asyncio
     async def test_a_bind_only_guard_never_recreates_the_bucket(self, client: FakeNatsClient) -> None:
@@ -1194,7 +1203,7 @@ class TestTheGuardOwnsItsBucket:
         )
         await guard.bind()
         bucket = await client.kv_bucket(name="pop_nonces")
-        assert (bucket.storage, bucket.keys()) == ("file", ("old",))
+        assert (bucket.storage, bucket.keys()) == ("file", ("old", *await _a_beginning()))
 
     @pytest.mark.asyncio
     async def test_a_proof_issued_before_the_recreate_is_refused_after_it(self, client: FakeNatsClient) -> None:
@@ -1209,7 +1218,7 @@ class TestTheGuardOwnsItsBucket:
         # the owner recreates the bucket on memory, and the recorded nonce is lost with it
         guard = _guard(client)
         await guard.bind()
-        assert (await client.kv_bucket(name="pop_nonces")).keys() == ()
+        assert (await client.kv_bucket(name="pop_nonces")).keys() == await _a_beginning()
         # the recreate's creation time still refuses the replay, so emptying the bucket reopens none
         assert await guard.record_unique("captured", issued_at=issued) is False
         assert await guard.record_unique("fresh", issued_at=_later()) is True
@@ -1247,7 +1256,7 @@ class TestReplayGuardSizesItsBucket:
     async def test_the_declaration_carries_the_bound(self) -> None:
         bucket = AsyncMock()
         bucket.create = AsyncMock(return_value=1)
-        bucket.date_created = AsyncMock(return_value=datetime.now(UTC))
+        bucket.date_begun = AsyncMock(return_value=datetime.now(UTC))
         spy_client = AsyncMock()
         spy_client.ensure_kv_bucket = AsyncMock(return_value=bucket)
         guard = ReplayGuard(
@@ -1265,7 +1274,7 @@ class TestReplayGuardSizesItsBucket:
     @pytest.mark.asyncio
     async def test_no_bound_declares_none(self) -> None:
         bucket = AsyncMock()
-        bucket.date_created = AsyncMock(return_value=datetime.now(UTC))
+        bucket.date_begun = AsyncMock(return_value=datetime.now(UTC))
         spy_client = AsyncMock()
         spy_client.ensure_kv_bucket = AsyncMock(return_value=bucket)
         await _guard(spy_client, bucket_name="b").bind()
@@ -1296,14 +1305,14 @@ class TestReplayGuardSizesItsBucket:
 
     @pytest.mark.asyncio
     async def test_a_full_bucket_refuses_the_next_nonce(self, client: FakeNatsClient) -> None:
-        # bound so small that one nonce fills it: the next fresh nonce is a write the bucket has no
+        # bound so small that one nonce beside the guard's own first message fills it: the next fresh nonce is a write the bucket has no
         # room for, and the guard raises rather than answering "fresh" -- the caller denies
         guard = ReplayGuard(
             client,
             bucket_name="b",
             ttl_seconds=70,
             verifier_future_tolerance=_SKEW,
-            max_bytes=96,
+            max_bytes=200,
         )
         await guard.bind()
         assert await guard.record_unique("first", issued_at=_later()) is True
@@ -1313,40 +1322,21 @@ class TestReplayGuardSizesItsBucket:
         assert await guard.record_unique("first", issued_at=_later()) is False
 
 
-class _RestartedTogether(FakeKvBucket):
-    """a bucket whose servers all keep its creation time and lose what it held: back empty, and as old as before."""
-
-    begun: datetime | None = None
-
-    async def create(self, *, key: str, value: bytes, ttl: timedelta | None = None) -> int | None:
-        made = await super().create(key=key, value=value, ttl=ttl)
-        self.begun = self.begun or datetime.now(UTC)
-        return made
-
-    async def date_begun(self) -> datetime:
-        return self.begun or datetime.now(UTC)
-
-    def restart(self, *, created: datetime) -> None:
-        self.wipe(date_created=created)
-        self.begun = None
-
-
 class TestEmptiedAndAsOldAsBefore:
     """servers of a cluster that all restarted give no newer creation time, and a proof used before is refused all the same."""
 
     @pytest.mark.asyncio
     async def test_a_used_artifact_is_refused(self) -> None:
-        bucket = _RestartedTogether("n", ttl=timedelta(seconds=180))
+        bucket = FakeKvBucket("n", ttl=timedelta(seconds=180))
         long_ago = datetime.now(UTC) - timedelta(days=3)
-        bucket.restart(created=long_ago)
+        bucket.wipe(date_created=long_ago)
         client = MagicMock()
         client.ensure_kv_bucket = AsyncMock(return_value=bucket)
         guard = _guard(client)
         await guard.bind()
-        bucket.begun = long_ago
         issued_at = datetime.now(UTC)
         assert await guard.record_unique("used", issued_at=issued_at) is True
-        bucket.restart(created=long_ago)
+        bucket.empty_as_it_was()
         assert await bucket.date_created() == long_ago
         assert await guard.record_unique("used", issued_at=issued_at) is False
         until = await guard.refusing_until()
@@ -1355,8 +1345,10 @@ class TestEmptiedAndAsOldAsBefore:
     @pytest.mark.asyncio
     async def test_a_guard_begins_its_bucket_as_it_binds(self) -> None:
         """so that a first artifact much later is not what begins it."""
-        bucket = _RestartedTogether("n", ttl=timedelta(seconds=180))
+        bucket = FakeKvBucket("n", ttl=timedelta(seconds=180))
+        bucket.empty_as_it_was()
         client = MagicMock()
         client.ensure_kv_bucket = AsyncMock(return_value=bucket)
         await _guard(client).bind()
-        assert bucket.begun is not None and len(bucket.keys()) == 1
+        assert bucket.keys() == await _a_beginning()
+        assert await bucket.date_begun() == await bucket.date_begun()  # it stands, where an empty one's is always now

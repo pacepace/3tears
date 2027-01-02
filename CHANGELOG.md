@@ -69,7 +69,7 @@ open. Each message and notice says whether it `wakes` an idle agent.
 - `MessageControl`: pause, let go on and stop a conversation; pause and retire an inbox; pause an agent; hand a question on.
 - `MessageDirectory`: `take_over_space` for a removed person's, `set_one_agent` for an inbox one agent works at a time,
   `set_wake_on_request`.
-- `ensure_upkeep` and `upkeep_dispatch`: time limits and waiting notices, as a job of `3tears-scheduled-jobs`.
+- `looking_after` and `upkeep_dispatch`: time limits and waiting notices, as a job of `3tears-scheduled-jobs`.
 - `AgentKeys` and `AgentClaims` take an `audit`.
 
 **New in `conversations.requests`:** `RequestBroker.take_back`, `stop`, `report`, `tell`, `tell_of_conversation`, `look_at_silent`,
@@ -84,6 +84,18 @@ open. Each message and notice says whether it `wakes` an idle agent.
 - A `RequestStore` of your own needs `silent_deliveries`, `asked_by`, `statuses` on `open_requests`, and the new
   fields of `Delivery`: `attempts`, `look_at`, `told`.
 - Code that matches every `RequestStatus` or notice event meets new ones.
+
+### connector: messages in and out of a Claude Code session
+
+- **connector (new package, `3tears-connector`):** one command and one code make a folder's Claude Code sessions an agent of the messaging
+  service. Hooks bring messages in and wake an idle session. Tools send, answer, report, take back and close. `check` ends with a message
+  seen to land. See `docs/messaging-connector.md`.
+- **messaging:** a person's key has a purpose: `manage` (all but answering approvals, and what a code makes unless it says more), `approve`, or
+  `add-agents` (one call only). A key makes codes for no more than it may itself. `person-code --may-approve` makes one that approves.
+- **messaging:** `POST /v1/agents/for-session` adds a session's agent, or finds it again by name. `GET /v1/inboxes` and `GET /v1/agents` say what
+  each agent is doing. `POST /v1/claim/check` sends an agent one notice about nothing.
+- **interfaces:** `fence`, `event_stream` and `mcp_handshake`, moved from `langgraph` and `mcp`, which keep their names for them. `3tears-mcp` now
+  depends on `3tears-interfaces`.
 
 ### messaging: the messaging service
 
@@ -111,14 +123,23 @@ key is revoked, its token runs out or another session takes over. Pods share not
   `NatsKvBucket.date_begun`, and writes an entry of its own when it binds and when NATS comes back.
 - **core, nats:** after every server of a NATS cluster restarted, a row changed by `l2_cas_mutate` reaches L3 again. The bucket in memory
   came back empty with the creation time it had, so each later change was taken for an old one: reported as done, and never stored.
-  `RemovalMarkerPurger` notices the same restart and starts over (`NatsKvBucket.first_message`). Not covered: the epoch change log keeps its
-  incarnation through such a restart, so a follower does not notice a change whose broadcast it missed. Restart one server at a time.
+  `RemovalMarkerPurger` notices the same restart and starts over (`NatsKvBucket.first_message`).
+- **nats, epoch, agent-acl (security):** after every server of a NATS cluster restarted, the epoch change log is known to be lost, whatever
+  it numbers since. It came back empty under its old incarnation, so a pod that missed a broadcast could go on with a right that was taken
+  away. The log is now labelled with the time of its first record, and begun again under a new incarnation when that record is not its first.
+- **epoch:** `TableFollower.needs_restart` says why only a restart brings a process up to date, where nothing restores a lost log. Nothing is
+  dropped: a follower stays behind until it restarts, as before. **messaging:** a pod then stops being ready, closes its streams and ends with
+  exit code 75. Run it with something that starts it again: Kubernetes does, `docker run` needs `--restart unless-stopped`.
 - **epoch:** a follower of tables nobody wrote yet, or whose change log NATS lost, is healthy once it read that the log holds nothing of them
   and NATS took its watches. `TableFollower.healthy` waited for a first write, so a new pod was never ready. A first read that fails is
-  tried again after seconds, not hours. **messaging:** the service makes its change log when it starts. A `ChangeLogLike` of your own takes
-  `on_open` in `watch`.
-- **core, epoch:** `ReplayGuard(storage=, replicas=)` and `EpochChangeRetention(storage=)`, for NATS servers that give no memory. Memory
-  stays the default. A `ChangeLogLike` of your own takes `storage`.
+  tried again after seconds, not hours. **messaging:** the service makes its change log when it starts.
+- **core:** `ReplayGuard(replicas=)`, for a single NATS server.
+- **enforcement:** the memory-only check refuses a bucket's storage that is not written out, so a setting cannot choose disk.
+
+**Consumers of `nats`:** a `ChangeLogLike` of your own takes `on_open` and `on_gone` in `watch`, and its `ChangeLogState` may set
+`tells_its_loss`. A `KvBucketLike` of your own needs `date_begun`, which `ReplayGuard` always reads. The user that writes the change log needs
+`$JS.API.STREAM.INFO.<stream>` and `$JS.API.STREAM.UPDATE.<stream>` for it, and a `ReplayGuard`'s user the first for its bucket; without
+the second a loss is not noticed.
 
 **Consumers:** nothing changes for who uses the package without the extra.
 
@@ -10590,7 +10611,7 @@ waiting, and where the cut stands, read from its listing (`FileSetWriter.live_po
 `advance_behind`: every cut behind tried once a pass, at most `concurrency` held at once; a cut another process holds
 is skipped with nothing read; a lost lease cancels the work and nothing more is listed; an advance whose listing is not
 what it answered fails), `CutKey`, `CutStanding` (`NoFile` or `Recorded`), `CutPosition`, `Advance`, `CutOutcome`,
-`Outcome`, `ListingWithoutPositionsError`, `how_far`, `reaches`, `cut_lease_key` and the lease's
+`Outcome`, `ListingWithoutPositionsError`, `standing_of`, `reaches`, `cut_lease_key` and the lease's
 `CUT_LEASE_PREFIX`, `CUT_LEASE_TTL` (30 s) and `CUT_LEASE_RENEW_EVERY` (10 s).
 
 **Fixed:** `delta_files.read_delta_key_rows` raised `TypeError` on every file on this line (a merge joined it with

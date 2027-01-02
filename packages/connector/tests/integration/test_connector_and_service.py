@@ -13,17 +13,24 @@ import signal
 import socket
 import sys
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import pytest_asyncio
 
+from packages.connector.tests.unit.session_support import Driven
 from packages.messaging.tests.integration.service_pods import running_service
 from threetears.connector import hook
+from threetears.connector.link import Link, LinkState
+from threetears.connector.places import AgentRecord
+from threetears.connector.service import Service, read_key
+from threetears.connector.spool import State
+from threetears.connector.tools import Tools
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="module")]
 
@@ -263,6 +270,119 @@ async def test_one_session_is_the_agent_and_what_it_left_goes_to_the_next(machin
             os.killpg(first.process.pid, signal.SIGKILL)  # as when power is lost: nothing is ended or told
             await second.tool("connect", take_over=True)
             assert "for the one" in await second.wakes()
+
+
+class _Losing(httpx.AsyncHTTPTransport):
+    """a way to the service on which what says that something was read is lost, as long as ``loses`` is set."""
+
+    loses = False
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if self.loses and request.url.path == "/v1/read":
+            raise httpx.ConnectError("lost")
+        return await super().handle_async_request(request)
+
+
+class Works:
+    """an agent's connection and its session, in this process, so that what is lost on the way can be chosen."""
+
+    def __init__(self, machine: Machine, name: str) -> None:
+        files = (machine.folder / "home" / "agents").glob("*/agent.json")
+        self.record = next(
+            one for one in (AgentRecord(**json.loads(file.read_text())) for file in files) if one.name == name
+        )
+        self.key = machine.folder / "home" / "agents" / self.record.agent_id / "key.pem"
+        self.way = _Losing()
+        folder = machine.folder / f"in-process-{self.record.agent_id}"
+        folder.mkdir()
+        self.at = Driven(folder)
+
+    def service(self) -> Service:
+        who = {"customer_id": self.record.customer_id, "agent_id": self.record.agent_id}
+        return Service(self.record.url, read_key(self.key), who=who, transport=self.way)
+
+    @asynccontextmanager
+    async def connected(self) -> AsyncIterator[Tools]:
+        """it is the agent, and lets go of that at the end."""
+        service = self.service()
+        link = Link(self.record, service, self.at.session)
+        running = asyncio.create_task(link.run())
+        try:
+            await until(lambda: link.state is LinkState.CONNECTED)
+            yield Tools(link)
+        finally:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+            await link.end()
+            await service.close()
+            self.at.session.speaks = False
+
+    def waiting(self) -> list[str]:
+        """the words of what waits to be shown."""
+        return [str(item.body["text"]) for item in self.at.session.spool.that(State.WAITING)]
+
+    def reads(self) -> str:
+        """a turn in which the model is shown what waits."""
+        text = self.at.lands(self.at.hook("UserPromptSubmit", prompt="what is new?"))
+        self.at.hook("PostToolBatch")
+        self.at.session.spool.save()  # as the hooks' door does after each
+        return text
+
+
+async def until(true: Callable[[], bool], within: float = 30) -> None:
+    async with asyncio.timeout(within):
+        while not true():
+            await asyncio.sleep(0.05)
+
+
+async def test_what_went_back_to_an_inbox_two_agents_work_comes_again_and_is_settled(machine: Machine) -> None:
+    """one agent was shown a question and a plain message, and the service never heard of it. The inbox gives both to the other,
+    which goes away without reading them. They come back: the question is answered, and the message is known to be read."""
+    for name in ("asks8", "team8", "mate8"):
+        await machine.joins(name)
+    about = json.loads((machine.folder / "home" / "person" / "person.json").read_text())
+    who = {"customer_id": about["customer_id"], "person_id": about["person_id"]}
+    person = Service(
+        machine.url, read_key(machine.folder / "home" / "person" / "key.pem"), who=who, token_path="/v1/people/token"
+    )
+    agents = {one["name"]: one for one in (await person.call("GET", "/v1/agents"))["agents"]}
+    works = f"/v1/inboxes/{agents['root/team8']['inbox']}/workers"  # the connector has no command for this
+    await person.call("POST", works, {"agent": agents["root/mate8"]["agent_id"]})
+    await person.close()
+    asks, team, mate = (Works(machine, f"root/{name}") for name in ("asks8", "team8", "mate8"))
+    asking = asks.service()
+    asking.claim = (await asking.call("POST", "/v1/claim", {}))["claim"]
+    sent = {}
+    for kind, text in (("question", "which port?"), ("message", "the build is green")):
+        body = {"from": "root/asks8", "to": "root/team8", "kind": kind, "text": text}
+        sent[kind] = (await asking.call("POST", "/v1/messages", body))["message_id"]
+
+    async def far(kind: str) -> str:
+        return str((await asking.call("GET", f"/v1/messages/{sent[kind]}/how-far"))["how_far"])
+
+    team.way.loses = True
+    async with team.connected():
+        await until(lambda: len(team.waiting()) == 2)
+        text = team.reads()
+        assert "which port?" in text and "the build is green" in text
+    unread = {await far("question"), await far("message")}
+    async with mate.connected():
+        await until(lambda: len(mate.waiting()) == 2)  # and nobody reads them there
+    team.way.loses = False
+    async with team.connected() as tools:
+        await until(lambda: team.waiting() == ["which port?"])
+        text = team.at.lands(team.at.hook("PostToolBatch"))
+        assert "was handed over before" in text and "the build is green" not in text
+        async with asyncio.timeout(30):
+            while await far("message") in unread:
+                await asyncio.sleep(0.1)
+        question = team.at.session.spool.called(sent["question"])
+        assert question is not None
+        said, failed = await tools.call("answer", {"id": question.id, "text": "8080"})
+        assert not failed, said
+    told = await asking.call("GET", f"/v1/messages/{sent['question']}")
+    assert (told["status"], "8080" in json.dumps(told["outcome"])) == ("answered", True)
+    await asking.close()
 
 
 async def test_the_adapter_hands_over_what_would_wake(machine: Machine) -> None:

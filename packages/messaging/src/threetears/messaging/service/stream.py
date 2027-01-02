@@ -167,7 +167,8 @@ class AgentStreams:
         finally:
             for task in running:
                 await cancel_and_wait(task)
-            log.info("an agent's stream closed", extra=about | {"why": None if why is None else why.code})
+            closed = {**about["extra_data"], "why": None if why is None else why.code}
+            log.info("an agent's stream closed", extra={"extra_data": closed})
         if why is not None:
             try:
                 async with asyncio.timeout(_LAST_WORDS):

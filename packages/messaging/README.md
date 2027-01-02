@@ -143,16 +143,19 @@ All of these are `Limits`, given to `MessageRights(tables, cache, limits=...)`.
 
 | Command | Who may | What it does |
 |---|---|---|
-| `set_conversation_paused`, `let_go_on` | whoever works one of its inboxes | holds its messages, or lets them go |
+| `set_conversation_paused`, `let_go_on` | whoever works one of its inboxes, or any administrator | holds its messages, or lets them go |
 | `stop_conversation` | the same | ends it and everything in it, for good |
 | `set_inbox_paused`, `retire_inbox`, `hand_on` | whoever is in charge of the inbox | holds it; ends it and what is open in it; gives a question to another of its agents |
 | `set_agent_paused`, `allow_more_wakes` | its owner, or an administrator | holds it both ways; starts its count for today again |
 
-**Time limits and "it still waits" need a job** of `3tears-scheduled-jobs`:
+Any administrator may pause and stop any conversation of their customer, also one they have no part in. The owner has been asked whether
+that stays so.
+
+**Time limits and "it still waits" need a job** of `3tears-scheduled-jobs`, run for as long as a pod serves:
 
 ```python
-await ensure_upkeep(jobs)                                               # when a pod starts
-await scheduled_tick_job(jobs, fires, {UPKEEP_JOB: upkeep_dispatch(messenger)}, nats_client=nats)
+async with looking_after(jobs, fires, upkeep_dispatch(messenger), nats, every=timedelta(seconds=30)):
+    ...
 ```
 
 ## Proving who an agent is

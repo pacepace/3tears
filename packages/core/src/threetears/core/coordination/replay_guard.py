@@ -137,25 +137,6 @@ CLOCK_DRIFT_ALLOWANCE = timedelta(seconds=5)
 _BEGINNING: Final[str] = "threetears: what this ledger holds begins here"
 
 
-class _TellsWhenItBegan(Protocol):
-    """a bucket that can tell since when it holds what was written to it (:class:`threetears.nats.kv.NatsKvBucket`)."""
-
-    async def date_begun(self) -> datetime:
-        """since when it holds what was written to it."""
-        ...
-
-
-def _tells_when_it_began(bucket: object) -> bool:
-    """whether a bucket is one that can. Asked of its TYPE: a test double that answers every attribute is none.
-
-    :param bucket: the bucket
-    :ptype bucket: object
-    :return: whether
-    :rtype: bool
-    """
-    return callable(getattr(type(bucket), "date_begun", None))
-
-
 class _ReconnectHooking(Protocol):
     """the slice of :class:`threetears.nats.NatsClient` a guard uses to hear that NATS came back."""
 
@@ -220,7 +201,6 @@ class ReplayGuard:
         create_if_missing: Literal[True] = True,
         key_scope: str | None = None,
         max_bytes: int | None = None,
-        storage: Literal["memory", "file"] = "memory",
         replicas: int | None = None,
     ) -> None: ...
 
@@ -248,7 +228,6 @@ class ReplayGuard:
         create_if_missing: bool = True,
         key_scope: str | None = None,
         max_bytes: int | None = None,
-        storage: Literal["memory", "file"] = "memory",
         replicas: int | None = None,
     ) -> None:
         """configure the guard; the bucket is opened by :meth:`bind`, which a service calls at start.
@@ -308,10 +287,6 @@ class ReplayGuard:
             artifact -- failing closed on its own bucket rather than filling the NATS servers'
             shared memory store for every other bucket. Only a declaring guard sizes its bucket
         :ptype max_bytes: int | None
-        :param storage: what the declared bucket is kept in: ``"memory"`` (the default), or ``"file"`` where the NATS
-            servers give no memory. Files change nothing of the wipe rule: a bucket made again is newer, and a proof
-            from before it is refused
-        :ptype storage: Literal["memory", "file"]
         :param replicas: how many servers hold the declared bucket; ``None`` one
         :ptype replicas: int | None
         :raises ValueError: when ``ttl_seconds`` is not positive, the tolerance is negative,
@@ -348,7 +323,6 @@ class ReplayGuard:
         self._anchor = anchor
         self._create_if_missing = create_if_missing
         self._max_bytes = max_bytes
-        self._storage = storage
         self._replicas = replicas
         # Read once, at bind, and kept: the anchor is a fact about this ledger's whole history, so
         # re-reading it per artifact would put a durable round trip on the hot path to learn
@@ -449,7 +423,7 @@ class ReplayGuard:
         if fresh:
             # read only after the create: a wipe landing between the two can only move this
             # later, which refuses more, never less.
-            date_created = await self._date_begun(bucket)
+            date_created = await bucket.date_begun()
             refusal_reach = self._verifier_future_tolerance + CLOCK_DRIFT_ALLOWANCE
             refuses_before = await self._refuses_artifacts_issued_before(date_created)
             if refuses_before is not None and issued_at < refuses_before:
@@ -500,7 +474,7 @@ class ReplayGuard:
         """
         bucket = await self._bound_bucket()
         await self._read_anchor()
-        refuses_before = await self._refuses_artifacts_issued_before(await self._date_begun(bucket))
+        refuses_before = await self._refuses_artifacts_issued_before(await bucket.date_begun())
         inside = refuses_before is not None and datetime.now(UTC) < refuses_before
         return refuses_before if inside else None
 
@@ -668,7 +642,7 @@ class ReplayGuard:
         return self._bucket
 
     async def _begin(self, bucket: "KvBucketLike") -> None:
-        """write the bucket's first message, when it can tell by it that it lost what it held.
+        """write the bucket's first message, by whose time it can tell that it lost what it held.
 
         One that is there already stays as it is: only the very first message of a stream counts. A failure is logged and
         costs only time: the first artifact is the first message then, and is refused.
@@ -678,24 +652,10 @@ class ReplayGuard:
         :return: None
         :rtype: None
         """
-        if _tells_when_it_began(bucket):
-            try:
-                await bucket.create(key=self._key(_BEGINNING), value=b"1")
-            except KvError as exc:
-                contain(exc, log=log, what="ReplayGuard could not begin its bucket; the next artifact does")
-
-    async def _date_begun(self, bucket: "KvBucketLike") -> datetime:
-        """when what the bucket holds began, or its creation time from a bucket that cannot tell.
-
-        :param bucket: the bucket
-        :ptype bucket: KvBucketLike
-        :return: the time, by the broker's clock
-        :rtype: datetime
-        :raises threetears.nats.KvError: when it cannot be read
-        """
-        if _tells_when_it_began(bucket):
-            return await cast("_TellsWhenItBegan", bucket).date_begun()
-        return await bucket.date_created()
+        try:
+            await bucket.create(key=self._key(_BEGINNING), value=b"1")
+        except KvError as exc:
+            contain(exc, log=log, what="ReplayGuard could not begin its bucket; the next artifact does")
 
     async def _open_bucket(self) -> "KvBucketLike":
         """declare the bucket as its owner, or bind it when this guard is bind-only.
@@ -720,12 +680,11 @@ class ReplayGuard:
             bucket = await declaring.ensure_kv_bucket(
                 name=self._bucket_name,
                 ttl=self._ttl,
-                storage=self._storage,
+                storage="memory",
                 history=1,
                 create_if_missing=True,
-                # only a bucket in memory has an owner that may make it again in another shape
-                owns_bucket=self._storage == "memory",
-                drop_file_storage=self._storage == "memory",
+                owns_bucket=True,
+                drop_file_storage=True,
                 replicas=self._replicas,
                 max_bytes=self._max_bytes,
             )

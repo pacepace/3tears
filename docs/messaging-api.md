@@ -51,7 +51,10 @@ Act on `code` and `try_again`; show `message` to people. A refusal never tells w
 | 409 | `duplicate_pending` `already_answered` `closed` `nobody_works_it` `inbox_retired` `name_taken` and others | how things stand now; `message` says it |
 | 413 | `too_long` | nothing was kept. Send less. Nothing is ever cut |
 | 422 | `bad_request` `must_confirm` `bad_name` and others | the call is wrong; sending it again does not help |
+| 500 | `failed` | the service is at fault. Tell whoever runs it the `request_id` in the refusal: its log has the call under it |
 | 503 | `try_again` `stopping` | wait `retry_after_seconds` (also in `Retry-After`), and call again |
+
+Every answer has the call's id in `X-Correlation-ID`. Send your own there, up to 128 plain characters, and the service uses that one.
 
 ## A person's start
 
@@ -417,7 +420,7 @@ connections to the service open for a minute: the service closes one after 75 se
 | `THREETEARS_NATS_CREDENTIALS` | | the path of a credentials file (`.creds`) |
 | `THREETEARS_NATS_USER`, `THREETEARS_NATS_PASSWORD` | | or a user and its password |
 | `THREETEARS_NATS_TOKEN` | | or a token. Two ways to log in at once are refused |
-| `THREETEARS_MESSAGING_NATS_STORAGE`, `_NATS_REPLICAS` | `memory`, 1 | `file` where the servers give no memory |
+| `THREETEARS_MESSAGING_NATS_REPLICAS` | 1 | how many NATS servers hold each bucket: 3 on three servers |
 | `THREETEARS_MESSAGING_NATS_CACHE_BYTES`, `_CHANGES_`, `_PROOFS_`, `_CODES_`, `_LOCK_` | 15.25 MiB in all | [each bucket's limit](../services/messaging/README.md#what-it-keeps-in-nats) |
 | `THREETEARS_MESSAGING_DATABASE_REF` | needed | where the database's address is: `env://NAME` or `k8s://path` |
 | `THREETEARS_MESSAGING_TOKEN_SECRET_REF` | needed | where the secret that signs the tokens this service gives is: the same for every pod |

@@ -1,6 +1,6 @@
 """the service's commands.
 
-- ``python -m threetears.messaging`` serves.
+- ``python -m threetears.messaging`` serves. It ends with 75 when it has to be started again.
 - ``python -m threetears.messaging migrate`` makes its tables or brings them up to date. Run it before a pod of a new version.
 - ``python -m threetears.messaging add-customer <id> --administrator <person's id>=<name>`` sets a customer up. Nobody can do
   that over HTTP.
@@ -22,12 +22,14 @@ from uuid import UUID
 import asyncpg
 import uvicorn
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from threetears.observe import configure_logging, get_logger
+from threetears.observe import cancel_and_wait, configure_logging, get_logger
 from threetears.observe.health import HealthTier
+from threetears.observe.middleware import CorrelationMiddleware
 
 from threetears.messaging.model import DirectoryRefused, KeyPurpose
 from threetears.messaging.service.api import CALLS
@@ -70,12 +72,17 @@ def _app(pod: Pod) -> Starlette:
             *(Route(path, healthy(HealthTier.READY)) for path in ("/healthz/ready", "/readyz")),
         ],
         exception_handlers={404: unknown, 405: unknown},
+        # each call's own id is on every line logged for it, and goes back to the caller in a header
+        middleware=[Middleware(CorrelationMiddleware)],
     )
 
 
 #: how long a connection nobody uses stays open. Longer than a proxy keeps one, which is a minute as a rule: whoever closes
 #: first may cut off a request the other is just sending
 _IDLE_SECONDS: Final[int] = 75
+
+#: what a pod ends with that has to be started again: not 0, so that whatever restarts what failed does it
+_START_AGAIN: Final[int] = 75
 
 
 class _Server(uvicorn.Server):
@@ -106,14 +113,41 @@ class _Server(uvicorn.Server):
         self._loop.call_soon_threadsafe(self._stop)
         super().handle_exit(sig, frame)
 
+    def end(self) -> None:
+        """stop as on a signal: the pod is not ready from here on, its streams close, and no call is taken.
 
-async def _serve(settings: ServiceSettings) -> None:
-    """serve until a signal stops it.
+        :return: nothing
+        :rtype: None
+        """
+        self._stop()
+        self.should_exit = True
+
+
+async def _end_once_outdated(pod: Pod, server: _Server) -> None:
+    """end a pod that may have missed a right taken away. It cannot name what it missed, and a new start reads it all.
+
+    :param pod: the pod
+    :ptype pod: Pod
+    :param server: what serves it
+    :ptype server: _Server
+    :return: nothing
+    :rtype: None
+    """
+    why = await pod.outdated()
+    server.end()
+    log.error(
+        "this pod may have missed who may do what, so it ends and has to be started again",
+        extra={"extra_data": {"why": why, "exit_code": _START_AGAIN}},
+    )
+
+
+async def _serve(settings: ServiceSettings) -> bool:
+    """serve until a signal stops it, or it has to be started again.
 
     :param settings: the settings
     :ptype settings: ServiceSettings
-    :return: nothing
-    :rtype: None
+    :return: whether it has to be started again
+    :rtype: bool
     """
     async with open_pod(settings) as pod, pod.upkeep():
         # the server sends itself the signal again once it has stopped, which would end the process before the pod is closed
@@ -131,8 +165,15 @@ async def _serve(settings: ServiceSettings) -> None:
             timeout_graceful_shutdown=settings.stops_within,
             timeout_keep_alive=_IDLE_SECONDS,
         )
-        await _Server(config, pod.api.streams.stop).serve()
+        server = _Server(config, pod.api.streams.stop)
+        ending = asyncio.create_task(_end_once_outdated(pod, server))
+        try:
+            await server.serve()
+        finally:
+            outdated = ending.done()
+            await cancel_and_wait(ending)
     log.info("the messaging service is closed")
+    return outdated
 
 
 async def _add_customer(settings: ServiceSettings, customer_id: UUID, administrators: Mapping[UUID, str]) -> None:
@@ -234,7 +275,8 @@ def main(given: Sequence[str] | None = None) -> None:
             # the code alone, and only here: the log goes to the other stream and never has it
             sys.stdout.write(f"{code}\n")
         else:
-            asyncio.run(_serve(settings))
+            if asyncio.run(_serve(settings)):
+                sys.exit(_START_AGAIN)
     except (SettingRefused, DirectoryRefused) as refused:
         sys.exit(f"{refused}")
     except asyncpg.UndefinedTableError:

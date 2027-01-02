@@ -23,7 +23,6 @@ from threetears.agent.acl.catalog import (
 from threetears.core.namespaces import build_namespace_name
 
 __all__ = [
-    "MESSAGE_CATALOG",
     "MESSAGE_NAMESPACE_TYPE",
     "MessageAction",
     "MessageRole",
@@ -81,8 +80,8 @@ _DESCRIPTIONS: Final[Mapping[MessageRole, str]] = MappingProxyType(
     }
 )
 
-#: the actions declared, for a host that shows or checks every application's
-MESSAGE_CATALOG: Final[PermissionCatalog] = PermissionCatalog(
+#: the actions declared, which each role is checked against as it is made
+_MESSAGE_CATALOG: Final[PermissionCatalog] = PermissionCatalog(
     entries=(
         ResourceTypeDescriptor(
             application="messaging",
@@ -143,7 +142,7 @@ async def ensure_message_roles(roles: RoleCollection) -> Mapping[MessageRole, UU
     ids: dict[MessageRole, UUID] = {}
     for role, actions in _ROLE_ACTIONS.items():
         permissions = {MESSAGE_NAMESPACE_TYPE: [str(action) for action in actions]}
-        enforce_declared_permissions(permissions, MESSAGE_CATALOG)
+        enforce_declared_permissions(permissions, _MESSAGE_CATALOG)
         ids[role] = await ensure_platform_role(
             roles, name=role, description=_DESCRIPTIONS[role], permissions=permissions
         )

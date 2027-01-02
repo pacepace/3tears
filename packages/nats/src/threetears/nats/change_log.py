@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CHANGE_LOG_AGED_OUT_THROUGH_METADATA",
+    "CHANGE_LOG_BEGAN_METADATA",
     "CHANGE_LOG_CLEANUP_FLOOR_METADATA",
     "CHANGE_LOG_CONTINUES_METADATA",
     "CHANGE_LOG_COVERED_FROM_METADATA",
@@ -37,6 +38,13 @@ __all__ = [
 
 #: the metadata key a change log's stream carries its incarnation under
 CHANGE_LOG_INCARNATION_METADATA: Final = "threetears_incarnation"
+
+#: the metadata key a change log's stream carries the time of its very first record under, as the server says it, or
+#: :data:`BEGAN_BEFORE` for a log first labelled once that record had aged out. WHY: servers that ALL restart bring a
+#: memory stream back empty with the settings it had, its incarnation and creation time among them, and numbering from
+#: one. Its first record is then another one than the label names, which tells it from the log it was
+CHANGE_LOG_BEGAN_METADATA: Final = "threetears_began"
+BEGAN_BEFORE: Final = "before"
 
 #: the metadata keys a restored log names the incarnation it continues under, and the sequence of that
 #: incarnation from which the restore's change notes cover every epoch (empty when they cover none): a
@@ -145,9 +153,9 @@ class ChangeLogState:
     :ivar bytes: the bytes held
     :ivar max_bytes: the byte bound, or ``None`` when unbounded
     :ivar incarnation: the stream's incarnation, minted when it was declared, so a sequence under one
-        incarnation is never compared with one under another. It is kept with the stream's settings, so one case is NOT
-        told: a memory log whose servers ALL restarted is back empty under the incarnation it had, numbering from one
-        again, and a follower counts what it did not hear as known until the numbers pass its mark
+        incarnation is never compared with one under another. A memory log whose servers ALL restarted is back empty under
+        the incarnation it had: it is a lost log, has no state, and gets a new incarnation when it is declared again
+        (:data:`CHANGE_LOG_BEGAN_METADATA`)
     :ivar continues: for a restored log, the incarnation of the lost log it continues; ``None`` otherwise
     :ivar covered_from: the sequence of :attr:`continues` from which the restore's change notes cover every
         epoch, so a follower whose mark is at or past it misses nothing by walking the restored log;
@@ -165,6 +173,8 @@ class ChangeLogState:
         off once on): a writer keeps a record only then, since the stream refuses a ``Nats-TTL`` header otherwise
     :ivar aged_out_through: how far the log has aged out (:data:`CHANGE_LOG_AGED_OUT_THROUGH_METADATA`), as its owner
         last published it for this incarnation; ``None`` when it published none
+    :ivar tells_its_loss: whether the log is labelled with its first record, so that one back empty under the same
+        settings is known for lost. A declare labels it, once it holds a record
     """
 
     first_seq: int
@@ -180,6 +190,7 @@ class ChangeLogState:
     open_to_writers: bool = True
     keeps_records: bool = False
     aged_out_through: int | None = None
+    tells_its_loss: bool = False
 
     @property
     def held_from(self) -> int:
@@ -228,7 +239,6 @@ class ChangeLogLike(Protocol):
         continues: tuple[str, int | None] | None = None,
         restoring: str | None = None,
         anchor: tuple[str, bytes] | None = None,
-        storage: str = "memory",
     ) -> ChangeLogState: ...
 
     async def state(self) -> ChangeLogState | None: ...
@@ -270,4 +280,10 @@ class ChangeLogLike(Protocol):
 
     async def records_after(self, key: str, seq: int, upto: int) -> list[ChangeLogEntry]: ...
 
-    def watch(self, key: str, *, on_open: Callable[[], None] | None = None) -> AsyncGenerator[KvKeyUpdate]: ...
+    def watch(
+        self,
+        key: str,
+        *,
+        on_open: Callable[[], None] | None = None,
+        on_gone: Callable[[], None] | None = None,
+    ) -> AsyncGenerator[KvKeyUpdate]: ...

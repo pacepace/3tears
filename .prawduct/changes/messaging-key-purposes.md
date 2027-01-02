@@ -1,7 +1,7 @@
 ---
 schema: 1
 type: feature
-scope: messaging-connector
+scope: messaging-key-purposes
 date: 2027-01-02
 title: A person's key has a purpose, and a program can give each session its agent
 ---

@@ -30,7 +30,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import Any, Final
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import asyncpg
 
@@ -160,6 +160,7 @@ class World:
 
     folder: Path
     model: str
+    new_id: Callable[[], UUID]
     url: str = ""
     plugin: Path = Path()
     agents: dict[str, str] = None  # type: ignore[assignment]
@@ -183,9 +184,9 @@ class World:
 
 
 @asynccontextmanager
-async def _world(folder: Path, model: str) -> AsyncIterator[World]:
-    """all of it, and nothing left after."""
-    tag = uuid4().hex[:8]
+async def _world(folder: Path, model: str, new_id: Callable[[], UUID]) -> AsyncIterator[World]:
+    """all of it, and nothing left after. ``new_id`` names the containers, and the words the scenarios look for."""
+    tag = new_id().hex[-8:]
     names = [f"connector-live-{kind}-{tag}" for kind in ("pg", "nats")]
     run(
         "docker",
@@ -213,7 +214,7 @@ async def _world(folder: Path, model: str) -> AsyncIterator[World]:
                     await asyncio.sleep(0.5)
         with socket.create_server(("127.0.0.1", 0)) as free:
             port = free.getsockname()[1]
-        world = World(folder, model, f"http://127.0.0.1:{port}")
+        world = World(folder, model, new_id, f"http://127.0.0.1:{port}")
         async with running_service(database, f"nats://127.0.0.1:{ports[1]}", folder) as service:
             await service.start(port=port, THREETEARS_MESSAGING_PUBLIC_URL=world.url)
             run(CONNECTOR, "sign-in", world.url, await service.says("person-code", "root"), env=world.environ)
@@ -267,7 +268,7 @@ async def esc(one: Sitting, two: Sitting) -> str:
 async def _asks_after(two: Sitting, one: Sitting, command: str) -> str:
     """an open question, a command that cuts the memory, and the answer."""
     had = {item["id"] for item in two.items()}
-    word = f"W{uuid4().hex[:5]}"
+    word = f"W{two.world.new_id().hex[-5:]}"
     two.types(
         "When root/one asks you something next, only call the progress tool saying 'later' and end your turn. Say OK now."
     )
@@ -406,7 +407,7 @@ async def fresh(one: Sitting, two: Sitting) -> str:
         two.end()
         two.start()
         await two.ready()
-        word = f"F{uuid4().hex[:5]}"
+        word = f"F{two.world.new_id().hex[-5:]}"
         one.types(f"Ask root/two which word comes after '{word}' in the alphabet: apple or zebra. Then end your turn.")
         try:
             await one.until("the answer", partial(_has_answer, one, word), 60)
@@ -423,7 +424,7 @@ SCENARIOS: Final[dict[str, Callable[[Sitting, Sitting], Awaitable[str]]]] = {
 }
 
 
-async def _main() -> int:
+async def _main(new_id: Callable[[], UUID]) -> int:
     """run what was asked."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--folder", type=Path, required=True)
@@ -435,7 +436,7 @@ async def _main() -> int:
     assert me is not None
     for each_signal in (signal.SIGTERM, signal.SIGINT):  # so that nothing is left behind
         asyncio.get_running_loop().add_signal_handler(each_signal, me.cancel)
-    async with _world(asked.folder.resolve(), asked.model) as world:
+    async with _world(asked.folder.resolve(), asked.model, new_id) as world:
         sittings = [Sitting(world, name) for name in ("one", "two")]
         try:
             for each in sittings:
@@ -462,4 +463,5 @@ async def _main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(_main()))
+    # prawduct:allow prawduct/test-scope -- the program's own start: two runs at once must name their containers differently
+    raise SystemExit(asyncio.run(_main(uuid4)))

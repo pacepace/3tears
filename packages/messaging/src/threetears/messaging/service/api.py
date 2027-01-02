@@ -28,7 +28,7 @@ from threetears.conversations.requests import (
     RequestKind,
     StreamChannel,
 )
-from threetears.observe import contain, get_logger
+from threetears.observe import contain, get_context, get_logger, set_context
 
 from threetears.messaging.agent_keys import AgentKeys
 from threetears.messaging.claims import AgentClaims, Claim
@@ -228,9 +228,11 @@ class _Endpoint:
         :return: the answer
         :rtype: Response
         """
+        _named_in_log(None)
         try:
             # who it is before what it says: a stranger learns nothing from how a body is refused
             caller = await self._caller(api, request)
+            _named_in_log(caller)
             body = None if self.body is None else self.body.model_validate(await _json(request, api.max_text))
             answer = await self.answer(Call(api, request, caller, body))
             return answer if isinstance(answer, Response) else JSONResponse(answer)
@@ -238,7 +240,13 @@ class _Endpoint:
             refused = refusal_of(exc)
             if refused is None:
                 contain(hidden(exc), log=log, what="a call failed", extra={"path": self.path}, level="error")
-                refused = CallRefused("failed", "this service made a mistake, and it is written down", 500)
+                written = get_context().get("cid")
+                refused = CallRefused(
+                    "failed",
+                    "this service made a mistake, and it is written down: tell whoever runs it the request id",
+                    500,
+                    request_id=written,
+                )
             else:
                 about = {"path": self.path, "code": refused.code, "because": type(exc).__name__}
                 log.info("a call was refused", extra={"extra_data": about})
@@ -267,6 +275,23 @@ class _Endpoint:
                 return await api.door.either(request.headers, writes=writes)
             case _:
                 return await api.door.agent(request.headers, claimed=self.who is _Who.AGENT)
+
+
+def _named_in_log(caller: Person | AgentCaller | None) -> None:
+    """have every line that is logged for the rest of this call say whose it is.
+
+    :param caller: who called, once that is known; ``None`` names nobody
+    :ptype caller: Person | AgentCaller | None
+    :return: nothing
+    :rtype: None
+    """
+    customer = person = agent = None
+    if isinstance(caller, Person):
+        customer, person = f"{caller.customer_id}", f"{caller.user_id}"
+    elif caller is not None:
+        customer, agent = f"{caller.proven.agent.customer_id}", f"{caller.proven.agent.agent_id}"
+        person = None if caller.acts_for is None else f"{caller.acts_for}"
+    set_context(customer=customer, person=person, agent=agent)
 
 
 async def _json(request: Request, max_text: int) -> Any:

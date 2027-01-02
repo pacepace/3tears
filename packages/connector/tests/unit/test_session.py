@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 from typing import Any
 
@@ -210,6 +211,51 @@ def test_a_usage_limit_is_told_with_its_end_and_nothing_wakes_before(at: Driven)
     assert at.session.wake() is None
     at.clock += 86_400
     assert "usage limit refused" in (at.session.wake() or "")
+
+
+def test_all_that_a_refused_turn_held_is_shown_again_but_what_is_settled(at: Driven) -> None:
+    earlier = at.comes("of a turn that was no failure", kind="message")
+    at.lands(at.hook("UserPromptSubmit", prompt="go on"))
+    at.hook("Stop")
+    plain = at.comes("the build is green", kind="message")
+    at.session.spool.asks("m1", Asked("bob/helper", "which port?", at.clock))
+    answer = {"type": "notice", "event": "answered", "delivery_id": "n1", "message_id": "m1", "by": "agent:other"}
+    at.session.arrived(
+        answer | {"handover": 1, "by_name": "bob/helper", "text": "which port?", "answer": "8080", "wakes": True}
+    )
+    gone = at.comes("taken back in that turn")
+    at.lands(at.hook("UserPromptSubmit", prompt="what is new?"))
+    at.hook("PostToolBatch")
+    assert plain.state is State.DONE
+    at.session.arrived({"type": "notice", "event": "withdrawn", "delivery_id": "n2", "message_id": gone.message_id})
+    at.hook("StopFailure", error="rate_limit", last_assistant_message="limit resets 3pm (UTC)")
+    at.clock += 86_400
+    text = at.lands(at.hook("UserPromptSubmit", prompt="and now?"))
+    assert "the build is green" in text and "8080" in text
+    assert "usage limit refused" in text
+    assert "taken back in that turn" not in text.split("</message>")[0]
+    assert earlier.id not in text and f'id="{gone.id}"' not in text
+
+
+@pytest.mark.parametrize("kind", ["message", "notice"])
+def test_what_was_read_and_comes_again_is_reported_read_by_its_new_number(at: Driven, kind: str) -> None:
+    if kind == "message":
+        item = at.comes("for your information", kind="message")
+    else:
+        item = at.comes(type="notice", event="expired", kind="notice")
+    at.lands(at.hook("UserPromptSubmit", prompt="hi"))
+    at.hook("PostToolBatch")
+    assert item.state is State.DONE
+    # not told yet: the service was away, and the number it came with is old by now
+    assert at.again(item, 2) is None
+    assert [(path, body["handover"]) for path, body in at.told()] == [("/v1/read", 2)]
+    assert at.hook("PostToolBatch") is None  # and the agent is not shown it twice
+
+
+def test_only_an_item_s_own_steps_change_it(at: Driven) -> None:
+    item = at.comes()
+    with pytest.raises(FrozenInstanceError):
+        item.state = State.DONE  # type: ignore[misc]
 
 
 def test_a_message_taken_back_before_it_was_seen_is_never_shown(at: Driven) -> None:

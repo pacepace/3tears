@@ -7,7 +7,7 @@ container beside a database and NATS is enough ([below](#without-kubernetes)).
 ## What it needs
 
 - PostgreSQL or YugabyteDB, and a user that may create a schema. Everything worth keeping is there.
-- NATS with JetStream, one server or several, in memory or on disk.
+- NATS with JetStream that may use memory, one server or several.
 - Something in front that ends TLS. It may speak HTTP/2 to callers and HTTP/1.1 to the service.
 
 It writes to no disk.
@@ -15,7 +15,7 @@ It writes to no disk.
 ## What it keeps in NATS
 
 Nothing that matters is only there. All of it may be lost at any moment, in a restart of every server too: each bucket is made again and
-no message is lost. For about a minute afterwards no new token is given, because a proof used before could not be told from a new one.
+no message is lost. Each pod then [ends once and has to be started again](#a-pod-that-ends-by-itself). For about a minute afterwards no new token is given, because a proof used before could not be told from a new one.
 Tokens that were given go on working.
 
 `<ns>` is `THREETEARS_NATS_SUBJECT_NAMESPACE`. Each bucket is one stream, kept in memory, on 1 server or as many as
@@ -24,7 +24,7 @@ Tokens that were given go on working.
 | Bucket | Its stream | Limit in bytes | Setting `THREETEARS_MESSAGING_NATS_..._BYTES` | What it is for | When it is full | When it was emptied |
 |---|---|---|---|---|---|---|
 | `<ns>-collections` | `KV_<ns>-collections` | 8388608 | `CACHE` | rows of the database that are read often | rows are read from the database | the same |
-| `<ns>-epoch-changes` | `KV_<ns>-epoch-changes` | 4194304 | `CHANGES` | tells every pod that who may do what was changed | a change is saved, and answered with an error | each pod reads rights from the database again |
+| `<ns>-epoch-changes` | `KV_<ns>-epoch-changes` | 4194304 | `CHANGES` | tells every pod that who may do what was changed | a change is saved, and answered with an error | each pod ends and has to be [started again](#a-pod-that-ends-by-itself) |
 | `<ns>-messaging_proofs` | `KV_<ns>-messaging_proofs` | 2097152 | `PROOFS` | the proofs of a key that were used | no token is given until the oldest proofs go, within 3 minutes | no token is given for 65 seconds. Those given go on working |
 | `<ns>-messaging_codes` | `KV_<ns>-messaging_codes` | 1048576 | `CODES` | one-time codes that wait to be used | no code is made until the oldest go, within 20 minutes | a code that waited is no good: make another |
 | `<ns>-scheduler-locks` | `KV_<ns>-scheduler-locks` | 262144 | `LOCK` | which pod looks after things now | two pods may look after things at once, and nothing is done twice | the same |
@@ -63,7 +63,8 @@ are for the clocks of the service and of NATS. So whatever was used before is re
   knows, they are slow: one took 21 seconds. Tokens that were given work, and claims are renewed. **No token and no code is given** (`try_again`), so an agent goes on for the ten minutes its token lasts. Pods that run stay ready. A
   pod that starts now does not come up, and tries again.
 - Those two come back: the third still had everything, so each bucket is whole again by itself, and tokens are given within 3 to 15 seconds.
-- All three stop and come back: no message is lost, the buckets are empty, and tokens are given again after about 70 seconds.
+- All three stop and come back: no message is lost, the buckets are empty, each pod is started again within seconds, and tokens are given again after
+  about 70 seconds.
 
 **Give each NATS server a small disk that outlives its restart** (`store_dir`), also when the buckets are in memory. NATS keeps there which
 servers belong together and which streams there are. When two of three came back with an empty disk at once, 8 times of 12 they made a
@@ -73,11 +74,32 @@ cluster of their own without the third, and no bucket could be written. With the
 - **How to mend it:** stop the third, the one that was never down, empty its `store_dir` and start it. It joins the other two within seconds,
   and the service makes its buckets again. What other programs had in that NATS alone is lost. To restart it without emptying did not help.
 
-- `THREETEARS_MESSAGING_NATS_STORAGE` is `memory` or `file`, `THREETEARS_MESSAGING_NATS_REPLICAS` how many servers hold each. Both, and the
-  limits, are for a bucket that is made. To change them later, delete its stream: a pod makes it again.
+- Every bucket is in memory; there is no setting for files. `THREETEARS_MESSAGING_NATS_REPLICAS` is how many servers hold each. It and the
+  limits are for a bucket that is made. To change them later, delete its stream: a pod makes it again.
 - It makes no other stream. With `THREETEARS_MESSAGING_AUDIT_STREAM=on` it publishes to `<ns>.audit.>`, and the stream is yours to make.
 - Its user must be allowed to publish and subscribe to `<ns>.>`, `threetears.cache.invalidate`, `$JS.API.>`, `_INBOX.>` and `$KV.<bucket>.>` for each of the five. Name them
   one by one: NATS has no wildcard for a part of a name.
+- If you do not give it all of `$JS.API.>`, two calls tell it that NATS lost what it held: `$JS.API.STREAM.INFO.<stream>` for
+  `KV_<ns>-messaging_proofs` and `KV_<ns>-epoch-changes`, and `$JS.API.STREAM.UPDATE.KV_<ns>-epoch-changes`, by which it marks when that
+  one began. Without the first no token is given. Without the second a pod does not see that every NATS server restarted, and a right taken
+  away meanwhile may be honoured until the pod is restarted.
+
+## A pod that ends by itself
+
+**Whatever runs it has to start it again when it ends.** Kubernetes does. For a container without Kubernetes, give it a restart policy
+([below](#without-kubernetes)).
+
+A pod keeps in memory who may do what, and NATS tells it of each change. When NATS lost what it held, a pod cannot know whether it missed a
+right that was taken away. So it ends, and reads everything from the database when it is started again:
+
+- It is not ready from that moment on, closes its streams as on SIGTERM, and ends with exit code **75**, within 30 seconds after NATS is back. Measured:
+  about 7 seconds at most after a pod could reach NATS again, and 13 when only the streams were deleted.
+- Its log has one line: `this pod may have missed who may do what, so it ends and has to be started again`, with the reason.
+- It ends once. One that starts after the loss begins from what NATS holds then, and missed nothing.
+- All pods may end at the same time. Then the service is away for the few seconds of a start. Agents connect again by themselves, and no
+  message is lost. A start fails, with another code, while NATS has not chosen who leads each bucket, and the next one works.
+
+It does not end because NATS is away: until NATS is back, it goes on with the rights it knows.
 
 ## How much it needs
 
@@ -109,10 +131,12 @@ A start takes 3 seconds of one core. NATS held 10 KB with nobody there and 5.6 M
 
 ```
 docker run --rm --env-file messaging.env threetears-messaging python -m threetears.messaging migrate
-docker run -d --name messaging --env-file messaging.env -p 8080:8080 threetears-messaging
+docker run -d --name messaging --restart unless-stopped --env-file messaging.env -p 8080:8080 threetears-messaging
 docker exec messaging python -m threetears.messaging add-customer <customer id> --administrator <person's id>=<name>
 docker exec messaging python -m threetears.messaging person-code <name>
 ```
+
+**Keep `--restart`.** A pod [ends by itself](#a-pod-that-ends-by-itself) when NATS lost what it held, and without the policy it stays away.
 
 `messaging.env` has the settings, and the two secrets that `env://` names:
 

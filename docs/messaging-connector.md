@@ -129,6 +129,8 @@ Whatever starts sessions for a person gives each one its own agent, and the sess
 | another session is this agent | end that one, or `3tears-connector take-over` |
 | another session took over | the same, if it should be this one |
 | the service cannot be reached | look at the address, `proxy` and `ca_file`. What was sent meanwhile is kept and sent once, later |
+| messages for X cannot be kept on this machine: ... | free the disk, or repair or move away the file it names. It goes on by itself |
+| the connector of X does not work as it should: ... | look in `connector.log`. It is started again by itself |
 | it came, and the session did not take it | the session is in a long step, or stopped at a menu |
 
 The log is `~/.3tears-connector/agents/<id>/connector.log`. It has ids and no words, tokens or keys.

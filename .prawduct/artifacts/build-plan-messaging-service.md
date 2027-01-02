@@ -125,8 +125,8 @@ Not tried yet: across an account change.
   - *What would wake an agent over its daily limit waits. What would not still goes.*
   - *A paused agent is given nothing, and what it sends waits too.* What it is told of its own questions waits with it.
   - *Taking over a space grants the administrator that space and nothing else the removed person had been let in to.*
-  - *A conversation is paused and stopped by whoever works one of its inboxes.* An administrator who works none cannot. Not in the
-    design: put to the owner.
+  - *A conversation is paused and stopped by whoever works one of its inboxes, and by any administrator of the customer,* also one who
+    works none of them. Not in the design: the owner has been asked, and the code stays as it is until they answer.
   - *An inbox for one agent goes to the first that comes for its messages,* until its session ends. What that one had read it may
     still answer.
   - *An answer whose asker works the inbox no more goes to that inbox* at the next look of the upkeep, every half minute.
@@ -138,6 +138,8 @@ Not tried yet: across an account change.
   makes no code for somebody who has a working key, or they could become them unseen. Revoking a key ends the codes made before. A token
   got for a person's key is for no agent to act by. The audit record is in the service's own database, in the act's own
   transaction where it has one. All of NATS may be lost at any time, and no one way to run NATS or the database is assumed.
+- **A pod that may have missed a right taken away ends and is started again.** That keeps the owner's ruling of 2026-11-09: a missed epoch
+  never drops a table, and a follower is behind on it until it restarts. So whatever runs the service has to restart it.
 - **Messages are kept 90 days after they settle**, then the words go and the record stays. The period is a setting.
 - **Small installs wait.** The request tables do not run on SQLite as written, and key proof needs NATS. Not part of this step.
 

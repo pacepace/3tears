@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx
 import nats
 import pytest
 from nats.js.api import StorageType, StreamConfig
@@ -34,6 +35,8 @@ _MIB = 1024 * 1024
 _MEMORY = 64 * _MIB
 #: how many consumers a pod that just connected again may have, those it replaced included
 _CONSUMERS = 50
+#: how long a pod may take to end by itself once NATS is back and lost everything: services/messaging/README.md says so
+_ENDS_WITHIN = 30
 
 
 class _Door:
@@ -41,6 +44,7 @@ class _Door:
 
     def __init__(self) -> None:
         self.behind: int | None = None
+        self._shut = False
         self._open: set[asyncio.StreamWriter] = set()
         self._server: asyncio.Server | None = None
 
@@ -52,7 +56,7 @@ class _Door:
     async def _through(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self._open.add(writer)
         try:
-            if self.behind is not None:
+            if self.behind is not None and not self._shut:
                 there, back = await asyncio.open_connection("127.0.0.1", self.behind)
                 self._open.add(back)
                 await asyncio.wait(
@@ -71,8 +75,17 @@ class _Door:
         """listen no more, and end what is open."""
         if self._server is not None:
             self._server.close()
+        self.shut()
+
+    def shut(self) -> None:
+        """end what is open and let nobody through, until :meth:`unshut`."""
+        self._shut = True
         for writer in self._open:
             writer.close()
+
+    def unshut(self) -> None:
+        """let through again."""
+        self._shut = False
 
 
 async def _pour(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -102,8 +115,11 @@ class _Cluster:
         self._operator, self._disks = operator, disks
         self._running: dict[str, Any] = {}
         self._doors: dict[str, _Door] = {}
+        self._others: dict[str, _Door] = {}
         self._addresses: dict[str, str] = {}
         self.urls: dict[str, str] = {}
+        #: the same servers by addresses of their own, for one pod that is to lose them while the others do not
+        self.other_urls: tuple[str, ...] = ()
         self._ports = {f"nats-{at}": port for at, port in enumerate(_free_ports(3))}
 
     async def start(self, name: str) -> None:
@@ -116,7 +132,7 @@ class _Cluster:
         )
         self._running[name] = running_nats(config, image=NATS_TEST_IMAGE, keep=self._disks / name)
         server = await asyncio.to_thread(self._running[name].__enter__)
-        self._doors[name].behind = urlsplit(server.uri).port
+        self._doors[name].behind = self._others[name].behind = urlsplit(server.uri).port
         self.urls[name] = self._addresses[name]
 
     async def stop(self, name: str) -> None:
@@ -124,9 +140,18 @@ class _Cluster:
         await asyncio.to_thread(self._running.pop(name).__exit__, None, None, None)
         del self.urls[name]
 
+    def cut(self, off: bool) -> None:
+        """part whoever came by :attr:`other_urls` from the servers, which go on, or join them again."""
+        for door in self._others.values():
+            if off:
+                door.shut()
+            else:
+                door.unshut()
+
     async def __aenter__(self) -> _Cluster:
         for name in self._ports:
-            self._doors[name] = _Door()
+            self._doors[name], self._others[name] = _Door(), _Door()
+            self.other_urls = (*self.other_urls, await self._others[name].open())
             self._addresses[name] = await self._doors[name].open()
             await self.start(name)
         return self
@@ -134,7 +159,7 @@ class _Cluster:
     async def __aexit__(self, *_why: object) -> None:
         for name in list(self._running):
             await self.stop(name)
-        for door in self._doors.values():
+        for door in (*self._doors.values(), *self._others.values()):
             door.close()
 
 
@@ -162,7 +187,10 @@ async def _until_it_answers(cluster: _Cluster, credentials: Path) -> None:
 async def _tokens(agent: AgentSession, proof: dict[str, str] | None = None) -> tuple[int, str]:
     """what asking for a new token gives, with a new proof or one from before: the status, and the refusal's code."""
     who = {"customer_id": agent.added["customer_id"], "agent_id": agent.id}
-    answer = await agent.pod.call("POST", "/v1/agents/token", proof or agent.proof("/v1/agents/token"), who)
+    try:
+        answer = await agent.pod.call("POST", "/v1/agents/token", proof or agent.proof("/v1/agents/token"), who)
+    except httpx.TransportError:
+        return 503, "away"
     return answer.status_code, "" if answer.status_code == 200 else answer.json()["refusal"]["code"]
 
 
@@ -184,7 +212,7 @@ class _Talk:
     async def reads(self) -> None:
         """read whatever comes, over a new stream when one ends."""
         while True:
-            with contextlib.suppress(AssertionError, StopAsyncIteration, OSError):
+            with contextlib.suppress(AssertionError, StopAsyncIteration, OSError, httpx.TransportError):
                 async with self.helps.stream() as events:
                     async for name, body in events:
                         if name == "delivery":
@@ -196,7 +224,7 @@ class _Talk:
         """send some, five a second. Each is taken at once: a message needs no NATS."""
         mine = []
         for at in range(count):
-            one = await self.asks.sends(self.helps.name, f"{at}", turn={"opened_by": "person"})
+            one = await self.asks.sends_however(self.helps.name, f"{at}", turn={"opened_by": "person"})
             self.sent.add(one)
             mine.append(one)
             await asyncio.sleep(0.2)
@@ -228,8 +256,8 @@ async def test_servers_may_stop_one_or_two_or_all_and_no_message_is_lost(db_cont
             return operator.login(tmp_path)(namespace) | more
 
         async with running_service(db_container, "", tmp_path, login=login) as service:
-            await service.start()
-            other = await service.start()
+            await service.start(restarts=True)
+            other = await service.start(restarts=True)
             owner = await service.person()
             asks, helps = await owner.agent("asks"), await owner.agent("helps", pod=other)
             talk = _Talk(asks, helps)
@@ -279,10 +307,13 @@ async def test_servers_may_stop_one_or_two_or_all_and_no_message_is_lost(db_cont
                             break
                         await asyncio.sleep(0.5)
                 assert all(status != 200 for status, _ in answers)
-                await talk.arrive(await sending, 60)
+                await talk.arrive(await sending, 90)
+                # each of the two that ran ends, once, and is started again: it may have missed a right taken away
+                for pod in service.pods:
+                    await pod.ended_and_back(1, within=_ENDS_WITHIN)
                 # a pod that starts now finds the log of changes empty, under the name it had, and begins from there
                 async with asyncio.timeout(40):
-                    await service.start()
+                    await service.start(restarts=True)
                 renewing = asyncio.create_task(_renewed(asks, helps))
                 try:
                     await _until_tokens(asks, 150)
@@ -291,17 +322,106 @@ async def test_servers_may_stop_one_or_two_or_all_and_no_message_is_lost(db_cont
                 await talk.arrive(await talk.sends(5), 30)
                 await _made_on_three(cluster, everything, pods=3)
                 assert talk.read == talk.sent
+                assert [pod.outdated for pod in service.pods] == [1, 1, 0]
             finally:
                 reading.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await reading
 
 
+async def _numbered(cluster: _Cluster, credentials: Path) -> int:
+    """the last number the log of changes gave."""
+    async with asyncio.timeout(60):
+        while True:
+            with contextlib.suppress(Exception):  # whatever it says before it is ready
+                async with _asked(cluster, credentials) as js:
+                    for info in await js.streams_info():
+                        if str(info.config.name).endswith(BUCKETS[Bucket.CHANGES].name):
+                            return int(info.state.last_seq)
+            await asyncio.sleep(0.2)
+
+
+async def test_a_right_taken_away_unheard_is_gone_after_every_server_restarted(
+    db_container: str, tmp_path: Path
+) -> None:
+    """a pod that lost NATS, and hears of no right taken away meanwhile, finds the log empty or renumbered when it is
+    back. It ends by itself, once, and refuses as soon as it is started again: with the new numbers past the last it knew,
+    and with them below it."""
+    operator = Operator(_MEMORY)
+    async with _Cluster(operator, tmp_path / "nats") as cluster:
+        everything = operator.credentials(tmp_path / "all.creds", [">"])
+        await _until_it_answers(cluster, everything)
+
+        def login(namespace: str) -> dict[str, str]:
+            more = {
+                "THREETEARS_NATS_URL": ",".join(cluster.urls.values()),
+                "THREETEARS_MESSAGING_NATS_REPLICAS": "3",
+            }
+            return operator.login(tmp_path)(namespace) | more
+
+        async with running_service(db_container, "", tmp_path, login=login) as service:
+            here = await service.start(restarts=True)
+            cut_off = await service.start(restarts=True, THREETEARS_NATS_URL=",".join(cluster.other_urls))
+            owner, other = await service.person(), await service.person()
+            asks = await owner.agent("asks")
+            theirs = await other.agent("theirs", pod=cut_off)
+            let, unlike = {"who": other.name, "on": asks.name}, {"who": "root", "on": asks.name}
+
+            async def says() -> int:
+                words = {"from": theirs.name, "to": asks.name, "text": "one"}
+                return (await theirs.call("POST", "/v1/messages", words)).status_code
+
+            async def until(status: int, within: float) -> None:
+                async with asyncio.timeout(within):
+                    while (said := await says()) != status:
+                        assert said in {200, 403, 503}
+                        await asyncio.sleep(0.2)
+
+            renewing = asyncio.create_task(_renewed(theirs))
+            try:
+                for times, passes in enumerate((True, False), start=1):
+                    before = await _numbered(cluster, everything)
+                    await owner.does("POST", "/v1/access", let | {"role": "MessageSender"})
+                    await until(200, 30)
+                    known = await _numbered(cluster, everything)
+                    assert known > before
+                    cluster.cut(off=True)
+                    await owner.does("POST", "/v1/access/remove", let)
+                    assert await says() == 200, "the pod was to hear nothing of it"
+                    for name in list(cluster.urls):
+                        await cluster.stop(name)
+                    for name in ("nats-0", "nats-1", "nats-2"):
+                        await cluster.start(name)
+                    await _until_it_answers(cluster, everything)
+                    await here.ended_and_back(times, within=_ENDS_WITHIN)
+                    async with asyncio.timeout(90):
+                        while (since := await _numbered(cluster, everything)) <= known and passes:
+                            await owner.does("POST", "/v1/access", unlike | {"role": "MessageSender"})
+                            await owner.does("POST", "/v1/access/remove", unlike)
+                    assert since > known if passes else since < before
+                    cluster.cut(off=False)
+                    await cut_off.ended_and_back(times, within=_ENDS_WITHIN)
+                    assert await says() == 403
+                # what is given from now on is followed, and nothing ends again
+                await owner.does("POST", "/v1/access", let | {"role": "MessageSender"})
+                await until(200, 10)
+                await owner.does("POST", "/v1/access/remove", let)
+                await until(403, 10)
+                for pod in service.pods:
+                    await pod.ready()
+                assert (here.outdated, cut_off.outdated) == (2, 2)
+            finally:
+                renewing.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await renewing
+
+
 async def _renewed(*agents: AgentSession) -> None:
     """keep their claims, as their connectors do."""
     while True:
         for agent in agents:
-            await agent.does("POST", "/v1/claim/renew")
+            with contextlib.suppress(httpx.TransportError):  # its pod is being started again
+                await agent.does("POST", "/v1/claim/renew")
         await asyncio.sleep(20)
 
 

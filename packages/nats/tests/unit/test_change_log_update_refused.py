@@ -11,6 +11,7 @@ grant, and the state the log is left in. A deadline with no such violation stays
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from types import SimpleNamespace
@@ -48,11 +49,12 @@ class _UpdateUnanswered:
             name=_STREAM, subjects=subjects, max_bytes=max_bytes, allow_rollup_hdrs=False, metadata={}
         )
 
-    async def stream_info(self, stream: str) -> Any:
-        assert stream == _STREAM
-        return SimpleNamespace(
-            config=self._config, state=SimpleNamespace(first_seq=1, last_seq=1, bytes=100), created="t0"
-        )
+    async def request(self, subject: str, payload: bytes, **_options: Any) -> Any:
+        """the connection's request, as the log's state is read: the server's own answer to one ``STREAM.INFO``."""
+        assert (subject, payload) == (f"$JS.API.STREAM.INFO.{_STREAM}", b"")
+        state = {"messages": 1, "bytes": 100, "first_seq": 1, "last_seq": 1, "consumer_count": 0, "first_ts": "t1"}
+        answer = {"config": self._config.as_dict(), "state": state, "created": "2026-01-01T00:00:00Z"}
+        return SimpleNamespace(data=json.dumps(answer).encode(), headers=None)
 
     async def get_last_msg(self, stream: str, subject: str, *, direct: bool = False) -> Any:
         del direct
@@ -70,6 +72,7 @@ async def _client_over(js: Any) -> tuple[NatsClient, Callable[[Exception], Await
     captured: dict[str, Any] = {}
     raw = MagicMock()
     raw.jetstream.return_value = js
+    raw.request = js.request
 
     async def _fake_establish(servers: list[str], options: dict[str, Any], nats_url: str) -> Any:
         del servers, nats_url

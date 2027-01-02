@@ -14,9 +14,10 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
-from threetears.observe import cancel_and_wait
+from threetears.observe import contain, get_logger
 
 from threetears.connector.deliver import Deliverer
+from threetears.connector.lasting import Lasting
 from threetears.connector.link import Link, LinkState
 from threetears.connector.local import HookDoor, claude_process
 from threetears.connector.mcp_stdio import McpStdio
@@ -27,6 +28,8 @@ from threetears.connector.spool import Spool, State
 from threetears.connector.tools import INSTRUCTIONS, TOOLS, Tools
 
 __all__ = ["Beside"]
+
+log = get_logger(__name__)
 
 #: how long hooks may be silent after the session's start before the agent is told, in seconds
 _SILENT: Final[float] = 30
@@ -108,8 +111,14 @@ class Beside:
             settings=settings,
         )
         self._client: Mapping[str, Any] = MappingProxyType({})
+        self._tasks = Lasting()
         self._link: Link = Link(
-            agent, self._service, self._session, facts=self._facts, keep=lambda said: places.keep_agent(said)
+            agent,
+            self._service,
+            self._session,
+            facts=self._facts,
+            keep=lambda said: places.keep_agent(said),
+            tasks=self._tasks,
         )
         self._asked = not self._headless or settings.headless
         if not self._asked:
@@ -189,26 +198,39 @@ class Beside:
         :rtype: None
         """
         await self._door.open()
-        beside = [asyncio.create_task(self._tick()), asyncio.create_task(self._connect())]
+        self._tasks.start("looking for what no hook tells of", self._tick)
+        self._tasks.start("the connection to the service", self._connect)
         if self._deliverer is not None:
-            beside.append(asyncio.create_task(self._deliverer.run()))
+            self._tasks.start("handing messages to the program that takes them", self._deliverer.run)
         left = asyncio.create_task(self._left.wait())
         try:
             await asyncio.wait([serving, left], return_when=asyncio.FIRST_COMPLETED)
         finally:
-            await self._door.close()
-            if self._session.turn is not None:  # it was ended in the middle of one
-                self._session.heard({"hook_event_name": "SessionEnd"})
-            if self._key.exists():
-                self._session.spool.save()
-            self._link.tell_soon()
-            until = time.monotonic() + 3  # what is left then goes with the agent's next session
-            while self._session.spool.outgoing and self._service.claim is not None and time.monotonic() < until:
-                await asyncio.sleep(0.05)
-            for task in (*beside, left):
-                await cancel_and_wait(task)
-            await self._link.end()
-            await self._service.close()
+            left.cancel()
+            try:
+                await self._last_words()
+            except Exception as exc:  # noqa: BLE001 -- recorded; the claim is ended all the same
+                contain(exc, log=log, what="the end of the session could not be told")
+            finally:
+                await self._tasks.end()
+                await self._link.end()
+                await self._service.close()
+
+    async def _last_words(self) -> None:
+        """tell how the session's turn ended, and what else the service does not know yet.
+
+        :return: nothing
+        :rtype: None
+        """
+        await self._door.close()
+        if self._session.turn is not None:  # it was ended in the middle of one
+            self._session.heard({"hook_event_name": "SessionEnd"})
+        if self._key.exists():
+            self._session.spool.save()
+        self._link.tell_soon()
+        until = time.monotonic() + 3  # what is left then goes with the agent's next session
+        while self._session.spool.outgoing and self._service.claim is not None and time.monotonic() < until:
+            await asyncio.sleep(0.05)
 
     async def _connect(self) -> None:
         """connect once the client is there.
@@ -231,7 +253,7 @@ class Beside:
             if self._key_now() != self._had:  # taken away, or another: it joined again
                 self._left.set()
                 return
-            if self._session.look():
+            if self._session.look() or self._session.spool.trouble:  # what could not be written is tried again
                 self._session.spool.save()
                 self._session.changed()
                 self._link.tell_soon()
@@ -275,7 +297,7 @@ class Beside:
         return {
             "agent": self._link.agent.name,
             "agent_id": self._link.agent.agent_id,
-            "link": self._link.state.value,
+            "link": self._link.seen[0].value,
             "says": self._link.sentence(),
             "hooks": self._hooks,
             "heard": {name: round(now - at) for name, at in self._session.heard_at.items()},

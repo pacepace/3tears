@@ -177,9 +177,6 @@ class _NatsSettings:
         if credentials is not None and not os.access(credentials, os.R_OK):
             raise SettingRefused(f"{_NATS}CREDENTIALS names no file that can be read")
         own = _Environment(environ)
-        storage = own.text("NATS_STORAGE", "memory")
-        if storage not in {"memory", "file"}:
-            raise SettingRefused(f"{_OWN}NATS_STORAGE is memory or file")
         sizes = {
             bucket: int(own.number(f"NATS_{bucket.upper()}_BYTES", made.max_bytes, least=65_536))
             for bucket, made in BUCKETS.items()
@@ -192,7 +189,6 @@ class _NatsSettings:
             password=None if user is None else SecretStr(environ.get(f"{_NATS}PASSWORD", "")),
             token=None if token is None else SecretStr(token),
             kept=Kept(
-                storage="file" if storage == "file" else "memory",
                 replicas=int(own.number("NATS_REPLICAS", 1, least=1)),
                 sizes=sizes,
             ),

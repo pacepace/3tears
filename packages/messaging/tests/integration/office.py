@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any, Self
 
 import pytest
@@ -30,7 +30,7 @@ from threetears.messaging import (
     inbox_address,
 )
 
-from .world import World
+from .world import World, new_id, now
 
 __all__ = ["APPROVAL", "Heard", "Office", "refused", "speaker_of"]
 
@@ -91,28 +91,28 @@ class Office:
 
     async def claim(self, agent: Agent, lasts: timedelta = timedelta(hours=1)) -> None:
         """a session is the agent, for a while."""
-        now = datetime.now(UTC)
+        at = now()
         claims = self.world.tables.claims
         row = {"customer_id": agent.customer_id, "agent_id": agent.agent_id, "generation": 1, "session": {}}
-        dates = {"expires_at": now + lasts, "date_created": now, "date_updated": now}
+        dates = {"expires_at": at + lasts, "date_created": at, "date_updated": at}
         await claims.save_entity(claims.create({**row, **dates}))
 
     async def give(self, kind: MemberType, member: uuid.UUID, action: MessageAction, on: Inbox) -> None:
         """one right, and no other, to one person or agent by itself."""
-        world, now = self.world, datetime.now(UTC)
+        world, at = self.world, now()
         role = await ensure_platform_role(
             world.tables.roles, name=f"Only.{action}", description="", permissions={"message": [str(action)]}
         )
-        group = uuid.uuid4()
-        dates = {"date_created": now, "date_updated": now}
+        group = new_id()
+        dates = {"date_created": at, "date_updated": at}
         groups, members = world.tables.groups, world.tables.members
         await groups.save_entity(
             groups.create(
                 {"group_id": group, "name": f"{group}", "description": "", "customer_id": self.customer, **dates}
             )
         )
-        who = {"id": uuid.uuid4(), "group_id": group, "member_type": kind.value, "member_id": member}
-        await members.save_entity(members.create({**who, "customer_id": self.customer, "date_added": now}))
+        who = {"id": new_id(), "group_id": group, "member_type": kind.value, "member_id": member}
+        await members.save_entity(members.create({**who, "customer_id": self.customer, "date_added": at}))
         async with world.pool.acquire() as conn, CallerTransaction(conn):
             await world.tables.assignments.grant_within(
                 conn, group_id=group, role_id=role, namespace=on.namespace, beneath=False

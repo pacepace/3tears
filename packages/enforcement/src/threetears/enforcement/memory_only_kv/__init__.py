@@ -22,7 +22,8 @@ JetStream store a repo declares -- plain streams, Object Stores, and KV buckets 
 opener (``ensure_kv_bucket``, ``NatsKvBucket.open``, ``PersistedCopyBucket``) -- and refuses a
 literal replica count below three as well as file storage. Six stores were found on file storage
 on cobalt dev and prod that day, the audit stream among them, all declared through openers the
-first version of this gate did not look at.
+first version of this gate did not look at. A storage that is not a literal is refused as well: a
+setting could say ``"file"`` and the gate would not see it.
 
 Per-repo configuration goes through :class:`MemoryOnlyKvConfig`;
 :func:`run_memory_only_kv_enforcement` is the pytest-friendly entry point.

@@ -28,7 +28,7 @@ def test_the_frame_says_who_what_they_may_not_do_and_how_to_answer(at: Driven) -
 
 def test_a_person_is_named_as_one_and_one_s_own_as_that(at: Driven) -> None:
     one = at.comes("hi")
-    one.body |= {"from": "user:1", "from_name": "ann", "from_inbox_name": None}
+    one.body.update({"from": "user:1", "from_name": "ann", "from_inbox_name": None})
     assert "ann is a person, but not yours" in framed(one, at.clock, owner="user:2", mine="ann/builder")
     assert "ann is your person" in framed(one, at.clock, owner="user:1", mine="ann/builder")
 

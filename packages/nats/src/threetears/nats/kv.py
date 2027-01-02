@@ -48,7 +48,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol, runtime_checkable
-from uuid import uuid7
+from uuid import NAMESPACE_OID, uuid5, uuid7
 
 from nats.errors import ConnectionClosedError as _NatsConnectionClosedError
 from nats.errors import ConnectionDrainingError as _NatsConnectionDrainingError
@@ -96,12 +96,15 @@ from threetears.nats.errors import (
     NatsClientError,
     PublishError,
     PublishTimeoutError,
+    RequestError,
     StreamSubjectsOverlapError,
 )
 from threetears.nats import kv_watch
 from threetears.nats.capabilities import ChangeLogBinder, KvPublisher, TypedSubscriber
 from threetears.nats.change_log import (
+    BEGAN_BEFORE,
     CHANGE_LOG_AGED_OUT_THROUGH_METADATA,
+    CHANGE_LOG_BEGAN_METADATA,
     CHANGE_LOG_CLEANUP_FLOOR_METADATA,
     CHANGE_LOG_CONTINUES_METADATA,
     CHANGE_LOG_RESTORING_METADATA,
@@ -3098,15 +3101,7 @@ class NatsKvBucket:
         stream = kv_stream_name(self._full_name)
 
         async def ask() -> dict[str, Any]:
-            raw = await self._client.request_raw(
-                subject=Subject.raw(f"$JS.API.STREAM.INFO.{stream}"),
-                payload=b"",
-                timeout=timedelta(seconds=self._timings.op_timeout_seconds),
-            )
-            body: dict[str, Any] = json.loads(raw)
-            if body.get("error") is not None:
-                APIError.from_error(body["error"])
-            return body
+            return await _stream_info_body(self._client, stream, self._timings.op_timeout_seconds)
 
         info = await self._run_op(ask, passthrough=(), failure=f"KV stream info failed: bucket={self._full_name}")
         try:
@@ -3164,6 +3159,7 @@ class NatsKvBucket:
         retry: timedelta = DEFAULT_KEY_WATCH_RETRY,
         token_wildcards: bool = False,
         on_open: Callable[[], None] | None = None,
+        on_gone: Callable[[], None] | None = None,
     ) -> AsyncGenerator[KvKeyUpdate]:
         """the key's latest message, then every later one, until the caller stops iterating.
 
@@ -3199,6 +3195,8 @@ class NatsKvBucket:
         :param on_open: called each time the watch has a consumer the server took. What hears nothing else of a quiet
             key knows by it that a later message would come
         :ptype on_open: Callable[[], None] | None
+        :param on_gone: called each time that consumer is gone: nothing comes until ``on_open`` is called again
+        :ptype on_gone: Callable[[], None] | None
         :return: the key's messages, in order; a delete or purge arrives with ``value=None``
         :rtype: AsyncGenerator[KvKeyUpdate]
         :raises ValueError: when ``key`` is empty or not a literal subject token sequence
@@ -3239,6 +3237,8 @@ class NatsKvBucket:
                         last = update
                         yield update
             finally:
+                if on_gone is not None:
+                    on_gone()
                 await consumer.close()
             unsequenced = await _pause_after_unsequenced(consumer, unsequenced, retry=retry, subject=subject)
 
@@ -4734,6 +4734,8 @@ class KvBucketLike(Protocol):
 
     async def date_created(self) -> datetime: ...
 
+    async def date_begun(self) -> datetime: ...
+
     async def list_keys(self, *, prefix: str = "") -> list[str]: ...
 
 
@@ -4992,6 +4994,68 @@ _RECORDS_AFTER_DEADLINE_SECONDS: Final = 60.0
 _ROLLUP_NOT_PERMITTED: Final = "rollup not permitted"
 
 
+async def _stream_info_body(client: KvStreamClient, stream: str, timeout_seconds: float) -> dict[str, Any]:
+    """a stream's info as the server writes it: one ``STREAM.INFO``. nats-py's own reading leaves out the time of the
+    first message.
+
+    :param client: the connected client
+    :ptype client: KvStreamClient
+    :param stream: the stream
+    :ptype stream: str
+    :param timeout_seconds: the most to wait for the answer
+    :ptype timeout_seconds: float
+    :return: the answer
+    :rtype: dict[str, Any]
+    :raises APIError: when the server answers with an error; ``NotFoundError`` for a stream it does not hold
+    :raises KvError: when the request was not answered
+    """
+    try:
+        raw = await client.request_raw(
+            subject=Subject.raw(f"$JS.API.STREAM.INFO.{stream}"),
+            payload=b"",
+            timeout=timedelta(seconds=timeout_seconds),
+        )
+    except RequestError as exc:
+        raise KvError(f"the info of stream {stream} was not answered: {exc}") from exc
+    body: dict[str, Any] = json.loads(raw)
+    if body.get("error") is not None:
+        APIError.from_error(body["error"])
+    return body
+
+
+def _first_number(info: Any) -> int:
+    """the sequence a stream gives its very first message.
+
+    :param info: the stream's info
+    :ptype info: Any
+    :return: the sequence
+    :rtype: int
+    """
+    return int(getattr(info.config, "first_seq", None) or 1)
+
+
+def _began_again(info: Any, first_at: str | None) -> bool:
+    """whether a change log's stream is back empty after all its servers restarted, though its settings say otherwise.
+
+    Its numbers alone cannot tell: they pass the old ones sooner or later. Its first record can, for as long as it is
+    held, and while it was lost no longer than a record is kept, which every declare and every follower's pass is
+    well within.
+
+    :param info: the stream's info
+    :ptype info: Any
+    :param first_at: the time of its first record, or ``None`` when it holds none
+    :ptype first_at: str | None
+    :return: whether it is
+    :rtype: bool
+    """
+    began = (info.config.metadata or {}).get(CHANGE_LOG_BEGAN_METADATA)
+    if began is None:
+        return False
+    if int(info.state.last_seq or 0) < _first_number(info):
+        return True
+    return first_at is not None and int(info.state.first_seq) == _first_number(info) and first_at != began
+
+
 class NatsChangeLog:
     """an append-only log of keyed records over one JetStream stream, whose sequence numbers each record.
 
@@ -5079,9 +5143,15 @@ class NatsChangeLog:
         continues: tuple[str, int | None] | None = None,
         restoring: str | None = None,
         anchor: tuple[str, bytes] | None = None,
-        storage: str = "memory",
     ) -> ChangeLogState:
         """create the log when absent, and say what it holds; a live log is kept as it is.
+
+        A log back empty after all its servers restarted is a lost one, though its stream is there (:meth:`state`). It
+        is begun again in place: the same stream under another incarnation. With none given, the next one is made from
+        the last, so that several that begin it at once agree. What was appended since it came back stays.
+
+        A live log is labelled with its first record when it is not yet
+        (:data:`~threetears.nats.change_log.CHANGE_LOG_BEGAN_METADATA`).
 
         With ``anchor`` (a key and its record) the log is created open only to that key's subject, the record is
         appended, and only then is the log opened to every key: no other record can be the log's first, whoever was
@@ -5112,28 +5182,60 @@ class NatsChangeLog:
         :ptype restoring: str | None
         :param anchor: the log's first record, ``(key, value)``; ``None`` opens the log to every key at once
         :ptype anchor: tuple[str, bytes] | None
-        :param storage: ``"memory"`` (the default), or ``"file"`` on a broker that gives no memory. a log that is there
-            keeps its own
-        :ptype storage: str
         :return: what it holds
         :rtype: ChangeLogState
         :raises KvError: when it can be neither created nor read, or (with ``anchor``) not opened
         """
-        info = await self._stream_info()
+        info, first_at = await self._stream_info()
+        every_key = f"$KV.{self._bucket}.>"
+
+        def labels(minted: str) -> dict[str, str]:
+            """what a log that begins says of itself."""
+            return {
+                CHANGE_LOG_INCARNATION_METADATA: incarnation or minted,
+                **(
+                    {}
+                    if continues is None
+                    else {
+                        CHANGE_LOG_CONTINUES_METADATA: continues[0],
+                        CHANGE_LOG_COVERED_FROM_METADATA: "" if continues[1] is None else str(continues[1]),
+                    }
+                ),
+                **({} if restoring is None else {CHANGE_LOG_RESTORING_METADATA: restoring}),
+            }
+
+        if info is not None and _began_again(info, first_at):
+            lost = str((info.config.metadata or {})[CHANGE_LOG_INCARNATION_METADATA])
+            # the server's own labels stay
+            others = {key: value for key, value in info.config.metadata.items() if not key.startswith("threetears_")}
+            await self._updated(
+                dataclasses.replace(
+                    info.config,
+                    subjects=[every_key if anchor is None else self._subject(anchor[0])],
+                    metadata=others | labels(str(uuid5(NAMESPACE_OID, lost))),
+                ),
+                "begun again",
+            )
+            log.warning(
+                "the change log was back empty after its servers restarted; it is begun again under a new incarnation",
+                extra={"extra_data": {"stream": self._stream, "was": lost}},
+            )
+            info, first_at = await self._stream_info()
+            if info is None:
+                raise KvBucketNotFoundError(f"change log {self._stream} vanished as it was begun", bucket=self._bucket)
         if info is not None:
-            live = self._state_of(info)
+            live = self._state_of(info, first_at)
             if anchor is not None:
                 await self._open_after(anchor, live.incarnation, info)
-            return live
+            return live if live.tells_its_loss else await self._labelled_with_its_first_record() or live
         js = self._client.jetstream_context()
-        every_key = f"$KV.{self._bucket}.>"
 
         def config(count: int) -> StreamConfig:
             """the stream's configuration on ``count`` replicas."""
             return StreamConfig(
                 name=self._stream,
                 subjects=[every_key if anchor is None else self._subject(anchor[0])],
-                storage=StorageType.FILE if storage == "file" else StorageType.MEMORY,
+                storage=StorageType.MEMORY,
                 num_replicas=count,
                 max_age=max_age.total_seconds(),
                 max_bytes=max_bytes,
@@ -5146,18 +5248,7 @@ class NatsChangeLog:
                 deny_delete=True,
                 duplicate_window=_CHANGE_LOG_DEDUP_WINDOW_SECONDS,
                 first_seq=first_seq,
-                metadata={
-                    CHANGE_LOG_INCARNATION_METADATA: incarnation or str(uuid7()),
-                    **(
-                        {}
-                        if continues is None
-                        else {
-                            CHANGE_LOG_CONTINUES_METADATA: continues[0],
-                            CHANGE_LOG_COVERED_FROM_METADATA: "" if continues[1] is None else str(continues[1]),
-                        }
-                    ),
-                    **({} if restoring is None else {CHANGE_LOG_RESTORING_METADATA: restoring}),
-                },
+                metadata=labels(str(uuid7())),
             )
 
         wanted = replicas or 1
@@ -5178,8 +5269,9 @@ class NatsChangeLog:
         if state is None:
             raise KvBucketNotFoundError(f"change log {self._stream} vanished as it was created", bucket=self._bucket)
         if anchor is not None:
-            await self._open_after(anchor, state.incarnation, await self._stream_info())
-            opened = await self.state()
+            created, _ = await self._stream_info()
+            await self._open_after(anchor, state.incarnation, created)
+            opened = await self._labelled_with_its_first_record() or await self.state()
             if opened is None:
                 raise KvBucketNotFoundError(f"change log {self._stream} vanished as it was opened", bucket=self._bucket)
             return opened
@@ -5227,36 +5319,93 @@ class NatsChangeLog:
             ) from exc
 
     async def state(self) -> ChangeLogState | None:
-        """what the log holds, or ``None`` when the broker holds no such stream.
+        """what the log holds, or ``None`` when it is lost: the broker holds no such stream, or holds it back empty after
+        all its servers restarted, whatever was appended to it since (:func:`_began_again`).
 
         :return: the state
         :rtype: ChangeLogState | None
         :raises KvError: when the stream cannot be read
         """
-        info = await self._stream_info()
-        return None if info is None else self._state_of(info)
+        info, first_at = await self._stream_info()
+        return None if info is None or _began_again(info, first_at) else self._state_of(info, first_at)
 
-    async def _stream_info(self) -> Any:
-        """the stream's info, or ``None`` when the broker holds no such stream: one ``STREAM.INFO``.
+    async def _stream_info(self) -> tuple[Any, str | None]:
+        """the stream's info and the time of its first record, or ``None`` when the broker holds no such stream: one
+        ``STREAM.INFO``, read as the server writes it, since nats-py's own reading leaves that time out.
 
-        :return: the info
-        :rtype: Any
+        :return: the info, and the time as the server says it; no time when the stream holds nothing
+        :rtype: tuple[Any, str | None]
         :raises KvError: when the stream cannot be read
         """
-        js = self._client.jetstream_context()
+
+        async def ask() -> dict[str, Any]:
+            return await _stream_info_body(self._client, self._stream, self._op_timeout_seconds)
+
         try:
-            return await self._call(lambda: js.stream_info(self._stream), "change log info")
+            body = await self._call(ask, "change log info")
         except NatsNotFoundError:
             # NOSILENT: an absent log is an answer, not a failure
-            return None
-        except _BOUNDED_CALL_FAILURES as exc:
+            return None, None
+        except _OPERATION_FAILURES as exc:
             raise KvError(f"change log {self._stream} could not be read: {exc}") from exc
+        held = body.get("state") or {}
+        first_at = str(held["first_ts"]) if held.get("messages") and held.get("first_ts") else None
+        return StreamInfo.from_response(body), first_at
 
-    def _state_of(self, info: Any) -> ChangeLogState:
+    async def _updated(self, config: StreamConfig, what: str) -> None:
+        """give the stream another configuration.
+
+        :param config: the whole of it
+        :ptype config: StreamConfig
+        :param what: what that does, for the error
+        :ptype what: str
+        :return: nothing
+        :rtype: None
+        :raises KvError: when it was refused or not answered
+        """
+        js = self._client.jetstream_context()
+        sent = time.monotonic()
+        try:
+            await self._call(lambda: js.update_stream(config), "change log label")
+        except APIError as exc:
+            raise KvError(f"change log {self._stream} could not be {what}: {exc}") from exc
+        except _BOUNDED_CALL_FAILURES as exc:
+            raise self._update_failed(
+                f"its being {what}", "The log stays as it was; the next declare tries again", exc, sent
+            ) from exc
+
+    async def _labelled_with_its_first_record(self) -> ChangeLogState | None:
+        """label the log with its first record, when it holds one and has no such label.
+
+        A failure is logged and no more: the log works without it, and a later declare tries again. Until then a
+        restart of every server is not noticed.
+
+        :return: what it holds after, or ``None`` when nothing was labelled
+        :rtype: ChangeLogState | None
+        :raises KvError: when the stream cannot be read
+        """
+        info, first_at = await self._stream_info()
+        if info is None or CHANGE_LOG_BEGAN_METADATA in (info.config.metadata or {}) or not info.state.last_seq:
+            return None
+        if int(info.state.last_seq) < _first_number(info):
+            return None
+        began = first_at if int(info.state.first_seq) == _first_number(info) and first_at else BEGAN_BEFORE
+        metadata = {**(info.config.metadata or {}), CHANGE_LOG_BEGAN_METADATA: began}
+        metadata.setdefault(CHANGE_LOG_INCARNATION_METADATA, self._state_of(info, first_at).incarnation)
+        try:
+            await self._updated(dataclasses.replace(info.config, metadata=metadata), "labelled with its first record")
+        except KvError as exc:
+            contain(exc, log=log, what="a change log has no label of its first record; a later declare tries again")
+            return None
+        return await self.state()
+
+    def _state_of(self, info: Any, first_at: str | None) -> ChangeLogState:
         """what a stream's info says the log holds.
 
         :param info: the info
         :ptype info: Any
+        :param first_at: the time of its first record, or ``None`` when it holds none
+        :ptype first_at: str | None
         :return: the state
         :rtype: ChangeLogState
         """
@@ -5282,6 +5431,7 @@ class NatsChangeLog:
             aged_out_through=published_aged_out_through(
                 metadata.get(CHANGE_LOG_AGED_OUT_THROUGH_METADATA), str(incarnation)
             ),
+            tells_its_loss=CHANGE_LOG_BEGAN_METADATA in metadata,
         )
 
     async def label_restored(self, *, continues: tuple[str, int | None]) -> ChangeLogState:
@@ -5359,22 +5509,12 @@ class NatsChangeLog:
         :raises KvBucketNotFoundError: when the broker holds no such stream
         :raises KvError: when the stream cannot be read or updated
         """
-        js = self._client.jetstream_context()
-        try:
-            info = await self._call(lambda: js.stream_info(self._stream), "change log info")
-        except NatsNotFoundError as exc:
-            raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket) from exc
-        except _BOUNDED_CALL_FAILURES as exc:
-            raise KvError(f"change log {self._stream} could not be read: {exc}") from exc
+        info, first_at = await self._stream_info()
+        if info is None or _began_again(info, first_at):
+            raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket)
         held = dict(info.config.metadata or {})
-        incarnation = held.get(CHANGE_LOG_INCARNATION_METADATA) or f"created-{info.created}"
-        updated = dataclasses.replace(info.config, metadata=change(held, str(incarnation)))
-        try:
-            await self._call(lambda: js.update_stream(updated), "change log label")
-        except APIError as exc:
-            raise KvError(f"change log {self._stream} could not be {what}: {exc}") from exc
-        except _BOUNDED_CALL_FAILURES as exc:
-            raise KvError(f"change log {self._stream} could not be {what}: {exc}") from exc
+        incarnation = self._state_of(info, first_at).incarnation
+        await self._updated(dataclasses.replace(info.config, metadata=change(held, incarnation)), what)
         state = await self.state()
         if state is None:
             raise KvBucketNotFoundError(f"change log {self._stream} vanished as it was {what}", bucket=self._bucket)
@@ -5512,7 +5652,7 @@ class NatsChangeLog:
         :raises KvBucketNotFoundError: when the broker holds no such stream
         :raises KvError: when the stream cannot be read or updated
         """
-        info = await self._stream_info()
+        info, _ = await self._stream_info()
         if info is None:
             raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket)
         js = self._client.jetstream_context()
@@ -5806,20 +5946,30 @@ class NatsChangeLog:
             raise KvError(f"change log {self._stream} {what} failed: {exc}") from exc
         return self._entry(raw)
 
-    async def watch(self, key: str, *, on_open: Callable[[], None] | None = None) -> AsyncGenerator[KvKeyUpdate]:
+    async def watch(
+        self,
+        key: str,
+        *,
+        on_open: Callable[[], None] | None = None,
+        on_gone: Callable[[], None] | None = None,
+    ) -> AsyncGenerator[KvKeyUpdate]:
         """``key``'s newest record, then every later one, through the bucket's key watch.
 
         :param key: the key
         :ptype key: str
         :param on_open: called each time the watch has a consumer the server took
         :ptype on_open: Callable[[], None] | None
+        :param on_gone: called each time that consumer is gone
+        :ptype on_gone: Callable[[], None] | None
         :return: the records, as key updates whose revision is the record's sequence
         :rtype: AsyncGenerator[KvKeyUpdate]
         :raises KvError: when the log cannot be bound
         """
         bucket = await self._client.kv_bucket(name=self._name, ttl=None, create_if_missing=False)
         # sender-posture: own-consumer -- a record counts only through the KV key watch, which takes an update only with its own consumer's ack reply
-        async with aclosing(bucket.watch_key(key=key, token_wildcards="*" in key, on_open=on_open)) as updates:
+        async with aclosing(
+            bucket.watch_key(key=key, token_wildcards="*" in key, on_open=on_open, on_gone=on_gone)
+        ) as updates:
             async for update in updates:
                 yield update
 

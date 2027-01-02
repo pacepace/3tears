@@ -20,11 +20,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
-from threetears.observe import get_logger
+from threetears.observe import contain, get_logger
 
 from threetears.connector.limits import lifts_at
 from threetears.connector.places import write_private
-from threetears.connector.spool import Asked, Item, Outgoing, Spool, State, moment
+from threetears.connector.spool import Asked, Item, NotKept, Outgoing, Spool, State, moment
 from threetears.connector.transcript import Transcript
 from threetears.connector.words import ago, clean_name, framed, line_of, preview
 
@@ -172,11 +172,16 @@ class Session:
         :ptype body: Mapping[str, Any]
         :return: the item, when it is new and to be shown
         :rtype: Item | None
+        :raises NotKept: when its file cannot be written. It is not shown then, and comes again
         """
+        had = self.spool.items
         item = self.spool.add(body, self._now())
         if item is not None and item.is_notice:
             self._learn(item)
-        self.spool.save()
+        if not self.spool.save():
+            if item is not None and item.id not in had:
+                self.spool.forget(item)
+            raise NotKept(self.spool.trouble)
         self.changed()
         return item if item is not None and item.state is State.WAITING else None
 
@@ -201,12 +206,13 @@ class Session:
         mine = event != "check" and item.body.get("by") == item.body.get("to")
         had = self.spool.about(about)
         if had is not None and event in {"withdrawn", "closed", "stopped", "handed_on"}:
-            had.open = False
             if had.state is State.WAITING:  # it never saw the message, so there is nothing to call off
-                self._finish(had)
+                self.spool.finish(had)
                 quiet = True
+            else:
+                had.call_off()
         if quiet or mine:
-            self._finish(item)
+            self.spool.finish(item)
 
     def tell(self, event: str, *, text: str, why: str, wakes: bool = True) -> None:
         """tell the agent something of this machine's own, as the service would.
@@ -251,14 +257,11 @@ class Session:
         spool, held = self.spool, list(holding)
         has = {str(body.get("message_id")) for body in held}
         for body in held:
-            had = spool.about(str(body.get("message_id")))
-            item = spool.add(body, self._now())
-            if had is None and item is not None:
-                item.again = "session"
+            spool.add(body, self._now(), again="session")
         untold = {one.item for one in spool.outgoing} | {item.id for item in spool.that(State.WAITING, State.SHOWN)}
         for item in list(spool.that(State.LANDED)):
             if item.open and item.id not in untold and item.message_id not in has:
-                self.dropped(item.id)
+                item.drop()
         waits = {str(one["message_id"]): one for one in waiting_for}
         unsent = {one.body.get("message_id") for one in spool.outgoing}
         spool.asked = {name: one for name, one in spool.asked.items() if name in waits or name in unsent}
@@ -269,18 +272,6 @@ class Session:
                 spool.asks(name, Asked(to, str(one.get("text") or ""), at, str(one.get("how_far") or "sent")))
         spool.save()
         self.changed()
-
-    def dropped(self, item_id: str) -> None:
-        """an item is the agent's no more: it was taken back, or another agent has it.
-
-        :param item_id: the item
-        :ptype item_id: str
-        :return: nothing
-        :rtype: None
-        """
-        item = self.spool.items.get(item_id)
-        if item is not None:
-            item.state, item.open = State.DONE, False
 
     # ---- from the hooks
 
@@ -372,8 +363,7 @@ class Session:
         """
         for item in self.spool.that(State.LANDED, State.SHOWN):
             if item.state is State.SHOWN or item.open:
-                item.again = why if item.state is State.LANDED else item.again
-                item.state, item.pushed = State.WAITING, False
+                item.wait_again(why if item.state is State.LANDED else None)
 
     def _on_prompt(self, event: Mapping[str, Any]) -> dict[str, Any] | None:
         """a turn began, or a person added to one."""
@@ -421,7 +411,7 @@ class Session:
         left = [item for item in self._unanswered() if not item.pushed and not item.noted]
         if self.speaks and left:
             for item in left:
-                item.pushed = True
+                item.push()
             which = "; ".join(f"{item.id} from {_from(item)}: {preview(item.body.get('text'))!r}" for item in left)
             return self._goes_on(
                 f"Still without an answer from you: {which}. Your person set these messages up for you to answer. Whoever asked sees nothing you write here. Answer with the answer"
@@ -450,8 +440,9 @@ class Session:
         self._end_turn("turn_failed", **about)
         if kind == "usage_limit":
             for item in held:  # that turn did not happen
-                if item.state in (State.LANDED, State.SHOWN) and (item.open or item.is_notice):
-                    item.state, item.again, item.first = State.WAITING, "limit", True
+                # a question that is not open was answered or called off in it, or before
+                if item.open or not (item.asks or item.state is State.DROPPED):
+                    item.wait_again("limit", first=True)
         return None
 
     def _on_notification(self, event: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -554,7 +545,7 @@ class Session:
         """
         for item in self.spool.that(State.SHOWN):
             if item.shown_by in ("wake", "deliver"):
-                item.state = State.WAITING
+                item.wait_again()
 
     # ---- what is shown
 
@@ -578,7 +569,7 @@ class Session:
                 break
             room -= len(text) + 2
             said.append(text)
-            item.state, item.shown, item.shown_by, item.steps, item.first = State.SHOWN, now, by, 0, False
+            item.show(by, now)
             if by == "step":  # one that wakes is named when its prompt comes
                 self._lines += (line_of(item),)
             if self.turn is not None and by == "step":
@@ -598,7 +589,7 @@ class Session:
         :rtype: None
         """
         if item.state in (State.WAITING, State.SHOWN):
-            item.shown, item.shown_by = self._now(), "tool"
+            item.show("tool", self._now())
             self._landed(item)
             if self.turn is not None and item.id not in self.turn.holds:
                 self.turn.holds += (item.id,)
@@ -667,10 +658,11 @@ class Session:
             if item.id in seen.ids or (step and not self._transcript.readable and item.shown_by == "step"):
                 self._landed(item)
                 continue
-            item.steps += step
+            if step:
+                item.not_seen()
             patience = _HANDED_SECONDS if item.shown_by == "deliver" else _LOST_SECONDS
             if item.steps >= _LOST_STEPS and now - item.shown > patience:
-                item.state, item.again = State.WAITING, "lost"
+                item.wait_again("lost")
         if seen.stopped and self.turn is not None:
             self._end_turn("turn_stopped")
             self._quiet_until = now + _AFTER_ESC
@@ -684,25 +676,10 @@ class Session:
         :return: nothing
         :rtype: None
         """
-        item.state = State.LANDED if item.open else State.DONE
-        item.noted = False
-        if item.body.get("handover") is not None:
-            woke = {"woke": True} if item.shown_by == "wake" else {}
-            self.spool.tells(Outgoing("/v1/read", item.of() | woke, item=item.id))
+        self.spool.landed(item)
         if not item.is_notice and item.body.get("conversation_id"):
             name = item.body.get("from_inbox_name") or item.body.get("from_name")
             self.spool.talked(str(name), item.body["conversation_id"], self._now())
-
-    def _finish(self, item: Item) -> None:
-        """be done with an item nobody has to show.
-
-        :param item: it
-        :ptype item: Item
-        :return: nothing
-        :rtype: None
-        """
-        item.open = False
-        self._landed(item)
 
     def _unanswered(self) -> Iterable[Item]:
         """the questions the agent has in this turn and has not answered.
@@ -757,7 +734,12 @@ class Session:
             "from": None if opener is None else _from(opener),
             "session_id": self.session_id,
         }
-        write_private(self._turn_file, json.dumps(said).encode(), sync=False)
+        try:
+            write_private(self._turn_file, json.dumps(said).encode(), sync=False)
+        except OSError as exc:  # a hook that failed for this would not show the agent its messages
+            contain(
+                exc, log=log, what="what opened the turn could not be written", extra={"file": f"{self._turn_file}"}
+            )
 
     @property
     def state(self) -> str:

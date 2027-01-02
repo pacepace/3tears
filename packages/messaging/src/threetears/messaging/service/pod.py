@@ -6,7 +6,8 @@ confirmed is handed over again by another.
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Callable
+import asyncio
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -34,7 +35,7 @@ from threetears.core.config import DefaultCoreConfig
 from threetears.core.coordination import ReplayGuard
 from threetears.core.coordination.replay_anchor import CollectionReplayAnchor
 from threetears.core.security import CLIENT_ISSUE_TIME_FUTURE_TOLERANCE
-from threetears.epoch import EpochChangeRetention, EpochGenerationReader, EpochGenerationSource
+from threetears.epoch import EpochChangeRetention, EpochGenerationReader, EpochGenerationSource, TableFollower
 from threetears.iam.stores.nats_kv import ticket_store
 from threetears.iam.trusted_issuers import TrustedIssuers
 from threetears.nats import NatsClient
@@ -73,6 +74,9 @@ _SERVICE: Final[str] = "messaging"
 #: how long a used proof is remembered: longer than one is accepted
 _PROOF_SECONDS: Final[int] = 180
 
+#: how often a pod asks itself whether it may have missed a change of who may do what. It reads only its own memory
+_LOOK_SECONDS: Final[float] = 0.2
+
 #: how long a code may wait at most: longer than any is good for
 _CODES_KEPT: Final[timedelta] = CODE_LASTS + timedelta(minutes=5)
 
@@ -84,11 +88,13 @@ class Pod:
     :ivar api: what its calls are answered from
     :ivar health: whether it is alive and ready
     :ivar upkeep: what it does by itself while the block lasts, for a pod that serves
+    :ivar outdated: returns once the pod may have missed who may do what, with the reason: only a new start mends that
     """
 
     api: MessagingApi
     health: HealthServer
     upkeep: Callable[[], AbstractAsyncContextManager[None]]
+    outdated: Callable[[], Awaitable[str]]
 
 
 class _NatsAudit:
@@ -138,9 +144,7 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
         registry = CollectionRegistry()
         # one scope for every pod: what one wrote is what another reads
         registry.configure(l3_pool=pool, l2_client=nats, kv_key_scope=kv_key_scope_for_service(_SERVICE))
-        changes = EpochChangeRetention(
-            max_bytes=kept.max_bytes(Bucket.CHANGES), replicas=kept.replicas, storage=kept.storage
-        )
+        changes = EpochChangeRetention(max_bytes=kept.max_bytes(Bucket.CHANGES), replicas=kept.replicas)
         written = EpochGenerationSource(nats, change_retention=changes)
         registry.set_generation_source(written)
         opened.push_async_callback(registry.close_collections)
@@ -162,7 +166,6 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
             verifier_future_tolerance=CLIENT_ISSUE_TIME_FUTURE_TOLERANCE,
             anchor=CollectionReplayAnchor(registry, config=config),
             max_bytes=kept.max_bytes(Bucket.PROOFS),
-            storage=kept.storage,
             replicas=kept.replicas,
         )
         await proofs.bind()
@@ -218,7 +221,8 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
 
         opened.push_async_callback(stop_listening)
         # a right taken away on one pod is taken away on all. The log is made before it is followed, not by the first
-        # write: a pod then knows where it follows from while nothing was ever written, or NATS lost everything
+        # write: a pod then knows where it follows from while nothing was ever written. And a pod that starts after NATS
+        # lost everything makes the log again before it looks, so it never finds it lost and ends once more
         await written.start_log()
         following = follow_access_tables(registry, cache, EpochGenerationReader(nats))
         opened.push_async_callback(following.stop)
@@ -270,7 +274,20 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
             every=settings.upkeep_every,
         )
         log.info("the messaging service is open", extra={"extra_data": {"worker": worker}})
-        yield Pod(api, _health(pool, nats, following, streams), upkeep)
+        yield Pod(api, _health(pool, nats, following, streams), upkeep, partial(_outdated, following.follower))
+
+
+async def _outdated(follower: TableFollower) -> str:
+    """wait until what this pod knows of who may do what can only be mended by a new start.
+
+    :param follower: what follows the rights
+    :ptype follower: TableFollower
+    :return: why
+    :rtype: str
+    """
+    while (why := follower.needs_restart) is None:
+        await asyncio.sleep(_LOOK_SECONDS)
+    return why
 
 
 def _health(

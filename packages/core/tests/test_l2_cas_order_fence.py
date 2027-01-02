@@ -200,6 +200,26 @@ class _WriteBehind(_Synchronous):
     l3_write_policy: ClassVar[Literal["synchronous", "write_behind"] | None] = "write_behind"
 
 
+class _FlushedTogether(_WriteBehind):
+    """one that says which connection each read of L3 was made on."""
+
+    reads: ClassVar[tuple[object, ...]] = ()
+
+    async def fetch_from_store(self, entity_id: Any) -> dict[str, Any] | None:
+        type(self).reads = (*type(self).reads, None)
+        return await super().fetch_from_store(entity_id)
+
+
+class _FlushedInATransaction(_FlushedTogether):
+    """one that can read inside a caller's transaction too."""
+
+    reads: ClassVar[tuple[object, ...]] = ()
+
+    async def fetch_from_store_in_transaction(self, entity_id: Any, *, conn: Any) -> dict[str, Any] | None:
+        type(self).reads = (*type(self).reads, conn)
+        return await self._store.fetch(entity_id)
+
+
 class _Nats(FakeNatsClient):
     """the shared collections bucket; no listener runs in these tests."""
 
@@ -408,8 +428,7 @@ class TestARecreatedBucketIsAdmitted:
 
 async def _emptied(nats: _Nats) -> None:
     """every server restarted: the bucket is back empty, under the creation time it had."""
-    bucket = await _bucket(nats)
-    bucket.wipe(date_created=await bucket.date_created())
+    (await _bucket(nats)).empty_as_it_was()
 
 
 class TestABucketEmptiedUnderItsOldCreationTime:
@@ -438,6 +457,26 @@ class TestABucketEmptiedUnderItsOldCreationTime:
         await coll.l2_cas_mutate(_ID, _increment)
         await flush_pending(buffer, registry)
         assert store.rows[_ID]["count"] == 6
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", [_FlushedInATransaction, _FlushedTogether])
+    async def test_a_swap_flushed_in_a_transaction_reads_what_is_in_its_way_there(
+        self, kind: type[_FlushedTogether]
+    ) -> None:
+        """another connection does not see what the transaction wrote. One that cannot read there still reads."""
+        nats, store, buffer, conn = _Nats(), _Store(), WriteBuffer(), object()
+        coll, registry = _replica(kind, nats, store, buffer=buffer)
+        for _ in range(5):
+            await coll.l2_cas_mutate(_ID, _increment)
+        await flush_pending(buffer, registry)
+        await _emptied(nats)
+        await coll.l2_cas_mutate(_ID, _increment)
+        (pending,) = await buffer.drain()
+        kind.reads = ()
+        assert await coll.persist_to_store(pending.data, conn=conn) == 1
+        assert store.rows[_ID]["count"] == 6
+        read_on: tuple[object, ...] = (conn,) if kind is _FlushedInATransaction else (None,)
+        assert list(kind.reads) == list(read_on)
 
     @pytest.mark.asyncio
     async def test_of_two_swaps_after_it_the_later_stays(self) -> None:

@@ -15,15 +15,15 @@ import ssl
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
-from uuid import UUID, uuid4, uuid7
+from uuid import UUID, uuid7
 
 import asyncpg
 import httpx
@@ -42,6 +42,9 @@ from threetears.iam.tokens import (
     new_session_id,
     new_token_id,
 )
+from threetears.observe import cancel_and_wait
+
+from .world import new_id, now
 
 PUBLIC = "https://messages.test"
 SECRET = "the-secret-of-this-test-and-of-nothing-else"
@@ -77,19 +80,19 @@ class Issuer:
 
     def token(self, customer: UUID, user: UUID, **changed: Any) -> str:
         """a person's token."""
-        now = int(datetime.now(UTC).timestamp())
+        at = int(now().timestamp())
         said: dict[str, Any] = {
             "sub": f"{user}",
             "sid": new_session_id(),
             "jti": new_token_id(),
             "iss": self.name,
             "aud": (PUBLIC,),
-            "iat": now,
-            "exp": now + 3600,
+            "iat": at,
+            "exp": at + 3600,
             "type": TokenType.ACCESS,
-            "auth_time": now,
+            "auth_time": at,
             "step_up_window": 0,
-            "session_started_at": now,
+            "session_started_at": at,
             "customer_id": f"{customer}",
         }
         return mint_session_token(SessionClaims(**(said | changed)), signer=self.signer)
@@ -100,15 +103,15 @@ def _over_https(directory: Path) -> Iterator[tuple[Issuer, Path]]:
     """an issuer whose keys are served over HTTPS, and the certificate to trust it by."""
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
-    now = datetime.now(UTC)
+    at = now()
     certificate = (
         x509.CertificateBuilder()
         .subject_name(name)
         .issuer_name(name)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(hours=1))
-        .not_valid_after(now + timedelta(days=1))
+        .not_valid_before(at - timedelta(hours=1))
+        .not_valid_after(at + timedelta(days=1))
         .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip_address("127.0.0.1"))]), critical=False)
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
         .sign(key, hashes.SHA256())
@@ -154,6 +157,9 @@ class Pod:
     base: str
     http: httpx.AsyncClient
     log: Path
+    #: what it ended with each time, for one that is started again as a container is
+    ended: list[int] = field(default_factory=list)
+    keeper: asyncio.Task[None] | None = None
 
     async def call(
         self, method: str, path: str, headers: Mapping[str, str] | None = None, body: Any = None
@@ -163,7 +169,7 @@ class Pod:
     async def ready(self) -> None:
         async with asyncio.timeout(60):
             while True:
-                assert self.process.returncode is None, self.log.read_text()
+                assert self.keeper is not None or self.process.returncode is None, self.log.read_text()
                 try:
                     if (await self.call("GET", "/healthz/ready")).status_code == 200:
                         return
@@ -171,8 +177,29 @@ class Pod:
                     pass  # it does not listen yet
                 await asyncio.sleep(0.05)
 
+    @property
+    def outdated(self) -> int:
+        """how often it ended because it may have missed something. A start that failed, as while NATS has no leader for a
+        bucket yet, is not one: it ends with another code and is tried again."""
+        return self.ended.count(75)
+
+    async def ended_and_back(self, times: int, *, within: float) -> None:
+        """wait until it ended by itself that often, the last time within so many seconds, and is ready again."""
+        async with asyncio.timeout(within):
+            while self.outdated < times:
+                await asyncio.sleep(0.05)
+        await self.ready()
+
+    async def kept(self, launch: Callable[[], Awaitable[asyncio.subprocess.Process]]) -> None:
+        """start it again whenever it ends, as a container's restart policy does."""
+        while True:
+            self.ended.append(await self.process.wait())
+            self.process = await launch()
+
     async def kill(self) -> None:
         """end it as a crash does: no handler runs."""
+        if self.keeper is not None:
+            await cancel_and_wait(self.keeper)
         if self.process.returncode is None:
             self.process.send_signal(signal.SIGKILL)
             await self.process.wait()
@@ -318,6 +345,20 @@ class AgentSession:
         said: dict[str, Any] = answer.json()
         return said
 
+    async def sends_however(self, to: str, text: str, *, within: float = 60, **more: Any) -> str:
+        """send something as a connector does: again under the same id while the service is away."""
+        said = {"from": self.name, "to": to, "text": text, "message_id": f"{uuid7()}", **more}
+        async with asyncio.timeout(within):
+            while True:
+                try:
+                    answer = await self.call("POST", "/v1/messages", said)
+                    if answer.status_code != 503:
+                        assert answer.status_code == 200, answer.text
+                        return str(answer.json()["message_id"])
+                except httpx.TransportError:
+                    pass  # the pod ended, and is being started again
+                await asyncio.sleep(0.2)
+
     async def sends(self, to: str, text: str, **more: Any) -> str:
         """send something, and its id."""
         sent = await self.does("POST", "/v1/messages", {"from": self.name, "to": to, "text": text, **more})
@@ -370,18 +411,24 @@ class Service:
     def admin(self) -> Person:
         return Person(self, self.administrator, "root")
 
-    async def start(self, *, port: int | None = None, **changed: str) -> Pod:
-        """one more pod."""
+    async def start(self, *, port: int | None = None, restarts: bool = False, **changed: str) -> Pod:
+        """one more pod. With ``restarts`` it is started again each time it ends."""
         if port is None:
             with socket.create_server(("127.0.0.1", 0)) as free:
                 port = free.getsockname()[1]
         log = self.logs / f"pod-{len(self.pods)}.log"
         own = {"THREETEARS_MESSAGING_PORT": str(port), "THREETEARS_MESSAGING_HOST": "127.0.0.1", **changed}
-        with log.open("wb") as out:
-            process = await asyncio.create_subprocess_exec(
-                sys.executable, "-m", "threetears.messaging", env=self.environ | own, stdout=out, stderr=out
-            )
-        pod = Pod(process, f"http://127.0.0.1:{port}", self.http, log)
+        environ = self.environ | own
+
+        async def launch() -> asyncio.subprocess.Process:
+            with log.open("ab") as out:
+                return await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "threetears.messaging", env=environ, stdout=out, stderr=out
+                )
+
+        pod = Pod(await launch(), f"http://127.0.0.1:{port}", self.http, log)
+        if restarts:
+            pod.keeper = asyncio.create_task(pod.kept(launch))
         self.pods.append(pod)
         await pod.ready()
         return pod
@@ -412,7 +459,7 @@ class Service:
 
     async def person(self) -> Person:
         """somebody new, added by themselves."""
-        who = Person(self, uuid7(), f"p{uuid4().hex[:10]}")
+        who = Person(self, uuid7(), f"p{new_id().hex[-10:]}")
         await who.does("POST", "/v1/people", {"name": who.name})
         return who
 
@@ -435,7 +482,7 @@ async def running_service(
     ``login`` gives the settings its NATS asks for, for the namespace it has. Without ``customer_added`` nothing was ever
     written, until :meth:`Service.add_customer`.
     """
-    tag = uuid4().hex[:12]
+    tag = new_id().hex[-12:]
     customer, administrator = uuid7(), uuid7()
     with _over_https(logs) as (issuer, trusted):
         environ = {name: value for name, value in os.environ.items() if not name.startswith("THREETEARS_")} | {

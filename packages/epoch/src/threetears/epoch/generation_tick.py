@@ -219,11 +219,10 @@ async def follow_generation_key(
     Runs until the consumer cancels it. Run it as a task per table, beside whatever else the pod
     schedules.
 
-    What a watch cannot see: the broker pushes nothing when the bucket is emptied, so a replaced
-    bucket is noticed at the table's next advance, which arrives under a new incarnation. An
-    advance whose push and whose broadcasts were all lost in the same restart is noticed then too,
-    and not before. A pod for which that window matters also runs
-    :func:`generation_catchup_tick`.
+    What a watch cannot see: the broker pushes nothing when the log is emptied, so a lost log is noticed at the table's
+    next advance, which arrives under a new incarnation. An advance whose push and whose broadcasts were all lost in the
+    same restart is noticed then too, and not before. :class:`~threetears.epoch.table_follow.TableFollower` closes that
+    window with a pass at each watch's new consumer; a pod that runs this alone runs :func:`generation_catchup_tick` too.
 
     :param registry: the registry that follows the table
     :ptype registry: CollectionRegistry
@@ -295,12 +294,14 @@ class QuietPass:
     :ivar walked: tables the log held an epoch of after the mark, caught up through the ordinary walk
     :ivar behind: tables the registry is behind on after the pass
     :ivar interval: how long until the next pass (:func:`quiet_pass_interval`): a fraction of the log's retention
+    :ivar log_found: whether there was a log to judge by; a lost one is not declared again yet
     """
 
     moved: tuple[str, ...]
     walked: tuple[str, ...]
     behind: tuple[str, ...]
     interval: timedelta
+    log_found: bool = True
 
 
 class _QuietSnapshot:
@@ -405,7 +406,7 @@ async def quiet_marks_tick(
     ]
     state, newest = await reader.newest_epochs(judged)
     if state is None:
-        return QuietPass(moved=(), walked=(), behind=(), interval=quiet_pass_interval(None))
+        return QuietPass(moved=(), walked=(), behind=(), interval=quiet_pass_interval(None), log_found=False)
     snapshot = _QuietSnapshot(reader, state, newest)
     marks = registry.generation_marks
     moved: list[str] = []
