@@ -1,0 +1,220 @@
+"""what callers send, by call. Fields nobody here knows are ignored, so a newer caller works with an older service.
+
+Who the caller is, and whose agent it is, are never in a body: they come from the verified token and the directory. A body that
+names them is refused and not ignored, or a caller would believe it had acted as somebody else.
+"""
+
+from __future__ import annotations
+
+from typing import Annotated, Any, ClassVar, Self
+from uuid import UUID
+
+from pydantic import AwareDatetime, Field, StrictBool, StrictInt, model_validator
+
+from threetears.conversations.requests import AnswerShape, AnswerShapeType, OnTimeout, RequestKind
+from threetears.core.wire import TolerantWireModel
+
+from threetears.messaging.permissions import MessageRole
+
+__all__ = [
+    "AccessBody",
+    "AgentBody",
+    "AnswerBody",
+    "ClaimBody",
+    "CloseBody",
+    "InboxBody",
+    "KeyBody",
+    "MessageBody",
+    "NameBody",
+    "ReadBody",
+    "ReceivedBody",
+    "RemovePersonBody",
+    "RevokeBody",
+    "TakeOutBody",
+    "TokenBody",
+    "TopicBody",
+    "WorkerBody",
+]
+
+#: an id or a readable name, and nothing longer than one can be
+_Named = Annotated[str, Field(min_length=1, max_length=200)]
+
+
+class _CallBody(TolerantWireModel):
+    """any call's body. :attr:`refused_fields` name who the caller is, which its token says."""
+
+    refused_fields: ClassVar[frozenset[str]] = frozenset(
+        {"customer_id", "user_id", "agent_id", "owner_user_id", "asker", "acts_for"}
+    )
+
+
+class KeyBody(_CallBody):
+    """register an agent's key."""
+
+    code: str
+
+
+class TokenBody(TolerantWireModel):
+    """get a token: the one call that says which agent it is, as the proof of its key decides whether that is true."""
+
+    customer_id: UUID
+    agent_id: UUID
+
+
+class ClaimBody(_CallBody):
+    """be the agent from now on. ``session`` is shown to people and proves nothing."""
+
+    take_over: StrictBool = False
+    session: dict[str, Any] = Field(default_factory=dict)
+    capabilities: list[str] = Field(default_factory=list)
+
+
+class NameBody(_CallBody):
+    """a person adding themselves, or an inbox's new name."""
+
+    name: str
+
+
+class AgentBody(_CallBody):
+    """add an agent."""
+
+    name: str
+    system: StrictBool = False
+
+
+class RevokeBody(_CallBody):
+    """stop one key of an agent, or all of them."""
+
+    thumbprint: str | None = None
+
+
+class InboxBody(_CallBody):
+    """make an inbox in a space."""
+
+    space: UUID
+    name: str
+
+
+class TopicBody(_CallBody):
+    """whether a message to the inbox goes to every agent working it."""
+
+    topic: StrictBool
+
+
+class WorkerBody(_CallBody):
+    """somebody who works an inbox, or no longer does: a person or an agent."""
+
+    person: UUID | None = None
+    agent: UUID | None = None
+
+    @model_validator(mode="after")
+    def _one(self) -> Self:
+        """refuse neither and both.
+
+        :return: itself
+        :rtype: Self
+        :raises ValueError: when not exactly one is named
+        """
+        if (self.person is None) == (self.agent is None):
+            raise ValueError("name a person or an agent, and not both")
+        return self
+
+
+class AccessBody(_CallBody):
+    """let somebody in. ``who`` and ``on`` are ids or readable names of a space or an inbox."""
+
+    who: _Named
+    on: _Named
+    role: MessageRole
+
+
+class TakeOutBody(_CallBody):
+    """take back what somebody was let in to."""
+
+    who: _Named
+    on: _Named
+
+
+class RemovePersonBody(_CallBody):
+    """remove a person: each grant they made is kept or taken back."""
+
+    keep: list[UUID] = Field(default_factory=list)
+    take_back: list[UUID] = Field(default_factory=list)
+
+
+class _ShapeBody(TolerantWireModel):
+    """what an answer looks like."""
+
+    type: AnswerShapeType
+    choices: list[str] = Field(default_factory=list)
+    allowed_decisions: list[str] = Field(default_factory=lambda: ["approve", "reject"])
+    min_picks: StrictInt = 1
+    max_picks: StrictInt | None = None
+    details: dict[str, Any] = Field(default_factory=dict)
+
+    def shape(self, longest: int) -> AnswerShape:
+        """the shape, an answer's words held to the service's own limit.
+
+        :param longest: the most characters
+        :ptype longest: int
+        :return: the shape
+        :rtype: AnswerShape
+        """
+        return AnswerShape(
+            type=self.type,
+            choices=tuple(self.choices),
+            allowed_decisions=tuple(self.allowed_decisions),
+            min_picks=self.min_picks,
+            max_picks=self.max_picks,
+            max_length=longest,
+            details=self.details,
+        )
+
+
+class MessageBody(_CallBody):
+    """send a message, a question or an approval. ``from`` and ``to`` are an inbox's id or readable name."""
+
+    kind: RequestKind = RequestKind.MESSAGE
+    text: str
+    from_: _Named = Field(alias="from")
+    to: _Named
+    topic: StrictBool | None = None
+    conversation_id: UUID | None = None
+    message_id: UUID | None = None
+    action_requests: list[dict[str, Any]] = Field(default_factory=list)
+    answer_shape: _ShapeBody | None = None
+    policy: str = "any"
+    policy_args: dict[str, Any] = Field(default_factory=dict)
+    details: dict[str, Any] = Field(default_factory=dict)
+    expires_at: AwareDatetime | None = None
+    on_timeout: OnTimeout | None = None
+    dedupe_key: _Named | None = None
+
+
+class AnswerBody(_CallBody):
+    """answer a question, or decide an approval."""
+
+    text: str | None = None
+    value: Any = None
+    decisions: list[dict[str, Any]] | None = None
+    details: dict[str, Any] | None = None
+    handover: StrictInt | None = None
+
+
+class CloseBody(_CallBody):
+    """be done with a message, and say what was done about it."""
+
+    note: str
+    handover: StrictInt | None = None
+
+
+class ReceivedBody(_CallBody):
+    """say that an event arrived. All three are the event's own."""
+
+    delivery_id: UUID
+    handover: StrictInt
+    to: str
+
+
+class ReadBody(ReceivedBody):
+    """say that an event was read, so that the next may come."""

@@ -1,0 +1,198 @@
+"""the service's commands.
+
+- ``python -m threetears.messaging`` serves.
+- ``python -m threetears.messaging migrate`` makes its tables or brings them up to date. Run it before a pod of a new version.
+- ``python -m threetears.messaging add-customer <id> --administrator <person's id>=<name>`` sets a customer up. Nobody can do
+  that over HTTP.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import signal
+import sys
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from types import FrameType
+from uuid import UUID
+
+import asyncpg
+import uvicorn
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from threetears.observe import configure_logging, get_logger
+from threetears.observe.health import HealthTier
+
+from threetears.messaging.model import DirectoryRefused
+from threetears.messaging.service.api import CALLS
+from threetears.messaging.service.pod import Pod, open_pod
+from threetears.messaging.service.refusals import CallRefused
+from threetears.messaging.service.schema import migrate
+from threetears.messaging.service.settings import ServiceSettings, SettingRefused
+
+__all__ = ["main"]
+
+log = get_logger(__name__)
+
+
+def _app(pod: Pod) -> Starlette:
+    """the HTTP application of an open pod.
+
+    :param pod: the pod
+    :ptype pod: Pod
+    :return: the application
+    :rtype: Starlette
+    """
+
+    def healthy(tier: HealthTier) -> Callable[[Request], Awaitable[Response]]:
+        async def answer(_request: Request) -> Response:
+            status = await pod.health.get_status(tier)
+            # which part is down, and never why: anybody can read this, and the reason may name a host
+            parts = {part.name: part.healthy for part in status.components}
+            return JSONResponse({"healthy": status.healthy, "parts": parts}, 200 if status.healthy else 503)
+
+        return answer
+
+    async def unknown(_request: Request, _exc: Exception) -> Response:
+        refused = CallRefused("no_such_call", "there is no such call: see docs/messaging-api.md", 404)
+        return JSONResponse(refused.body(), refused.status)
+
+    return Starlette(
+        routes=[
+            *(endpoint.route(pod.api) for endpoint in CALLS),
+            *(Route(path, healthy(HealthTier.LIVE)) for path in ("/healthz/live", "/healthz")),
+            *(Route(path, healthy(HealthTier.READY)) for path in ("/healthz/ready", "/readyz")),
+        ],
+        exception_handlers={404: unknown, 405: unknown},
+    )
+
+
+class _Server(uvicorn.Server):
+    """a server that closes its streams as soon as it is told to stop: it would else wait for each agent to leave."""
+
+    def __init__(self, config: uvicorn.Config, stop: Callable[[], None]) -> None:
+        """serve.
+
+        :param config: how
+        :ptype config: uvicorn.Config
+        :param stop: what closes the streams
+        :ptype stop: Callable[[], None]
+        """
+        super().__init__(config)
+        self._stop = stop
+        self._loop = asyncio.get_running_loop()
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        """a signal to stop.
+
+        :param sig: the signal
+        :ptype sig: int
+        :param frame: where it came in
+        :ptype frame: FrameType | None
+        :return: nothing
+        :rtype: None
+        """
+        self._loop.call_soon_threadsafe(self._stop)
+        super().handle_exit(sig, frame)
+
+
+async def _serve(settings: ServiceSettings) -> None:
+    """serve until a signal stops it.
+
+    :param settings: the settings
+    :ptype settings: ServiceSettings
+    :return: nothing
+    :rtype: None
+    """
+    async with open_pod(settings) as pod:
+        # the server sends itself the signal again once it has stopped, which would end the process before the pod is closed
+        for each in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(each, lambda _sig, _frame: None)
+        config = uvicorn.Config(
+            _app(pod),
+            host=settings.host,
+            port=settings.port,
+            lifespan="off",
+            ws="none",
+            log_config=None,
+            access_log=False,
+            server_header=False,
+            timeout_graceful_shutdown=settings.stops_within,
+        )
+        await _Server(config, pod.api.streams.stop).serve()
+    log.info("the messaging service is closed")
+
+
+async def _add_customer(settings: ServiceSettings, customer_id: UUID, administrators: Mapping[UUID, str]) -> None:
+    """set a customer up. One that is set up already is left as it is.
+
+    :param settings: the settings
+    :ptype settings: ServiceSettings
+    :param customer_id: the customer
+    :ptype customer_id: UUID
+    :param administrators: who is in charge of its system agents, each with their readable name
+    :ptype administrators: Mapping[UUID, str]
+    :return: nothing
+    :rtype: None
+    """
+    async with open_pod(settings) as pod:
+        await pod.api.directory.set_up_customer(customer_id, administrators)
+    log.info("the customer is set up", extra={"extra_data": {"customer_id": f"{customer_id}"}})
+
+
+def _administrator(text: str) -> tuple[UUID, str]:
+    """an administrator on the command line.
+
+    :param text: ``<id>=<name>``
+    :ptype text: str
+    :return: the person and their name
+    :rtype: tuple[UUID, str]
+    :raises ValueError: when it is not that
+    """
+    person, _, name = text.partition("=")
+    return UUID(person), name
+
+
+def _arguments(given: Sequence[str] | None) -> argparse.Namespace:
+    """what was asked for on the command line.
+
+    :param given: the arguments; ``None`` for the process's own
+    :ptype given: Sequence[str] | None
+    :return: them, read
+    :rtype: argparse.Namespace
+    """
+    parser = argparse.ArgumentParser(prog="python -m threetears.messaging", description="the messaging service")
+    commands = parser.add_subparsers(dest="command")
+    commands.add_parser("serve", help="serve (what it does when nothing is said)")
+    commands.add_parser("migrate", help="make the tables, or bring them up to date")
+    adding = commands.add_parser("add-customer", help="set a customer up")
+    adding.add_argument("customer", type=UUID, help="the customer's id, as its people's tokens have it")
+    adding.add_argument("--administrator", type=_administrator, action="append", required=True, metavar="ID=NAME")
+    return parser.parse_args(given)
+
+
+def main(given: Sequence[str] | None = None) -> None:
+    """run a command.
+
+    :param given: the arguments; ``None`` for the process's own
+    :ptype given: Sequence[str] | None
+    :return: nothing
+    :rtype: None
+    """
+    asked = _arguments(given)
+    configure_logging()
+    try:
+        settings = ServiceSettings.read()
+        if asked.command == "migrate":
+            asyncio.run(migrate(settings))
+        elif asked.command == "add-customer":
+            asyncio.run(_add_customer(settings, asked.customer, dict(asked.administrator)))
+        else:
+            asyncio.run(_serve(settings))
+    except (SettingRefused, DirectoryRefused) as refused:
+        sys.exit(f"{refused}")
+    except asyncpg.UndefinedTableError:
+        sys.exit("the service's tables are not there: run `python -m threetears.messaging migrate` first")

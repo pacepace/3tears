@@ -1041,16 +1041,39 @@ dependencies = [
     { name = "asyncpg" },
 ]
 
+[package.optional-dependencies]
+service = [
+    { name = "3tears-agent-acl", extra = ["follow"] },
+    { name = "3tears-agent-tools" },
+    { name = "3tears-epoch" },
+    { name = "3tears-interfaces" },
+    { name = "3tears-nats", extra = ["client"] },
+    { name = "httpx" },
+    { name = "pydantic" },
+    { name = "starlette" },
+    { name = "uvicorn" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "3tears", editable = "packages/core" },
     { name = "3tears-agent-acl", editable = "packages/agent/acl" },
+    { name = "3tears-agent-acl", extras = ["follow"], marker = "extra == 'service'", editable = "packages/agent/acl" },
     { name = "3tears-agent-audit", editable = "packages/agent/audit" },
+    { name = "3tears-agent-tools", marker = "extra == 'service'", editable = "packages/agent/tools" },
     { name = "3tears-conversations", editable = "packages/conversations" },
+    { name = "3tears-epoch", marker = "extra == 'service'", editable = "packages/epoch" },
     { name = "3tears-iam", extras = ["core"], editable = "packages/iam" },
+    { name = "3tears-interfaces", marker = "extra == 'service'", editable = "packages/interfaces" },
+    { name = "3tears-nats", extras = ["client"], marker = "extra == 'service'", editable = "packages/nats" },
     { name = "3tears-observe", editable = "packages/observe" },
     { name = "asyncpg" },
+    { name = "httpx", marker = "extra == 'service'", specifier = ">=0.27" },
+    { name = "pydantic", marker = "extra == 'service'", specifier = ">=2.0" },
+    { name = "starlette", marker = "extra == 'service'", specifier = ">=0.40" },
+    { name = "uvicorn", marker = "extra == 'service'", specifier = ">=0.30" },
 ]
+provides-extras = ["service"]
 
 [[package]]
 name = "3tears-models"

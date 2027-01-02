@@ -202,7 +202,7 @@ _ADD_LISTING_INDEXES_SQL: tuple[str, ...] = (
     "date_updated, across every recipient\n"
     "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_pending "
     "ON conversation_request_deliveries (status, date_updated)",
-    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.unread_deliveries\n"
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.unread_deliveries; packages/messaging/src/threetears/messaging/service/reading.py::Reading._page\n"
     "-- plan_test: tests/integration/test_index_plans_generated.py::test_idx_conv_request_deliveries_unread\n"
     "-- reason: the only index serving CollectionRequestStore.unread_deliveries's read of one recipient's sent rows "
     "ordered by date_sent\n"
@@ -284,7 +284,7 @@ _HAND_OVER_IN_ORDER_SQL: tuple[str, ...] = (
     "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS conversation_id UUID",
     "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS handover INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS confirm_by TIMESTAMPTZ",
-    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.ready_deliveries\n"
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.ready_deliveries; packages/messaging/src/threetears/messaging/service/reading.py::Reading._page\n"
     "-- plan_test: packages/conversations/tests/integration/test_requests_ready_deliveries.py::test_idx_conv_request_deliveries_waiting\n"
     "-- reason: one recipient's waiting rows in recorded order, read each time its stream looks, without the rows "
     "that already went\n"
@@ -314,7 +314,7 @@ _SHARE_INBOXES_SQL: tuple[str, ...] = (
     "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS taken_by TEXT",
     "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS recipient_customer_id UUID",
     "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS needs_answer BOOLEAN",
-    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.taken_deliveries\n"
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.taken_deliveries; packages/messaging/src/threetears/messaging/service/reading.py::Reading._page\n"
     "-- plan_test: packages/conversations/tests/integration/test_requests_inboxes.py::test_idx_conv_request_deliveries_taken\n"
     "-- reason: what an inbox's agents have and have not read, read each time one of them looks, without the inbox's "
     "waiting rows or its history\n"

@@ -166,7 +166,10 @@ class MessageSpacesCollection(DirectoryCollection):
                 "idx_message_spaces_owner",
                 "customer_id",
                 "owner_user_id",
-                purpose="packages/messaging/src/threetears/messaging/directory.py::_CustomerReading.person",
+                purpose=(
+                    "packages/messaging/src/threetears/messaging/directory.py::_CustomerReading.person",
+                    "packages/messaging/src/threetears/messaging/service/names.py::Names.space_of",
+                ),
                 plan_test="packages/messaging/tests/integration/test_index_plans.py::test_a_person_s_space_is_read_by_its_owner",
             ),
         ),

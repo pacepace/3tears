@@ -6,6 +6,9 @@ sending, answering and closing by those rules. It also proves who an agent is, a
 `threetears.conversations.requests` stores and delivers the messages, and asks an app who works an inbox. This package is what
 such an app decides with. The design is `docs/agent-messaging-design.md`.
 
+**It is also a service of its own**, with the `service` extra: `python -m threetears.messaging`. `docs/messaging-api.md` has its
+calls, its stream and its settings.
+
 ## What it holds
 
 | | |
