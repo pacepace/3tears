@@ -149,6 +149,51 @@ class TestWordsAndShapes:
     def test_read_yes_no(self, text: str, expected: bool | None) -> None:
         assert read_yes_no(text) is expected
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "don't run it",
+            "do not proceed",
+            "not yes",
+            "not ok",
+            "never run that",
+            "yes, but only if the tests pass",
+            "Yes, but not today",
+            "run it after that",
+            "run it on staging",
+            "don't stop",
+            "you run it",
+            "do you approve this",
+            "you approve it, thank you",
+            "after all that, run it",
+            "ok?",
+            "run it?",
+            "go ahead? no",
+            "please",
+            "do it",
+        ],
+    )
+    def test_a_negation_a_condition_or_a_question_is_unclear(self, text: str) -> None:
+        """a yes-word among other words was taken for a yes: a refusal approved what it refused."""
+        assert read_yes_no(text) is None
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("Go ahead, please!", True),
+            ("yes, do it now. Thank you", True),
+            ("ok, go ahead and run it", True),
+            ("yes after all", True),
+            ("Yes, after all.", True),
+            ("thank you, approved", True),
+            ("no, thanks", False),
+            ("stop it now", False),
+            ("No... cancel that.", False),
+        ],
+    )
+    def test_politeness_changes_nothing(self, text: str, expected: bool) -> None:
+        assert read_yes_no(text) is expected
+
     def test_shapes(self) -> None:
         pick = AnswerShape(type=AnswerShapeType.PICK, choices=("a", "b", "c"), min_picks=1, max_picks=2)
         assert pick.check_value(["a", "c"]) == ["a", "c"]
