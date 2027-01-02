@@ -1,0 +1,351 @@
+"""what somebody may read: the inboxes they can do something with, an inbox's messages, and one message.
+
+An inbox the caller can do nothing with is never listed, and asking for it by id is answered as for one that does not exist.
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Any, Final
+from uuid import UUID
+
+from threetears.conversations.requests import (
+    Address,
+    ConversationRequest,
+    RequestBroker,
+    RequestDeliveriesCollection,
+    RequestKind,
+    RequestStatus,
+)
+from threetears.core.keyed import Fragment, KeyPage, Sort, keyset_page
+
+from threetears.messaging.directory import DirectoryTables
+from threetears.messaging.model import Inbox, Speaker
+from threetears.messaging.permissions import MessageAction, named_id
+from threetears.messaging.rights import MessageRights, inbox_address
+from threetears.messaging.service.names import Names
+from threetears.messaging.service.refusals import CallRefused
+
+__all__ = ["Reading", "Which"]
+
+#: how many of a customer's inboxes one page looks at, and how many messages one holds
+_INBOXES: Final[int] = 100
+_MESSAGES: Final[int] = 50
+
+
+class Which(StrEnum):
+    """which of an inbox's messages.
+
+    :cvar WAITING: nobody has them yet
+    :cvar TAKEN: an agent has them and has not read them
+    :cvar READ: read, newest first
+    :cvar APPROVALS: approvals still to be given, newest first
+    """
+
+    WAITING = "waiting"
+    TAKEN = "taken"
+    READ = "read"
+    APPROVALS = "approvals"
+
+
+#: what a list is made of: how far each message is, whose words are then read by its id
+_COLUMNS: Final[tuple[str, ...]] = ("request_id", "taken_by", "handover", "date_created", "date_sent", "date_read")
+
+
+class Reading:
+    """what one service's people and agents may read."""
+
+    def __init__(
+        self,
+        tables: DirectoryTables,
+        rights: MessageRights,
+        broker: RequestBroker,
+        deliveries: RequestDeliveriesCollection,
+        names: Names,
+    ) -> None:
+        """read for one service.
+
+        :param tables: the directory's collections
+        :ptype tables: DirectoryTables
+        :param rights: who may do what
+        :ptype rights: MessageRights
+        :param broker: the messages
+        :ptype broker: RequestBroker
+        :param deliveries: their copies
+        :ptype deliveries: RequestDeliveriesCollection
+        :param names: readable names
+        :ptype names: Names
+        """
+        self._tables = tables
+        self._rights = rights
+        self._broker = broker
+        self._deliveries = deliveries
+        self._names = names
+
+    async def _may(self, who: Speaker, inbox: Inbox) -> list[str]:
+        """everything somebody may do with an inbox.
+
+        :param who: who
+        :ptype who: Speaker
+        :param inbox: the inbox
+        :ptype inbox: Inbox
+        :return: the actions, as their words: ``work``, ``send``
+        :rtype: list[str]
+        """
+        reaches = {MessageAction.SEND, MessageAction.ASK_APPROVAL}
+        return [
+            action.removeprefix("message.")
+            for action in MessageAction
+            if await (
+                self._rights.may_reach(who, inbox, action)
+                if action in reaches
+                else self._rights.holds(who, action, inbox)
+            )
+        ]
+
+    async def inboxes(self, who: Speaker, may: str | None, cursor: str | None) -> dict[str, Any]:
+        """a page of the inboxes somebody can do something with, each with what.
+
+        :param who: who
+        :ptype who: Speaker
+        :param may: only those they may do this with (``work``: their own; ``send``: whom they may contact)
+        :ptype may: str | None
+        :param cursor: where the last page ended
+        :ptype cursor: str | None
+        :return: the page. One with nothing in it may have another after it
+        :rtype: dict[str, Any]
+        """
+        inboxes = self._tables.inboxes
+        page = await keyset_page(
+            inboxes.required_l3_pool,
+            "message_inboxes",
+            columns=None,
+            by={"customer_id": who.customer_id},
+            order=[Sort("inbox_id", cast="uuid")],
+            limit=_INBOXES,
+            cursor=cursor,
+        )
+        found = []
+        for inbox in map(Inbox.from_row, inboxes.coerced(page.rows)):
+            allowed = await self._may(who, inbox)
+            if allowed and (may is None or may in allowed):
+                found.append(
+                    {"inbox": f"{inbox.inbox_id}", "name": inbox.name, "topic": inbox.topic, "you_may": allowed}
+                )
+        return {"inboxes": found, "next": page.next_cursor}
+
+    async def known(self, who: Speaker, inbox_id: UUID) -> bool:
+        """whether somebody may know that an inbox exists: they can do something with it.
+
+        :param who: who
+        :ptype who: Speaker
+        :param inbox_id: the inbox
+        :ptype inbox_id: UUID
+        :return: whether
+        :rtype: bool
+        """
+        inbox = await self._rights.inbox(who.customer_id, inbox_id)
+        return inbox is not None and bool(await self._may(who, inbox))
+
+    async def messages(self, who: Speaker, inbox_id: UUID, which: Which, cursor: str | None) -> dict[str, Any]:
+        """a page of an inbox's messages.
+
+        :param who: who reads it: who works the inbox, or may read it
+        :ptype who: Speaker
+        :param inbox_id: the inbox
+        :ptype inbox_id: UUID
+        :param which: which of them
+        :ptype which: Which
+        :param cursor: where the last page ended
+        :ptype cursor: str | None
+        :return: the page. One with nothing in it may have another after it
+        :rtype: dict[str, Any]
+        :raises CallRefused: when they may not, or there is no such inbox
+        """
+        action = MessageAction.APPROVE if which is Which.APPROVALS else MessageAction.WORK
+        inbox = await self._rights.inbox(who.customer_id, inbox_id)
+        if inbox is None or not (
+            await self._rights.holds(who, MessageAction.READ, inbox) or await self._rights.holds(who, action, inbox)
+        ):
+            raise CallRefused(
+                "may_not_read",
+                f"there is no such inbox, or you may not read it: that takes {MessageAction.READ} or {action} on it",
+                403,
+                "whoever is in charge of the inbox",
+            )
+        page = await self._page(who.customer_id, f"{inbox_address(inbox, action)}", which, cursor)
+        found = []
+        for row in page.rows:
+            request = await self._broker.get(who.customer_id, row["request_id"])
+            if request is None or (which is Which.APPROVALS and not _open(request)):
+                continue
+            taken_by = None if row["taken_by"] is None else Address.parse(row["taken_by"])
+            found.append(
+                await self.described(request)
+                | {
+                    "taken_by": None if taken_by is None else f"{taken_by}",
+                    "taken_by_name": None if taken_by is None else await self._names.of(who.customer_id, taken_by),
+                }
+            )
+        return {"messages": found, "next": page.next_cursor}
+
+    async def _page(self, customer_id: UUID, recipient: str, which: Which, cursor: str | None) -> KeyPage:
+        """a page of one list. Each is read by an index of its own, so a page costs a page whatever the inbox has had.
+
+        :param customer_id: the customer
+        :ptype customer_id: UUID
+        :param recipient: the inbox's address
+        :ptype recipient: str
+        :param which: which list
+        :ptype which: Which
+        :param cursor: where the page before ended
+        :ptype cursor: str | None
+        :return: the page
+        :rtype: KeyPage
+        """
+        pool = self._deliveries.required_l3_pool
+        match which:
+            case Which.WAITING:
+                return await keyset_page(
+                    pool,
+                    "conversation_request_deliveries",
+                    columns=_COLUMNS,
+                    by={"customer_id": customer_id, "recipient": recipient},
+                    where=[Fragment("t.\"status\" = 'pending'")],
+                    order=[Sort("date_created", cast="timestamptz"), Sort("request_id", cast="uuid")],
+                    limit=_MESSAGES,
+                    cursor=cursor,
+                )
+            case Which.TAKEN:
+                return await keyset_page(
+                    pool,
+                    "conversation_request_deliveries",
+                    columns=_COLUMNS,
+                    by={"customer_id": customer_id, "recipient": recipient},
+                    where=[Fragment("t.\"taken_by\" IS NOT NULL AND t.\"status\" IN ('claimed', 'sent')")],
+                    order=[Sort("date_created", cast="timestamptz"), Sort("request_id", cast="uuid")],
+                    limit=_MESSAGES,
+                    cursor=cursor,
+                )
+            case Which.READ:
+                return await keyset_page(
+                    pool,
+                    "conversation_request_deliveries",
+                    columns=_COLUMNS,
+                    by={"customer_id": customer_id, "recipient": recipient, "status": "read"},
+                    order=[
+                        Sort("date_sent", descending=True, cast="timestamptz", nullable=True),
+                        Sort("request_id", descending=True, cast="uuid"),
+                    ],
+                    limit=_MESSAGES,
+                    cursor=cursor,
+                )
+            case Which.APPROVALS:
+                return await keyset_page(
+                    pool,
+                    "conversation_request_deliveries",
+                    columns=_COLUMNS,
+                    by={"customer_id": customer_id, "recipient": recipient},
+                    where=[Fragment("t.\"status\" = 'pending'")],
+                    order=[
+                        Sort("date_created", descending=True, cast="timestamptz"),
+                        Sort("request_id", descending=True, cast="uuid"),
+                    ],
+                    limit=_MESSAGES,
+                    cursor=cursor,
+                )
+
+    async def message(self, who: Speaker, message_id: UUID) -> dict[str, Any]:
+        """one message and what came of it.
+
+        :param who: who reads it: who sent it, who may answer it, and who may read the inbox it came to
+        :ptype who: Speaker
+        :param message_id: the message
+        :ptype message_id: UUID
+        :return: the message
+        :rtype: dict[str, Any]
+        :raises CallRefused: when they may not, or there is no such message
+        """
+        request = await self._broker.get(who.customer_id, message_id)
+        if request is None or not await self._may_see(who, request):
+            raise CallRefused(
+                "not_found",
+                f"there is no such message, or it is not yours to read: that takes {MessageAction.READ} on the inbox it came to",
+                404,
+                "whoever is in charge of the inbox",
+            )
+        return await self.described(request)
+
+    async def _may_see(self, who: Speaker, request: ConversationRequest) -> bool:
+        """whether somebody may read a message.
+
+        :param who: who
+        :ptype who: Speaker
+        :param request: the message
+        :ptype request: ConversationRequest
+        :return: whether
+        :rtype: bool
+        """
+        if request.asker == who.address:
+            return True
+        for address in request.to:
+            if await self._rights.answers_for(who, address):
+                return True
+            inbox_id = named_id(address.namespace)
+            inbox = None if inbox_id is None else await self._rights.inbox(who.customer_id, inbox_id)
+            if inbox is not None and await self._rights.holds(who, MessageAction.READ, inbox):
+                return True
+        return False
+
+    async def described(self, request: ConversationRequest) -> dict[str, Any]:
+        """a message as its readers are sent it.
+
+        :param request: the message
+        :ptype request: ConversationRequest
+        :return: the JSON
+        :rtype: dict[str, Any]
+        """
+        customer_id = request.customer_id
+        said = request.payload.get("request") or {}
+        return {
+            "message_id": f"{request.request_id}",
+            "kind": request.kind,
+            "status": request.status,
+            "from": f"{request.asker}",
+            "from_name": await self._names.of(customer_id, request.asker),
+            "from_inbox": None if request.asker_inbox is None else f"{request.asker_inbox}",
+            "from_inbox_name": None
+            if request.asker_inbox is None
+            else await self._names.of(customer_id, request.asker_inbox),
+            "to": [f"{address}" for address in request.to],
+            "to_names": [await self._names.of(customer_id, address) for address in request.to],
+            "text": said.get("text"),
+            "action_requests": request.payload.get("action_requests") or [],
+            "answer_shape": None if request.kind is RequestKind.MESSAGE else request.answer_shape.to_json(),
+            "conversation_id": None if request.conversation_id is None else f"{request.conversation_id}",
+            "details": dict(request.details),
+            "outcome": request.outcome,
+            # a person or an agent, or the clock: ``system:timeout``
+            "settled_by": request.settled_by,
+            "settled_by_name": None
+            if request.settled_by is None or request.settled_by.startswith("system:")
+            else await self._names.of(customer_id, Address.parse(request.settled_by)),
+            "sent_at": request.date_created.isoformat(),
+            "expires_at": None if request.expires_at is None else request.expires_at.isoformat(),
+            "closed_by": None if request.closed_by is None else f"{request.closed_by}",
+            "closed_by_name": None
+            if request.closed_by is None
+            else await self._names.of(customer_id, request.closed_by),
+            "close_note": request.close_note,
+        }
+
+
+def _open(request: ConversationRequest) -> bool:
+    """whether a message still waits for somebody.
+
+    :param request: the message
+    :ptype request: ConversationRequest
+    :return: whether
+    :rtype: bool
+    """
+    return request.status is RequestStatus.PENDING and request.closed_by is None

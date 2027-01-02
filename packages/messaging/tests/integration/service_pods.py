@@ -1,0 +1,397 @@
+"""the messaging service as it is deployed: processes of their own, called over HTTP by people and agents.
+
+Each pod is ``python -m threetears.messaging`` with its settings in its environment. It shares nothing with the test, or with
+another pod, but the database and NATS. People's tokens are signed by an issuer the test runs over HTTPS.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import signal
+import socket
+import ssl
+import sys
+import threading
+import time
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4, uuid7
+
+import asyncpg
+import httpx
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from cryptography.x509.oid import NameOID
+from jwt.algorithms import OKPAlgorithm
+
+from threetears.iam.dpop_client import new_holder_key, sign_dpop_proof
+from threetears.iam.tokens import (
+    Ed25519Signer,
+    SessionClaims,
+    TokenType,
+    mint_session_token,
+    new_session_id,
+    new_token_id,
+)
+
+PUBLIC = "https://messages.test"
+SECRET = "the-secret-of-this-test-and-of-nothing-else"
+
+__all__ = ["PUBLIC", "SECRET", "AgentSession", "Issuer", "Person", "Pod", "Service", "event", "running_service"]
+
+
+class Issuer:
+    """who signs people in: a key, and its public half over HTTPS."""
+
+    def __init__(self, url: str, name: str = "https://sign-in.test") -> None:
+        self.name = name
+        self.url = url
+        self.key = ed25519.Ed25519PrivateKey.generate()
+        self.signer = Ed25519Signer(self.key, kid="one")
+
+    def jwks(self) -> bytes:
+        return json.dumps(
+            {"keys": [OKPAlgorithm.to_jwk(self.key.public_key(), as_dict=True) | {"kid": "one"}]}
+        ).encode()
+
+    def token(self, customer: UUID, user: UUID, **changed: Any) -> str:
+        """a person's token."""
+        now = int(datetime.now(UTC).timestamp())
+        said: dict[str, Any] = {
+            "sub": f"{user}",
+            "sid": new_session_id(),
+            "jti": new_token_id(),
+            "iss": self.name,
+            "aud": (PUBLIC,),
+            "iat": now,
+            "exp": now + 3600,
+            "type": TokenType.ACCESS,
+            "auth_time": now,
+            "step_up_window": 0,
+            "session_started_at": now,
+            "customer_id": f"{customer}",
+        }
+        return mint_session_token(SessionClaims(**(said | changed)), signer=self.signer)
+
+
+@contextmanager
+def _over_https(directory: Path) -> Iterator[tuple[Issuer, Path]]:
+    """an issuer whose keys are served over HTTPS, and the certificate to trust it by."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.now(UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(hours=1))
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip_address("127.0.0.1"))]), critical=False)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    pem, secret = directory / "issuer.pem", directory / "issuer.key"
+    pem.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    secret.write_bytes(
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+    held: list[Issuer] = []
+
+    class Keys(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = held[0].jwks()
+            self.send_response(200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Keys)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(pem, secret)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    held.append(Issuer(f"https://127.0.0.1:{server.server_address[1]}/keys"))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield held[0], pem
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@dataclass
+class Pod:
+    """a running pod and how to call it."""
+
+    process: asyncio.subprocess.Process
+    base: str
+    http: httpx.AsyncClient
+    log: Path
+
+    async def call(
+        self, method: str, path: str, headers: Mapping[str, str] | None = None, body: Any = None
+    ) -> httpx.Response:
+        return await self.http.request(method, f"{self.base}{path}", headers=dict(headers or {}), json=body)
+
+    async def ready(self) -> None:
+        async with asyncio.timeout(60):
+            while True:
+                assert self.process.returncode is None, self.log.read_text()
+                try:
+                    if (await self.call("GET", "/healthz/ready")).status_code == 200:
+                        return
+                except httpx.TransportError:
+                    pass  # it does not listen yet
+                await asyncio.sleep(0.05)
+
+    async def kill(self) -> None:
+        """end it as a crash does: no handler runs."""
+        if self.process.returncode is None:
+            self.process.send_signal(signal.SIGKILL)
+            await self.process.wait()
+
+    async def stop(self) -> float:
+        """end it as a deployment does, and say how long that took."""
+        began = time.monotonic()
+        self.process.send_signal(signal.SIGTERM)
+        await self.process.wait()
+        return time.monotonic() - began
+
+
+@dataclass
+class Person:
+    """somebody signed in."""
+
+    service: Service
+    user: UUID
+    name: str
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return {"authorization": f"Bearer {self.service.issuer.token(self.service.customer, self.user)}"}
+
+    async def call(self, method: str, path: str, body: Any = None, *, pod: Pod | None = None) -> httpx.Response:
+        return await (pod or self.service.pods[0]).call(method, path, self.headers, body)
+
+    async def does(self, method: str, path: str, body: Any = None, *, pod: Pod | None = None) -> dict[str, Any]:
+        """a call that must work."""
+        answer = await self.call(method, path, body, pod=pod)
+        assert answer.status_code == 200, answer.text
+        said: dict[str, Any] = answer.json()
+        return said
+
+    async def agent(self, name: str, *, pod: Pod | None = None, system: bool = False) -> AgentSession:
+        """a new agent of theirs: its key registered, a token got, its claim made."""
+        added = await self.does("POST", "/v1/agents", {"name": name, "system": system})
+        session = AgentSession(pod or self.service.pods[0], added, self)
+        code = (await self.does("POST", f"/v1/agents/{session.id}/codes"))["code"]
+        await session.register(code)
+        await session.sign_in()
+        await session.claim()
+        return session
+
+
+@dataclass
+class AgentSession:
+    """an agent's connector: its key, its token, its claim and what its stream gave it."""
+
+    pod: Pod
+    added: dict[str, Any]
+    owner: Person
+    key: ec.EllipticCurvePrivateKey = field(default_factory=new_holder_key)
+    token: str = ""
+    number: int = 0
+
+    @property
+    def id(self) -> str:
+        return str(self.added["agent_id"])
+
+    @property
+    def inbox(self) -> str:
+        return str(self.added["inbox"])
+
+    @property
+    def name(self) -> str:
+        return str(self.added["name"])
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return {"authorization": f"Bearer {self.token}", "x-agent-claim": f"{self.number}"}
+
+    def proof(self, path: str) -> dict[str, str]:
+        return {"dpop": sign_dpop_proof(self.key, htm="POST", htu=f"{PUBLIC}{path}")}
+
+    async def register(self, code: str) -> None:
+        answer = await self.pod.call("POST", "/v1/agents/keys", self.proof("/v1/agents/keys"), {"code": code})
+        assert answer.status_code == 200, answer.text
+
+    async def sign_in(self) -> None:
+        who = {"customer_id": self.added["customer_id"], "agent_id": self.id}
+        answer = await self.pod.call("POST", "/v1/agents/token", self.proof("/v1/agents/token"), who)
+        assert answer.status_code == 200, answer.text
+        self.token = answer.json()["token"]
+
+    async def claim(self, *, take_over: bool = False) -> None:
+        said = {"take_over": take_over, "session": {"machine": "one"}, "capabilities": ["confirms"]}
+        answer = await self.pod.call("POST", "/v1/claim", {"authorization": f"Bearer {self.token}"}, said)
+        assert answer.status_code == 200, answer.text
+        self.number = answer.json()["claim"]
+
+    async def call(self, method: str, path: str, body: Any = None) -> httpx.Response:
+        return await self.pod.call(method, path, self.headers, body)
+
+    async def does(self, method: str, path: str, body: Any = None) -> dict[str, Any]:
+        """a call that must work."""
+        answer = await self.call(method, path, body)
+        assert answer.status_code == 200, answer.text
+        said: dict[str, Any] = answer.json()
+        return said
+
+    async def sends(self, to: str, text: str, **more: Any) -> str:
+        """send something, and its id."""
+        sent = await self.does("POST", "/v1/messages", {"from": self.name, "to": to, "text": text, **more})
+        return str(sent["message_id"])
+
+    @asynccontextmanager
+    async def stream(self) -> AsyncIterator[AsyncIterator[tuple[str, dict[str, Any]]]]:
+        """its events, as they come: the name and the JSON of each."""
+        headers = self.headers | {"x-confirm-receipt": "yes"}
+        async with self.pod.http.stream("GET", f"{self.pod.base}/v1/stream", headers=headers) as answer:
+            if answer.status_code != 200:
+                raise AssertionError((await answer.aread()).decode())
+            yield _events(answer)
+
+    def of(self, event: Mapping[str, Any]) -> dict[str, Any]:
+        """what says which event is meant."""
+        return {"delivery_id": event["delivery_id"], "handover": event["handover"], "to": event["to"]}
+
+
+async def _events(answer: httpx.Response) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+    name = ""
+    async for line in answer.aiter_lines():
+        if line.startswith("event: "):
+            name = line.removeprefix("event: ")
+        elif line.startswith("data: "):
+            yield name, json.loads(line.removeprefix("data: "))
+
+
+async def event(events: AsyncIterator[tuple[str, dict[str, Any]]], name: str, *, within: float = 20) -> dict[str, Any]:
+    """the next event of a name; one of another name fails the test."""
+    async with asyncio.timeout(within):
+        found, body = await anext(events)
+    assert found == name, (found, body)
+    return body
+
+
+@dataclass
+class Service:
+    """a running service: its pods, its customer and who signs its people in."""
+
+    environ: dict[str, str]
+    issuer: Issuer
+    customer: UUID
+    administrator: UUID
+    http: httpx.AsyncClient
+    logs: Path
+    pods: list[Pod] = field(default_factory=list)
+
+    @property
+    def admin(self) -> Person:
+        return Person(self, self.administrator, "root")
+
+    async def start(self, **changed: str) -> Pod:
+        """one more pod."""
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            port = free.getsockname()[1]
+        log = self.logs / f"pod-{len(self.pods)}.log"
+        own = {"THREETEARS_MESSAGING_PORT": str(port), "THREETEARS_MESSAGING_HOST": "127.0.0.1", **changed}
+        with log.open("wb") as out:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "threetears.messaging", env=self.environ | own, stdout=out, stderr=out
+            )
+        pod = Pod(process, f"http://127.0.0.1:{port}", self.http, log)
+        self.pods.append(pod)
+        await pod.ready()
+        return pod
+
+    async def run(self, *command: str) -> None:
+        """a command of the service's that ends."""
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "threetears.messaging",
+            *command,
+            env=self.environ,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        said, _ = await process.communicate()
+        assert process.returncode == 0, said.decode()
+
+    async def person(self) -> Person:
+        """somebody new, added by themselves."""
+        who = Person(self, uuid7(), f"p{uuid4().hex[:10]}")
+        await who.does("POST", "/v1/people", {"name": who.name})
+        return who
+
+    def said(self) -> str:
+        """everything the pods logged."""
+        return "".join(pod.log.read_text() for pod in self.pods)
+
+
+@asynccontextmanager
+async def running_service(database: str, nats: str, logs: Path) -> AsyncIterator[Service]:
+    """a service with its tables made, a customer set up and no pod yet; ended with everything it made."""
+    tag = uuid4().hex[:12]
+    customer, administrator = uuid7(), uuid7()
+    with _over_https(logs) as (issuer, trusted):
+        environ = {name: value for name, value in os.environ.items() if not name.startswith("THREETEARS_")} | {
+            "SSL_CERT_FILE": str(trusted),
+            "TEST_DATABASE": database,
+            "TEST_SECRET": SECRET,
+            "THREETEARS_MESSAGING_DATABASE_REF": "env://TEST_DATABASE",
+            "THREETEARS_MESSAGING_DATABASE_SCHEMA": f"msgsvc_{tag}",
+            "THREETEARS_MESSAGING_TOKEN_SECRET_REF": "env://TEST_SECRET",
+            "THREETEARS_MESSAGING_PUBLIC_URL": PUBLIC,
+            "THREETEARS_MESSAGING_TRUSTED_ISSUERS": json.dumps(
+                [{"issuer": issuer.name, "jwks_url": issuer.url, "customers": [f"{customer}"]}]
+            ),
+            "THREETEARS_MESSAGING_MAX_TEXT": "9000",
+            "THREETEARS_MESSAGING_LOOK_SECONDS": "1",
+            "THREETEARS_MESSAGING_CONFIRM_SECONDS": "2",
+            "THREETEARS_NATS_URL": nats,
+            "THREETEARS_NATS_SUBJECT_NAMESPACE": f"ms{tag}",
+        }
+        async with httpx.AsyncClient(timeout=30, trust_env=False) as http:
+            service = Service(environ, issuer, customer, administrator, http, logs)
+            try:
+                await service.run("migrate")
+                await service.run("add-customer", f"{customer}", "--administrator", f"{administrator}=root")
+                yield service
+            finally:
+                for pod in service.pods:
+                    await pod.kill()
+                await _drop(database, f"msgsvc_{tag}")
+
+
+async def _drop(database: str, schema: str) -> None:
+    conn = await asyncpg.connect(database)
+    try:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+    finally:
+        await conn.close()

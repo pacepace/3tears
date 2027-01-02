@@ -205,7 +205,7 @@ _ADD_LISTING_INDEXES_SQL: tuple[str, ...] = (
     "date_updated, across every recipient\n"
     "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_pending "
     "ON conversation_request_deliveries (status, date_updated)",
-    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.unread_deliveries\n"
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.unread_deliveries; packages/messaging/src/threetears/messaging/service/reading.py::Reading._page\n"
     "-- plan_test: tests/integration/test_index_plans_generated.py::test_idx_conv_request_deliveries_unread\n"
     "-- reason: the only index serving CollectionRequestStore.unread_deliveries's read of one recipient's sent rows "
     "ordered by date_sent\n"
@@ -330,7 +330,7 @@ _SHARE_INBOXES_SQL: tuple[str, ...] = (
     "-- reason: what one agent still waits for, read at each of its turns, without the tenant's other open requests\n"
     "CREATE INDEX IF NOT EXISTS idx_conv_requests_asked "
     "ON conversation_requests (customer_id, asker, date_created, request_id) WHERE status = 'pending'",
-    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.taken_deliveries\n"
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.taken_deliveries; packages/messaging/src/threetears/messaging/service/reading.py::Reading._page\n"
     "-- plan_test: packages/conversations/tests/integration/test_requests_inboxes.py::test_idx_conv_request_deliveries_taken\n"
     "-- reason: what an inbox's agents have and have not read, read each time one of them looks, without the inbox's "
     "waiting rows or its history\n"
