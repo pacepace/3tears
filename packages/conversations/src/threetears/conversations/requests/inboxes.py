@@ -4,7 +4,8 @@ inboxes: an address several agents work, each message of it taken by one of them
 an inbox is a ``right:`` address the app names as one (``right:message.work@<namespace>``): whoever holds the right
 works the inbox. the broker knows nothing of how the app keeps them. it asks an :class:`Inboxes`, which the app gives
 it, which addresses are inboxes, which of them an agent works and who works one, whether an agent may still take from
-one, whether whoever sent a message still may, and whether an agent is gone. an app that gives none has no inboxes, and nothing here applies to it.
+one, whether whoever sent a message still may, and whether an agent is gone. an app that gives none has no inboxes, and
+nothing here applies to it.
 
 the app is asked each time, never once at connection: as a stream looks for messages, as one is handed over, and as
 one is read or answered. so a right taken away stops at the next check, and what the agent had not read goes back.
