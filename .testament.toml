@@ -208,6 +208,7 @@ agent = ["packages/agent/**"]
 platform = [
     "packages/backup/**",
     "packages/channels/**",
+    "packages/connector/**",
     "packages/conversations/**",
     "packages/datasources/**",
     "packages/epoch/**",
@@ -262,6 +263,7 @@ agent = ["packages/agent/**"]
 platform = [
     "packages/backup/**",
     "packages/channels/**",
+    "packages/connector/**",
     "packages/conversations/**",
     "packages/datasources/**",
     "packages/epoch/**",
@@ -448,6 +450,7 @@ default_selection = [
     "packages/langgraph/tests/integration",
     "packages/mcp/tests/integration",
     "packages/messaging/tests/integration",
+    "packages/connector/tests/integration",
     # nats' modules; the Docker lame-duck module drives containers itself and stays local (its scenarios run
     # here as test_lame_duck_handover_process_live.py)
     "packages/nats/tests/integration/test_a_large_request_round_trips_live.py",

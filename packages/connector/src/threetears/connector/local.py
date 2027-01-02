@@ -46,7 +46,7 @@ def claude_process() -> int:
                 ["/bin/ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=True
             ).stdout.split(None, 1)
             above, name = int(found[0]), Path(found[1].strip()).name.lstrip("-")
-        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        except OSError, subprocess.SubprocessError, ValueError, IndexError:
             return pid
         if name not in _BETWEEN or above <= 1:
             return pid
@@ -147,9 +147,7 @@ class HookDoor:
             self._session.spool.save()
         self._after()
 
-    async def _wait(
-        self, event: Mapping[str, Any], reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
+    async def _wait(self, event: Mapping[str, Any], reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """keep the waiting hook until the session is to be woken.
 
         :param event: the hook's input

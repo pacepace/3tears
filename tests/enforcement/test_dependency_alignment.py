@@ -136,6 +136,17 @@ _DEPENDENCY_FLOORS = (
         ),
     ),
     DependencyFloor(
+        package="packages/connector",
+        allowed=("3tears-iam", "3tears-interfaces", "3tears-observe", "cryptography", "httpx"),
+        rationale=(
+            "one of these runs beside every session, so it takes what calling the service needs and nothing of the service: "
+            "iam's dpop_client makes the proofs of the agent's key, cryptography keeps that key in a file, httpx carries the "
+            "calls and the stream, interfaces has the fence, the event-stream reader and the MCP handshake, and observe the "
+            "logger and contain(). The MCP SDK and 3tears-mcp are left out on purpose: they bring a web server and pydantic's "
+            "start-up time to a program that starts with every session"
+        ),
+    ),
+    DependencyFloor(
         package="packages/iam",
         allowed=(
             "3tears-observe",

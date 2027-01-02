@@ -3,6 +3,9 @@
 An event is written here before the service is told that it arrived. So a connector that is killed shows it again, and one that
 is sent twice is shown once.
 
+**One session at a time has it**: the one that is the agent. Another session in the same folder reads it and writes nothing, and reads
+it again when it becomes the agent.
+
 - **waiting**: here, and not shown.
 - **shown**: a hook printed it, or the waiting hook woke the session with it. That is not proof.
 - **landed**: it was seen in the session's own record, or in the prompt that came of it. The service is told it was read.
@@ -147,6 +150,7 @@ class Spool:
     :ivar asked: the agent's own open questions, by message id
     :ivar talks: the conversation going on with each inbox, and when it last was
     :ivar outgoing: what the service has to be told, in order
+    :ivar held: whether it is this process's to write
     """
 
     path: Path | None
@@ -154,6 +158,7 @@ class Spool:
     asked: dict[str, Asked] = field(default_factory=dict)
     talks: dict[str, tuple[str, float]] = field(default_factory=dict)
     outgoing: list[Outgoing] = field(default_factory=list)
+    held: bool = False
 
     @classmethod
     def load(cls, path: Path) -> Spool:
@@ -175,14 +180,30 @@ class Spool:
         made.outgoing = [Outgoing(**each) for each in said.get("outgoing", ())]
         return made
 
+    def take_up(self) -> bool:
+        """have it from now on, as another session may have left it.
+
+        :return: whether it was not this process's before
+        :rtype: bool
+        :raises ConnectorError: when it cannot be read
+        """
+        was, self.held = self.held, True
+        if self.path is not None:
+            now = Spool.load(self.path)
+            if not was:  # what was sent before the connection was there
+                now.outgoing += [one for one in self.outgoing if one not in now.outgoing]
+                now.asked = self.asked | now.asked
+            self.items, self.asked, self.talks, self.outgoing = now.items, now.asked, now.talks, now.outgoing
+        return not was
+
     def save(self) -> None:
-        """write it.
+        """write it, when it is this process's.
 
         :return: nothing
         :rtype: None
         :raises OSError: when it cannot be written
         """
-        if self.path is None:
+        if self.path is None or not self.held:
             return
         done = [one for one in self.items.values() if one.state is State.DONE]
         for old in done[:-_REMEMBERED]:

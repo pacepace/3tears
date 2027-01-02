@@ -105,7 +105,7 @@ def _wait(pid: str, said: bytes) -> bytes:
         began = monotonic()
         try:
             return _ask(pid, "wait", said, None)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             # one that was there for a while has gone just now, and may come back
             gone = monotonic() if monotonic() - began > 2 * _STEP else gone
         sleep(0.3)

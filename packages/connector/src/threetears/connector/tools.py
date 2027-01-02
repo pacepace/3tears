@@ -216,7 +216,10 @@ class Tools:
         except Refused as refused:
             said, failed = _refusal(refused), True
         except NotReached:
-            said, failed = "The service cannot be reached now, so nothing was done. Trying again in a while may help.", True
+            said, failed = (
+                "The service cannot be reached now, so nothing was done. Trying again in a while may help.",
+                True,
+            )
         self._session.spool.save()
         self._link.tell_soon()
         warning = self._warning()
@@ -237,7 +240,9 @@ class Tools:
                 break
         if not others:
             return f"You are {mine}. There is nobody you may write to yet. Your person can let you in somewhere."
-        listed = "\n".join(f"- {clean_name(one['name'])}: {_doing(one)}" for one in sorted(others, key=lambda one: one["name"]))
+        listed = "\n".join(
+            f"- {clean_name(one['name'])}: {_doing(one)}" for one in sorted(others, key=lambda one: one["name"])
+        )
         cut = "\nThere are more than are listed here." if cursor is not None else ""
         return f"You are {mine}. You may write to:\n{listed}{cut}"
 
@@ -308,7 +313,9 @@ class Tools:
         others = [f"{ago(now - one.at)} ago: {preview(one.text)!r}" for _, one in before]
         also = f" You also still wait for what you asked {to} {'; '.join(others)}." if others and question else ""
         after = (
-            " The answer comes by itself and wakes you: do not wait, poll or ask again." if question else " It expects no answer."
+            " The answer comes by itself and wakes you: do not wait, poll or ask again."
+            if question
+            else " It expects no answer."
         )
         return f"Stored for {to}, id {message_id}. {how}{after}{also}"
 
@@ -329,7 +336,9 @@ class Tools:
             except NotReached:
                 pass
             except Refused as refused:
-                if refused.code in ("conversation_closed", "no_such_conversation") and body.pop("conversation_id", None):
+                if refused.code in ("conversation_closed", "no_such_conversation") and body.pop(
+                    "conversation_id", None
+                ):
                     continue  # that one is over, so this begins another
                 if not refused.try_again:
                     raise
@@ -381,7 +390,7 @@ class Tools:
         """
         try:
             said = await self._link.service.call("GET", f"/v1/messages/{message_id}/how-far")
-        except (Refused, NotReached):
+        except Refused, NotReached:
             return "Nothing more is known of it yet."
         return _far(said, to)
 
@@ -472,11 +481,11 @@ class Tools:
             said = await self._link.service.call("POST", f"/v1/messages/{message_id}/take-back", {})
         except NotReached:
             return "Not known: the service cannot be reached. It may still be read. Trying again in a while may help."
-        result = str(said.get("result"))
+        result = str(said.get("outcome"))
         if result == "taken_back":
             spool.asked.pop(message_id, None)
             return "Taken back: nobody had seen it, and nobody will."
-        if result in ("already_landed", "landed"):
+        if result == "landed":
             spool.asked.pop(message_id, None)
             return "Too late to unsend: they have read it. They are told that you took it back."
         return "Not known whether they have read it. They are told that you took it back."
@@ -488,7 +497,9 @@ class Tools:
         conversation_id = None if item is None else item.body.get("conversation_id")
         if conversation_id is None:
             message_id = self._whole(id)
-            conversation_id = (await self._link.service.call("GET", f"/v1/messages/{message_id}")).get("conversation_id")
+            conversation_id = (await self._link.service.call("GET", f"/v1/messages/{message_id}")).get(
+                "conversation_id"
+            )
         await self._link.service.call("POST", f"/v1/conversations/{conversation_id}/close", {"note": note})
         spool = self._session.spool
         spool.talks = {name: each for name, each in spool.talks.items() if each[0] != conversation_id}
@@ -529,7 +540,7 @@ class Tools:
             self._session.landed_by_tool(item)
             return self._framed(item)
         fresh = [item for item in spool.that(State.WAITING)][:20]
-        said = []
+        said: list[str] = []
         room = 20_000
         for item in fresh:
             text = self._framed(item, whole=False)
@@ -547,7 +558,10 @@ class Tools:
                 f" ago: {preview(one.body.get('text'))!r}"
                 for one in open_ones
             ]
-        return "\n".join(said) or "Nothing waits for you, and you have answered everything. New messages arrive by themselves."
+        return (
+            "\n".join(said)
+            or "Nothing waits for you, and you have answered everything. New messages arrive by themselves."
+        )
 
     def _framed(self, item: Item, *, whole: bool = True) -> str:
         """an item as the agent reads it.
@@ -569,7 +583,9 @@ class Tools:
         said = []
         for message_id, one in sorted(asked.items(), key=lambda each: each[1].at)[:20]:
             how = await self._how_far(message_id, one.to)
-            said.append(f"- {clean_name(one.to)}, asked {ago(now - one.at)} ago: {preview(one.text)!r}. {how} Its id is {message_id}.")
+            said.append(
+                f"- {clean_name(one.to)}, asked {ago(now - one.at)} ago: {preview(one.text)!r}. {how} Its id is {message_id}."
+            )
         return "You wait for:\n" + "\n".join(said) + "\nEach answer comes by itself. Do not ask again."
 
     async def _connect(self, take_over: bool = False) -> str:
@@ -580,7 +596,7 @@ class Tools:
             self._link.connect(take_over=take_over)
             for _ in range(50):
                 await asyncio.sleep(0.1)
-                if self._link.state is LinkState.CONNECTED:
+                if self._link.service.claim is not None:
                     break
         return f"This session is {self._link.sentence()}."
 

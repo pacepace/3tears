@@ -121,7 +121,10 @@ class McpStdio:
             )
         except Exception as exc:  # noqa: BLE001 -- recorded, and the model is told
             contain(exc, log=log, what="a tool failed")
-            text, failed = "This did not work, and it is the connector's fault. What was asked may not have been done.", True
+            text, failed = (
+                "This did not work, and it is the connector's fault. What was asked may not have been done.",
+                True,
+            )
         finally:
             self._running.pop(ident, None)
         await write(

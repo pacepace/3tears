@@ -221,10 +221,14 @@ _SAYS: Final[dict[str, Callable[[Item], tuple[str, Any]]]] = {
     "answered": _answered,
     "settled": _plain("Your question was settled.", "answer"),
     "expired": _plain("Your question ran out of time without an answer. Nobody will answer it now."),
-    "failed": _plain("Your message could not be delivered, and will not be. Ask somebody else, or tell your person.", "failure"),
+    "failed": _plain(
+        "Your message could not be delivered, and will not be. Ask somebody else, or tell your person.", "failure"
+    ),
     "turn_stopped": _ended("a person stopped it", _STILL),
     "turn_failed": _ended("its turn failed", _STILL),
-    "turn_ended": _ended("its turn ended without a word to you", f"{_STILL} Ask it how things stand if you cannot wait."),
+    "turn_ended": _ended(
+        "its turn ended without a word to you", f"{_STILL} Ask it how things stand if you cannot wait."
+    ),
     "progress": _plain("{who} is working on your question. This is how far it is; the answer follows.", "said"),
     "waiting": _plain("Nobody has taken your question yet. It waits in its place: do not send it again.", "why"),
     "stuck": _plain("Your question was taken, and nothing was heard of it since. The people in charge were told."),
@@ -233,9 +237,14 @@ _SAYS: Final[dict[str, Callable[[Item], tuple[str, Any]]]] = {
     "stopped": _plain("A person stopped this. Do no more about it.", "why"),
     "handed_on": _plain("This question was given to another agent. Do no more about it."),
     "conversation_closed": _plain("{who} ended the conversation. Nothing more can be sent in it."),
-    "held": _plain("Messages are held until a person lets them go on: there were very many. Tell your person. They are not lost.", "why"),
+    "held": _plain(
+        "Messages are held until a person lets them go on: there were very many. Tell your person. They are not lost.",
+        "why",
+    ),
     "not_sent": _plain("Your message was not sent.", "why"),
-    "check": _plain("This is only a test of the messages, and it worked. Say in one line that it did. Nothing else is to be done."),
+    "check": _plain(
+        "This is only a test of the messages, and it worked. Say in one line that it did. Nothing else is to be done."
+    ),
 }
 
 

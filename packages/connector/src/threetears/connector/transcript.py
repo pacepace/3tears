@@ -113,5 +113,7 @@ def _is_stop(entry: dict[str, Any]) -> bool:
     if entry.get("type") != "user" or entry.get("isSidechain") is True:
         return False
     content = (entry.get("message") or {}).get("content")
-    texts = [content] if isinstance(content, str) else [one.get("text") for one in content or () if isinstance(one, dict)]
+    texts = (
+        [content] if isinstance(content, str) else [one.get("text") for one in content or () if isinstance(one, dict)]
+    )
     return any(isinstance(text, str) and text.startswith(_STOPPED.decode()) for text in texts)

@@ -21,11 +21,11 @@ from typing import Any, Final
 
 from threetears.connector.limits import lifts_at
 from threetears.connector.places import write_private
-from threetears.connector.spool import Item, Outgoing, Spool, State
+from threetears.connector.spool import Asked, Item, Outgoing, Spool, State, moment
 from threetears.connector.transcript import Transcript
 from threetears.connector.words import ago, clean_name, framed, line_of, preview
 
-__all__ = ["Session", "Turn"]
+__all__ = ["Session", "Turn", "how_it_is"]
 
 #: how many messages land together, and how many characters a hook may add (Claude Code's own limit is 10,000)
 _TOGETHER: Final[int] = 20
@@ -53,7 +53,12 @@ _SUBAGENT = re.compile(r"^a[0-9a-f]{15,20}$")
 _OURS = re.compile(r"^mcp__(?:plugin_[\w-]+_)?messages__")
 
 #: how a prompt begins that no person typed
-_NOT_TYPED: Final[tuple[str, ...]] = ("<task-notification", "<agent-message", "<cross-session-message", "<system-reminder")
+_NOT_TYPED: Final[tuple[str, ...]] = (
+    "<task-notification",
+    "<agent-message",
+    "<cross-session-message",
+    "<system-reminder",
+)
 
 _MENUS: Final[frozenset[str]] = frozenset({"permission_prompt", "elicitation_dialog"})
 
@@ -202,6 +207,48 @@ class Session:
         self.spool.save()
         self.changed()
 
+    def takes_up(self) -> None:
+        """be the agent from now on, with what it was given in other sessions.
+
+        :return: nothing
+        :rtype: None
+        """
+        if self.spool.take_up():
+            self._recall("session")
+            self._write_turn()
+
+    def agrees(self, holding: Iterable[Mapping[str, Any]], waiting_for: Iterable[Mapping[str, Any]]) -> None:
+        """take over what the service says is open: another session may have been the agent meanwhile, or this spool is new.
+
+        :param holding: the questions the agent has, each as its event was
+        :ptype holding: Iterable[Mapping[str, Any]]
+        :param waiting_for: the questions it asked
+        :ptype waiting_for: Iterable[Mapping[str, Any]]
+        :return: nothing
+        :rtype: None
+        """
+        spool, held = self.spool, list(holding)
+        has = {str(body.get("message_id")) for body in held}
+        for body in held:
+            had = spool.about(str(body.get("message_id")))
+            item = spool.add(body, self._now())
+            if had is None and item is not None:
+                item.again = "session"
+        untold = {one.item for one in spool.outgoing} | {item.id for item in spool.that(State.WAITING, State.SHOWN)}
+        for item in list(spool.that(State.LANDED)):
+            if item.open and item.id not in untold and item.message_id not in has:
+                self.dropped(item.id)
+        waits = {str(one["message_id"]): one for one in waiting_for}
+        unsent = {one.body.get("message_id") for one in spool.outgoing}
+        spool.asked = {name: one for name, one in spool.asked.items() if name in waits or name in unsent}
+        for name, one in waits.items():
+            if name not in spool.asked:
+                to = ", ".join(str(each) for each in one.get("to_names") or ())
+                at = moment(one.get("sent_at")) or self._now()
+                spool.asked[name] = Asked(to, str(one.get("text") or ""), at, str(one.get("how_far") or "sent"))
+        spool.save()
+        self.changed()
+
     def dropped(self, item_id: str) -> None:
         """an item is the agent's no more: it was taken back, or another agent has it.
 
@@ -226,6 +273,8 @@ class Session:
         """
         name = str(event.get("hook_event_name"))
         if name == "PreToolUse":
+            self.heard_at[name] = self._now()
+            self._transcript.follow(event.get("transcript_path"))
             return self._before_tool(event)
         if event.get("agent_id"):  # a subagent's step is none of the session's
             self._subagents.add(str(event["agent_id"]))
@@ -353,7 +402,11 @@ class Session:
             self._limits += 1
             wait = _LIMIT * 2 ** min(self._limits - 1, 4)
             self.limited_until = self._now() + wait if until is None else until.timestamp() + 60
-        held = [] if self.turn is None else [self.spool.items[each] for each in self.turn.holds if each in self.spool.items]
+        held = (
+            []
+            if self.turn is None
+            else [self.spool.items[each] for each in self.turn.holds if each in self.spool.items]
+        )
         about = {"failure": kind} | ({} if until is None else {"until": until.isoformat()})
         self._end_turn("turn_failed", **about)
         if kind == "usage_limit":
@@ -553,17 +606,18 @@ class Session:
 
     # ---- what landed, and how a turn ended
 
-    def look(self, *, step: bool = False) -> None:
+    def look(self, *, step: bool = False) -> bool:
         """look whether what was shown has landed, and whether a person pressed Esc.
 
         :param step: whether a hook ran, which is a step of the session's
         :ptype step: bool
-        :return: nothing
-        :rtype: None
+        :return: whether anything changed
+        :rtype: bool
         """
         shown = list(self.spool.that(State.SHOWN))
         seen = self._transcript.look([item.id for item in shown])
         now = self._now()
+        before = len(self.spool.outgoing), [item.state for item in shown], self.turn is None
         for item in shown:
             if item.id in seen.ids or (step and not self._transcript.readable and item.shown_by == "step"):
                 self._landed(item)
@@ -575,6 +629,7 @@ class Session:
         if seen.stopped and self.turn is not None:
             self._end_turn("turn_stopped")
             self._quiet_until = now + _AFTER_ESC
+        return before != (len(self.spool.outgoing), [item.state for item in shown], self.turn is None)
 
     def _landed(self, item: Item) -> None:
         """an item is in front of the model.
@@ -631,7 +686,7 @@ class Session:
             self.spool.outgoing.append(
                 Outgoing(
                     f"/v1/messages/{item.message_id}/turn-ended",
-                    {"how": how, "handover": item.body.get("handover"), **about},
+                    {"end": how, "handover": item.body.get("handover"), **about},
                     item=item.id,
                 )
             )
@@ -647,7 +702,7 @@ class Session:
         :return: nothing
         :rtype: None
         """
-        if self._turn_file is None:
+        if self._turn_file is None or not self.spool.held:
             return
         opener = None if self.turn is None or self.turn.message_id is None else self.spool.about(self.turn.message_id)
         said = {

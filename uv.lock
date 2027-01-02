@@ -41,10 +41,11 @@ langchain-openrouter = "2026-09-22T05:00:00Z"
 3tears-scheduled-jobs = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-agent-knowledge = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-backup = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-connector = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-scrape = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-claude-agent-sdk = "2026-12-21T21:00:00Z"
 3tears-datasources = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-numbers = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+claude-agent-sdk = "2026-12-21T21:00:00Z"
 3tears-agent-audit = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-tool-contract = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-agent-memory = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
@@ -64,6 +65,7 @@ members = [
     "3tears-agent-workspace",
     "3tears-backup",
     "3tears-channels",
+    "3tears-connector",
     "3tears-conversations",
     "3tears-datasources",
     "3tears-enforcement",
@@ -698,6 +700,27 @@ requires-dist = [
     { name = "starlette", marker = "extra == 'websocket'", specifier = ">=0.36" },
 ]
 provides-extras = ["slack", "discord", "websocket", "webhook"]
+
+[[package]]
+name = "3tears-connector"
+version = "0.102.0"
+source = { editable = "packages/connector" }
+dependencies = [
+    { name = "3tears-iam" },
+    { name = "3tears-interfaces" },
+    { name = "3tears-observe" },
+    { name = "cryptography" },
+    { name = "httpx" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "3tears-iam", editable = "packages/iam" },
+    { name = "3tears-interfaces", editable = "packages/interfaces" },
+    { name = "3tears-observe", editable = "packages/observe" },
+    { name = "cryptography", specifier = ">=43.0" },
+    { name = "httpx", specifier = ">=0.27" },
+]
 
 [[package]]
 name = "3tears-conversations"

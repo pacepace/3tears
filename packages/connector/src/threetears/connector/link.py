@@ -102,6 +102,7 @@ class Link:
         self._again = asyncio.Event()
         self._outgoing = asyncio.Event()
         self._claim_ends = 0.0
+        self._silence = _SILENCE
 
     # ---- staying connected
 
@@ -181,7 +182,7 @@ class Link:
         :rtype: None
         """
         self.service.claim = None
-        self.session.speaks = False
+        self.session.speaks = self.session.spool.held = False
         if state is self.state:
             return
         self.state, self.why = state, why
@@ -224,9 +225,25 @@ class Link:
         if self.state in (LinkState.ELSEWHERE, LinkState.LOST, LinkState.KEY_REFUSED):
             self.session.notes.append(f"Messages: this session is {self.agent.name} now")
         self.state, self.why = LinkState.CONNECTED, ""
+        self.session.takes_up()
+        await self._agree()
         self.session.speaks = True
         self.session.changed()
         self._outgoing.set()
+
+    async def _agree(self) -> None:
+        """learn what is open. What cannot be learned now is learned with the next claim, and the stream brings what is new.
+
+        :return: nothing
+        :rtype: None
+        """
+        try:
+            holding = await self.service.call("GET", "/v1/me/holding")
+            waiting = await self.service.call("GET", "/v1/me/waiting-for")
+        except (Refused, NotReached) as exc:
+            log.warning("what is open could not be read", extra={"extra_data": {"why": f"{exc}"}})
+            return
+        self.session.agrees(holding["deliveries"], waiting["messages"])
 
     def _claimed(self, given: Mapping[str, Any]) -> None:
         """note how long the claim stands. By this machine's clock, as it may be set otherwise than the service's.
@@ -285,8 +302,7 @@ class Link:
         :raises Refused: when the service closed it and said why
         :raises NotReached: when it just ended
         """
-        silence = _SILENCE
-        async with self.service.stream(await self.service.headers(fresh=True), silence) as answer:
+        async with self.service.stream(await self.service.headers(fresh=True), self._silence) as answer:
             if answer.status_code != 200:
                 said_in(answer.status_code, await answer.aread())
             async for event, data in sse_events(answer.aiter_lines()):
@@ -299,7 +315,9 @@ class Link:
                     continue
                 if event == "closed":
                     raise Refused.of(body)
-                if event in ("delivery", "notice"):
+                if event == "hello" and (most := body.get("silent_for_at_most_seconds")):
+                    self._silence = max(10.0, 3.0 * float(most))  # for the next stream: this one's is set
+                elif event in ("delivery", "notice"):
                     await self._take(body)
         raise NotReached("the stream ended")
 
@@ -394,7 +412,7 @@ class Link:
             try:
                 async with asyncio.timeout(3):
                     await self.service.call("POST", "/v1/claim/end", {})
-            except (Refused, NotReached, TimeoutError):
+            except Refused, NotReached, TimeoutError:
                 log.info("the claim could not be ended; it runs out by itself")
 
     def sentence(self) -> str:
