@@ -1,0 +1,78 @@
+# The messaging service on Kubernetes: an example to copy, with every name and address yours to fill in.
+#
+# Order, on the first install and on every upgrade: the Job has finished, then the Deployment rolls. A customer is added
+# once, with the same image and settings:
+#   python -m threetears.messaging add-customer <customer id> --administrator <person's id>=<name>
+#
+# It needs PostgreSQL or YugabyteDB, NATS with JetStream, and TLS in front: tokens and messages cross this API, and the
+# pods speak plain HTTP.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: messaging
+data:
+  THREETEARS_NATS_URL: nats://nats:4222
+  THREETEARS_NATS_SUBJECT_NAMESPACE: messaging
+  THREETEARS_MESSAGING_PUBLIC_URL: https://messages.example
+  THREETEARS_MESSAGING_TRUSTED_ISSUERS: >-
+    [{"issuer": "https://sign-in.example", "jwks_url": "https://sign-in.example/jwks",
+      "customers": ["00000000-0000-0000-0000-000000000000"]}]
+  # files of the Secret below, mounted where k8s:// references are read from
+  THREETEARS_MESSAGING_DATABASE_REF: k8s://messaging/database-url
+  THREETEARS_MESSAGING_TOKEN_SECRET_REF: k8s://messaging/token-secret
+---
+# Made by you, never committed: database-url is a postgresql:// address, token-secret at least 32 random characters, the
+# same for every pod and used for nothing else.
+#   kubectl create secret generic messaging --from-file=database-url --from-file=token-secret
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: messaging-migrate
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: threetears-messaging:latest
+          args: ["python", "-m", "threetears.messaging", "migrate"]
+          envFrom: [{configMapRef: {name: messaging}}]
+          volumeMounts: [{name: secrets, mountPath: /var/run/secrets/3tears/messaging, readOnly: true}]
+      volumes: [{name: secrets, secret: {secretName: messaging}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: messaging
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: messaging}}
+  strategy: {rollingUpdate: {maxUnavailable: 0, maxSurge: 1}}
+  template:
+    metadata: {labels: {app: messaging}}
+    spec:
+      # a pod closes its streams at once and is gone within seconds
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: messaging
+          image: threetears-messaging:latest
+          envFrom: [{configMapRef: {name: messaging}}]
+          ports: [{name: http, containerPort: 8080}]
+          volumeMounts: [{name: secrets, mountPath: /var/run/secrets/3tears/messaging, readOnly: true}]
+          startupProbe: {httpGet: {path: /healthz/live, port: http}, periodSeconds: 2, failureThreshold: 60}
+          livenessProbe: {httpGet: {path: /healthz/live, port: http}, periodSeconds: 10, timeoutSeconds: 5}
+          readinessProbe: {httpGet: {path: /healthz/ready, port: http}, periodSeconds: 5, timeoutSeconds: 5}
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            capabilities: {drop: [ALL]}
+      volumes: [{name: secrets, secret: {secretName: messaging}}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: messaging
+spec:
+  selector: {app: messaging}
+  ports: [{name: http, port: 80, targetPort: http}]

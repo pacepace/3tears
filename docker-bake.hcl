@@ -272,3 +272,20 @@ target "threetears-numbers" {
     "${REGISTRY}/threetears-numbers:latest",
   ]
 }
+
+# the messaging service (services/messaging): the base image with the command that serves
+target "threetears-messaging" {
+  inherits   = ["common"]
+  context    = "services/messaging"
+  dockerfile = "Dockerfile"
+  contexts = {
+    "${REGISTRY}/threetears-base:${VERSION}" = "target:threetears-base"
+  }
+  args = {
+    THREETEARS_BASE = "${REGISTRY}/threetears-base:${VERSION}"
+  }
+  tags = [
+    "${REGISTRY}/threetears-messaging:${VERSION}",
+    "${REGISTRY}/threetears-messaging:latest",
+  ]
+}
