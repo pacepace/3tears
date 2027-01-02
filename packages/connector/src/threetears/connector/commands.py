@@ -377,7 +377,7 @@ async def _take_out(places: Places, asked: argparse.Namespace) -> None:
 _PURPOSES: Final[dict[str, tuple[str, ...]]] = {
     "manage": (
         "It manages your agents and who may write to them, and it gives no approvals: an agent that runs as your user here could",
-        "use it. To approve from a machine, sign in there with a code made for that: `3tears-connector code --for approve`.",
+        "use it. To approve from a machine, sign in there with a code for that, from whoever runs the service or a machine that approves.",
     ),
     "approve": (
         "It may do all you may, approvals too. An agent that runs as your user here can read it, act as you and approve as you. If",
