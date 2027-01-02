@@ -41,7 +41,7 @@ from threetears.conversations.requests import (
 )
 from threetears.core.collections.caller_transaction import CallerTransaction
 
-from threetears.messaging.audit import Act, audited
+from threetears.messaging.audit import Act, Recording, audited
 from threetears.messaging.conversations import Cause, Conversations, Counted, no_such_conversation
 from threetears.messaging.model import (
     Inbox,
@@ -728,11 +728,13 @@ class Messenger:
         :raises RequestRefused: ``no_such_conversation``: also for one they are not in
         """
         act = self._act("close_conversation", speaker, conversation_id=conversation_id)
-        async with audited(self._audit, act):
+        async with audited(self._audit, act) as recording:
             row = await self.conversations.row(speaker.customer_id, conversation_id)
             if row is None or not await self._in_it(speaker, row):
                 raise no_such_conversation()
-            await self.end_conversation(speaker.customer_id, conversation_id, by=speaker.address, why=note)
+            await self.end_conversation(
+                speaker.customer_id, conversation_id, by=speaker.address, why=note, recording=recording
+            )
 
     async def _in_it(self, speaker: Speaker, row: Mapping[str, Any]) -> bool:
         """whether somebody may end a conversation.
@@ -756,7 +758,14 @@ class Messenger:
         return False
 
     async def end_conversation(
-        self, customer_id: UUID, conversation_id: UUID, *, by: Address, why: str, everything: bool = False
+        self,
+        customer_id: UUID,
+        conversation_id: UUID,
+        *,
+        by: Address,
+        why: str,
+        everything: bool = False,
+        recording: Recording | None = None,
     ) -> None:
         """close a conversation, end what is open in it and tell the others once. Who may is for the caller to have checked.
 
@@ -770,6 +779,8 @@ class Messenger:
         :ptype why: str
         :param everything: whether messages that still wait are ended too, as when a person stops it
         :ptype everything: bool
+        :param recording: what records it in the transaction that closes it; ``None`` when nothing does
+        :ptype recording: Recording | None
         :return: nothing
         :rtype: None
         """
@@ -778,6 +789,7 @@ class Messenger:
             customer_id,
             conversation_id,
             lambda row: None if row["date_closed"] is not None else {"date_closed": now, "closed_by": str(by)},
+            recording=recording,
         )
         waited: set[Address] = set()
         told: set[Address] = set()
@@ -855,12 +867,12 @@ class Messenger:
             name=name, customer_id=speaker.customer_id, by_user=speaker.user_id, by_agent=speaker.agent_id, **about
         )
 
-    def _asked(self, act: Act) -> AbstractAsyncContextManager[None]:
+    def _asked(self, act: Act) -> AbstractAsyncContextManager[Recording]:
         """record the refusal the block ends in. What is done is the request broker's to record.
 
         :param act: what was asked for
         :ptype act: Act
         :return: the block's guard
-        :rtype: AbstractAsyncContextManager[None]
+        :rtype: AbstractAsyncContextManager[Recording]
         """
         return audited(self._audit, act, done=False)

@@ -14,6 +14,7 @@ import asyncpg
 import pytest_asyncio
 
 from threetears.agent.acl.migrations import register as register_acl
+from threetears.agent.audit.migrations import register as register_audit
 from threetears.agent.tools.platform_migrations import register as register_tools_platform
 from threetears.core.collections import init_connection
 from threetears.core.data.migrations import MigrationRunner
@@ -51,6 +52,7 @@ async def directory_schema(db_container: str) -> AsyncIterator[str]:
         register_tools_platform(runner, depends_on=("agent_acl",))
         register_messaging(runner)
         register_scheduled_jobs(runner)
+        register_audit(runner)
         await runner.apply_for_platform_schema(_Store(conn))
         yield schema
     finally:

@@ -24,7 +24,7 @@ from threetears.conversations.requests import (
     StaleRequestError,
 )
 
-from threetears.messaging.audit import Act, audited
+from threetears.messaging.audit import Act, Recording, audited
 from threetears.messaging.conversations import no_such_conversation
 from threetears.messaging.directory import MessageDirectory
 from threetears.messaging.messenger import Messenger
@@ -68,10 +68,12 @@ class MessageControl:
         :raises RequestRefused: ``no_such_conversation``: also for one they are not in
         """
         about = {"conversation_id": conversation_id, "to": paused}
-        async with self._done("set_conversation_paused", caller, **about):
+        async with self._done("set_conversation_paused", caller, **about) as recording:
             await self._theirs(caller, conversation_id)
             to = {"paused_by": caller.user_id if paused else None}
-            await self._messenger.conversations.change(caller.customer_id, conversation_id, lambda _row: to)
+            await self._messenger.conversations.change(
+                caller.customer_id, conversation_id, lambda _row: to, recording=recording
+            )
             if not paused:
                 await self._messenger.look_again(caller.customer_id, conversation_id)
 
@@ -86,9 +88,9 @@ class MessageControl:
         :rtype: None
         :raises RequestRefused: ``no_such_conversation``: also for one they are not in
         """
-        async with self._done("let_go_on", caller, conversation_id=conversation_id):
+        async with self._done("let_go_on", caller, conversation_id=conversation_id) as recording:
             await self._theirs(caller, conversation_id)
-            await self._messenger.conversations.let_go_on(caller.customer_id, conversation_id)
+            await self._messenger.conversations.let_go_on(caller.customer_id, conversation_id, recording=recording)
             await self._messenger.look_again(caller.customer_id, conversation_id)
 
     async def stop_conversation(self, caller: Person, conversation_id: UUID, *, why: str) -> None:
@@ -104,10 +106,15 @@ class MessageControl:
         :rtype: None
         :raises RequestRefused: ``no_such_conversation``: also for one they are not in
         """
-        async with self._done("stop_conversation", caller, conversation_id=conversation_id):
+        async with self._done("stop_conversation", caller, conversation_id=conversation_id) as recording:
             await self._theirs(caller, conversation_id)
             await self._messenger.end_conversation(
-                caller.customer_id, conversation_id, by=Address.user(caller.user_id), why=why, everything=True
+                caller.customer_id,
+                conversation_id,
+                by=Address.user(caller.user_id),
+                why=why,
+                everything=True,
+                recording=recording,
             )
 
     # ---- an inbox
@@ -236,7 +243,7 @@ class MessageControl:
 
     # ---- what they share
 
-    def _done(self, name: str, caller: Person, **about: Any) -> AbstractAsyncContextManager[None]:
+    def _done(self, name: str, caller: Person, **about: Any) -> AbstractAsyncContextManager[Recording]:
         """record the act the block does, or its refusal.
 
         :param name: the act
@@ -245,8 +252,8 @@ class MessageControl:
         :ptype caller: Person
         :param about: the ids it is about
         :ptype about: Any
-        :return: the block's guard
-        :rtype: AbstractAsyncContextManager[None]
+        :return: the act's event, while the block does it
+        :rtype: AbstractAsyncContextManager[Recording]
         """
         return audited(self._audit, Act(name=name, customer_id=caller.customer_id, by_user=caller.user_id, **about))
 

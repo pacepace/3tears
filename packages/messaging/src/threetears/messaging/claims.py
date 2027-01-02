@@ -22,7 +22,7 @@ from typing import Any, Final
 from threetears.conversations.requests import AuditSink
 from threetears.core.collections.caller_transaction import CallerTransaction
 
-from threetears.messaging.audit import Act, audited
+from threetears.messaging.audit import Act, Recording, audited
 from threetears.messaging.directory import DirectoryTables
 from threetears.messaging.identity import IdentityRefusal, IdentityRefused, ProvenAgent
 from threetears.messaging.rows import add_row, again, agent_row, change_row, claim_row
@@ -99,9 +99,10 @@ class AgentClaims:
                     await add_row(conn, self._tables.claims, customer_id, agent_id=agent_id, **row)
                 else:
                     await change_row(conn, self._tables.claims, held, **row)
+                await recording.within(conn)
             return to
 
-        async with audited(self._audit, _act("take_over_claim" if take_over else "claim", proven)):
+        async with audited(self._audit, _act("take_over_claim" if take_over else "claim", proven)) as recording:
             return await again(once)
 
     async def renew(self, proven: ProvenAgent, generation: int) -> Claim:
@@ -130,8 +131,8 @@ class AgentClaims:
         :rtype: None
         :raises IdentityRefused: when it was over already
         """
-        async with audited(self._audit, _act("end_claim", proven, generation)):
-            await self._change(proven, generation, lambda _now: _ENDED)
+        async with audited(self._audit, _act("end_claim", proven, generation)) as recording:
+            await self._change(proven, generation, lambda _now: _ENDED, recording)
 
     async def check(self, proven: ProvenAgent, generation: int) -> None:
         """refuse what a session sends unless it is the agent now.
@@ -166,7 +167,13 @@ class AgentClaims:
             )
         return held
 
-    async def _change(self, proven: ProvenAgent, generation: int, to: Callable[[datetime], datetime]) -> datetime:
+    async def _change(
+        self,
+        proven: ProvenAgent,
+        generation: int,
+        to: Callable[[datetime], datetime],
+        recording: Recording | None = None,
+    ) -> datetime:
         """move the end of a claim that stands.
 
         :param proven: the agent
@@ -175,6 +182,8 @@ class AgentClaims:
         :ptype generation: int
         :param to: its new end, given the time
         :ptype to: Callable[[datetime], datetime]
+        :param recording: what records it with it; ``None`` when it is not recorded
+        :ptype recording: Recording | None
         :return: its new end
         :rtype: datetime
         :raises IdentityRefused: when it does not stand
@@ -185,6 +194,8 @@ class AgentClaims:
             expires_at = to(datetime.now(UTC))
             async with self._tables.claims.required_l3_pool.acquire() as conn, CallerTransaction(conn):
                 await change_row(conn, self._tables.claims, held, expires_at=expires_at)
+                if recording is not None:
+                    await recording.within(conn)
             return expires_at
 
         return await again(once)

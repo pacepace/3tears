@@ -20,8 +20,7 @@ A write to the access tables that is not one of these commands takes no part in 
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterable, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Final, Self
@@ -55,7 +54,7 @@ from threetears.core.config import CoreConfig
 from threetears.core.keyed import Sort, keyset_page, read_by
 from threetears.observe import get_logger
 
-from threetears.messaging.audit import Act, act_event
+from threetears.messaging.audit import Act, Recording, audited
 from threetears.messaging.collections import (
     DirectoryCollection,
     MessageAgentKeysCollection,
@@ -961,14 +960,16 @@ class MessageDirectory:
                 for user_id, name in administrators.items():
                     await writing.make_person(user_id, name)
                 await writing.add(self._tables.customers, system_space_id=space.space_id, commands=1)
+                await recording.within(writing.conn, space_id=space.space_id)
                 return space
 
             return await self._write(customer_id, work)
 
+        recording = Recording(self._audit, Act(name="set_up_customer", customer_id=customer_id))
         made = await again(once, tries=self._tries)
         if made is None:
             return await self._system_space(_CustomerReading(self._tables, customer_id))
-        await self._record(Act(name="set_up_customer", customer_id=customer_id, space_id=made.space_id))
+        await recording.done()
         return made
 
     async def add_person(self, person: Person, name: str, *, by: Person | None = None) -> Space:
@@ -1675,7 +1676,7 @@ class MessageDirectory:
         :raises DirectoryRefused: when the caller is not an administrator
         """
         reading = _CustomerReading(self._tables, caller.customer_id)
-        async with self._refusals(_act("grants_made_by", caller, user_id=user_id)):
+        async with audited(self._audit, _act("grants_made_by", caller, user_id=user_id), done=False):
             if not await reading.manages(caller, await self._system_space(reading)):
                 raise _not_yours()
         return [grant for grant, _ in await self._grants_by(reading, user_id)]
@@ -1759,34 +1760,6 @@ class MessageDirectory:
 
     # ---- what the commands share
 
-    async def _record(self, act: Act, refusal: str | None = None) -> None:
-        """audit something done or refused.
-
-        :param act: what was asked for
-        :ptype act: Act
-        :param refusal: why it was refused; ``None`` when it was done
-        :ptype refusal: str | None
-        :return: nothing
-        :rtype: None
-        """
-        if self._audit is not None:
-            await self._audit.emit(act_event(act, refusal=refusal))
-
-    @asynccontextmanager
-    async def _refusals(self, act: Act) -> AsyncGenerator[None]:
-        """audit the refusal the block ends in, if it does.
-
-        :param act: what was asked for
-        :ptype act: Act
-        :return: nothing
-        :rtype: AsyncGenerator[None]
-        """
-        try:
-            yield
-        except DirectoryRefused as refused:
-            await self._record(act, refused.refusal.value)
-            raise
-
     async def _command[T](
         self, caller: Person, plan: Callable[[_CustomerReading, Space], Awaitable[_Work[T]]], act: Act
     ) -> T:
@@ -1813,15 +1786,17 @@ class MessageDirectory:
 
             async def fenced(writing: _Writing) -> T:
                 await writing.change(self._tables.customers, version, commands=version["commands"] + 1)
-                return await work(writing)
+                answer = await work(writing)
+                made = ("agent_id", "inbox_id", "space_id")
+                await recording.within(
+                    writing.conn, **{name: getattr(answer, name) for name in made if hasattr(answer, name)}
+                )
+                return answer
 
             return await self._write(caller.customer_id, fenced)
 
-        async with self._refusals(act):
-            answer = await again(once, tries=self._tries)
-        made = {name: getattr(answer, name) for name in ("agent_id", "inbox_id", "space_id") if hasattr(answer, name)}
-        await self._record(replace(act, **made))
-        return answer
+        async with audited(self._audit, act) as recording:
+            return await again(once, tries=self._tries)
 
     async def _write[T](self, customer_id: UUID, work: _Work[T]) -> T:
         """do a command's writes in one transaction, then tell the shared cache.

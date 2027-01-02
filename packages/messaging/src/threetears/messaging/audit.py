@@ -1,6 +1,7 @@
 """the audit trail: one event for every command of the directory and every refusal, with ids and never the words.
 
-What becomes of a message itself is the request broker's to record (``security.request.*``). Readable names are words people
+An act that writes to the database writes its event with it (:meth:`Recording.within`); every other event is written right
+after. What becomes of a message itself is the request broker's to record (``security.request.*``). Readable names are words people
 chose, so they are not here either.
 """
 
@@ -8,19 +9,20 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Collection
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Final
+from typing import Any, Final
 from uuid import UUID, uuid7
 
 from threetears.agent.audit import AuditEvent
 from threetears.conversations.requests import AuditSink, RequestRefused
 
+from threetears.messaging.audit_record import AuditRecord
 from threetears.messaging.identity import IdentityRefused
 from threetears.messaging.model import DirectoryRefused, RightsUnknown
 from threetears.messaging.permissions import MESSAGE_NAMESPACE_TYPE
 
-__all__ = ["Act", "act_event", "audited"]
+__all__ = ["Act", "Recording", "act_event", "audited"]
 
 #: an act was done; the event's ``action`` says which
 _EVENT_DONE: Final[str] = "messaging.done"
@@ -134,8 +136,58 @@ def act_event(act: Act, *, refusal: str | None = None) -> AuditEvent:
     )
 
 
+class Recording:
+    """the event of one act, while it is done."""
+
+    def __init__(self, audit: AuditSink | None, act: Act) -> None:
+        """record an act.
+
+        :param audit: where it is recorded, or ``None`` for nowhere
+        :ptype audit: AuditSink | None
+        :param act: what was asked for
+        :ptype act: Act
+        """
+        self._audit = audit
+        self._act = act
+        self._event: AuditEvent | None = None
+
+    async def within(self, conn: Any, **made: UUID) -> None:
+        """write that it was done in the transaction that does it. Each try of an act that is tried again says so again.
+
+        :param conn: the transaction's connection
+        :ptype conn: Any
+        :param made: the ids of what it made, by :class:`Act`'s fields
+        :ptype made: UUID
+        :return: nothing
+        :rtype: None
+        """
+        self._event = act_event(replace(self._act, **made))  # type: ignore[arg-type]  # ids, each a field of its own
+        if isinstance(self._audit, AuditRecord):
+            await self._audit.write(conn, self._event)
+
+    async def done(self) -> None:
+        """record that it was done. What was written with it is not written twice: it is the same event, by its id.
+
+        :return: nothing
+        :rtype: None
+        """
+        if self._audit is not None:
+            await self._audit.emit(self._event or act_event(self._act))
+
+    async def refused(self, why: str) -> None:
+        """record that it was refused.
+
+        :param why: why, for a program
+        :ptype why: str
+        :return: nothing
+        :rtype: None
+        """
+        if self._audit is not None:
+            await self._audit.emit(act_event(self._act, refusal=why))
+
+
 @asynccontextmanager
-async def audited(audit: AuditSink | None, act: Act, *, done: bool = True) -> AsyncGenerator[None]:
+async def audited(audit: AuditSink | None, act: Act, *, done: bool = True) -> AsyncGenerator[Recording]:
     """record the act the block does, or the refusal it ends in, and make one of rights that could not be read.
 
     :param audit: where it is recorded, or ``None`` for nowhere
@@ -144,23 +196,22 @@ async def audited(audit: AuditSink | None, act: Act, *, done: bool = True) -> As
     :ptype act: Act
     :param done: whether it is recorded when it was done, and not only when it was refused
     :ptype done: bool
-    :return: nothing
-    :rtype: AsyncGenerator[None]
+    :return: the act's event, for a block that does it in a transaction
+    :rtype: AsyncGenerator[Recording]
     :raises RequestRefused: the block's own, or ``try_again``
     :raises DirectoryRefused: the block's own
     :raises IdentityRefused: the block's own
     """
+    recording = Recording(audit, act)
     try:
         try:
-            yield
+            yield recording
         except RightsUnknown as unknown:
             raise RequestRefused(
                 "try_again", "who may do this could not be read just now, so nothing was done: try again"
             ) from unknown
     except (RequestRefused, DirectoryRefused, IdentityRefused) as refused:
-        if audit is not None:
-            why = refused.code if isinstance(refused, RequestRefused) else refused.refusal.value
-            await audit.emit(act_event(act, refusal=why))
+        await recording.refused(refused.code if isinstance(refused, RequestRefused) else refused.refusal.value)
         raise
-    if done and audit is not None:
-        await audit.emit(act_event(act))
+    if done:
+        await recording.done()
