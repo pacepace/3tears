@@ -1220,6 +1220,8 @@ class RequestBroker:
         """
         who is told of a request's answer: the asker, or the inbox it asked from once it no longer works that inbox.
 
+        an app that cannot say leaves it the asker's: an answer already stored must still settle its request.
+
         :param request: the request
         :ptype request: ConversationRequest
         :return: the address
@@ -1228,7 +1230,13 @@ class RequestBroker:
         inbox = request.asker_inbox
         if inbox is None or not request.asker.is_agent or not self.is_inbox(inbox):  # a person is told in person
             return request.asker
-        return request.asker if await self._may_work(request.customer_id, inbox, request.asker) else inbox
+        try:
+            works = await self._may_work(request.customer_id, inbox, request.asker)
+        except Exception as exc:  # noqa: BLE001 -- recorded; not knowing is not a no
+            extra = {"request_id": str(request.request_id)}
+            contain(exc, log=log, what="could not ask whether an asker still works its inbox", extra=extra)
+            return request.asker
+        return request.asker if works else inbox
 
     async def _after_settled(
         self,
@@ -1820,8 +1828,10 @@ class RequestBroker:
                 )
             except StaleRequestError:
                 result = None
-        if result is not None and taken_by is not None:
-            await self._record_step(EVENT_REQUEST_TAKEN, result, by=taken_by)
+        if result is not None and taken_by is not None and (taken := await self._audited(result)) is not None:
+            await self._emit(
+                request_event(event_type=EVENT_REQUEST_TAKEN, request=taken, now=self._clock(), by=taken_by)
+            )
         if row is not None and result is not None and row.status is DeliveryStatus.CLAIMED:
             log.warning(
                 "a delivery was not confirmed in time; it is handed over again",
@@ -1948,26 +1958,20 @@ class RequestBroker:
             confirm_by=None,
         )
         if tell is not None:
-            await self._record_step(EVENT_REQUEST_FAILED, failed, by=None)
+            await self._emit(request_event(event_type=EVENT_REQUEST_FAILED, request=tell, now=self._clock()))
             await self._announce(RequestEvent(kind="failed", request=tell, notice=notice, failure=failure))
         return failed
 
-    async def _record_step(self, event_type: str, delivery: Delivery, *, by: Address | None) -> None:
+    async def _audited(self, delivery: Delivery) -> ConversationRequest | None:
         """
-        audit what became of an inbox's copy.
+        the request of a copy, when what becomes of the copy is audited.
 
-        :param event_type: one of the ``EVENT_REQUEST_*`` names
-        :ptype event_type: str
         :param delivery: the copy
         :ptype delivery: Delivery
-        :param by: the agent that took it, or ``None``
-        :ptype by: Address | None
-        :return: nothing
-        :rtype: None
+        :return: the request, or ``None`` when nothing is audited
+        :rtype: ConversationRequest | None
         """
-        request = await self._store.get(delivery.customer_id, delivery.request_id) if self._audit is not None else None
-        if request is not None:
-            await self._emit(request_event(event_type=event_type, request=request, now=self._clock(), by=by))
+        return None if self._audit is None else await self._store.get(delivery.customer_id, delivery.request_id)
 
     async def mark_read(
         self,

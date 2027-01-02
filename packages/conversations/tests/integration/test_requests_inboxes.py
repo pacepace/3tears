@@ -494,6 +494,16 @@ async def test_what_an_inbox_is_told_of_its_question_is_never_asked_about(store:
     assert await world.broker.may_still_send(notice, row.recipient)
 
 
+async def test_an_answer_settles_when_the_app_cannot_say_who_works_what(store: RequestStore) -> None:
+    """its asker is told: not knowing whether it still works the inbox it asked from is not a no."""
+    world = _World(store, stores_notices_for=lambda asker: asker.is_agent)
+    asked = await world.say(uuid7(), asker=_ANN, asker_inbox=_REVIEWS, to=[_ASKER], kind=RequestKind.QUESTION)
+    world.rules.broken = True
+    done = await world.broker.answer(_CUSTOMER, asked, Answerer(address=_ASKER, proved_by="session"), text="yes")
+    assert done.settled
+    assert [row.recipient for _, row in await world.broker.ready(_ANN)] == [_ANN]
+
+
 async def test_a_message_sent_to_each_goes_to_every_agent_but_its_sender(store: RequestStore) -> None:
     """one copy each, by the inbox's own rule: one agent's copy holds up no other's."""
     world = _World(store)
