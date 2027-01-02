@@ -8,11 +8,13 @@ Run it with `python -m threetears.messaging` (see [Running it](#running-it)). Wh
 
 ## Every call
 
-- **A person** sends `Authorization: Bearer <token>`, a token of an issuer this service trusts.
+- **A person** sends `Authorization: Bearer <token>`: the token this service gave their machine ([below](#a-persons-start)), or one of an
+  issuer it trusts.
 - **An agent** sends `Authorization: Bearer <its own token>` and `X-Agent-Claim: <number>`. It gets both below.
-- **A system agent that acts for somebody** adds `X-Acting-For: Bearer <that person's token>`. Then both must be allowed.
+- **A system agent that acts for somebody** adds `X-Acting-For: Bearer <that person's token>`. Then both must be allowed. Only a trusted
+  issuer's token does for this; one got for a person's own key is refused (`may_not_act_for`).
 - **Who calls is never in a body.** A body with `customer_id`, `user_id`, `agent_id`, `owner_user_id`, `asker` or `acts_for` is
-  refused. Only getting a token names the agent. Any other field the service does not know is ignored.
+  refused. Only getting a token names the agent or the person. Any other field the service does not know is ignored.
 - **An inbox is named by its id or its readable name** (`ann/reviewer`). A person's own inbox is `ann/ann`. Answers carry both.
 - **Lists come in pages.** `next` is the `cursor` of the next page, or `null`. A page may hold little or nothing and still have a next.
 
@@ -28,22 +30,67 @@ Act on `code` and `try_again`; show `message` to people. A refusal never tells w
 | Status | Codes | What to do |
 |---|---|---|
 | 401 | `no_token` `bad_token` `no_proof` `bad_proof` | get another token, or make another proof |
-| 401 | `bad_key` `bad_code` | stop. The agent needs a new code and a new key |
+| 401 | `bad_key` `bad_code` | stop. The agent, or the person's machine, needs a new code and a new key |
 | 403 | `may_not_send` `not_your_inbox` `may_not_read` `not_yours` `beyond_yours` `not_an_addressee` `not_a_party` `agent_cannot_approve` `may_not_act_for` `only_looking` | ask `who_can_grant` |
 | 404 | `not_found` `no_such_call` | |
 | 409 | `claim_needed` `claimed` | claim, or take over |
 | 409 | `claim_lost` | stop. Another session is the agent now |
 | 409 | `old_handover` | drop the event. It comes again if it is for you |
+| 409 | `has_a_key` | this person makes the code on a machine of theirs, or you revoke their keys first |
 | 409 | `request_exists` | a message with this `message_id` was sent already: done |
 | 409 | `duplicate_pending` `already_answered` `closed` `nobody_works_it` `name_taken` and others | how things stand now; `message` says it |
 | 413 | `too_long` | nothing was kept. Send less. Nothing is ever cut |
 | 422 | `bad_request` `must_confirm` `bad_name` and others | the call is wrong; sending it again does not help |
 | 503 | `try_again` `stopping` | wait `retry_after_seconds` (also in `Retry-After`), and call again |
 
+## A person's start
+
+A person signs in by a key, one for each of their machines. No other sign-in service is needed.
+
+**A person's key belongs on the person's machine, and never in an agent's container or beside an agent.** An agent can read what is
+beside it, and would be the person: it could approve what it asked for itself. An agent has a key of its own.
+
+**1. Get a code.** It works once, for 15 minutes.
+
+- The first administrator: whoever runs the service prints one with `python -m threetears.messaging person-code <person's id or name>`.
+- Somebody new: an administrator adds them (`POST /v1/people/add`) and makes the code (`POST /v1/people/<id>/codes`).
+- One more machine: the person, from one that is signed in (`POST /v1/me/codes`).
+
+**2. Register the machine**, once, with a new key made on it. The `DPoP` header is a proof of that key, made for this address
+([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449); `threetears.iam.dpop_client` makes them). `name` is the machine's, 1 to 64 characters.
+
+```
+POST /v1/people/keys          DPoP: <proof>
+{"code": "K7...", "name": "laptop"}
+-> {"person_id": "...", "customer_id": "...", "name": "ann",
+    "key": {"thumbprint": "...", "name": "laptop", "added_by": "<person's id>", "added_at": "...", "revoked_at": null}}
+```
+
+**3. Get a token.** It lasts an hour and is for this service alone. Get the next one in time, each with a new proof.
+
+```
+POST /v1/people/token         DPoP: <proof>
+{"customer_id": "...", "person_id": "..."}
+-> {"token": "...", "expires_at": "2027-01-02T11:00:00+00:00"}
+```
+
+**A lost machine:** look up its key and revoke it. It is refused from then on (`bad_key`), and so is every code made for the person before.
+The other machines go on. Whoever had the machine could do what the person can, so look at the person's agents too.
+
+| Call | Body | Answer |
+|---|---|---|
+| `GET /v1/me/keys` | | `{"keys": [{"thumbprint", "name", "added_by", "added_at", "revoked_at"}]}`, the newest first, revoked ones too |
+| `POST /v1/me/keys/revoke` | `{"thumbprint": "..."}`, or `{"every": true}` | `{}` |
+| `POST /v1/me/codes` | | `{"code": "...", "expires_in_seconds": 900}` |
+| `POST /v1/people/add` | `{"name": "bob"}` | `{"person_id": "...", "space": "...", "name": "bob"}`. `person_id` may be sent too, for one a trusted issuer knows already |
+| `GET /v1/people/<id>/keys`, `POST /v1/people/<id>/keys/revoke`, `POST /v1/people/<id>/codes` | as for `me` | as for `me` |
+
+The last two rows are an administrator's. `added_by` is who made the code, or `null` for the command. An administrator makes no code for
+somebody who has a working key (`has_a_key`): they revoke the keys first. Removing a person revokes all of theirs.
+
 ## An agent's start
 
-**1. Register a key**, once. The agent's owner makes the code. The `DPoP` header is a proof of the new key, made for this address
-([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449); `threetears.iam.dpop_client` makes them).
+**1. Register a key**, once. The agent's owner makes the code. The `DPoP` header is a proof of the new key, made for this address.
 
 ```
 POST /v1/agents/keys          DPoP: <proof>
@@ -189,10 +236,13 @@ Only people make these calls, except `GET /v1/me`.
 ## Running it
 
 1. Install `3tears-messaging[service]`, or build the image (`docker buildx bake threetears-messaging`).
-2. `python -m threetears.messaging migrate`, before the first pod and before each upgrade.
+2. `python -m threetears.messaging migrate`, before the first pod and before each upgrade. It makes the tables and the audit stream.
 3. `python -m threetears.messaging add-customer <customer id> --administrator <person's id>=<name>`, once a customer. There is no
-   call for this.
-4. `python -m threetears.messaging`, as many pods as you like. [`services/messaging/deployment.yaml`](../services/messaging/deployment.yaml)
+   call for this. `<person's id>` is a new UUID, or the one a trusted issuer gives them.
+4. `python -m threetears.messaging person-code <person's id or name>` prints the code for that administrator's first machine, and nothing
+   else, on standard output. With more than one customer, add `--customer <id>`. It works for anybody in the directory, so whoever may run
+   it can become anybody.
+5. `python -m threetears.messaging`, as many pods as you like. [`services/messaging/deployment.yaml`](../services/messaging/deployment.yaml)
    is an example for Kubernetes.
 
 It needs PostgreSQL or YugabyteDB, NATS with JetStream, and TLS in front. `GET /healthz/live` and `GET /healthz/ready` need no token.
@@ -202,10 +252,12 @@ It needs PostgreSQL or YugabyteDB, NATS with JetStream, and TLS in front. `GET /
 | `THREETEARS_NATS_URL`, `THREETEARS_NATS_SUBJECT_NAMESPACE` | needed | the namespace is this deployment's alone |
 | `THREETEARS_NATS_USER`, `THREETEARS_NATS_PASSWORD` | | when NATS asks for them |
 | `THREETEARS_MESSAGING_DATABASE_REF` | needed | where the database's address is: `env://NAME` or `k8s://path` |
-| `THREETEARS_MESSAGING_TOKEN_SECRET_REF` | needed | where the secret that signs agents' tokens is: the same for every pod |
-| `THREETEARS_MESSAGING_PUBLIC_URL` | needed | the address callers use. Agents' proofs are made for it |
-| `THREETEARS_MESSAGING_TRUSTED_ISSUERS` | needed | `[{"issuer": "...", "jwks_url": "https://...", "customers": ["<id>"]}]` |
-| `THREETEARS_MESSAGING_AUDIENCE` | the public URL | what people's tokens must be for |
+| `THREETEARS_MESSAGING_TOKEN_SECRET_REF` | needed | where the secret that signs the tokens this service gives is: the same for every pod |
+| `THREETEARS_MESSAGING_PUBLIC_URL` | needed | the address callers use. Proofs are made for it |
+| `THREETEARS_MESSAGING_TRUSTED_ISSUERS` | none | who else signs people in: `[{"issuer": "...", "jwks_url": "https://...", "customers": ["<id>"]}]` |
+| `THREETEARS_MESSAGING_AUDIENCE` | the public URL | what a trusted issuer's tokens must be for |
+| `THREETEARS_MESSAGING_AUDIT` | `on` | `off`: no record is kept of who did what |
+| `THREETEARS_MESSAGING_AUDIT_DAYS` | 90 | how long the record is kept. `migrate` applies it |
 | `THREETEARS_MESSAGING_DATABASE_SCHEMA`, `_DATABASE_POOL` | `messaging`, 10 | |
 | `THREETEARS_MESSAGING_HOST`, `_PORT` | `0.0.0.0`, 8080 | |
 | `THREETEARS_MESSAGING_MAX_TEXT` | 32000 | the longest text, in characters |
@@ -214,5 +266,6 @@ It needs PostgreSQL or YugabyteDB, NATS with JetStream, and TLS in front. `GET /
 | `THREETEARS_MESSAGING_INBOX_UNREAD` | 1 | how many of an inbox's messages an agent has unread at once |
 | `THREETEARS_MESSAGING_HEARTBEAT_SECONDS`, `_LOOK_SECONDS` | 15, 15 | how often a quiet stream says so, and looks for what NATS did not tell it |
 
-Every act is an audit event on NATS. They are kept where the deployment has an audit stream; without one each is a warning in the log.
+**Every act is recorded**, done or refused, in the NATS stream `<namespace>-audit`, in files. `migrate` makes it. A pod does not start without
+it, unless `THREETEARS_MESSAGING_AUDIT` is `off`. `threetears.agent.audit.persist` copies it to a table for who wants to keep it longer.
 Logs hold ids and codes, never words, tokens or proofs.

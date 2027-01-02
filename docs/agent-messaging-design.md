@@ -144,6 +144,9 @@ keeps the namespaces, groups and roles it has.
 After step 3 the token alone is what each call carries, over HTTPS. A stolen one works until it runs out or the key is revoked. An open
 connection ends with its token.
 
+**People** prove themselves the same way where no other service signs them in: a code, a key for each of their machines, and a token of an
+hour. A person's key belongs on the person's machine and never beside an agent (section 9.1). Neither kind's token is taken for the other's.
+
 **Other issuers.** The service accepts tokens from a list of trusted issuers, each tied to the customers it may speak
 for. A platform hub becomes one of them. For that it has to publish its public keys over HTTPS and mint a token
 addressed to this service: its internal token is never reused here.

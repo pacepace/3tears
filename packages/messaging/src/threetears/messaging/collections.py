@@ -32,6 +32,7 @@ __all__ = [
     "MessageCustomersCollection",
     "MessageInboxesCollection",
     "MessageNamesCollection",
+    "MessagePersonKeysCollection",
     "DirectoryCollection",
     "MessageSpacesCollection",
 ]
@@ -85,6 +86,12 @@ class _AgentsRow(BaseEntity):
 
 class _AgentKeysRow(BaseEntity):
     """one ``message_agent_keys`` row."""
+
+    primary_key_field: str = "thumbprint"
+
+
+class _PersonKeysRow(BaseEntity):
+    """one ``message_person_keys`` row."""
 
     primary_key_field: str = "thumbprint"
 
@@ -371,6 +378,52 @@ class MessageAgentKeysCollection(DirectoryCollection):
         :rtype: type[BaseEntity]
         """
         return _AgentKeysRow
+
+
+class MessagePersonKeysCollection(DirectoryCollection):
+    """the public keys a person proves themselves with, one for each machine of theirs, by thumbprint.
+
+    ``name`` is the machine's, and ``added_by`` whoever made the code: the person, an administrator, or nobody for the
+    service's own command. A revoked key stays, so it is never taken again.
+    """
+
+    tenancy = tenant_column("customer_id")
+    primary_key_column: str | tuple[str, ...] = ("customer_id", "user_id", "thumbprint")
+    schema = TableSchema(
+        name="message_person_keys",
+        primary_key=("customer_id", "user_id", "thumbprint"),
+        columns=[
+            Column("customer_id", UUID_TYPE, partition=True),
+            Column("user_id", UUID_TYPE),
+            Column("thumbprint", STRING_TYPE),
+            Column("name", STRING_TYPE, immutable=True),
+            Column("added_by", UUID_TYPE, nullable=True, immutable=True),
+            Column("public_key", JSONB_TYPE, immutable=True),
+            Column("date_created", DATETIMETZ_TYPE, immutable=True),
+            Column("date_updated", DATETIMETZ_TYPE),
+            Column("date_revoked", DATETIMETZ_TYPE, nullable=True),
+        ],
+        cas_column="date_updated",
+        l1_eviction=_L1,
+    )
+
+    @property
+    def table_name(self) -> str:
+        """the table.
+
+        :return: ``"message_person_keys"``
+        :rtype: str
+        """
+        return "message_person_keys"
+
+    @property
+    def entity_class(self) -> type[BaseEntity]:
+        """the row's entity.
+
+        :return: the row class
+        :rtype: type[BaseEntity]
+        """
+        return _PersonKeysRow
 
 
 class MessageClaimsCollection(DirectoryCollection):

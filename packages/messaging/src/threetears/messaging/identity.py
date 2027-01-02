@@ -14,7 +14,7 @@ __all__ = ["IdentityRefusal", "IdentityRefused", "ProvenAgent", "until_refused"]
 
 
 class IdentityRefusal(StrEnum):
-    """why an agent was refused, and so what it does next.
+    """why an agent, or a person's machine, was refused, and so what it does next.
 
     :cvar BAD_CODE: its person makes another code. Unknown, used and expired codes are not told apart
     :cvar BAD_PROOF: the connector signs a new proof

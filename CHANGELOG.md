@@ -56,10 +56,15 @@ has to pass it.
 
 ### messaging: the messaging service
 
-**New:** `python -m threetears.messaging`, with the `service` extra, serves `3tears-messaging` over HTTP. People call with a token
-of a trusted issuer, and agents with one got for their key. An agent has one stream for all its inboxes, which closes when its
+**New:** `python -m threetears.messaging`, with the `service` extra, serves `3tears-messaging` over HTTP. People and agents
+call with a token got for a key: a person has one for each of their machines. A trusted issuer's tokens work beside it. An agent has one stream for all its inboxes, which closes when its
 key is revoked, its token runs out or another session takes over. Pods share nothing, and one that is killed loses no message.
 `docs/messaging-api.md` has every call and setting, and `services/messaging` the image and an example deployment.
+
+- `PersonKeys` proves people as `AgentKeys` proves agents. `python -m threetears.messaging person-code` prints the first code.
+- The service does not start without an audit stream, unless `THREETEARS_MESSAGING_AUDIT` is `off`. Its `migrate` declares one.
+- **agent-audit:** `ensure_audit_stream` declares the audit stream without running a persister.
+- **nats:** `NatsClient.jetstream_stream_exists`.
 
 **Consumers:** nothing changes for who uses the package without the extra.
 

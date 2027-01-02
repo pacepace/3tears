@@ -1,4 +1,5 @@
-"""who a call is from: a person by the token of a trusted issuer, an agent by the token this service gave it for its key.
+"""who a call is from: a person by the token this service gave them for their key or by a trusted issuer's, an agent by the one
+this service gave it for its own.
 
 An agent's call also names the number of its claim, which is checked each time. Whose agent it is, and which customer's, is the
 directory's to say. Nothing a caller writes in a body or a header decides it.
@@ -20,6 +21,7 @@ from threetears.messaging.agent_keys import AgentKeys
 from threetears.messaging.claims import AgentClaims
 from threetears.messaging.identity import ProvenAgent
 from threetears.messaging.model import Person, Speaker
+from threetears.messaging.person_keys import PersonKeys
 from threetears.messaging.service.refusals import CallRefused
 
 __all__ = ["AgentCaller", "Door"]
@@ -60,17 +62,20 @@ class AgentCaller:
 class Door:
     """finds out who calls."""
 
-    def __init__(self, issuers: TrustedIssuers, keys: AgentKeys, claims: AgentClaims) -> None:
+    def __init__(self, issuers: TrustedIssuers, people: PersonKeys, keys: AgentKeys, claims: AgentClaims) -> None:
         """know callers by these.
 
-        :param issuers: who signs people in
+        :param issuers: who else signs people in
         :ptype issuers: TrustedIssuers
+        :param people: how people prove themselves by a key
+        :ptype people: PersonKeys
         :param keys: how agents prove themselves
         :ptype keys: AgentKeys
         :param claims: which session is each agent
         :ptype claims: AgentClaims
         """
         self._issuers = issuers
+        self._people = people
         self._keys = keys
         self._claims = claims
 
@@ -84,9 +89,13 @@ class Door:
         :return: the person
         :rtype: Person
         :raises CallRefused: when there is no token, or it may not do this
+        :raises IdentityRefused: when the key its token was got for is over
         :raises TokenError: when the token is refused
         """
-        return _person_of(await self._issuers.verify(_bearer(headers.get("authorization"))), writes=writes)
+        token = _bearer(headers.get("authorization"))
+        if self._people.made(token):
+            return await self._people.prove(token)
+        return _person_of(await self._issuers.verify(token), writes=writes)
 
     async def agent(self, headers: Mapping[str, str], *, claimed: bool = True) -> AgentCaller:
         """the agent that calls.
@@ -121,9 +130,18 @@ class Door:
         :ptype header: str
         :return: the person
         :rtype: UUID
-        :raises CallRefused: for an agent that is somebody's, or a person of another customer
+        :raises CallRefused: for an agent that is somebody's, a person of another customer, or a token got for a person's key
         """
-        person = _person_of(await self._issuers.verify(_bearer(header)), writes=True)
+        token = _bearer(header)
+        if self._people.made(token):
+            # it opens everything that is the person's, and was got on their machine: it is for no agent to hold
+            raise CallRefused(
+                "may_not_act_for",
+                "a token got for a person's own key is that person's alone: an agent acts for somebody by a token of a"
+                " trusted issuer",
+                403,
+            )
+        person = _person_of(await self._issuers.verify(token), writes=True)
         if proven.agent.owner_user_id is not None or person.customer_id != proven.agent.customer_id:
             raise CallRefused(
                 "may_not_act_for", "only a system agent acts for somebody, and only for its customer's", 403

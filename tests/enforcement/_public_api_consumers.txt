@@ -816,5 +816,3 @@ packages/registry/src/threetears/registry/rbac_stack.py:registry_l3_backend  # b
 packages/registry/src/threetears/registry/rbac_stack.py:require_registry_identity  # bluelabsio/14-eng-ai-bot: the hub's tools/registry_auth.py usage_emitter_factory refuses to start without the registry's identity
 packages/messaging/src/threetears/messaging/permissions.py:MESSAGE_CATALOG  # a host merging its applications' catalogs for its role page, as it merges agent-acl's own
 packages/messaging/src/threetears/messaging/__init__.py:MESSAGE_CATALOG  # re-exported from threetears.messaging, for the caller the permissions.py entry names
-packages/messaging/src/threetears/messaging/agent_keys.py:AgentToken  # the messaging service (python -m threetears.messaging) answers a connector with it: the return type of AgentKeys.token
-packages/messaging/src/threetears/messaging/__init__.py:AgentToken  # re-exported from threetears.messaging, for the caller the agent_keys.py entry names

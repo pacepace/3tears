@@ -1,9 +1,11 @@
 """the service's commands.
 
 - ``python -m threetears.messaging`` serves.
-- ``python -m threetears.messaging migrate`` makes its tables or brings them up to date. Run it before a pod of a new version.
+- ``python -m threetears.messaging migrate`` makes its tables and its audit stream or brings them up to date. Run it before a pod of a new version.
 - ``python -m threetears.messaging add-customer <id> --administrator <person's id>=<name>`` sets a customer up. Nobody can do
   that over HTTP.
+- ``python -m threetears.messaging person-code <person's id or name>`` prints a code with which a machine of theirs signs in. It is
+  for the first administrator, and for one who has no machine left.
 """
 
 from __future__ import annotations
@@ -143,6 +145,27 @@ async def _add_customer(settings: ServiceSettings, customer_id: UUID, administra
     log.info("the customer is set up", extra={"extra_data": {"customer_id": f"{customer_id}"}})
 
 
+async def _person_code(settings: ServiceSettings, called: str, customer_id: UUID | None) -> str:
+    """a code for a machine of a person.
+
+    :param settings: the settings
+    :ptype settings: ServiceSettings
+    :param called: the person's id or readable name
+    :ptype called: str
+    :param customer_id: their customer; ``None`` for the only one there is
+    :ptype customer_id: UUID | None
+    :return: the code, which nothing else holds
+    :rtype: str
+    :raises SettingRefused: when it is not said which customer, and there is not exactly one
+    """
+    async with open_pod(settings) as pod:
+        directory = pod.api.directory
+        customer = customer_id or await directory.only_customer()
+        if customer is None:
+            raise SettingRefused("there is no customer yet, or more than one: say which with --customer <id>")
+        return await pod.api.people.make_first_code(customer, await directory.person_called(customer, called))
+
+
 def _administrator(text: str) -> tuple[UUID, str]:
     """an administrator on the command line.
 
@@ -167,10 +190,13 @@ def _arguments(given: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python -m threetears.messaging", description="the messaging service")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("serve", help="serve (what it does when nothing is said)")
-    commands.add_parser("migrate", help="make the tables, or bring them up to date")
+    commands.add_parser("migrate", help="make the tables and the audit stream, or bring them up to date")
     adding = commands.add_parser("add-customer", help="set a customer up")
     adding.add_argument("customer", type=UUID, help="the customer's id, as its people's tokens have it")
     adding.add_argument("--administrator", type=_administrator, action="append", required=True, metavar="ID=NAME")
+    coding = commands.add_parser("person-code", help="print a code with which a machine of a person signs in, once")
+    coding.add_argument("person", help="the person's id or readable name")
+    coding.add_argument("--customer", type=UUID, help="their customer's id, when there is more than one")
     return parser.parse_args(given)
 
 
@@ -190,6 +216,10 @@ def main(given: Sequence[str] | None = None) -> None:
             asyncio.run(migrate(settings))
         elif asked.command == "add-customer":
             asyncio.run(_add_customer(settings, asked.customer, dict(asked.administrator)))
+        elif asked.command == "person-code":
+            code = asyncio.run(_person_code(settings, asked.person, asked.customer))
+            # the code alone, and only here: the log goes to the other stream and never has it
+            sys.stdout.write(f"{code}\n")
         else:
             asyncio.run(_serve(settings))
     except (SettingRefused, DirectoryRefused) as refused:

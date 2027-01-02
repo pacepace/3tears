@@ -24,9 +24,22 @@ from threetears.messaging.collections import (
     MessageAgentKeysCollection,
     MessageAgentsCollection,
     MessageClaimsCollection,
+    MessagePersonKeysCollection,
+    MessageSpacesCollection,
 )
 
-__all__ = ["add_row", "again", "agent_row", "change_row", "claim_row", "key_row", "key_rows"]
+__all__ = [
+    "add_row",
+    "again",
+    "agent_row",
+    "change_row",
+    "claim_row",
+    "key_row",
+    "key_rows",
+    "person_key_row",
+    "person_key_rows",
+    "person_row",
+]
 
 
 async def agent_row(agents: MessageAgentsCollection, customer_id: UUID, agent_id: UUID) -> dict[str, Any] | None:
@@ -85,6 +98,70 @@ async def key_row(
         keys.required_l3_pool,
         "message_agent_keys",
         by={"customer_id": customer_id, "agent_id": agent_id, "thumbprint": thumbprint},
+    )
+    return next(iter(keys.coerced(found)), None)
+
+
+async def person_row(spaces: MessageSpacesCollection, customer_id: UUID, user_id: UUID) -> dict[str, Any] | None:
+    """the row of a person's space, a removed person's too.
+
+    :param spaces: the spaces
+    :ptype spaces: MessageSpacesCollection
+    :param customer_id: the customer
+    :ptype customer_id: UUID
+    :param user_id: the person
+    :ptype user_id: UUID
+    :return: the row, or ``None`` for somebody never added
+    :rtype: dict[str, Any] | None
+    """
+    found = await read_by(
+        spaces.required_l3_pool, "message_spaces", by={"customer_id": customer_id, "owner_user_id": user_id}
+    )
+    return next(iter(spaces.coerced(found)), None)
+
+
+async def person_key_rows(
+    keys: MessagePersonKeysCollection, customer_id: UUID, user_id: UUID, *, conn: Any = None
+) -> list[dict[str, Any]]:
+    """the rows of every key a person was given, revoked ones too.
+
+    :param keys: the keys
+    :ptype keys: MessagePersonKeysCollection
+    :param customer_id: the customer
+    :ptype customer_id: UUID
+    :param user_id: the person
+    :ptype user_id: UUID
+    :param conn: a transaction's connection to read on, or ``None`` for the pool
+    :ptype conn: Any
+    :return: the rows
+    :rtype: list[dict[str, Any]]
+    """
+    found = await read_by(
+        conn or keys.required_l3_pool, "message_person_keys", by={"customer_id": customer_id, "user_id": user_id}
+    )
+    return keys.coerced(found)
+
+
+async def person_key_row(
+    keys: MessagePersonKeysCollection, customer_id: UUID, user_id: UUID, thumbprint: str
+) -> dict[str, Any] | None:
+    """the row of one key of a person, a revoked one's too.
+
+    :param keys: the keys
+    :ptype keys: MessagePersonKeysCollection
+    :param customer_id: the customer
+    :ptype customer_id: UUID
+    :param user_id: the person
+    :ptype user_id: UUID
+    :param thumbprint: the key
+    :ptype thumbprint: str
+    :return: the row, or ``None``
+    :rtype: dict[str, Any] | None
+    """
+    found = await read_by(
+        keys.required_l3_pool,
+        "message_person_keys",
+        by={"customer_id": customer_id, "user_id": user_id, "thumbprint": thumbprint},
     )
     return next(iter(keys.coerced(found)), None)
 

@@ -93,6 +93,20 @@ _V001: Final[tuple[str, ...]] = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS message_person_keys (
+        customer_id UUID NOT NULL,
+        user_id UUID NOT NULL,
+        thumbprint VARCHAR(64) NOT NULL,
+        name VARCHAR(64) NOT NULL,
+        added_by UUID,
+        public_key JSONB NOT NULL,
+        date_created TIMESTAMPTZ NOT NULL,
+        date_updated TIMESTAMPTZ NOT NULL,
+        date_revoked TIMESTAMPTZ,
+        PRIMARY KEY (customer_id, user_id, thumbprint)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS message_claims (
         customer_id UUID NOT NULL,
         agent_id UUID NOT NULL,

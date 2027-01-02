@@ -19,35 +19,22 @@ No code, proof, token or key is ever logged.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 from uuid import UUID
 
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.coordination import ReplayLedger
-from threetears.core.security import ISSUE_TIME_FUTURE_TOLERANCE
-from threetears.iam.dpop import DpopError, DpopProof, validate_dpop_proof
 from threetears.iam.stores import SingleUseTicketStore
-from threetears.iam.tokens import (
-    HmacSigner,
-    HmacVerifier,
-    SessionClaims,
-    TokenError,
-    TokenType,
-    mint_session_token,
-    new_session_id,
-    new_token_id,
-    verify_session_token,
-)
 from threetears.observe import get_logger
 
 from threetears.messaging.directory import DirectoryTables, MessageDirectory
 from threetears.messaging.identity import IdentityRefusal, IdentityRefused, ProvenAgent
+from threetears.messaging.key_tokens import KeyToken, KeyTokens, bad_code, bad_token
 from threetears.messaging.model import Agent, DirectoryRefused, Person, Refusal
-from threetears.messaging.rows import add_row, again, agent_row, change_row, key_row, key_rows
+from threetears.messaging.rows import add_row, again, agent_row, change_row, key_row, key_rows, person_key_row
 
-__all__ = ["AgentKeys", "AgentToken"]
+__all__ = ["AgentKeys"]
 
 log = get_logger(__name__)
 
@@ -56,29 +43,6 @@ _TOKEN_LASTS: Final[timedelta] = timedelta(minutes=10)
 
 #: what a code's ticket says it is for, as its store may hold tickets of other kinds
 _CODE_FOR: Final[str] = "message_agent_key"
-
-#: the shortest secret HS256 is safe with, in bytes (RFC 7518, section 3.2)
-_SECRET_BYTES: Final[int] = 32
-
-
-@dataclass(frozen=True, slots=True)
-class AgentToken:
-    """a token, for the connector that proved it holds the agent's key.
-
-    :ivar token: what each call carries. A secret
-    :ivar expires_at: when it runs out
-    """
-
-    token: str
-    expires_at: datetime
-
-    def __repr__(self) -> str:
-        """itself without the token, so that printing it gives nothing away.
-
-        :return: the text
-        :rtype: str
-        """
-        return f"AgentToken(expires_at={self.expires_at!r})"
 
 
 class AgentKeys:
@@ -119,25 +83,19 @@ class AgentKeys:
         :ptype code_lasts: timedelta
         :raises ValueError: when the secret is too short, or both addresses are the same
         """
-        if len(secret.encode()) < _SECRET_BYTES:
-            raise ValueError(f"the secret tokens are signed with needs at least {_SECRET_BYTES} bytes")
-        if register_url == token_url:
-            raise ValueError("a proof is tied to one address, so registering and getting a token need one each")
         self._directory = directory
         self._tables = tables
-        self._codes = codes
-        self._proofs = proofs
-        self._audience = audience
-        self._register_url = register_url
-        self._token_url = token_url
-        self._code_lasts = code_lasts
-        self._signer = HmacSigner(secret)
-        self._verifier = HmacVerifier(
-            secret,
+        self._tokens = KeyTokens(
+            codes,
+            proofs,
+            code_for=_CODE_FOR,
             issuer=audience,
             audience=audience,
-            # another pod's clock may be a little ahead of this one's
-            leeway_seconds=int(ISSUE_TIME_FUTURE_TOLERANCE.total_seconds()),
+            secret=secret,
+            register_url=register_url,
+            token_url=token_url,
+            code_lasts=code_lasts,
+            token_lasts=_TOKEN_LASTS,
         )
 
     async def make_code(self, caller: Person, agent_id: UUID) -> str:
@@ -152,16 +110,9 @@ class AgentKeys:
         :raises DirectoryRefused: when they may not
         """
         await self._directory.agent_of(caller, agent_id)
-        ticket = await self._codes.issue(
-            {
-                "for": _CODE_FOR,
-                "customer_id": f"{caller.customer_id}",
-                "agent_id": f"{agent_id}",
-                "made_by": f"{caller.user_id}",
-            },
-            ttl=self._code_lasts,
+        return await self._tokens.make_code(
+            {"customer_id": f"{caller.customer_id}", "agent_id": f"{agent_id}", "made_by": f"{caller.user_id}"}
         )
-        return ticket.secret
 
     async def register(self, code: str, proof: str) -> Agent:
         """register the key a proof was signed with, for the agent a code is for.
@@ -177,11 +128,7 @@ class AgentKeys:
         :rtype: Agent
         :raises IdentityRefused: when the code or the proof is no good, or the key was revoked
         """
-        # the proof first: a bad one must not use up the code
-        proven = await self._proof(proof, self._register_url)
-        ticket = await self._codes.redeem(code)
-        if ticket is None or ticket.get("for") != _CODE_FOR:
-            raise _bad_code()
+        ticket, proven = await self._tokens.redeem(code, proof)
         caller = Person(UUID(ticket["customer_id"]), UUID(ticket["made_by"]))
         agent_id = UUID(ticket["agent_id"])
 
@@ -191,14 +138,22 @@ class AgentKeys:
                 # asked again: whoever made the code may have lost the agent since
                 agent = await self._directory.agent_of(caller, agent_id)
             except DirectoryRefused as refused:
-                raise _bad_code() from refused
+                raise bad_code() from refused
             if row is None:
-                raise _bad_code()
+                raise bad_code()
             held = await key_row(self._tables.keys, caller.customer_id, agent_id, proven.jkt)
             if held is not None:
                 if held["date_revoked"] is not None:
                     raise _bad_key()
                 return agent
+            # the key beside an agent is the agent's: one that is also its person's would let it act as them
+            if (
+                await person_key_row(self._tables.person_keys, caller.customer_id, caller.user_id, proven.jkt)
+                is not None
+            ):
+                raise IdentityRefused(
+                    IdentityRefusal.BAD_KEY, "this key is a person's own: an agent needs a key made for it alone"
+                )
             async with self._tables.keys.required_l3_pool.acquire() as conn, CallerTransaction(conn):
                 # over the version read above, so a removal or a registration in between has this start again
                 await change_row(conn, self._tables.agents, row)
@@ -217,7 +172,7 @@ class AgentKeys:
         log.info("an agent's key was registered", extra={"extra_data": _ids(agent.customer_id, agent.agent_id)})
         return agent
 
-    async def token(self, customer_id: UUID, agent_id: UUID, proof: str) -> AgentToken:
+    async def token(self, customer_id: UUID, agent_id: UUID, proof: str) -> KeyToken:
         """a token for an agent, against proof that the caller holds a key of its.
 
         :param customer_id: the customer, as the registration answered it
@@ -227,29 +182,12 @@ class AgentKeys:
         :param proof: a proof made for ``token_url``
         :ptype proof: str
         :return: the token
-        :rtype: AgentToken
+        :rtype: KeyToken
         :raises IdentityRefused: when the proof is no good, or its key is not one of the agent's
         """
-        proven = await self._proof(proof, self._token_url)
-        await self._live(customer_id, agent_id, proven.jkt)
-        now = datetime.now(UTC)
-        issued, expires = int(now.timestamp()), int((now + _TOKEN_LASTS).timestamp())
-        claims = SessionClaims(
-            sub=f"{agent_id}",
-            sid=new_session_id(),
-            jti=new_token_id(),
-            iss=self._audience,
-            aud=(self._audience,),
-            iat=issued,
-            exp=expires,
-            type=TokenType.ACCESS,
-            auth_time=issued,
-            step_up_window=0,
-            session_started_at=issued,
-            customer_id=f"{customer_id}",
-            cnf=proven.jkt,
-        )
-        return AgentToken(mint_session_token(claims, signer=self._signer), datetime.fromtimestamp(expires, UTC))
+        thumbprint = await self._tokens.thumbprint(proof)
+        await self._live(customer_id, agent_id, thumbprint)
+        return self._tokens.mint(customer_id, agent_id, thumbprint)
 
     async def prove(self, token: str) -> ProvenAgent:
         """who a call's token says it is from, refused when its key no longer stands.
@@ -260,15 +198,12 @@ class AgentKeys:
         :rtype: ProvenAgent
         :raises IdentityRefused: when the token is not this service's or ran out, or its key was revoked
         """
-        try:
-            claims = verify_session_token(token, verifier=self._verifier, expected_type=TokenType.ACCESS)
-        except TokenError as refused:
-            log.info("a token was refused", extra={"extra_data": {"reason": str(refused)}})
-            raise _bad_token() from refused
-        if claims.customer_id is None or claims.cnf is None:
-            raise _bad_token()
-        agent = await self._live(UUID(claims.customer_id), UUID(claims.sub), claims.cnf)
-        return ProvenAgent(agent, claims.cnf, datetime.fromtimestamp(claims.exp, UTC))
+        holder = self._tokens.read(token)
+        if holder is None:
+            log.info("an agent's token was refused")
+            raise bad_token()
+        agent = await self._live(holder.customer_id, holder.holder_id, holder.thumbprint)
+        return ProvenAgent(agent, holder.thumbprint, holder.expires_at)
 
     async def still_proven(self, proven: ProvenAgent) -> None:
         """refuse an agent proven before whose token ran out or whose key no longer stands: an open connection's check.
@@ -280,7 +215,7 @@ class AgentKeys:
         :raises IdentityRefused: when it is to be closed
         """
         if datetime.now(UTC) >= proven.expires_at:
-            raise _bad_token()
+            raise bad_token()
         await self._live(proven.agent.customer_id, proven.agent.agent_id, proven.thumbprint)
 
     async def revoke(self, caller: Person, agent_id: UUID, thumbprint: str | None = None) -> None:
@@ -316,29 +251,6 @@ class AgentKeys:
         await again(once)
         log.info("an agent's keys were revoked", extra={"extra_data": _ids(caller.customer_id, agent_id)})
 
-    async def _proof(self, proof: str, url: str) -> DpopProof:
-        """the key a proof shows its sender to hold.
-
-        :param proof: the proof
-        :ptype proof: str
-        :param url: the address it must have been made for
-        :ptype url: str
-        :return: the key
-        :rtype: DpopProof
-        :raises IdentityRefused: when it is no good, or nothing can be told yet
-        """
-        try:
-            return await validate_dpop_proof(proof, expected_htm="POST", expected_htu=url, replay_guard=self._proofs)
-        except DpopError as refused:
-            log.info("a proof was refused", extra={"extra_data": {"reason": str(refused), **refused.detail}})
-            if await self._proofs.refusing_until() is not None:
-                raise IdentityRefused(
-                    IdentityRefusal.TRY_AGAIN, "no proof can be checked for about a minute; then send a new one"
-                ) from refused
-            raise IdentityRefused(
-                IdentityRefusal.BAD_PROOF, "the proof of the key was refused: sign a new one for this address"
-            ) from refused
-
     async def _live(self, customer_id: UUID, agent_id: UUID, thumbprint: str) -> Agent:
         """the agent a key is for, when both still stand.
 
@@ -372,17 +284,6 @@ def _ids(customer_id: UUID, agent_id: UUID) -> Mapping[str, Any]:
     return {"customer_id": f"{customer_id}", "agent_id": f"{agent_id}"}
 
 
-def _bad_code() -> IdentityRefused:
-    """the one refusal of a code, whatever is wrong with it.
-
-    :return: the refusal
-    :rtype: IdentityRefused
-    """
-    return IdentityRefused(
-        IdentityRefusal.BAD_CODE, "the code is wrong, was used or has expired: make another one for this agent"
-    )
-
-
 def _bad_key() -> IdentityRefused:
     """the refusal of a key that is not, or no longer, the agent's.
 
@@ -393,12 +294,3 @@ def _bad_key() -> IdentityRefused:
         IdentityRefusal.BAD_KEY,
         "this key is not registered for this agent, or was revoked: add it again with a new key",
     )
-
-
-def _bad_token() -> IdentityRefused:
-    """the one refusal of a token, whatever is wrong with it.
-
-    :return: the refusal
-    :rtype: IdentityRefused
-    """
-    return IdentityRefused(IdentityRefusal.BAD_TOKEN, "the token was refused or ran out: get another one")

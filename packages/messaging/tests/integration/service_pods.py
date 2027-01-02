@@ -46,7 +46,18 @@ from threetears.iam.tokens import (
 PUBLIC = "https://messages.test"
 SECRET = "the-secret-of-this-test-and-of-nothing-else"
 
-__all__ = ["PUBLIC", "SECRET", "AgentSession", "Issuer", "Person", "Pod", "Service", "event", "running_service"]
+__all__ = [
+    "PUBLIC",
+    "SECRET",
+    "AgentSession",
+    "Issuer",
+    "Machine",
+    "Person",
+    "Pod",
+    "Service",
+    "event",
+    "running_service",
+]
 
 
 class Issuer:
@@ -207,6 +218,50 @@ class Person:
 
 
 @dataclass
+class Machine:
+    """a machine of somebody who signs in by its key."""
+
+    service: Service
+    pod: Pod
+    key: ec.EllipticCurvePrivateKey
+    person: str = ""
+    name: str = ""
+    token: str = ""
+
+    @classmethod
+    async def registered(cls, service: Service, code: str, name: str) -> Machine:
+        """a new one, by a code, with its token."""
+        made = cls(service, service.pods[0], new_holder_key())
+        said = await made.proves("/v1/people/keys", {"code": code, "name": name})
+        made.person, made.name = said["person_id"], said["name"]
+        who = {"customer_id": said["customer_id"], "person_id": said["person_id"]}
+        made.token = (await made.proves("/v1/people/token", who))["token"]
+        return made
+
+    async def proves(self, path: str, body: Any) -> dict[str, Any]:
+        """a call that brings a proof of the key, and must work."""
+        proof = {"dpop": sign_dpop_proof(self.key, htm="POST", htu=f"{PUBLIC}{path}")}
+        answer = await self.pod.call("POST", path, proof, body)
+        assert answer.status_code == 200, answer.text
+        said: dict[str, Any] = answer.json()
+        return said
+
+    def as_person(self) -> Person:
+        """the same person, for what only asks who owns an agent."""
+        return Person(self.service, UUID(self.person), self.name)
+
+    async def call(self, method: str, path: str, body: Any = None) -> httpx.Response:
+        return await self.pod.call(method, path, {"authorization": f"Bearer {self.token}"}, body)
+
+    async def does(self, method: str, path: str, body: Any = None) -> dict[str, Any]:
+        """a call that must work."""
+        answer = await self.call(method, path, body)
+        assert answer.status_code == 200, answer.text
+        said: dict[str, Any] = answer.json()
+        return said
+
+
+@dataclass
 class AgentSession:
     """an agent's connector: its key, its token, its claim and what its stream gave it."""
 
@@ -331,17 +386,23 @@ class Service:
 
     async def run(self, *command: str) -> None:
         """a command of the service's that ends."""
+        await self.says(*command)
+
+    async def says(self, *command: str, **changed: str) -> str:
+        """what a command of the service's prints. Its log is not part of it."""
         process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
             "threetears.messaging",
             *command,
-            env=self.environ,
+            env=self.environ | changed,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
+            stderr=asyncio.subprocess.PIPE,
         )
-        said, _ = await process.communicate()
-        assert process.returncode == 0, said.decode()
+        said, logged = await process.communicate()
+        assert process.returncode == 0, logged.decode()
+        assert not said or said.decode().strip() not in logged.decode()
+        return said.decode().strip()
 
     async def person(self) -> Person:
         """somebody new, added by themselves."""

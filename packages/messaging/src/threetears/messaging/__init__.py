@@ -13,10 +13,11 @@ Every right is ``agent-acl``'s: a grant to a group on a ``message`` namespace.
 
 from __future__ import annotations
 
-from threetears.messaging.agent_keys import AgentKeys, AgentToken
+from threetears.messaging.agent_keys import AgentKeys
 from threetears.messaging.claims import AgentClaims, Claim
 from threetears.messaging.directory import DirectoryTables, MessageDirectory
 from threetears.messaging.identity import IdentityRefusal, IdentityRefused, ProvenAgent, until_refused
+from threetears.messaging.key_tokens import KeyToken
 from threetears.messaging.messenger import Messenger
 from threetears.messaging.migrations import register_messaging
 from threetears.messaging.model import (
@@ -39,6 +40,7 @@ from threetears.messaging.permissions import (
     ensure_message_roles,
     stored_name,
 )
+from threetears.messaging.person_keys import PersonKey, PersonKeys
 from threetears.messaging.rights import MessageRights, inbox_address
 
 __all__ = [
@@ -47,7 +49,6 @@ __all__ = [
     "Agent",
     "AgentClaims",
     "AgentKeys",
-    "AgentToken",
     "Claim",
     "DirectoryRefused",
     "DirectoryTables",
@@ -55,6 +56,7 @@ __all__ = [
     "IdentityRefusal",
     "IdentityRefused",
     "Inbox",
+    "KeyToken",
     "Message",
     "MessageAction",
     "MessageDirectory",
@@ -62,6 +64,8 @@ __all__ = [
     "MessageRole",
     "Messenger",
     "Person",
+    "PersonKey",
+    "PersonKeys",
     "ProvenAgent",
     "Refusal",
     "RightsUnknown",

@@ -36,6 +36,7 @@ from threetears.messaging.directory import MessageDirectory
 from threetears.messaging.messenger import Messenger
 from threetears.messaging.model import Agent, Inbox, Message, Person, Space, Speaker
 from threetears.messaging.permissions import MessageAction
+from threetears.messaging.person_keys import PersonKey, PersonKeys
 from threetears.messaging.service import wire
 from threetears.messaging.service.door import AgentCaller, Door
 from threetears.messaging.service.names import Names
@@ -53,7 +54,7 @@ CAPABILITIES: Final[tuple[str, ...]] = ("confirmed-stream", "inboxes", "question
 #: how much larger than its longest text a call may be: names, ids, details and an approval's arguments
 _BESIDE_TEXT: Final[int] = 256 * 1024
 
-#: how long the code that registers an agent's key works
+#: how long a code that registers a key works
 CODE_LASTS: Final[timedelta] = timedelta(minutes=15)
 
 #: what a session may say about itself, in characters of JSON
@@ -63,7 +64,7 @@ _SESSION: Final[int] = 4000
 class _Who(StrEnum):
     """who may make a call.
 
-    :cvar NOBODY_YET: an agent that has no token: it brings a proof of its key
+    :cvar NOBODY_YET: an agent, or a person's machine, that has no token: it brings a proof of its key
     :cvar PERSON: a person
     :cvar AGENT: an agent whose session holds its claim
     :cvar UNCLAIMED_AGENT: an agent, for the one call that makes a claim
@@ -82,6 +83,7 @@ class MessagingApi:
     """what the calls are answered from.
 
     :ivar directory: people, agents and inboxes
+    :ivar people: how people prove themselves by a key
     :ivar keys: how agents prove themselves
     :ivar claims: which session is each agent
     :ivar messenger: messages
@@ -94,6 +96,7 @@ class MessagingApi:
     """
 
     directory: MessageDirectory
+    people: PersonKeys
     keys: AgentKeys
     claims: AgentClaims
     messenger: Messenger
@@ -343,8 +346,73 @@ def _proof(call: Call) -> str:
     """
     proof = call.request.headers.get("dpop")
     if not proof:
-        raise CallRefused("no_proof", "this call needs a proof of the agent's key, in the DPoP header", 401)
+        raise CallRefused("no_proof", "this call needs a proof of the key, in the DPoP header", 401)
     return proof
+
+
+# ---- a person proves who they are
+
+
+async def _register_machine(call: Call) -> dict[str, Any]:
+    person, key = await call.api.people.register(call.body.code, _proof(call), call.body.name)
+    return {
+        "person_id": f"{person.user_id}",
+        "customer_id": f"{person.customer_id}",
+        "name": await call.api.names.of(person.customer_id, Address.user(person.user_id)),
+        "key": _key(key),
+    }
+
+
+async def _get_person_token(call: Call) -> dict[str, Any]:
+    given = await call.api.people.token(call.body.customer_id, call.body.person_id, _proof(call))
+    return {"token": given.token, "expires_at": given.expires_at.isoformat()}
+
+
+def _key(key: PersonKey) -> dict[str, Any]:
+    """a person's key as callers are sent it.
+
+    :param key: the key
+    :ptype key: PersonKey
+    :return: the JSON
+    :rtype: dict[str, Any]
+    """
+    return {
+        "thumbprint": key.thumbprint,
+        "name": key.name,
+        "added_by": None if key.added_by is None else f"{key.added_by}",
+        "added_at": key.date_created.isoformat(),
+        "revoked_at": None if key.date_revoked is None else key.date_revoked.isoformat(),
+    }
+
+
+def _whose(call: Call) -> UUID:
+    """the person a call about keys is about: the one in its path, or the caller.
+
+    :param call: the call
+    :ptype call: Call
+    :return: the person
+    :rtype: UUID
+    """
+    return call.id("person") if "person" in call.request.path_params else call.person.user_id
+
+
+async def _make_person_code(call: Call) -> dict[str, Any]:
+    return {
+        "code": await call.api.people.make_code(call.person, _whose(call)),
+        "expires_in_seconds": int(CODE_LASTS.total_seconds()),
+    }
+
+
+async def _person_keys(call: Call) -> dict[str, Any]:
+    return {"keys": [_key(key) for key in await call.api.people.keys_of(call.person, _whose(call))]}
+
+
+async def _revoke_person_key(call: Call) -> dict[str, Any]:
+    await call.api.people.revoke(call.person, _whose(call), call.body.thumbprint)
+    return {}
+
+
+# ---- one session is the agent
 
 
 async def _claim(call: Call) -> dict[str, Any]:
@@ -435,6 +503,12 @@ async def _me(call: Call) -> dict[str, Any]:
 
 async def _add_me(call: Call) -> dict[str, Any]:
     return _space(await call.api.directory.add_person(call.person, call.body.name))
+
+
+async def _add_person(call: Call) -> dict[str, Any]:
+    person = Person(call.person.customer_id, call.body.person_id or uuid7())
+    added = await call.api.directory.add_person(person, call.body.name, by=call.person)
+    return {"person_id": f"{person.user_id}", **_space(added)}
 
 
 async def _add_agent(call: Call) -> dict[str, Any]:
@@ -664,6 +738,11 @@ async def _stream(call: Call) -> Response:
 CALLS: Final[tuple[_Endpoint, ...]] = (
     _Endpoint("POST", "/v1/agents/keys", _Who.NOBODY_YET, _register_key, wire.KeyBody),
     _Endpoint("POST", "/v1/agents/token", _Who.NOBODY_YET, _get_token, wire.TokenBody),
+    _Endpoint("POST", "/v1/people/keys", _Who.NOBODY_YET, _register_machine, wire.PersonKeyBody),
+    _Endpoint("POST", "/v1/people/token", _Who.NOBODY_YET, _get_person_token, wire.PersonTokenBody),
+    _Endpoint("GET", "/v1/me/keys", _Who.PERSON, _person_keys),
+    _Endpoint("POST", "/v1/me/keys/revoke", _Who.PERSON, _revoke_person_key, wire.RevokePersonKeyBody),
+    _Endpoint("POST", "/v1/me/codes", _Who.PERSON, _make_person_code),
     _Endpoint("POST", "/v1/claim", _Who.UNCLAIMED_AGENT, _claim, wire.ClaimBody),
     _Endpoint("POST", "/v1/claim/renew", _Who.AGENT, _renew),
     _Endpoint("POST", "/v1/claim/end", _Who.AGENT, _end),
@@ -678,6 +757,12 @@ CALLS: Final[tuple[_Endpoint, ...]] = (
     _Endpoint("POST", "/v1/messages/{message:uuid}/answer", _Who.EITHER, _answer, wire.AnswerBody),
     _Endpoint("POST", "/v1/messages/{message:uuid}/close", _Who.EITHER, _close, wire.CloseBody),
     _Endpoint("POST", "/v1/people", _Who.PERSON, _add_me, wire.NameBody),
+    _Endpoint("POST", "/v1/people/add", _Who.PERSON, _add_person, wire.NewPersonBody),
+    _Endpoint("POST", "/v1/people/{person:uuid}/codes", _Who.PERSON, _make_person_code),
+    _Endpoint("GET", "/v1/people/{person:uuid}/keys", _Who.PERSON, _person_keys),
+    _Endpoint(
+        "POST", "/v1/people/{person:uuid}/keys/revoke", _Who.PERSON, _revoke_person_key, wire.RevokePersonKeyBody
+    ),
     _Endpoint("GET", "/v1/people/{person:uuid}/grants", _Who.PERSON, _grants),
     _Endpoint("POST", "/v1/people/{person:uuid}/remove", _Who.PERSON, _remove_person, wire.RemovePersonBody),
     _Endpoint("POST", "/v1/agents", _Who.PERSON, _add_agent, wire.AgentBody),

@@ -284,6 +284,7 @@ class Refusal(StrEnum):
     WHOLE_SPACE = "whole_space"
     UNDECIDED_GRANTS = "undecided_grants"
     LAST_ADMINISTRATOR = "last_administrator"
+    HAS_A_KEY = "has_a_key"
 
 
 class RightsUnknown(Exception):

@@ -20,6 +20,7 @@ from threetears.agent.acl import AclCache
 from threetears.agent.acl.generation_follow import AccessTableFollowing, follow_access_tables
 from threetears.agent.acl.loaders import CollectionGrantLoader, CollectionMembershipLoader
 from threetears.agent.audit import AuditEvent, publish_audit
+from threetears.agent.audit.persist import AUDIT_STREAM_NAME
 from threetears.conversations.requests import (
     CollectionRequestStore,
     ConversationRequestsCollection,
@@ -47,13 +48,14 @@ from threetears.messaging.claims import AgentClaims
 from threetears.messaging.directory import DirectoryTables, MessageDirectory
 from threetears.messaging.messenger import Messenger
 from threetears.messaging.permissions import ensure_message_roles
+from threetears.messaging.person_keys import PersonKeys
 from threetears.messaging.rights import MessageRights
 from threetears.messaging.service.api import CAPABILITIES, CODE_LASTS, MessagingApi
 from threetears.messaging.service.door import AgentCaller, Door
 from threetears.messaging.service.names import Names
 from threetears.messaging.service.reading import Reading
-from threetears.messaging.service.schema import open_pool
-from threetears.messaging.service.settings import ServiceSettings
+from threetears.messaging.service.schema import open_nats, open_pool
+from threetears.messaging.service.settings import ServiceSettings, SettingRefused
 from threetears.messaging.service.stream import AgentStreams
 
 __all__ = ["Pod", "open_pod"]
@@ -123,14 +125,13 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
         pool = await open_pool(settings)
         opened.push_async_callback(pool.close)
         worker = f"{_SERVICE}-{uuid7()}"
-        nats = await NatsClient.connect(
-            nats_url=settings.nats_url,
-            nats_subject_namespace=settings.nats_namespace,
-            client_name=worker,
-            user=settings.nats_user,
-            password=None if settings.nats_password is None else settings.nats_password.get_secret_value(),
-        )
+        nats = await open_nats(settings, worker)
         opened.push_async_callback(nats.shutdown)
+        if settings.audit and not await nats.jetstream_stream_exists(AUDIT_STREAM_NAME):
+            raise SettingRefused(
+                "nothing would keep the record of who did what: there is no audit stream in NATS. Run `python -m"
+                " threetears.messaging migrate`, which makes it, or say THREETEARS_MESSAGING_AUDIT=off to keep none"
+            )
         # this deployment's NATS namespace is the service's alone, so it declares the bucket its pods share
         await nats.ensure_kv_bucket(name=COLLECTIONS_BUCKET_SUFFIX)
         config = DefaultCoreConfig(collection_flush="ALWAYS", collection_flush_tables="")
@@ -146,7 +147,9 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
             membership_loader=CollectionMembershipLoader(tables.members),
             grant_loader=CollectionGrantLoader(tables.assignments, tables.roles, tables.groups),
         )
-        audit = _NatsAudit(nats, settings.nats_namespace)
+        audit = _NatsAudit(nats, settings.nats_namespace) if settings.audit else None
+        if audit is None:
+            log.warning("no record is kept of who did what: THREETEARS_MESSAGING_AUDIT is off")
         directory = MessageDirectory(tables, roles, cache, audit=audit)
         rights = MessageRights(tables, cache)
 
@@ -158,10 +161,23 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
             anchor=CollectionReplayAnchor(registry, config=config),
         )
         await proofs.bind()
+        codes = await ticket_store(nats, name=_CODES, ttl=_CODES_KEPT)
+        people = PersonKeys(
+            directory,
+            tables,
+            codes,
+            proofs,
+            secret=settings.token_secret.get_secret_value(),
+            audience=settings.public_url,
+            register_url=f"{settings.public_url}/v1/people/keys",
+            token_url=f"{settings.public_url}/v1/people/token",
+            code_lasts=CODE_LASTS,
+            audit=audit,
+        )
         keys = AgentKeys(
             directory,
             tables,
-            await ticket_store(nats, name=_CODES, ttl=_CODES_KEPT),
+            codes,
             proofs,
             secret=settings.token_secret.get_secret_value(),
             audience=settings.public_url,
@@ -218,6 +234,7 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
         opened.callback(streams.stop)
         api = MessagingApi(
             directory=directory,
+            people=people,
             keys=keys,
             claims=claims,
             messenger=messenger,
@@ -225,7 +242,7 @@ async def open_pod(settings: ServiceSettings) -> AsyncGenerator[Pod]:
             names=names,
             streams=streams,
             channel=channel,
-            door=Door(issuers, keys, claims),
+            door=Door(issuers, people, keys, claims),
             max_text=settings.max_text,
         )
         log.info("the messaging service is open", extra={"extra_data": {"worker": worker}})
