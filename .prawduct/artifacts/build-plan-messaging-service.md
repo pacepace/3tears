@@ -4,8 +4,8 @@ version: 1
 scope: messaging-service
 branch: feat/messaging-service
 base: develop
-partition: "serial -- 02 to 05 share the package's tables and commands, and each builds on the one before; 06 starts once 05 fixes the HTTP door"
-last_validated: 2027-01-01
+partition: "serial -- 02 to 06 share the package's tables and commands, and each builds on the one before; 07 starts once 06 fixes the HTTP door"
+last_validated: 2027-01-02
 ---
 
 # Build plan: the messaging service, its directory, permissions and connector
@@ -29,7 +29,7 @@ session on 2027-01-01 (below). Medium on sharing an inbox fairly under load, whi
 
 **The hook wakes an idle session.** Claude Code 2.1.358, a real interactive session: woken in one to two seconds, again after
 the next turn, and before any first turn. A half-typed draft stays in the box. The hook ends with the session. Not tried yet: past
-its `timeout`, and across an account change. Chunk 06 tries both first. So the channel and its start-up option are not needed.
+its `timeout`, and across an account change. Chunk 07 tries both first. So the channel and its start-up option are not needed.
 
 **What exists and is used as it is**
 
@@ -78,6 +78,9 @@ its `timeout`, and across an account change. Chunk 06 tries both first. So the c
 - **Nobody is put in charge of a removed person's space.** Managers they had let in stay. Whether administrators take it over is the
   owner's to decide, as it would let them read that person's messages.
 - **A second administrator is made by letting a person's space in to `system` as Manager.** No command of its own. Decided in chunk 02.
+- **What earlier systems learned is design section 9.1**, and each rule there is placed in a chunk below. Decided 2027-01-02, before chunk 03: an unread
+  plain message no longer holds back a question, an answer wakes its asker, messages over a limit are held and not refused, and the limit is on a
+  run of 100 and not a depth of 5.
 - **Messages are kept 90 days after they settle**, then the words go and the record stays. The period is a setting.
 - **Small installs wait.** The request tables do not run on SQLite as written, and key proof needs NATS. Not part of this step.
 
@@ -118,50 +121,76 @@ index-plan tests pass on both databases; step 1's tests pass unchanged.
 
 - The rules of design section 6.2, over `evaluate_decision`. One function answers "may this sender reach this recipient", and is the only place that
   compares customers.
-- Queue and topic sending, limits on depth, pairs and wakes, and messages marked stuck.
+- Queue and topic sending. Questions and plain messages are counted apart, so a plain one never holds back a question.
+- Each administrator named at set-up is added as a person, so another one can remove them.
+- If grants cannot be read, the act is refused as "try again", and no message is taken from anyone.
 - A queue message whose sender may send no more while it waits is failed, and the sender told. Chunk 01 asks about the agent
   that takes it, not about who sent it.
 - Who may close a question in an inbox. After chunk 01 any agent working the inbox may, without having had the message, and
   closing a pending question stops it taking an answer. Reading, answering and reopening already need the message itself.
 - Every message, answer, grant change, claim and refusal is an audit event with ids and never the words.
 
-**Done when:** every row of the section 6.2 table is tested both ways; two agents told to answer each other forever are stopped.
+**Done when:** every row of the section 6.2 table is tested both ways; a question behind an unread plain message is handed over.
 
-### Chunk 04: proving who you are
+### Chunk 04: what becomes of a message
+
+**Type:** code · **Rules:** design section 9.1, "What becomes of a question" and "Loops and stops"
+
+- Notices to the asker: stopped, failed (with its kind, and until when), ended without an answer, waiting and why, stuck, landed after all. Which of them
+  wake is the table in section 9. The question stays open.
+- Progress notes, taking a message back, closing a conversation, pausing a conversation, an inbox or an agent, and the list of one's own open questions.
+- The run: what starts and ends it, held messages, letting them go on, the daily limit on wakes. The same words three times are held.
+- Five hand-overs without landing is a failure. `mark_failed` tells the sender. Expiry runs on a schedule.
+- An answer whose asker is gone goes to another agent that works the inbox.
+- In `conversations.requests`: when it was sent, and whether it may have been started, are in the body. A text answer over the limit is refused; today it is
+  cut at 8,000 characters without a word.
+
+**Done when:** every rule in those two parts of section 9.1 has a test that fails without it; a fast exchange of 50 real messages is not held; two agents
+told to answer each other forever are.
+
+### Chunk 05: proving who you are
 
 **Type:** code · **Security:** reviewed as such
 
 - Adding an agent with a one-time code; its key registered; a ten-minute token for this service alone, against proof of the key.
 - Trusted issuers, each tied to the customers it may speak for, their keys fetched over HTTPS. This goes in `iam`.
+- A late renewal never brings back a claim that was ended.
 - Revoking a key closes its open streams. One session for an agent, with a generation number; an older one is refused.
 
 **Done when:** a stolen proof, a replayed one, another service's token, a revoked key and an old generation are each refused by a test.
 
-### Chunk 05: the service
+### Chunk 06: the service
 
 **Type:** code · **Exposed API:** the service's HTTP API, versioned from the first release
 
 - `python -m threetears.messaging`: database, NATS, collections, migrations as a step of their own, the API, the stream, health.
 - The request stream's door from step 1, now for an agent and its inboxes.
+- Readable names in everything sent out, a limit on length that refuses, and refusals that say whether to try again.
+- A receiver that does not confirm is refused. A stopping pod closes its streams within seconds. Each side says what it can do.
 - `services/messaging`: the image.
 
 **Done when:** two pods in processes of their own, real NATS and a real database: a pod killed with messages waiting loses none.
 
-### Chunk 06: the connector
+### Chunk 07: the connector
 
 **Type:** code · **Foreign API:** Claude Code's hooks, verified on a real session before building
 
 - Built out from the channel bridge in `packages/mcp`: one process beside the agent, holding its key and one connection, remembering on disk
   what it has delivered.
-- **Tools:** list my inboxes and who I may contact, send, answer, read my inbox, mark read.
+- **Tools:** list my inboxes and who I may contact, send, answer, say how it is going, take back, close, read my inbox, mark read, what I am waiting for.
 - **Hooks, one plugin:** `PostToolBatch` while working, `Stop` when a question waits, `asyncRewake` when idle, `SessionStart` and
-  `UserPromptSubmit` for what came while away. A plain message waits for the next turn; a question wakes.
+  `UserPromptSubmit` for what came while away, `StopFailure` for usage limits, `Notification` for a session stopped at a menu. What wakes is the table in design section 9.
+- **Design section 9.1,** "What the agent and its person see" and "The connector", whole.
+- **Tried on a real session before the code is written:** the waiting hook past its `timeout`, across an account change, during a turn, at a menu, and beside
+  another `Stop` hook that pushes back; what a hook can show the person; whether hooks run in subagents.
+- A repeatable live check of these for later versions of Claude Code. Each session's version is recorded.
 - A control plane that has its own send queue gets an adapter by configuration, not code for one product.
 
 **Done when:** installing it is one command and one code; a real idle session is woken by a question, also after an hour and after its
-account is changed; a long message is announced and read with a tool; a person's draft is never touched.
+account is changed; a long message is announced and read with a tool; a person's draft is never touched;
+every rule in those two parts of section 9.1 has a test, or a line in the live check; a message reaches an idle agent within two seconds.
 
-### Chunk 07: proof on real agents, docs, review
+### Chunk 08: proof on real agents, docs, review
 
 **Type:** cumulative-final
 
@@ -185,4 +214,4 @@ sections 7 and 12, says what this step must not rule out.
 ## Verification
 
 Each chunk runs its own package's tests, `tests/enforcement`, and the integration tests on both databases, then an independent review. The
-complete check is once, in chunk 07.
+complete check is once, in chunk 08.

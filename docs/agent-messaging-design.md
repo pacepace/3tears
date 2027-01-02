@@ -36,12 +36,13 @@ listed in section 11.
 - **Personal agent:** works for one person, its **owner**. **System agent:** works for no one person.
 - **Session:** the one process that is an agent right now.
 - **Connector:** the program beside an agent that talks to the service for it.
-- **Landed:** the message is in the agent's own context, so the agent will act on it.
+- **Landed:** the message is in the agent's own context. That is not proof that it was acted on (section 9.1).
+- **Run:** messages between agents with no person in between and no pause of 15 minutes.
 - **Service:** the shared server. Any number of identical pods.
 
 ## 2. The owner's rulings (binding)
 
-All from 2027-01-01.
+R1 to R11 are from 2027-01-01, R12 and R13 from 2027-01-02.
 
 - **R1.** One shared service for everyone on it, not one each. Each person's agents and messages are kept apart.
 - **R2.** People set the permissions for their own agents, through 3tears grants and namespaces. No permission system of
@@ -60,6 +61,8 @@ All from 2027-01-01.
   this service uses.
 - **R11.** An inbox works both as a queue and as a topic: sometimes one agent takes a message, sometimes every agent sees
   it.
+- **R12.** Agents on one task must be able to talk fast and directly, across accounts and machines, with no other platform installed.
+- **R13.** What earlier systems learned about messaging agents is kept (section 9.1).
 
 ## 3. What is wrong today
 
@@ -148,7 +151,8 @@ The inbox it speaks as is named in the message, and checked (section 6.2).
 - **The agent sees one list.** Each message says which inbox it came to. The connector does the looking.
 - **An answer goes out from the inbox that was asked.** To start a conversation, an agent that works more than one says
   which it is speaking as. It is never guessed.
-- **Messages land one at a time**, whatever inbox they are for. Limits on wakes count the agent.
+- **What waits lands together**, in order, each with its own id, sender and inbox, and each answered by its id. At most 20 at once; the
+  rest are counted and follow. One wake covers them all.
 - **Inboxes do not keep secrets from each other in one agent.** It has one memory. Jobs that must be kept apart need
   separate agents.
 
@@ -176,8 +180,9 @@ A message goes to an inbox in one of two ways:
 
 For a queue:
 
-- **One agent takes it.** Any free agent may claim the copy, and only one wins. An agent is free when it has read what it
-  last took from that inbox. An app may let it have more than one unread (`DeliverySender(inbox_unread=...)`).
+- **One agent takes it.** Any free agent may claim the copy, and only one wins. An agent is free when it has read the last
+  question it took from that inbox (`DeliverySender(inbox_unread=...)`). Messages that expect no answer are counted by themselves, 20 by
+  default, and never hold back a question. Work to be done once is sent as a question.
 - **A conversation stays with the agent that took it** while that agent still works the inbox. Otherwise the next
   message goes to any of them, with the conversation's history.
 - **A message goes back to the inbox** when its agent's claim lapses or is taken over, or the agent stops working the
@@ -277,7 +282,8 @@ always sets that to no, and ignores what the asker sent.
 - **On every send, every claim and every answer.** Not once at connection.
 - **Again at delivery**, so removing a grant also stops what was waiting. The sender is told.
 - **Leaving a workers' group takes effect at the next check.** What the agent had not read goes back to the inbox.
-- **If grants cannot be read, the answer is no.**
+- **If grants cannot be read, the act is refused and nothing is taken away.** The refusal says it may be tried again. Messages an agent
+  already has stay with it: not knowing is not a no.
 - **Answering needs no grant to send back to the asker.** It still needs `message.work` on the inbox that was asked.
 - **A refusal says what is missing and who can grant it.** It does not say whether an address the caller may not see
   exists.
@@ -323,7 +329,7 @@ They are `threetears.conversations.requests` as it stands:
 - **`message`** expects no answer. **`question`** expects one. **`approval`** asks for a yes or no to something.
 - **A question can be waited for or not.** Waiting is a convenience with a limit. When it runs out the question stays
   open, and the answer is delivered when it comes. This is what delegation lacks.
-- **An answer is delivered like a message.** It gets its own stored row, written in the same transaction as the answer.
+- **An answer is delivered like a message, and wakes the agent that asked** (section 9). It gets its own stored row, written in the same transaction as the answer.
   Step 1 built this, for the askers an app names.
 - **The answer goes to the agent that asked.** If that agent no longer works the inbox it asked from, it goes to one
   that does.
@@ -406,12 +412,79 @@ the command that starts a session. From its documentation, January 2027:
 
 **An adapter never types over a person and never stops a turn.**
 
-**A plain `message` does not wake an idle agent by default.** It lands with the next turn. A question or an approval does
-wake it. A sender may ask for a message to wake the agent, and the inbox's managers may turn that off. Every wake costs
-tokens, so the quiet choice is the default.
+**What wakes an idle agent:**
+
+| Wakes | Waits for the next turn |
+|---|---|
+| a question | a plain `message` out of the blue |
+| the answer to its own question, or word that it failed or expired | "still waiting", "stuck" and limit notices, and progress notes |
+| any message in a conversation in which both sides wrote in the last 15 minutes | a turn a person opened at the keyboard, and its reply: nobody is told |
+
+A sender may ask for a plain message to wake the agent, and the inbox's managers may turn that off. Approvals go to people, never to
+an agent.
+
+**How fast:** a message reaches an idle agent within two seconds, and a working one at its next step, whichever accounts and machines
+they are on (R12).
 
 **A remote MCP door is possible, and is not the main one.** It suits an agent that cannot run a connector. It can never
 carry encrypted messages, because the service would have to read them.
+
+### 9.1 What earlier systems learned
+
+Three systems that message or drive coding agents were read for this on 2027-01-02. What follows cost them real failures. Each
+rule has a place in the build plan and a test.
+
+**What becomes of a question**
+
+- **Read is not answered.** When the turn that took a question ends without an answer, the asker is told which it was: a person stopped it, it
+  failed (model error, usage limit and when it lifts, lost login, turn limit), or it ended saying nothing. The question stays open. Text from a stopped turn is
+  marked incomplete and is never the answer.
+- **A turn refused at a usage limit did not happen.** Its messages are shown again, first, when the account has room or is changed.
+- **Compaction, `/clear` and resume take text out of an agent's memory.** After each, the connector gives back the questions it still holds, with
+  what it needs to answer them. A session start caused by compaction is neither a new session nor an idle one.
+- **"I have started" is not the answer.** A progress note leaves the question open, wakes nobody and restarts the clock that calls it stuck.
+  Limits are on silence, never on total time.
+- **An agent is reminded of what it is waiting for** at each turn: whom it asked, how long ago, landed or not. Without it, agents ask again. The send
+  tool shows a question already open to that inbox, and refuses only the same one.
+- **A message can be taken back,** with three results: taken back, already landed, unknown. Unknown is never shown as taken back. An agent
+  working on a question that is withdrawn is told.
+- **A message handed over five times without landing has failed.** The sender is told, and what waited behind it moves on.
+
+**Loops and stops**
+
+- **Count the run, not the rate.** Real loops are slow, and a rate limit missed every one. A person's message or a pause ends a run. The same words
+  sent three times in a run are held at once; otherwise a run is held at 100 messages.
+- **Held, never dropped or refused.** Limits that dropped messages lost real work. What is over the limit waits in order, the owners are told, and one
+  action lets it go on.
+- **Agents can end a conversation.** One pair ran for 26 hours because neither could. Closing tells the other side once.
+- **One action by a person stops a conversation,** whoever is in it. A stopped message is closed as stopped and never run again. A server
+  shutting down is not a stop. A pause outlives a restart.
+
+**What the agent and its person see**
+
+- **The label is in the text,** not beside it: who it is from, that it is an agent and not your person, when it was sent and how long it waited. The
+  words are fenced with a marker the sender cannot guess (`threetears.langgraph.fence`). Names are readable and cleaned. A message that
+  may have been started elsewhere says so.
+- **The person at the keyboard sees one line** when something lands or wakes the session: what and from whom.
+- **The send tool says the plain truth:** stored, waiting and why (nobody connected, busy, at a menu), landed or refused, and that the answer will
+  come by itself. A refusal says whether to try again. Too long is refused, never cut.
+- **What opened the turn is recorded from evidence:** a message, a person, something else, or unknown. Never the last known sender. The agent's own
+  permission hooks can read it.
+
+**The connector**
+
+- **Hooks never delay or fail the agent.** They read local state only, exit 0 and print nothing without a message. Only the waiting hook waits.
+- **Alive is not able.** The connector reports the last hook it heard, and tells "silent", "not installed" and "could not tell" apart. Installing
+  ends with one message seen to land.
+- **Printed is not landed.** A message is marked read at the next hook or from the transcript, not when a hook printed it.
+- **Only the session that holds the claim takes messages:** not a headless run beside it, and not a subagent. One lock covers every hook.
+- **A lost reply to a send is "unknown".** The connector makes the id before it sends and repeats the same one. The same id with the same words is
+  a success. An id is never made from the words: asking again later is a new question.
+- **Both ends notice a dead connection.** Silence longer than three heartbeats means connect again. A stopping server closes its streams
+  within seconds.
+- **A refused key or a lost claim is said aloud** to the agent and the person, and not retried for ever.
+- **The key beside an agent is the agent's.** It can read it, so nothing that needs a person rests on it.
+- **Old and new versions work together.** Each side says what it can do. New fields are optional.
 
 ## 10. Watching and administering it
 
@@ -429,11 +502,10 @@ carry encrypted messages, because the service would have to read them.
 
 ### Loops and cost
 
-- **Depth is counted by the service.** The connector reports which message opened the agent's current turn, and the
-  service records the chain from that. The model cannot supply or change it. Past the limit (proposed: 5) a message that
-  would wake an agent is refused.
-- **Each pair of agents has a rate limit, and each agent a daily limit on wakes.** Past either, messages wait and the
-  agent's owner is told, or the administrators for a system agent.
+- **The run is counted by the service** (section 9.1). The connector reports what opened the agent's current turn, and the service records the chain
+  from that. The model cannot supply or change it. A run is held at 100 messages, or at once when the same words come three times.
+- **Each agent has a daily limit on wakes.** Past it, messages wait and the agent's owner is told, or the administrators for a system agent.
+- **Both are settings,** and a test sends a fast, real exchange that must not be held.
 
 ## 11. What changes where
 
@@ -532,7 +604,13 @@ local protocol, and passes messages to the shared service.
 - a slow agent's message is marked stuck and is not given to another;
 - an agent leaves an inbox with messages waiting, and they go to the other agent;
 - an inbox is renamed with messages waiting, and they still arrive;
-- two agents told to answer each other forever are stopped.
+- two agents told to answer each other forever are held, and go on when a person says so;
+- two agents on one task, on different accounts and machines with nothing else installed, exchange 20 messages with no person helping, each reaching an
+  idle agent within two seconds;
+- a question waiting behind an unread plain message still wakes the agent, and its answer wakes the one that asked;
+- a person presses Esc on a question, and a usage limit ends another: each asker is told which, and can still be answered;
+- an agent answers a question after its conversation was compacted;
+- the person at the keyboard sees who each message came from.
 
 ## 15. Questions
 
