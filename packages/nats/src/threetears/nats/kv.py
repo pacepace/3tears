@@ -44,7 +44,7 @@ import json
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import aclosing
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol, runtime_checkable
@@ -119,6 +119,7 @@ from threetears.nats.kv_watch import DEFAULT_KEY_WATCH_HEARTBEAT, DEFAULT_KEY_WA
 from threetears.nats.own_consumer import delivered_by_own_consumer, random_consumer_name
 from threetears.nats.raw_errors import api_description, api_err_code, is_bucket_not_found
 from threetears.nats.subject_permissions import kv_stream_name
+from threetears.nats.subjects import Subject
 
 if TYPE_CHECKING:
     from nats.aio.client import Client as _NatsPyClient
@@ -128,7 +129,6 @@ if TYPE_CHECKING:
 
     from threetears.nats.client import NatsClient, PublishPin
     from threetears.nats.read_windows import ReadWindow
-    from threetears.nats.subjects import Subject
 
 __all__ = [
     "DEFAULT_KV_TIMINGS",
@@ -3059,6 +3059,43 @@ class NatsKvBucket:
         if info.created is None:
             raise KvError(f"KV stream info carries no creation time: bucket={self._full_name}")
         return info.created
+
+    async def date_begun(self) -> datetime:
+        """since when the bucket has held what was written to it, read fresh from the server: no earlier than :meth:`date_created`.
+
+        Servers of a cluster keep a stream's place and its creation time on disk, and a memory stream's messages
+        nowhere. When all of them restart the stream is back empty and as old as before. Its sequence starts again
+        at 1 then, so the time of the message with sequence 1 is when this life of the stream began, for as long as that message
+        is kept. Once it has expired, everything that did not expire yet was written in this life.
+
+        :return: the creation time; the time of the first message while the stream still holds it; or now, for a
+            stream nothing was written to
+        :rtype: datetime
+        :raises KvError: on transport failure, or when the server's answer holds no such times
+        """
+        stream = kv_stream_name(self._full_name)
+
+        async def ask() -> dict[str, Any]:
+            raw = await self._client.request_raw(
+                subject=Subject.raw(f"$JS.API.STREAM.INFO.{stream}"),
+                payload=b"",
+                timeout=timedelta(seconds=self._timings.op_timeout_seconds),
+            )
+            body: dict[str, Any] = json.loads(raw)
+            if body.get("error") is not None:
+                APIError.from_error(body["error"])
+            return body
+
+        info = await self._run_op(ask, passthrough=(), failure=f"KV stream info failed: bucket={self._full_name}")
+        try:
+            created, state = datetime.fromisoformat(info["created"]), info["state"]
+            if state["first_seq"] > 1:
+                return created
+            if state["messages"] == 0:
+                return datetime.now(UTC)
+            return max(created, datetime.fromisoformat(state["first_ts"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise KvError(f"KV stream info carries no times: bucket={self._full_name}") from exc
 
     def next_reconnect(self) -> asyncio.Future[None] | None:
         """the future the client's next reconnect resolves (:class:`ReconnectSignal`), the one each key watch on this

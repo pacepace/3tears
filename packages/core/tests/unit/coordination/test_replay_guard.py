@@ -36,7 +36,7 @@ from threetears.core.testing import kv as fake_kv_module
 from threetears.nats import KvBucketNotFoundError, KvError
 from threetears.nats.kv import KvBucketLike, KvDeclaringClient
 
-from threetears.core.testing.kv import FakeNatsClient
+from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
 
 _SKEW = timedelta(seconds=60)
 # how far past a bucket's creation time the guard refuses, for a guard built with _SKEW.
@@ -124,6 +124,17 @@ class TestReplayGuard:
         guard = _guard(failing_client, bucket_name="b")
         with pytest.raises(KvError):
             await guard.record_unique("x", issued_at=_later())
+
+    @pytest.mark.asyncio
+    async def test_a_create_refused_over_a_key_nobody_holds_is_no_replay(self) -> None:
+        """what a bucket whose servers have no quorum answers: the sender is told to try again, not that it was used."""
+        bucket = AsyncMock()
+        bucket.create = AsyncMock(return_value=None)
+        bucket.get = AsyncMock(return_value=None)
+        client = MagicMock()
+        client.ensure_kv_bucket = AsyncMock(return_value=bucket)
+        with pytest.raises(KvError, match="cannot tell"):
+            await _guard(client).record_unique("n", issued_at=_later())
 
     @pytest.mark.asyncio
     async def test_creation_time_read_failure_propagates_fail_closed(self) -> None:
@@ -1300,3 +1311,52 @@ class TestReplayGuardSizesItsBucket:
             await guard.record_unique("second", issued_at=_later())
         # the nonce it holds is still a replay: a full bucket loses nothing it kept
         assert await guard.record_unique("first", issued_at=_later()) is False
+
+
+class _RestartedTogether(FakeKvBucket):
+    """a bucket whose servers all keep its creation time and lose what it held: back empty, and as old as before."""
+
+    begun: datetime | None = None
+
+    async def create(self, *, key: str, value: bytes, ttl: timedelta | None = None) -> int | None:
+        made = await super().create(key=key, value=value, ttl=ttl)
+        self.begun = self.begun or datetime.now(UTC)
+        return made
+
+    async def date_begun(self) -> datetime:
+        return self.begun or datetime.now(UTC)
+
+    def restart(self, *, created: datetime) -> None:
+        self.wipe(date_created=created)
+        self.begun = None
+
+
+class TestEmptiedAndAsOldAsBefore:
+    """servers of a cluster that all restarted give no newer creation time, and a proof used before is refused all the same."""
+
+    @pytest.mark.asyncio
+    async def test_a_used_artifact_is_refused(self) -> None:
+        bucket = _RestartedTogether("n", ttl=timedelta(seconds=180))
+        long_ago = datetime.now(UTC) - timedelta(days=3)
+        bucket.restart(created=long_ago)
+        client = MagicMock()
+        client.ensure_kv_bucket = AsyncMock(return_value=bucket)
+        guard = _guard(client)
+        await guard.bind()
+        bucket.begun = long_ago
+        issued_at = datetime.now(UTC)
+        assert await guard.record_unique("used", issued_at=issued_at) is True
+        bucket.restart(created=long_ago)
+        assert await bucket.date_created() == long_ago
+        assert await guard.record_unique("used", issued_at=issued_at) is False
+        until = await guard.refusing_until()
+        assert until is not None and until > datetime.now(UTC)
+
+    @pytest.mark.asyncio
+    async def test_a_guard_begins_its_bucket_as_it_binds(self) -> None:
+        """so that a first artifact much later is not what begins it."""
+        bucket = _RestartedTogether("n", ttl=timedelta(seconds=180))
+        client = MagicMock()
+        client.ensure_kv_bucket = AsyncMock(return_value=bucket)
+        await _guard(client).bind()
+        assert bucket.begun is not None and len(bucket.keys()) == 1

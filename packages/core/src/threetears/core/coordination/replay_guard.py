@@ -26,6 +26,14 @@ after the original was accepted, which puts the original's signed issue time bef
 creation time. The read comes AFTER the create, so a wipe racing the check can only make it
 stricter.
 
+**A bucket can also be back empty and as old as before.** Servers of a NATS cluster keep a stream's creation
+time on disk and a memory stream's messages nowhere, so after all of them restarted the creation time tells nothing.
+So the guard reads when what the bucket holds began (``NatsKvBucket.date_begun``): while the bucket
+still holds its very first message, that message's time, and else the creation time. Wherever this module says
+creation time, it is that one. The guard writes a first message as it binds, and as NATS comes back, so that it is not
+the first artifact that begins it. This holds as long as ``ttl_seconds`` covers the whole time between an
+artifact's first sighting and the last moment it is accepted, which it must anyway.
+
 **How far past the creation time the refusal reaches.** A verifier accepts an issue time up to its
 own future tolerance ahead of ITS clock, and the creation time comes from the BROKER's clock. So
 the refusal must reach the verifier's future tolerance plus the drift between those two hosts, or
@@ -92,8 +100,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Literal, Protocol, cast, overload, runtime_checkable
+from typing import TYPE_CHECKING, Final, Literal, Protocol, cast, overload, runtime_checkable
 
+from threetears.nats.errors import KvError
 from threetears.observe import contain, get_logger
 
 from threetears.core.coordination._owner_scope import owner_scoped_key, validated_key_scope
@@ -122,6 +131,29 @@ log = get_logger(__name__)
 #: hosts: that one is signer against verifier and is owned by the verifiers, this one is verifier
 #: against broker and is owned here. A pod-signed proof's guard therefore refuses for their sum.
 CLOCK_DRIFT_ALLOWANCE = timedelta(seconds=5)
+
+
+#: what the guard's own first message is keyed by, as a nonce. An artifact that carries it is refused, as one used before
+_BEGINNING: Final[str] = "threetears: what this ledger holds begins here"
+
+
+class _TellsWhenItBegan(Protocol):
+    """a bucket that can tell since when it holds what was written to it (:class:`threetears.nats.kv.NatsKvBucket`)."""
+
+    async def date_begun(self) -> datetime:
+        """since when it holds what was written to it."""
+        ...
+
+
+def _tells_when_it_began(bucket: object) -> bool:
+    """whether a bucket is one that can. Asked of its TYPE: a test double that answers every attribute is none.
+
+    :param bucket: the bucket
+    :ptype bucket: object
+    :return: whether
+    :rtype: bool
+    """
+    return callable(getattr(type(bucket), "date_begun", None))
 
 
 class _ReconnectHooking(Protocol):
@@ -395,8 +427,9 @@ class ReplayGuard:
         :return: ``True`` when the artifact may be used, ``False`` when it must be refused
         :rtype: bool
         :raises ValueError: when ``issued_at`` is timezone-naive
-        :raises threetears.nats.KvError: on a KV transport failure, or when the bucket's creation
-            time cannot be read -- the caller MUST treat this as a failed check and DENY
+        :raises threetears.nats.KvError: on a KV transport failure, when the bucket's creation
+            time cannot be read, or when the create is refused over a key nobody holds (its replicas
+            have no quorum) -- the caller MUST treat this as a failed check and DENY
             (fail-closed), never as fresh
         """
         if issued_at.tzinfo is None:
@@ -406,12 +439,17 @@ class ReplayGuard:
         # after a nonce it has to predate. A no-op once read; this is where a bind-time read that
         # failed is retried, because a retry after the create would reopen the race bind closes.
         await self._read_anchor()
-        revision = await bucket.create(key=self._key(nonce), value=b"1")
+        key = self._key(nonce)
+        revision = await bucket.create(key=key, value=b"1")
         fresh = revision is not None  # None == key already existed == replay
+        if not fresh and await bucket.get(key=key) is None:
+            # a create refused over a key nobody holds: replicas without a quorum take the first write, never
+            # confirm it, and refuse its retry. Nothing says whether this nonce was seen, so it is not called a replay
+            raise KvError(f"the ledger {self._bucket_name!r} cannot tell whether an artifact was used before")
         if fresh:
             # read only after the create: a wipe landing between the two can only move this
             # later, which refuses more, never less.
-            date_created = await bucket.date_created()
+            date_created = await self._date_begun(bucket)
             refusal_reach = self._verifier_future_tolerance + CLOCK_DRIFT_ALLOWANCE
             refuses_before = await self._refuses_artifacts_issued_before(date_created)
             if refuses_before is not None and issued_at < refuses_before:
@@ -462,7 +500,7 @@ class ReplayGuard:
         """
         bucket = await self._bound_bucket()
         await self._read_anchor()
-        refuses_before = await self._refuses_artifacts_issued_before(await bucket.date_created())
+        refuses_before = await self._refuses_artifacts_issued_before(await self._date_begun(bucket))
         inside = refuses_before is not None and datetime.now(UTC) < refuses_before
         return refuses_before if inside else None
 
@@ -611,6 +649,7 @@ class ReplayGuard:
                     # memory storage: a wipe is detected by record_unique's creation-time check,
                     # not survived. see the module docstring.
                     bucket = await self._open_bucket()
+                    await self._begin(bucket)
                     # after the bucket exists, so a first run stamps a moment no earlier than its
                     # creation; before the handle is published, so no record runs ahead of it.
                     await self._read_anchor()
@@ -627,6 +666,36 @@ class ReplayGuard:
                         },
                     )
         return self._bucket
+
+    async def _begin(self, bucket: "KvBucketLike") -> None:
+        """write the bucket's first message, when it can tell by it that it lost what it held.
+
+        One that is there already stays as it is: only the very first message of a stream counts. A failure is logged and
+        costs only time: the first artifact is the first message then, and is refused.
+
+        :param bucket: the bucket
+        :ptype bucket: KvBucketLike
+        :return: None
+        :rtype: None
+        """
+        if _tells_when_it_began(bucket):
+            try:
+                await bucket.create(key=self._key(_BEGINNING), value=b"1")
+            except KvError as exc:
+                contain(exc, log=log, what="ReplayGuard could not begin its bucket; the next artifact does")
+
+    async def _date_begun(self, bucket: "KvBucketLike") -> datetime:
+        """when what the bucket holds began, or its creation time from a bucket that cannot tell.
+
+        :param bucket: the bucket
+        :ptype bucket: KvBucketLike
+        :return: the time, by the broker's clock
+        :rtype: datetime
+        :raises threetears.nats.KvError: when it cannot be read
+        """
+        if _tells_when_it_began(bucket):
+            return await cast("_TellsWhenItBegan", bucket).date_begun()
+        return await bucket.date_created()
 
     async def _open_bucket(self) -> "KvBucketLike":
         """declare the bucket as its owner, or bind it when this guard is bind-only.
@@ -702,6 +771,7 @@ class ReplayGuard:
         if bucket is not None:
             try:
                 date_created = await bucket.date_created()
+                await self._begin(bucket)
             except Exception as exc:  # prawduct:allow prawduct/broad-except -- runs inside the client's reconnect path
                 # a hook must not be what fails a reconnect, and nothing is lost by missing
                 # this touch: the next record recreates the bucket, as it did before the hook.

@@ -49,6 +49,28 @@ async def test_date_created_is_server_time_and_moves_forward_on_recreate(nats_co
         assert second > first
 
 
+async def test_date_begun_is_the_first_message_s_time_while_the_bucket_holds_it(nats_container: str) -> None:
+    """what tells an emptied bucket from one that was never lost, when its creation time does not."""
+    set_default_namespace(_NAMESPACE)
+    async with await NatsClient.connect(
+        nats_url=nats_container, nats_subject_namespace=_NAMESPACE, client_name="begun-probe"
+    ) as nc:
+        bucket = await nc.ensure_kv_bucket(name="begun_probe", ttl=timedelta(seconds=2), max_bytes=65536)
+        created = await bucket.date_created()
+        await asyncio.sleep(0.5)
+        assert await bucket.date_begun() > created  # nothing was written yet: it vouches for nothing
+        await bucket.create(key="first", value=b"1")
+        begun = await bucket.date_begun()
+        assert created + timedelta(seconds=0.5) <= begun
+        await bucket.create(key="second", value=b"1")
+        assert await bucket.date_begun() == begun
+        async with asyncio.timeout(20):
+            while await bucket.date_begun() != created:  # the first message expired
+                await asyncio.sleep(0.2)
+        await nc.jetstream_context().delete_stream(f"KV_{bucket.name}")
+        assert await bucket.date_begun() > begun
+
+
 async def test_a_replay_through_a_handle_that_never_saw_the_wipe_is_refused(nats_container: str) -> None:
     set_default_namespace(_NAMESPACE)
     async with (
@@ -66,6 +88,7 @@ async def test_a_replay_through_a_handle_that_never_saw_the_wipe_is_refused(nats
         # proof is stamped "now": an issue time leading the clock by more than the verifier's
         # tolerance breaks the guard's contract, and would -- correctly -- be admitted after a wipe.
         bucket_a = await a.kv_bucket(name=_BUCKET, ttl=timedelta(seconds=120))
+        await guard_a.bind()  # as a service does at its start
         await asyncio.sleep((_REACH + timedelta(milliseconds=500)).total_seconds())
         issued_at = datetime.now(UTC)
         assert issued_at >= (await bucket_a.date_created()) + _REACH

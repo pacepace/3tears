@@ -42,18 +42,20 @@ async def _file_bucket(nats_url: str, name: str) -> str:
         return bucket.name
 
 
-async def _storage_and_keys(nc: NatsClient, full_name: str) -> tuple[StorageType | None, int]:
-    """the bucket's storage and how many messages its stream holds, as the server reports them.
+async def _storage_and_keys(nc: NatsClient, full_name: str) -> tuple[StorageType | None, bool, int]:
+    """the bucket's storage, whether the old entry is there, and how many others are, as the server reports them.
 
     :param nc: a connected client
     :ptype nc: NatsClient
     :param full_name: the bucket's full name
     :ptype full_name: str
-    :return: (storage, message count)
-    :rtype: tuple[StorageType | None, int]
+    :return: (storage, whether the old entry is there, the count of others)
+    :rtype: tuple[StorageType | None, bool, int]
     """
-    info = await nc.jetstream_context().stream_info(f"KV_{full_name}")
-    return info.config.storage, info.state.messages
+    info = await nc.jetstream_context().stream_info(f"KV_{full_name}", subjects_filter=">")
+    held = set(info.state.subjects or {})
+    old = f"$KV.{full_name}.left"
+    return info.config.storage, old in held, len(held - {old})
 
 
 async def test_the_declaring_guard_recreates_a_file_bucket_on_memory(nats_container: str) -> None:
@@ -65,7 +67,7 @@ async def test_the_declaring_guard_recreates_a_file_bucket_on_memory(nats_contai
     ) as nc:
         guard = ReplayGuard(nc, bucket_name=name, ttl_seconds=120, verifier_future_tolerance=_TOLERANCE)
         await guard.bind()
-        assert await _storage_and_keys(nc, full_name) == (StorageType.MEMORY, 0)
+        assert await _storage_and_keys(nc, full_name) == (StorageType.MEMORY, False, 1)  # the guard's own first message
 
 
 async def test_a_bind_only_guard_leaves_a_file_bucket_as_it_is(nats_container: str) -> None:
@@ -79,4 +81,4 @@ async def test_a_bind_only_guard_leaves_a_file_bucket_as_it_is(nats_container: s
             nc, bucket_name=name, ttl_seconds=120, verifier_future_tolerance=_TOLERANCE, create_if_missing=False
         )
         await guard.bind()
-        assert await _storage_and_keys(nc, full_name) == (StorageType.FILE, 1)
+        assert await _storage_and_keys(nc, full_name) == (StorageType.FILE, True, 1)
