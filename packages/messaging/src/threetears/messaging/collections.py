@@ -11,6 +11,7 @@ from typing import Any, Final
 
 from threetears.core.collections.schema_backed import (
     BIGINT_TYPE,
+    BOOL_TYPE,
     DATETIMETZ_TYPE,
     JSONB_TYPE,
     STRING_TYPE,
@@ -235,6 +236,7 @@ class MessageInboxesCollection(DirectoryCollection):
     """the inboxes, each in one space.
 
     ``people_added`` holds the people added to work the inbox themselves, who stay when their last agent leaves it.
+    ``topic`` is whether a message to it goes to every agent working it unless its sender says otherwise.
     """
 
     tenancy = tenant_column("customer_id")
@@ -248,6 +250,7 @@ class MessageInboxesCollection(DirectoryCollection):
             Column("space_id", UUID_TYPE, immutable=True),
             Column("name", STRING_TYPE),
             Column("workers_group_id", UUID_TYPE, immutable=True),
+            Column("topic", BOOL_TYPE),
             Column("people_added", JSONB_TYPE),
             Column("date_created", DATETIMETZ_TYPE, immutable=True),
             Column("date_updated", DATETIMETZ_TYPE),

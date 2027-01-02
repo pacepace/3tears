@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "3tears-messaging"
 version = "0.102.0"
-description = "The directory of an agent messaging service: who has which inbox, who works it, and who may contact it"
+description = "Agent messaging: who has which inbox, who works it, who may contact it, and sending and answering by those rules"
 readme = "README.md"
 requires-python = ">=3.14"
 authors = [{name = "pace"}]
@@ -23,8 +23,10 @@ classifiers = [
 dependencies = [
     "3tears>=0.102.0,<0.103.0",
     "3tears-agent-acl>=0.102.0,<0.103.0",
+    "3tears-agent-audit>=0.102.0,<0.103.0",
+    "3tears-conversations>=0.102.0,<0.103.0",
     "3tears-observe>=0.102.0,<0.103.0",
-    # two commands making one row at once: the loser's UniqueViolationError runs it again
+    # its errors: the loser of two commands making one row at once runs again, and rights that cannot be read are not a no
     "asyncpg",
 ]
 
@@ -42,6 +44,8 @@ packages = ["src/threetears"]
 [tool.uv.sources]
 3tears = { workspace = true }
 3tears-agent-acl = { workspace = true }
+3tears-agent-audit = { workspace = true }
+3tears-conversations = { workspace = true }
 3tears-observe = { workspace = true }
 
 [tool.mypy]

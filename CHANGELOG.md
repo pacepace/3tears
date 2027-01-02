@@ -12,6 +12,11 @@ packages (bumped in lock-step).
 each one, and lets others in and out. Every right is an `agent-acl` grant on a namespace of type `message`. A command refuses
 whoever is not in charge, gives no more than its caller holds, and leaves all its rows or none.
 
+`Messenger` sends, answers and closes by those grants, over `conversations.requests`. An agent and its owner must both hold a
+right, an approval is given only by a person, and who may send is asked again as a message is handed over. When grants cannot be
+read, an act is refused as `try_again` and nothing is taken from anyone. Every command, message, answer and refusal is an audit
+event, with ids and never the words.
+
 **New in `agent-acl`:**
 
 - `resolve_held_beneath` answers what a person holds on a namespace and everything beneath it, what is made there later

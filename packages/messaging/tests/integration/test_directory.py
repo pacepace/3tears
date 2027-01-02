@@ -13,12 +13,14 @@ from typing import Any
 
 import pytest
 
+from threetears.agent.audit import AuditEvent
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.testing.tier_parity import live_tier_parity_findings
 from threetears.messaging import (
     DirectoryRefused,
     Inbox,
     MessageAction,
+    MessageDirectory,
     MessageRole,
     Person,
     Refusal,
@@ -143,10 +145,13 @@ async def test_no_agent_owns_an_inbox_and_every_row_has_the_customer(world: Worl
 async def test_setting_a_customer_up_again_changes_nothing(world: World) -> None:
     """a service that starts again never puts somebody else in charge of ``system``."""
     before = await world.rows()
-    again = await world.directory.set_up_customer(world.admin.customer_id, [world.bob.user_id])
+    again = await world.directory.set_up_customer(world.admin.customer_id, {world.bob.user_id: "robert"})
     assert again == world.system and await world.rows() == before
     with pytest.raises(ValueError, match="administrator"):
-        await world.directory.set_up_customer(uuid.uuid4(), [])
+        await world.directory.set_up_customer(uuid.uuid4(), {})
+    for names in (("ann", "ann"), ("system", "ann")):
+        with refused(Refusal.NAME_TAKEN):
+            await world.directory.set_up_customer(uuid.uuid4(), {uuid.uuid4(): name for name in names})
 
 
 async def test_nothing_works_before_a_customer_is_set_up(world: World) -> None:
@@ -764,6 +769,64 @@ async def test_the_first_administrator_can_be_removed_by_a_second(world: World) 
         d.take_out(bob, who=world.bob_space.space_id, on=world.system.space_id),
     ):
         await _refused_leaving_nothing(world, Refusal.LAST_ADMINISTRATOR, command)
+
+
+async def test_administrators_named_at_set_up_are_people_like_any_other(world: World) -> None:
+    """each has a space and an inbox from the start, so one can remove another who never signed in."""
+    d, one, two = world.directory, world.someone(), world.someone()
+    customer = uuid.uuid4()
+    first, second = Person(customer, one.user_id), Person(customer, two.user_id)
+    await d.set_up_customer(customer, {first.user_id: "one", second.user_id: "two"})
+    inbox = await d.inbox_named(customer, "two/two")
+    assert inbox is not None and inbox.people_added == {second.user_id}
+    await d.remove_person(first, second.user_id)
+    with refused(Refusal.NOT_YOURS):
+        await d.add_agent(second, "x", system=True)
+
+
+async def test_whoever_is_in_charge_says_whether_an_inbox_sends_to_each(world: World) -> None:
+    """one copy for one agent, until they say otherwise."""
+    d, inbox = world.directory, await world.inbox("ann/ann")
+    assert not inbox.topic
+    await _refused_leaving_nothing(world, Refusal.NOT_YOURS, d.set_topic(world.bob, inbox.inbox_id, True))
+    assert (await d.set_topic(world.ann, inbox.inbox_id, True)).topic
+    assert (await world.inbox("ann/ann")).topic
+
+
+class _Heard:
+    """keeps what the directory records."""
+
+    def __init__(self) -> None:
+        self.events: list[AuditEvent] = []
+
+    async def emit(self, event: AuditEvent) -> None:
+        self.events.append(event)
+
+
+async def test_every_command_is_recorded_done_or_refused_with_ids_and_no_names(world: World) -> None:
+    """who asked, what it is about, and why not."""
+    heard = _Heard()
+    d = MessageDirectory(world.tables, world.roles, world.cache, audit=heard)
+    customer, ann_id = world.ann.customer_id, world.ann.user_id
+    agent = await d.add_agent(world.ann, "chatterbox")
+    on, who = agent.inbox_id, world.bob_space.space_id
+    await d.let_in(world.ann, who=who, on=on, role=MessageRole.SENDER)
+    with refused(Refusal.NOT_YOURS):
+        await d.take_out(world.bob, who=who, on=on)
+    with refused(Refusal.NOT_YOURS):
+        await d.grants_made_by(world.bob, ann_id)
+    added, let_in, take_out, listed = heard.events
+    assert [(e.event_type, e.action, e.details["refusal"]) for e in heard.events] == [
+        ("messaging.done", "add_agent", None),
+        ("messaging.done", "let_in", None),
+        ("messaging.refused", "take_out", "not_yours"),
+        ("messaging.refused", "grants_made_by", "not_yours"),
+    ]
+    assert {e.customer_id for e in heard.events} == {customer}
+    assert (added.actor_user_id, added.details["agent_id"]) == (ann_id, str(agent.agent_id))
+    assert (let_in.details["who"], let_in.details["on"], let_in.details["role"]) == (str(who), str(on), "MessageSender")
+    assert take_out.actor_user_id == world.bob.user_id and listed.details["user_id"] == str(ann_id)
+    assert "chatterbox" not in "".join(e.model_dump_json() for e in heard.events)
 
 
 async def test_an_administrator_takes_another_out(world: World) -> None:

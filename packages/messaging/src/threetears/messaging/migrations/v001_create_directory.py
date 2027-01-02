@@ -58,6 +58,7 @@ _V001: Final[tuple[str, ...]] = (
         space_id UUID NOT NULL,
         name VARCHAR(129) NOT NULL,
         workers_group_id UUID NOT NULL,
+        topic BOOLEAN NOT NULL,
         people_added JSONB NOT NULL,
         date_created TIMESTAMPTZ NOT NULL,
         date_updated TIMESTAMPTZ NOT NULL,

@@ -1,10 +1,10 @@
 # 3tears-messaging
 
-The directory of an agent messaging service: which people and agents there are, what inboxes they have, who works each inbox,
-and who may contact it.
+Agent messaging: which people and agents there are, what inboxes they have, who works each inbox and who may contact it, and
+sending, answering and closing by those rules.
 
-Messages are not here. `threetears.conversations.requests` stores and delivers them, and asks an app who works an inbox. This
-package is what such an app decides with. The design is `docs/agent-messaging-design.md`.
+`threetears.conversations.requests` stores and delivers the messages, and asks an app who works an inbox. This package is what
+such an app decides with. The design is `docs/agent-messaging-design.md`.
 
 ## What it holds
 
@@ -44,9 +44,8 @@ register_messaging(runner)
 tables = DirectoryTables.over(registry, config, nats_client)
 directory = MessageDirectory(tables, await ensure_message_roles(tables.roles), cache)
 
-await directory.set_up_customer(customer_id, administrators=[ann_id])   # the service's own step, once
+await directory.set_up_customer(customer_id, administrators={ann_id: "ann"})   # the service's own step, once
 ann = Person(customer_id, ann_id)                                       # checked by whoever signed them in
-space = await directory.add_person(ann, "ann")
 agent = await directory.add_agent(ann, "reviewer")                      # with the inbox ann/reviewer
 await directory.let_in(ann, who=bobs_space_id, on=agent.inbox_id, role=MessageRole.SENDER)
 ```
@@ -56,7 +55,7 @@ await directory.let_in(ann, who=bobs_space_id, on=agent.inbox_id, role=MessageRo
 | `add_person` | the person |
 | `add_agent` | its owner; an administrator for a system agent |
 | `make_inbox` | whoever is in charge of the space |
-| `rename_inbox` | whoever is in charge of the inbox |
+| `rename_inbox`, `set_topic` | whoever is in charge of the inbox |
 | `add_worker` a person | whoever is in charge of the inbox |
 | `add_worker` an agent | its owner (an administrator, for a system agent), if they work the inbox or are in charge of it |
 | `remove_worker` | whoever is in charge of the inbox; anybody for themselves and their own agents |
@@ -71,5 +70,42 @@ await directory.let_in(ann, who=bobs_space_id, on=agent.inbox_id, role=MessageRo
   works it.
 - **A readable name is never given twice**, not even after a rename. Access is matched on ids, so renaming changes no right.
 - **`Person` is not proof.** Build one only for somebody you have signed in.
+
+## Sending and answering
+
+```python
+from threetears.conversations.requests import RequestKind
+from threetears.messaging import Message, MessageRights, Messenger, Speaker
+
+rights = MessageRights(tables, cache)
+messenger = Messenger.over(store, rights, audit=sink)                   # makes the request broker: messenger.broker
+
+reviewer = Speaker(customer_id, agent_id=agent.agent_id)                # checked by whoever let it in
+asked = await messenger.send(
+    reviewer, Message(RequestKind.QUESTION, "Ready to merge?"), from_inbox=agent.inbox_id, to_inbox=bobs_inbox_id
+)
+```
+
+| To | Needed |
+|---|---|
+| `send` a message or question | `message.work` on the inbox it is from, `message.send` on the one it goes to |
+| `send` an approval | `message.work` on the inbox it is from, `message.ask_approval` on the one it goes to |
+| take a message | `message.work` on the inbox it came to |
+| `answer` a question | the same; an agent must have the message too, and name its hand-over number |
+| `answer` an approval | `message.approve` on the inbox, and being a person |
+| `close` | having sent it, or what answering it takes |
+
+- **A personal agent and its owner must both hold the right.** The owner comes from the directory, never from the caller. A
+  system agent is checked alone, or with the person it acts for (`Speaker.user_id` beside `agent_id`).
+- **One agent takes a message, or each gets a copy** (`topic`). The inbox has a default, which `set_topic` changes, and a sender
+  may choose the other. Nobody gets their own. If nobody else works the inbox, the send is refused (`nobody_works_it`).
+- **The right is asked about again as a message is handed over.** If its sender may send no more, it fails and they are told.
+- **A refusal is a `RequestRefused` with a `code`.** An inbox that is not there and one you may not send to get the same one.
+- **If who may do what cannot be read, the code is `try_again`.** Nothing was done, and no agent loses a message it has.
+- **An agent is there while its row in `message_claims` lasts.** Without one it takes and sends nothing, and what it had not read
+  goes back to the inbox.
+
+**Every command, message, answer, hand-over and refusal is an audit event** when an `audit` is given (to `MessageDirectory` too):
+`messaging.*` and `security.request.*`. They hold ids, never words or readable names.
 
 Group names must be unique in the schema, as `agent_acl` makes them by default.

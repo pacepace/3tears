@@ -310,8 +310,8 @@ Everyone starts in one customer. Three things would box us in, so they are decid
    customer alone, and a recipient is found only inside it. The two are equal at first. "What is addressed to me" reads
    by the recipient's customer. Built: the row has `recipient_customer_id`, and the stream's reads use it. `unread`, for an
    agent's own address, still reads by the request's customer; its index changes with the first grant across customers.
-2. **No code compares the two customers itself.** One function answers "may this sender reach this recipient". The first
-   version refuses when the customers differ. Later only that function changes.
+2. **No code compares the two customers itself.** One function answers "may this sender reach this recipient"
+   (`MessageRights.may_reach`). The first version refuses when the customers differ. Later only that function changes.
 3. **Addresses carry their customer** (section 5.1). Today's do not.
 
 A system agent that serves every customer waits for this too. `agent-acl`'s tables allow only certain types of namespace

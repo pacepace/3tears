@@ -29,7 +29,7 @@ type _Command = Callable[[], Awaitable[Any]]
 
 
 async def _set_up(world: World) -> _Command:
-    return lambda: world.directory.set_up_customer(uuid.uuid4(), [world.admin.user_id])
+    return lambda: world.directory.set_up_customer(uuid.uuid4(), {world.admin.user_id: "root"})
 
 
 async def _add_person(world: World) -> _Command:
@@ -51,6 +51,11 @@ async def _make_inbox(world: World) -> _Command:
 async def _rename_inbox(world: World) -> _Command:
     inbox = await world.inbox("ann/ann")
     return lambda: world.directory.rename_inbox(world.ann, inbox.inbox_id, "new")
+
+
+async def _set_topic(world: World) -> _Command:
+    inbox = await world.inbox("ann/ann")
+    return lambda: world.directory.set_topic(world.ann, inbox.inbox_id, True)
 
 
 async def _add_worker(world: World) -> _Command:
@@ -93,12 +98,13 @@ async def _remove_person(world: World) -> _Command:
 @pytest.mark.parametrize(
     ("prepare", "writes"),
     [
-        (_set_up, 7),
+        (_set_up, 21),
         (_add_person, 15),
         (_add_agent, 9),
         (_add_system_agent, 8),
         (_make_inbox, 6),
         (_rename_inbox, 3),
+        (_set_topic, 2),
         (_add_worker, 3),
         (_remove_worker, 4),
         (_let_in, 3),
@@ -189,9 +195,10 @@ async def test_a_customer_set_up_at_once_is_set_up_once(world: World, pool: asyn
     """every process of a service starts at the same time."""
     customer = uuid.uuid4()
     directories = [(await directory_on(pool))[3] for _ in range(4)]
-    spaces = await asyncio.gather(*(d.set_up_customer(customer, [world.admin.user_id]) for d in directories))
+    spaces = await asyncio.gather(*(d.set_up_customer(customer, {world.admin.user_id: "root"}) for d in directories))
     assert len({space.space_id for space in spaces}) == 1
-    assert await pool.fetchval("SELECT count(*) FROM message_spaces WHERE customer_id = $1", customer) == 1
+    # the system space and the administrator's own
+    assert await pool.fetchval("SELECT count(*) FROM message_spaces WHERE customer_id = $1", customer) == 2
 
 
 async def test_a_right_taken_away_during_a_command_stops_it(world: World, monkeypatch: pytest.MonkeyPatch) -> None:

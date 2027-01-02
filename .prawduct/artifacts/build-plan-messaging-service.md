@@ -81,6 +81,21 @@ its `timeout`, and across an account change. Chunk 07 tries both first. So the c
 - **What earlier systems learned is design section 9.1**, and each rule there is placed in a chunk below. Decided 2027-01-02, before chunk 03: an unread
   plain message no longer holds back a question, an answer wakes its asker, messages over a limit are held and not refused, and the limit is on a
   run of 100 and not a depth of 5.
+- **Questions and plain messages are counted apart by conversation.** A plain message that waits in front of a question in its
+  conversation is taken with the questions, whatever the agent has unread. Decided in chunk 03: order would else have it hold the
+  question back.
+- **A queue sender is asked about again as its message is handed over,** for both inboxes: that they still work the one it is from, and
+  may send to the other. A system agent's message records the person it acted for, as nobody is at the door by then. An answer is
+  never asked about. Decided in chunk 03.
+- **An inbox's question is closed by who sent it, the agent that has it, or a person who works the inbox.** Decided in chunk 03: an agent
+  that only works the inbox could else end another's question.
+- **A queue message is refused when no agent but its sender works the inbox and no other person was added to it.** A person in the workers'
+  group only for an agent of theirs is not counted. Somebody who manages the inbox could answer it, and is not counted either.
+  Decided in chunk 03.
+- **Somebody works an inbox when they are in its workers' group and hold `message.work`.** So who takes from it and who gets a topic's copy
+  are the same agents. Decided in chunk 03.
+- **A sender says what, never who settles it.** `Message` has no field for who may close it or whether agents may approve. Decided in
+  chunk 03, in place of ignoring what was sent.
 - **Messages are kept 90 days after they settle**, then the words go and the record stays. The period is a setting.
 - **Small installs wait.** The request tables do not run on SQLite as written, and key proof needs NATS. Not part of this step.
 

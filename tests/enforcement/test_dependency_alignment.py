@@ -113,12 +113,21 @@ _DEPENDENCY_FLOORS = (
     ),
     DependencyFloor(
         package="packages/messaging",
-        allowed=("3tears", "3tears-agent-acl", "3tears-observe", "asyncpg"),
+        allowed=(
+            "3tears",
+            "3tears-agent-acl",
+            "3tears-agent-audit",
+            "3tears-conversations",
+            "3tears-observe",
+            "asyncpg",
+        ),
         rationale=(
             "the messaging directory is rows and grants: its tables are core collections, and who may do what is "
-            "agent-acl's namespaces, groups, roles and grants, so neither can be left out. asyncpg is imported for one "
-            "error type: the loser of two commands making one row runs again. observe logs. A message broker client is "
-            "not among them: what carries messages is not this package's core path"
+            "agent-acl's namespaces, groups, roles and grants, so neither can be left out. conversations stores and "
+            "delivers the messages these rules let through, and agent-audit types the event each command and refusal is "
+            "recorded as. asyncpg is imported for its error types: the loser of two commands making one row runs again, "
+            "and rights that cannot be read are not a no. observe logs. A message broker client is not declared: this "
+            "package opens no connection to one"
         ),
     ),
     DependencyFloor(

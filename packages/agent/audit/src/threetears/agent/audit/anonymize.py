@@ -505,8 +505,8 @@ _BUILT_IN_FAMILY_SAFE_KEYS: Final[Mapping[str, frozenset[str]]] = MappingProxyTy
         # a conversation request's kind (approval / question / message), status, revision (a count) and
         # auto-approval flag, the answer's verdict (approve / reject / respond), and addresses: who asked and as
         # which inbox, whom it was sent to, who answered, who settled it and who turned yolo on -- each ``user:<uuid>`` /
-        # ``agent:<uuid>``, ``right:<action>@<namespace>`` or ``system:timeout``, ids erasure never changes. declared for this family because the
-        # names do not say they hold ids (3tears)
+        # ``agent:<uuid>``, ``right:<action>@<namespace>`` or ``system:timeout``, ids erasure never changes. declared
+        # for this family because the names do not say they hold ids (3tears)
         "security.request": frozenset(
             {
                 "kind",
@@ -520,6 +520,23 @@ _BUILT_IN_FAMILY_SAFE_KEYS: Final[Mapping[str, frozenset[str]]] = MappingProxyTy
                 "settled_by",
                 "yolo_by",
                 "revision",
+            }
+        ),
+        # a directory command or a refused act: a refusal code, a role's name, whether an inbox sends to each, and ids of
+        # inboxes, spaces and grants, which erasure never changes (3tears)
+        "messaging": frozenset(
+            {
+                "refusal",
+                "role",
+                "topic",
+                "who",
+                "on",
+                "kept",
+                "taken_back",
+                "from_inbox",
+                "to_inbox",
+                "inbox_id",
+                "space_id",
             }
         ),
         # a decimal score delta and a regression flag (hub)
