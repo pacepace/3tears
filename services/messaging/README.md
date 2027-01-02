@@ -66,8 +66,12 @@ are for the clocks of the service and of NATS. So whatever was used before is re
 - All three stop and come back: no message is lost, the buckets are empty, and tokens are given again after about 70 seconds.
 
 **Give each NATS server a small disk that outlives its restart** (`store_dir`), also when the buckets are in memory. NATS keeps there which
-servers belong together and which streams there are. When two of three came back with an empty disk, they sometimes never agreed again, and no
-bucket could be made until somebody mended NATS by hand.
+servers belong together and which streams there are. When two of three came back with an empty disk at once, 8 times of 12 they made a
+cluster of their own without the third, and no bucket could be written. With the disks kept, they agreed again 12 times of 12.
+
+- **How to see it:** `/healthz` of NATS says `ok` on all three. `/jsz` tells: `meta_cluster.cluster_size` is 2 on two servers and 3 on the third.
+- **How to mend it:** stop the third, the one that was never down, empty its `store_dir` and start it. It joins the other two within seconds,
+  and the service makes its buckets again. What other programs had in that NATS alone is lost. To restart it without emptying did not help.
 
 - `THREETEARS_MESSAGING_NATS_STORAGE` is `memory` or `file`, `THREETEARS_MESSAGING_NATS_REPLICAS` how many servers hold each. Both, and the
   limits, are for a bucket that is made. To change them later, delete its stream: a pod makes it again.
