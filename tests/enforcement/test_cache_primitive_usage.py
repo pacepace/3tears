@@ -130,6 +130,17 @@ _CONFIG = CacheEnforcementConfig(
         "group_members": "GroupMemberCollection",
         "roles": "RoleCollection",
         "role_assignments": "RoleAssignmentCollection",
+        # the messaging directory's tables (messaging v001) -- each backed by its
+        # :mod:`threetears.messaging.collections` Collection.
+        "message_customers": "MessageCustomersCollection",
+        "message_spaces": "MessageSpacesCollection",
+        "message_names": "MessageNamesCollection",
+        "message_inboxes": "MessageInboxesCollection",
+        "message_agents": "MessageAgentsCollection",
+        "message_agent_keys": "MessageAgentKeysCollection",
+        "message_person_keys": "MessagePersonKeysCollection",
+        "message_claims": "MessageClaimsCollection",
+        "message_conversations": "MessageConversationsCollection",
     },
     migration_table_allowlist=frozenset(
         {

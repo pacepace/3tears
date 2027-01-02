@@ -503,7 +503,8 @@ Claude Code loads as a [channel](https://code.claude.com/docs/en/channels-refere
 attributes. It answers the `initialize` handshake at 2025-11-25 or older and refuses the 2026-07-28 envelope
 (Claude Code's MCP client runtime does not register a channel at that revision), reconnects when the stream
 drops, and never logs the key. It confirms each delivery to the app once its client has it, and drops one the app
-sends again. In `.mcp.json`:
+sends again. A message from an inbox that comes again under a new `handover` number is passed on again: only the new
+number reads or answers it. In `.mcp.json`:
 
 ```json
 {"mcpServers": {"app-requests": {"command": "threetears-mcp",

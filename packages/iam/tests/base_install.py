@@ -27,8 +27,8 @@ REFUSED_ROOTS = (
 )
 
 #: every module the base install imports. Listed by name rather than discovered, so a new module
-#: is a deliberate addition to the promise; ``dpop``, ``stores.attempt_limiter`` (the ``core``
-#: extra) and ``saml`` (the ``saml`` extra) are out of it on purpose.
+#: is a deliberate addition to the promise; ``dpop``, ``stores.attempt_limiter``, ``trusted_issuers``
+#: (the ``core`` extra) and ``saml`` (the ``saml`` extra) are out of it on purpose.
 BASE_MODULES = (
     "threetears.iam",
     "threetears.iam.apikeys",

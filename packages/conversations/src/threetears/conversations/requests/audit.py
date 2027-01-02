@@ -3,7 +3,7 @@ the audit trail of requests.
 
 every state change of a request is one ``security.request.*`` event:
 ``created``, ``answered``, ``approved``, ``denied``, ``expired``, ``withdrawn``,
-``reopened``, ``closed``.
+``reopened``, ``closed``, ``stopped``, ``failed``, and for an inbox ``taken``.
 each carries the request's kind and whether yolo auto-approved it, so an
 auto-approval is as visible as an approval a person gave.
 
@@ -36,7 +36,10 @@ __all__ = [
     "EVENT_REQUEST_CREATED",
     "EVENT_REQUEST_DENIED",
     "EVENT_REQUEST_EXPIRED",
+    "EVENT_REQUEST_FAILED",
     "EVENT_REQUEST_REOPENED",
+    "EVENT_REQUEST_STOPPED",
+    "EVENT_REQUEST_TAKEN",
     "EVENT_REQUEST_WITHDRAWN",
 ]
 
@@ -63,6 +66,15 @@ EVENT_REQUEST_REOPENED: Final[str] = "security.request.reopened"
 
 #: a party closed a request: done with it.
 EVENT_REQUEST_CLOSED: Final[str] = "security.request.closed"
+
+#: somebody in charge ended a request, or what was still waiting of a message.
+EVENT_REQUEST_STOPPED: Final[str] = "security.request.stopped"
+
+#: an agent was handed an inbox's message.
+EVENT_REQUEST_TAKEN: Final[str] = "security.request.taken"
+
+#: a copy of a request can never be delivered.
+EVENT_REQUEST_FAILED: Final[str] = "security.request.failed"
 
 #: the hub broker's name for a recorded approval, emitted alongside for one release.
 _LEGACY_EVENT_APPROVAL_REQUESTED: Final[str] = "security.exploit.approval.requested"
@@ -191,6 +203,9 @@ def request_event(
             "request_id": str(request.request_id),
             "kind": request.kind.value,
             "status": request.status.value,
+            "asker": str(request.asker),
+            "asker_inbox": str(request.asker_inbox) if request.asker_inbox is not None else None,
+            "sent_to": [str(address) for address in request.to],
             "auto_approved": request.auto_approved,
             "yolo_by": str(request.yolo_by) if request.yolo_by is not None else None,
             "decision": decision,

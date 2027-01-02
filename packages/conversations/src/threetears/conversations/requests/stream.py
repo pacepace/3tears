@@ -17,7 +17,13 @@ server-sent event stream, and marks one read.
   again since. A delivery not confirmed in 30 seconds is sent again, so a caller drops one it already has, and
   confirms it. Any process may take the confirmation.
 - ``POST <mount>/read`` with ``{"request_id": "..."}`` marks that delivery read; for a stored notice, which
-  names the request it is about, that is its ``delivery_id``.
+  names the request it is about, that is its ``delivery_id``. With ``handover`` it is refused (409) once the delivery
+  was handed over again.
+- An event with an ``inbox`` came through one the caller works. Both calls then also give its ``to``, and the read its
+  ``handover``: the delivery may have gone back to the inbox, and to another agent, since.
+- **What a caller drops as a repeat.** An event with an ``inbox`` is a repeat when its ``delivery_id``, ``to`` and
+  ``handover`` are all ones it has: one with a new ``handover`` went back and came again, and only the new number reads
+  or answers it, so the caller takes it in place of the one it had. Any other event is a repeat by ``delivery_id``.
 
 ``authenticate`` is the app's own check of the caller's headers: it returns the tenant and the caller's
 address (``agent:<id>``), or ``None`` (401). The key never reaches this module's logs.
@@ -31,7 +37,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, Final
 from uuid import UUID
 
-from threetears.conversations.requests.model import Address
+from threetears.conversations.requests.model import Address, RequestRefused
 from threetears.observe import cancel_and_wait, get_logger
 
 if TYPE_CHECKING:
@@ -92,6 +98,23 @@ async def _body(receive: Callable[[], Awaitable[dict[str, Any]]]) -> bytes:
             return b"".join(chunks)
 
 
+def _whose(said: Mapping[str, Any], caller: Address) -> tuple[Address, Address | None]:
+    """
+    whose copy a caller speaks of: its own, or an inbox's that it took.
+
+    :param said: the body it sent
+    :ptype said: Mapping[str, Any]
+    :param caller: who it is
+    :ptype caller: Address
+    :return: the copy's address, and the caller when that is not the caller's own
+    :rtype: tuple[Address, Address | None]
+    :raises RequestRefused: ``bad_address`` when ``to`` is no address
+    """
+    named = said.get("to")
+    recipient = caller if named is None else Address.parse(str(named))
+    return recipient, None if recipient == caller else caller
+
+
 def stream_app(
     *,
     channel: StreamChannel,
@@ -131,29 +154,41 @@ def stream_app(
         method = scope.get("method", "GET")
         if method == "POST" and tail == "read":
             try:
-                request_id = UUID(str(json.loads(await _body(receive) or b"{}").get("request_id")))
-            except ValueError, AttributeError:
-                await _reply(send, 422, {"detail": 'the body is {"request_id": "<uuid>"}'})
+                said = json.loads(await _body(receive) or b"{}")
+                request_id, number = UUID(str(said.get("request_id"))), said.get("handover")
+                number = None if number is None else int(number)
+                recipient, by = _whose(said, address)
+                if by is not None and number is None:
+                    raise ValueError("a delivery taken from an inbox is read by its hand-over number")
+            except ValueError, AttributeError, TypeError, OverflowError, RequestRefused:
+                shape = '{"request_id": "<uuid>"}, and for one from an inbox its "to" and "handover"'
+                await _reply(send, 422, {"detail": f"the body is {shape}"})
                 return
-            row = await broker.mark_read(tenant, request_id, address)
-            await _reply(
-                send,
-                200 if row is not None else 404,
-                {"status": row.status.value} if row is not None else {"detail": "no delivery sent to you"},
-            )
+            row = await broker.mark_read(tenant, request_id, recipient, by=by, handover=number)
+            if by is not None:
+                channel.wake(address)  # it may be given the inbox's next
+            if row is not None:
+                await _reply(send, 200, {"status": row.status.value})
+            elif number is None:
+                await _reply(send, 404, {"detail": "no delivery sent to you"})
+            else:
+                await _reply(send, 409, {"detail": "not your hand-over, or not any more"})
             return
         if method == "POST" and tail == "received":
             try:
                 said = json.loads(await _body(receive) or b"{}")
                 delivery_id, handover = UUID(str(said.get("delivery_id"))), int(said.get("handover"))
-            except ValueError, AttributeError, TypeError, OverflowError:
+                recipient, by = _whose(said, address)
+            except ValueError, AttributeError, TypeError, OverflowError, RequestRefused:
                 await _reply(send, 422, {"detail": 'the body is {"delivery_id": "<uuid>", "handover": <number>}'})
                 return
-            row = await broker.confirm_delivery(tenant, delivery_id, address, handover=handover, channel=channel.name)
+            row = await broker.confirm_delivery(
+                tenant, delivery_id, recipient, handover=handover, channel=channel.name, by=by
+            )
             if row is None:
                 log.info(
                     "a confirmation named no hand-over now waiting for one",
-                    extra={"request_id": str(delivery_id), "recipient": str(address), "handover": handover},
+                    extra={"request_id": str(delivery_id), "recipient": str(recipient), "handover": handover},
                 )
             channel.wake(address)  # the next in its conversation may go
             await _reply(

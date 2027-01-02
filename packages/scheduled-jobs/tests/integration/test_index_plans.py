@@ -18,6 +18,7 @@ import pytest
 from threetears.core.collections.delete_cascade import read_delete_cascade
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
+from threetears.core.keyed import delete_before
 from threetears.core.testing.captured import CapturedL3
 from threetears.core.testing.plans import explain_statement, explain_write, on_yugabyte, plan_uses_index
 from threetears.scheduled_jobs.collections import JobFireCollection, ScheduledJobCollection
@@ -216,6 +217,22 @@ async def test_job_fires_job_time(conn: asyncpg.Connection) -> None:
     cascade = await explain_statement(conn, sql, *args)
     assert plan_uses_index(cascade, "idx_job_fires_job_time_key"), cascade.plan
     assert cascade.rows_scanned <= 2004, cascade
+    # one job's old fires taken away a page at a time, as a job that runs thousands of times a day takes away its own
+    old = CapturedL3()
+    await delete_before(
+        "job_fires",
+        collection=None,
+        conn=old,
+        key=("partition_key", "fire_id"),
+        column="actual_fired_at",
+        before=datetime.now(UTC) - timedelta(days=1),
+        by={"job_id": job["job_id"]},
+        page=100,
+        most_pages=1,
+    )
+    (sql, args), *_ = old.asked
+    plan = await explain_write(conn, sql, *args)
+    assert plan_uses_index(plan, "idx_job_fires_job_time_key"), plan.plan
 
 
 async def test_job_fires_dispatching(conn: asyncpg.Connection) -> None:

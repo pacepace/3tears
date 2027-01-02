@@ -99,19 +99,34 @@ already hold at the scope the grant reaches.
 - `enforce_within_held_permissions(permissions, held)` raises
   `PermissionEscalation` with the trail of what the caller does hold. A
   customer-authored role may not carry the `"*"` bucket.
-- No rule ships for who may write a `SUBTREE` or an `ALL` grant. The host
-  decides. `NamespaceCollection.list_ids_under_name` lists what a root
-  reaches today; it cannot list what will be created under it.
+- `resolve_held_beneath(node=, ...)` answers what a person holds on one
+  namespace and everything beneath it, what is made there later included:
+  the reach of a `SUBTREE` grant. Only a grant of theirs that reaches as far
+  counts. A grant on the node's own row does not, nor one on each namespace
+  that is there today.
+- No rule ships for who may write an `ALL` grant, nor for who besides a
+  holder may write a `SUBTREE` one. The host decides.
 
 The check takes no part in evaluation.
 
 **A grant outlives its author.** `granted_by` is a column for who wrote an
-assignment (`ensure_group_role_assignment` leaves it null; a host that
-wants it sets it), `date_granted` records when, and `managed_by` records
+assignment (`ensure_group_role_assignment` leaves it null; `grant_within`
+takes it), `date_granted` records when, and `managed_by` records
 what maintains it (`manual` by default). None of them is read by the
 evaluator, and none links a grant to the grant it was handed down from.
 Removing or narrowing the admin who wrote a grant changes nothing they
-granted.
+granted. `RoleAssignmentCollection.list_granted_by` lists a person's grants,
+for whoever removes that person to keep or take back.
+
+**A grant in a transaction of yours.** `RoleAssignmentCollection.grant_within`
+and `revoke_within` give and take back a grant on one namespace, or on it and
+everything beneath it, on the connection of a `CallerTransaction`, so a
+command that makes a group, its members and its grants leaves all of them or
+none. They write; the caller checks first. Evict the shared cache
+(`evict_after_rbac_write`) after the transaction commits.
+
+**A built-in role of your application's own.** `ensure_platform_role` ensures
+one by name, safe for several processes starting at once.
 
 **Deletes follow the rows.** Deleting a group takes the memberships in it
 and its assignments; its own membership in a parent group is a separate

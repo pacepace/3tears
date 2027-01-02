@@ -1,0 +1,124 @@
+# The messaging service on Kubernetes: an example to copy. What is yours to fill in says FILL IN. Nothing here asks for a
+# certain ingress controller, certificate issuer, storage class or registry. README.md beside it says what it needs, what it
+# keeps in NATS, and how to run it without Kubernetes.
+#
+# 1. The Secret, never committed. database-url is a postgresql:// address, of PostgreSQL or YugabyteDB; token-secret is 32
+#    random characters or more, used for nothing else:
+#      kubectl create secret generic messaging --from-file=database-url --from-file=token-secret
+# 2. Apply this file. A pod waits for its own migrate step, so there is no order to keep, now or on an upgrade: pods of the
+#    version before go on working meanwhile.
+# 3. Once, a customer and its first administrator, each with a new UUID:
+#      kubectl exec deploy/messaging -c messaging -- python -m threetears.messaging add-customer <customer id> --administrator <person's id>=<name>
+# 4. A code for the administrator's own machine. It is printed once and works once, for 15 minutes:
+#      kubectl exec deploy/messaging -c messaging -- python -m threetears.messaging person-code <name>
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: messaging
+data:
+  # FILL IN: your NATS, one address or several with commas between
+  THREETEARS_NATS_URL: nats://nats:4222
+  # FILL IN when NATS asks for a login, one of these. A credentials file is one more file of the Secret:
+  #   THREETEARS_NATS_CREDENTIALS: /var/run/secrets/3tears/messaging/nats.creds
+  # A user with a password, or a token, are THREETEARS_NATS_USER, THREETEARS_NATS_PASSWORD and THREETEARS_NATS_TOKEN: give
+  # the last two to both containers by `env` with a secretKeyRef, not here.
+  # this deployment's alone: no other program uses it
+  THREETEARS_NATS_SUBJECT_NAMESPACE: messaging
+  # FILL IN: the address people and agents call
+  THREETEARS_MESSAGING_PUBLIC_URL: https://messages.example
+  # files of the Secret, mounted where k8s:// references are read from
+  THREETEARS_MESSAGING_DATABASE_REF: k8s://messaging/database-url
+  THREETEARS_MESSAGING_TOKEN_SECRET_REF: k8s://messaging/token-secret
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: messaging
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: messaging}}
+  strategy: {rollingUpdate: {maxUnavailable: 0, maxSurge: 1}}
+  template:
+    metadata: {labels: {app: messaging}}
+    spec:
+      automountServiceAccountToken: false
+      # a pod that may have missed a right taken away, as when NATS lost what it held, ends with 75 to be started again
+      restartPolicy: Always
+      # a pod closes its streams at once and is gone within seconds
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        # the image's own user, by number: a name cannot be checked not to be root
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: {matchLabels: {app: messaging}}
+      initContainers:
+        # makes the tables, or brings them up to date. Two at once take turns
+        - name: migrate
+          image: threetears-messaging:latest  # FILL IN: where your nodes get it, and a fixed version
+          args: ["python", "-m", "threetears.messaging", "migrate"]
+          envFrom: [{configMapRef: {name: messaging}}]
+          volumeMounts:
+            - {name: secrets, mountPath: /var/run/secrets/3tears/messaging, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+          resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: "1", memory: 512Mi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+      containers:
+        - name: messaging
+          image: threetears-messaging:latest  # FILL IN: where your nodes get it, and a fixed version
+          envFrom: [{configMapRef: {name: messaging}}]
+          ports: [{name: http, containerPort: 8080}]
+          volumeMounts:
+            - {name: secrets, mountPath: /var/run/secrets/3tears/messaging, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+          startupProbe: {httpGet: {path: /healthz/live, port: http}, periodSeconds: 2, failureThreshold: 60}
+          livenessProbe: {httpGet: {path: /healthz/live, port: http}, periodSeconds: 10, timeoutSeconds: 5}
+          readinessProbe: {httpGet: {path: /healthz/ready, port: http}, periodSeconds: 5, timeoutSeconds: 5}
+          # README.md has what these come from
+          resources: {requests: {cpu: 250m, memory: 320Mi}, limits: {cpu: "1", memory: 512Mi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+      volumes:
+        - {name: secrets, secret: {secretName: messaging, defaultMode: 0440}}
+        - {name: tmp, emptyDir: {}}
+---
+# a node that is emptied takes one pod at a time
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: messaging
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: messaging}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: messaging
+spec:
+  selector: {app: messaging}
+  ports: [{name: http, port: 80, targetPort: http}]
+---
+# What ends TLS, in whatever way your cluster has: leave this out when it is not an Ingress. An agent's stream is one answer
+# that never ends, with a sign of life every 15 seconds. So whatever is in front sends it on as it comes, without holding it
+# back, and cuts a silent connection after 30 seconds or more. HTTP/2 towards callers is fine.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: messaging
+spec:
+  # ingressClassName: FILL IN, unless your cluster has a default
+  # FILL IN: the host twice, and the Secret with its certificate
+  tls: [{hosts: [messages.example], secretName: messages-example-tls}]
+  rules:
+    - host: messages.example
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: messaging, port: {name: http}}}

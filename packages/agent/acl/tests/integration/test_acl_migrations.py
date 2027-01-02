@@ -97,7 +97,7 @@ async def acl_pool(db_container: str, group_names_unique: bool) -> AsyncIterator
         await conn.execute(f'SET search_path TO "{schema}"')
         # acl v001-v012 and agent-tools platform v001-v004; v007 creates the moves table namespaces' moveable row_scope
         # needs, so the run's end passes refuse_moveable_without_moves with nothing created beside the chain
-        assert await _runner(group_names_unique).apply_for_platform_schema(_Store(conn)) == 16
+        assert await _runner(group_names_unique).apply_for_platform_schema(_Store(conn)) == 17
     finally:
         await conn.close()
     pool: asyncpg.Pool = await asyncpg.create_pool(

@@ -1188,13 +1188,15 @@ def _read_ports(ports_dir: Path) -> dict[str, list[str]] | None:
 
 
 @contextlib.contextmanager
-def _nats_process(config: str | None, image: str) -> Iterator[RunningNats]:
+def _nats_process(config: str | None, image: str, keep: Path | None) -> Iterator[RunningNats]:
     """a nats-server as a child process, standing in for ``image``; yields it.
 
     :param config: the server configuration, or None for the defaults
     :ptype config: str | None
     :param image: the image the test asked for, which names the version
     :ptype image: str
+    :param keep: where its JetStream store is, when a later start is to find it again
+    :ptype keep: Path | None
     :yield: the running server
     :rtype: Iterator[RunningNats]
     """
@@ -1206,7 +1208,7 @@ def _nats_process(config: str | None, image: str) -> Iterator[RunningNats]:
         argv = [str(server), "-a", "127.0.0.1", "-p", "-1", "-m", "-1", "--ports_file_dir", str(ports_dir)]
         argv += ["-P", str(directory / "nats.pid")]
         if config is not None:
-            store = directory / "jetstream"
+            store = keep or directory / "jetstream"
             config, named_a_store = _own_store(config, store)
             if not named_a_store and any(re.match(r"\s*jetstream\b", _code_of(line)) for line in config.splitlines()):
                 # the server's own store, never the shared default /tmp/nats/jetstream
@@ -1266,7 +1268,9 @@ def _nats_container(config: str | None, image: str) -> Iterator[RunningNats]:
         yield RunningNats(uri=nats_server_uri(container), cluster_url=None, _lame_duck=lame_duck)
 
 
-def running_nats(config: str | None, *, image: str) -> contextlib.AbstractContextManager[RunningNats]:
+def running_nats(
+    config: str | None, *, image: str, keep: Path | None = None
+) -> contextlib.AbstractContextManager[RunningNats]:
     """a nats-server for the block: a child process in process mode, else a testcontainer of ``image``.
 
     In process mode the configuration's own ``port`` and ``http`` give way to free ports, so a
@@ -1276,11 +1280,17 @@ def running_nats(config: str | None, *, image: str) -> contextlib.AbstractContex
     :ptype config: str | None
     :param image: the ``nats:<version>-alpine`` image the server stands for
     :ptype image: str
+    :param keep: a directory for its JetStream store that outlives the block, so that a later start with it is the same
+        server started again; process mode alone. ``None`` gives it a store of its own, which goes with it
+    :ptype keep: Path | None
     :return: a context manager yielding the running server
     :rtype: contextlib.AbstractContextManager[RunningNats]
+    :raises ValueError: for a store to keep outside process mode
     """
     if _services_mode() == _PROCESS:
-        return _OffTheLoop(_nats_process(config, image))
+        return _OffTheLoop(_nats_process(config, image, keep))
+    if keep is not None:
+        raise ValueError("a NATS server's store is kept only in process mode: no directory is mounted in a container")
     return _OffTheLoop(_nats_container(config, image))
 
 

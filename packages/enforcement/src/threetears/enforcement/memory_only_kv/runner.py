@@ -55,7 +55,7 @@ def run_memory_only_kv_enforcement(config: MemoryOnlyKvConfig) -> None:
 
     violations = [
         f"{call.path.relative_to(config.repo_root).as_posix()}:{call.lineno} declares a NATS store "
-        f"with storage='file' or fewer than {MIN_REPLICAS} replicas via {call.callee}"
+        f"with storage='file', a storage that is no literal, or fewer than {MIN_REPLICAS} replicas via {call.callee}"
         for call in scan_for_file_backed_kv(paths)
     ]
     if violations:

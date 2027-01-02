@@ -64,8 +64,8 @@ Everything else follows from that:
   reasons only -- never token strings, key material, or credentials -- so they
   are safe to log at a verification boundary.
 - **Builds on core, does not fork it.** `jwk_thumbprint`, the proof-freshness rules,
-  `ReplayGuard`, `WindowedCounter` and `seal`/`open_secret` already exist in
-  `threetears.core`, and the three modules that need them (`dpop`,
+  `ReplayGuard`, `RefreshGate`, `WindowedCounter` and `seal`/`open_secret` already exist in
+  `threetears.core`, and the modules that need them (`dpop`, `trusted_issuers`,
   `stores.attempt_limiter`, TOTP sealing) use core's own, behind the `core` extra.
   The sensitive-action taxonomy (`ImpersonationCategory`) comes from
   `3tears-interfaces`, the dependency-free package agent-acl reads too.
@@ -119,7 +119,12 @@ from threetears.iam.stores.nats_kv import state_store, ticket_store
 - **Sessions** (`.tokens`, `.rotation`) -- `SessionClaims`, `mint_session_token`,
   `verify_session_token` over EdDSA or HS256, `mint_token_pair`, `TokenPair`,
   `sole_audience`, and `rotate_refresh_token` with reuse detection.
-- **Proof of possession** (`.dpop`, extra: `core`) -- `validate_dpop_proof` (RFC 9449, ES256/P-256).
+- **Tokens from other issuers** (`.trusted_issuers`, extra: `core`) -- `TrustedIssuers` verifies an EdDSA session
+  token from a list of `TrustedIssuer`s, each tied to the customers it may speak for: a good token for any other
+  customer is refused. Keys are fetched over HTTPS without following a redirect, kept, and fetched again when a token
+  names one that is not held, at most once in five seconds an issuer. `IssuerKeysUnavailableError` means try again.
+- **Proof of possession** (`.dpop`, extra: `core`) -- `validate_dpop_proof` (RFC 9449, ES256/P-256). It answers the
+  key's thumbprint and its public half.
 - **Second factors** (`.totp`, `.webauthn`) -- TOTP enrolment and verification, backup codes, and
   (extra: `webauthn`) passkey registration/assertion helpers.
 - **Anti-automation** (`.stores`, `.clientip`) -- the `AttemptLimiter` Protocol and its
@@ -145,14 +150,14 @@ from threetears.iam.stores.nats_kv import state_store, ticket_store
 
 ```bash
 pip install 3tears-iam             # sign-in, OIDC, sessions, TOTP, client IPs, the store Protocols
-pip install '3tears-iam[core]'      # adds dpop, CollectionAttemptLimiter and TOTP seed sealing
+pip install '3tears-iam[core]'      # adds dpop, trusted_issuers, CollectionAttemptLimiter and TOTP seed sealing
 pip install '3tears-iam[nats]'      # adds the NATS client the stores.nats_kv stores run over
 pip install '3tears-iam[saml]'      # adds pysaml2; needs the xmlsec1 system binary
 pip install '3tears-iam[webauthn]'  # adds passkey support
 ```
 
-The base install brings no core, NATS client, agent layer or Postgres driver. Three
-modules build on core and need the `core` extra: `dpop`, `stores.attempt_limiter`
+The base install brings no core, NATS client, agent layer or Postgres driver. Four
+modules build on core and need the `core` extra: `dpop`, `trusted_issuers`, `stores.attempt_limiter`
 (`CollectionAttemptLimiter`) and TOTP's `seal_seed`/`unseal_seed` (and
 `totp.DecryptionError`). Without it they raise an `ImportError` naming
 `3tears-iam[core]`. The rest of `totp` -- seed generation, verification and backup

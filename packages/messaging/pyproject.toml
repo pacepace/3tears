@@ -1,0 +1,87 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "3tears-messaging"
+version = "0.102.0"
+description = "Agent messaging: who has which inbox, who works it, who may contact it, and sending and answering by those rules"
+readme = "README.md"
+requires-python = ">=3.14"
+authors = [{name = "pace"}]
+license = "MIT"
+license-files = ["LICENSE"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries",
+    "Typing :: Typed",
+]
+dependencies = [
+    "3tears>=0.102.0,<0.103.0",
+    "3tears-agent-acl>=0.102.0,<0.103.0",
+    "3tears-agent-audit>=0.102.0,<0.103.0",
+    "3tears-conversations>=0.102.0,<0.103.0",
+    # an agent's one-time code, the proof of its key and the token it gets for it. [core] is the proof
+    "3tears-iam[core]>=0.102.0,<0.103.0",
+    "3tears-observe>=0.102.0,<0.103.0",
+    # what runs the upkeep on one pod at a time
+    "3tears-scheduled-jobs>=0.102.0,<0.103.0",
+    # its errors: the loser of two commands making one row at once runs again, and rights that cannot be read are not a no
+    "asyncpg",
+]
+
+[project.optional-dependencies]
+# the service (python -m threetears.messaging): HTTP, NATS and the rest of what one process needs. A library that only
+# uses the directory or the messenger takes none of it
+service = [
+    "3tears-agent-acl[follow]>=0.102.0,<0.103.0",
+    # the access tables' namespaces carry columns its migrations add
+    "3tears-agent-tools>=0.102.0,<0.103.0",
+    "3tears-epoch>=0.102.0,<0.103.0",
+    "3tears-interfaces>=0.102.0,<0.103.0",
+    "3tears-nats[client]>=0.102.0,<0.103.0",
+    # the id each call is found by in the log
+    "3tears-observe[asgi]>=0.102.0,<0.103.0",
+    "httpx>=0.27",
+    "pydantic>=2.0",
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+]
+
+# the modules defining this package's collection classes, imported at process start by
+# threetears.core.collections.manifest.load_declared_collections(), so every registry lookup knows their tables
+[project.entry-points."threetears.collections"]
+"threetears.messaging.collections" = "threetears.messaging.collections"
+
+[project.urls]
+Repository = "https://github.com/pacepace/3tears"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/threetears"]
+
+[tool.uv.sources]
+3tears = { workspace = true }
+3tears-agent-acl = { workspace = true }
+3tears-agent-audit = { workspace = true }
+3tears-agent-tools = { workspace = true }
+3tears-conversations = { workspace = true }
+3tears-epoch = { workspace = true }
+3tears-iam = { workspace = true }
+3tears-interfaces = { workspace = true }
+3tears-nats = { workspace = true }
+3tears-observe = { workspace = true }
+3tears-scheduled-jobs = { workspace = true }
+
+[tool.mypy]
+strict = true
+mypy_path = "src"
+packages = ["threetears.messaging"]
+explicit_package_bases = true
+ignore_missing_imports = true
+
+# no [tool.pytest.ini_options] block: a per-package block would drop the workspace's pytest configuration
+# (tests/enforcement/test_one_pytest_config.py).

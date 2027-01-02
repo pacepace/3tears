@@ -154,6 +154,33 @@ class TestReopen:
         kept = await store.answers(_CUSTOMER, request.request_id)
         assert [(item.revision, item.value) for item in kept] == [(0, "3 and 7"), (1, "only 7")]
 
+    async def test_a_revision_that_cannot_be_taken_leaves_the_answer(self) -> None:
+        """words that read as neither yes nor no, and a value that does not fit: the old answer stands."""
+        store = MemoryRequestStore()
+        broker, _, _ = _broker(store)
+        request = await broker.record(_question(answer_shape=AnswerShape(type=AnswerShapeType.YES_NO)))
+        await broker.answer(_CUSTOMER, request.request_id, _person(_ALICE), value=True)
+        settled = await store.get(_CUSTOMER, request.request_id)
+        unsure = await broker.revise(_CUSTOMER, request.request_id, _person(_ALICE), text="hmm")
+        assert unsure.ambiguous and unsure.settled
+        with pytest.raises(RequestRefused) as caught:
+            await broker.revise(_CUSTOMER, request.request_id, _person(_ALICE), value="maybe")
+        assert caught.value.code == "answer_does_not_fit"
+        assert await store.get(_CUSTOMER, request.request_id) == settled
+
+    async def test_a_revision_after_the_deadline_leaves_the_answer(self) -> None:
+        """answered in time: a late revision is refused, and the question is not reopened only to expire."""
+        store = MemoryRequestStore()
+        broker, _, clock = _broker(store)
+        request = await broker.record(_question(expires_at=clock.now + timedelta(minutes=1)))
+        await broker.answer(_CUSTOMER, request.request_id, _person(_ALICE), value="3 and 7")
+        settled = await store.get(_CUSTOMER, request.request_id)
+        clock.now += timedelta(minutes=2)
+        with pytest.raises(RequestRefused) as caught:
+            await broker.revise(_CUSTOMER, request.request_id, _person(_ALICE), value="only 7")
+        assert caught.value.code == "not_pending"
+        assert await store.get(_CUSTOMER, request.request_id) == settled
+
     async def test_an_answer_to_a_settled_question_is_refused_without_a_reopen(self) -> None:
         broker, _, _ = _broker()
         request = await broker.record(_question())

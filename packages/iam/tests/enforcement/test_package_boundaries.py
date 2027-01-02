@@ -26,9 +26,9 @@ _PACKAGE_ROOT = Path(__file__).resolve().parents[2] / "src" / "threetears" / "ia
 
 
 #: the modules that import ``threetears.core`` at module level, behind the guard that names the
-#: ``core`` extra. ``dpop`` and ``stores.attempt_limiter`` need core to import at all; ``totp``
-#: imports only its sealing there, and the rest of it runs on the base install.
-_CORE_EXTRA_MODULES = frozenset({"dpop.py", "stores/attempt_limiter.py", "totp.py"})
+#: ``core`` extra. ``dpop``, ``stores.attempt_limiter`` and ``trusted_issuers`` need core to import at
+#: all; ``totp`` imports only its sealing there, and the rest of it runs on the base install.
+_CORE_EXTRA_MODULES = frozenset({"dpop.py", "stores/attempt_limiter.py", "totp.py", "trusted_issuers.py"})
 
 
 def _modules() -> list[Path]:

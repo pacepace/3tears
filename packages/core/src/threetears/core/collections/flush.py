@@ -810,6 +810,12 @@ def _orders_after(pending: dict[str, Any], incoming: dict[str, Any]) -> bool:
     """
     pending_order = l2_order_of(pending)
     incoming_order = l2_order_of(incoming)
+    if pending_order is not None and incoming_order is not None and pending_order.epoch == incoming_order.epoch:
+        # both swaps were made here, so the later carries the later time. With a lower revision the bucket was
+        # emptied between them and kept its creation time, as when a whole NATS cluster restarts
+        made, then = pending.get("date_updated"), incoming.get("date_updated")
+        if isinstance(made, datetime) and isinstance(then, datetime) and made < then:
+            return False
     return pending_order is not None and incoming_order is not None and pending_order > incoming_order
 
 

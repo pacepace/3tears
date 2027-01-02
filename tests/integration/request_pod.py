@@ -3,7 +3,9 @@ one pod of an app on conversation requests, run as its own process by ``test_req
 
 it holds nothing the other pod can see but the database and NATS: a registry with its invalidation listener, the
 request collections, a broker, a sender and the stream's HTTP door, served by uvicorn. ``POST /say`` records a
-message and ``POST /ask`` a question; ``POST /answer`` answers one and ``POST /look`` reads one. it prints ``ready <port>`` once it serves.
+message and ``POST /ask`` a question; ``POST /answer`` answers one and ``POST /look`` reads one. ``POST /gone`` tells
+it whether an agent's session is over, ``POST /works`` who works an inbox now, ``POST /give_back`` has an inbox's messages
+returned to it, and ``POST /reopen_claims`` the claims of a pod that died. it prints ``ready <port>`` once it serves.
 """
 
 from __future__ import annotations
@@ -12,7 +14,7 @@ import asyncio
 import json
 import socket
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from typing import Any
 from uuid import UUID
@@ -24,8 +26,10 @@ from threetears.conversations.requests import (
     Address,
     Answerer,
     CollectionRequestStore,
+    ConversationRequest,
     ConversationRequestsCollection,
     DeliverySender,
+    Inboxes,
     NewRequest,
     RequestAnswersCollection,
     RequestBroker,
@@ -54,11 +58,46 @@ class _Everyone:
         return False
 
 
+class _Works(Inboxes):
+    """who works which inbox, as the pod was started with, and which agents it was told are gone."""
+
+    def __init__(self, works: Mapping[str, Sequence[str]]) -> None:
+        self._works = {
+            Address.parse(name): tuple(Address.parse(agent) for agent in agents) for name, agents in works.items()
+        }
+        self.gone: frozenset[Address] = frozenset()
+
+    def now_works(self, inbox: Address, agents: Sequence[Address]) -> None:
+        self._works = {**self._works, inbox: tuple(agents)}
+
+    def names_inbox(self, address: Address) -> bool:
+        return address in self._works
+
+    async def worked_by(self, customer_id: UUID, agent: Address) -> Sequence[Address]:
+        return [name for name, agents in self._works.items() if agent in agents]
+
+    async def may_work(self, customer_id: UUID, inbox: Address, agent: Address) -> bool:
+        return agent in self._works.get(inbox, ())
+
+    async def agents_of(self, customer_id: UUID, inbox: Address) -> Sequence[Address]:
+        return self._works.get(inbox, ())
+
+    async def may_send(self, request: ConversationRequest, inbox: Address) -> bool:
+        return True
+
+    async def holds_back(self, request: ConversationRequest, reader: Address) -> str | None:
+        return None
+
+    async def is_gone(self, customer_id: UUID, agent: Address) -> bool:
+        return agent in self.gone
+
+
 async def serve(config: Mapping[str, Any]) -> None:
     """run the pod until it is killed.
 
     :param config: ``name``, ``database``, ``schema``, ``nats``, ``namespace``, ``customer``, ``look_every``,
-        ``confirm_within``
+        ``confirm_within``, ``works`` (the agents of each inbox) and ``inbox_unread`` (of
+        questions, and of plain messages)
     :ptype config: Mapping[str, Any]
     :return: nothing
     :rtype: None
@@ -82,11 +121,13 @@ async def serve(config: Mapping[str, Any]) -> None:
         answers=RequestAnswersCollection(registry, core, pool, nats_client=nats),
         deliveries=RequestDeliveriesCollection(registry, core, pool, nats_client=nats),
     )
+    inboxes = _Works(config["works"])
     broker = RequestBroker(
         store=store,
         resolver=_Everyone(),
         verifier=SessionVerifier(),
         stores_notices_for=lambda asker: asker.is_agent,
+        inboxes=inboxes,
     )
     stream = StreamChannel(heartbeat=5, look_every=config["look_every"])
     sender = DeliverySender(
@@ -95,6 +136,8 @@ async def serve(config: Mapping[str, Any]) -> None:
         routes={"agent": stream},
         worker=config["name"],
         confirm_within=timedelta(seconds=config["confirm_within"]),
+        inbox_unread=config["inbox_unread"],
+        inbox_unread_messages=config["inbox_unread"],
     )
     broker.add_listener(sender)
     await registry.start_invalidation_listener(nats)
@@ -108,8 +151,21 @@ async def serve(config: Mapping[str, Any]) -> None:
     async def control(path: str, said: dict[str, Any]) -> str:
         if path == "/answer":
             answerer = Answerer(address=Address.parse(said["by"]), proved_by="session")
-            await broker.answer(customer, UUID(said["request_id"]), answerer, text=said["text"])
+            await broker.answer(
+                customer, UUID(said["request_id"]), answerer, text=said["text"], handover=said.get("handover")
+            )
             return str(said["request_id"])
+        if path == "/gone":
+            agent = {Address.parse(said["agent"])}
+            inboxes.gone = inboxes.gone | agent if said.get("gone", True) else inboxes.gone - agent
+            return ""
+        if path == "/works":
+            inboxes.now_works(Address.parse(said["inbox"]), [Address.parse(agent) for agent in said["agents"]])
+            return ""
+        if path == "/give_back":
+            return str(len(await broker.give_back(customer, Address.parse(said["inbox"]))))
+        if path == "/reopen_claims":
+            return str(len(await broker.reopen_claims_of([said["worker"]])))
         if path == "/look":
             found = await store.get(customer, UUID(said["request_id"]))
             return found.status.value if found is not None else ""

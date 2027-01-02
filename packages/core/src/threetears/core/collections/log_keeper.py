@@ -850,6 +850,10 @@ class LogKeeper:
         if self._keeps_log:
             # the newest mark is the one just written, or (not marked this pass, so not adopted) the one read above
             mark_at = read_at if result.marked or newest is None else newest.at
+            if not state.tells_its_loss:
+                # a log declared before logs were labelled with their first record: declaring it again labels it, and
+                # changes nothing else of an open one. Unlabelled, one that is back empty would not be known for lost
+                await self._log.start_log(anchor_s_min=restore_floor(int(read_at.timestamp() * 1000)))
             result.anchor = await self._keep_anchored(state, restore_floor(int(mark_at.timestamp() * 1000)))
             await self._raise_bound(state)
         now = time.monotonic()

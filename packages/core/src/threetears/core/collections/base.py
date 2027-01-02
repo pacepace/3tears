@@ -426,6 +426,9 @@ SLOW_NON_FINITE_NUMERIC_L3_READ: Final = "base.non_finite_numeric_l3_read"
 #: incrementing one counter. Matches the value the coordination primitives used.
 _CAS_RETRY_BACKOFF_SECONDS: Final = 0.02
 
+#: how often a swap is written over the order of before L2 was emptied, when other swaps of its row keep landing first.
+_EARLIER_LIFE_ATTEMPTS: Final = 8
+
 #: compare-and-swap rounds an L2-first save takes on its key before it reports the key contended.
 _L2_FIRST_SWAP_ROUNDS: Final = 30
 
@@ -625,6 +628,26 @@ class NoL2:
 #: For tables nothing reads by key through a collection on another replica (a loader's layer
 #: tables, a pod's report tables), where a KV copy of every row would cost a write and never be read.
 NO_L2: Final = NoL2()
+
+
+def _same_change(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
+    """whether two copies of a row are of one change: the same ``date_updated``, however each tier spells it.
+
+    :param one: a copy
+    :ptype one: Mapping[str, Any]
+    :param other: another
+    :ptype other: Mapping[str, Any]
+    :return: ``False`` too when either has no such time
+    :rtype: bool
+    """
+    times = []
+    for row in (one, other):
+        at = row.get("date_updated")
+        at = datetime.fromisoformat(at) if isinstance(at, str) else at
+        if not isinstance(at, datetime):
+            return False
+        times.append(at if at.tzinfo is not None else at.replace(tzinfo=UTC))
+    return times[0] == times[1]
 
 
 class BaseCollection(ABC, Generic[EntityT]):
@@ -5989,6 +6012,8 @@ class BaseCollection(ABC, Generic[EntityT]):
         with self._naming_changed([self.changed_row(key if len(key) > 1 else key[0], data, l2_key_current=True)]):
             if self.persists_l2_order and l2_order_of(data) is not None:
                 rows = await self.save_ordered_to_store(data, conn=conn)
+                if rows == 0:
+                    rows = await self._persist_over_an_earlier_life(key if len(key) > 1 else key[0], data, conn=conn)
             else:
                 rows = await self.save_to_store(data, conn=conn)
         return rows
@@ -6978,10 +7003,80 @@ class BaseCollection(ABC, Generic[EntityT]):
             return _NO_BUMP
         with self._naming_changed(changed):
             stored = await self.save_ordered_to_store(new_row)
+            if stored == 0:
+                stored = await self._persist_over_an_earlier_life(entity_id, new_row)
         if stored == 0:
             await self._confirm_superseded(entity_id, new_row)
             return _NO_BUMP
         return await self._bump_after_commit(changed)
+
+    async def _persist_over_an_earlier_life(self, entity_id: Any, new_row: dict[str, Any], *, conn: Any = None) -> int:
+        """persist a won swap that L3 refused, when the order that refused it is from before L2 was emptied.
+
+        WHY: when every server of a NATS cluster restarts, a memory bucket is back empty under the creation time it
+        had, so its revisions start again below those L3 holds under the same epoch. Each swap was then refused as
+        superseded and reported as done, and the next loss of L2 brought the old row back.
+
+        What tells the two apart is L2: a swap it still holds was superseded by nobody. It is this swap when the
+        revision and the time of the change both match, since revisions repeat after a restart. Such a row is stored one
+        revision above the order in its way, the least that lands. So of two swaps doing this at once the later one
+        stays: the earlier is refused again, and finds L2 holding the later. L3 is read before L2 for the same
+        reason. Until the bucket's revisions pass the stored one, each swap of such a row costs these reads again.
+
+        :param entity_id: pk value (single-pk) or tuple of pk values in declared order
+        :ptype entity_id: Any
+        :param new_row: the refused row, carrying its order; given the one it is stored under
+        :ptype new_row: dict[str, Any]
+        :param conn: the transaction handle the write joins
+        :ptype conn: Any
+        :return: rows affected; 0 when a later swap did supersede it
+        :rtype: int
+        :raises KvError: when L2 cannot say, so that the write is not called done
+        :raises CorruptCacheEntry: when what L2 holds under the key cannot be read, for the same reason
+        :raises ConcurrentModificationError: when other swaps of the row kept getting in the way
+        """
+        ours, kv = l2_order_of(new_row), await self._ensure_kv()
+        if ours is None or kv is None:
+            return 0
+        key = self._l2_access_key(entity_id)
+        # the base's own answers None for every row, which here would read as superseded and lose the swap
+        reads_in_transaction = (
+            type(self).fetch_from_store_in_transaction is not BaseCollection.fetch_from_store_in_transaction
+        )
+        for _ in range(_EARLIER_LIFE_ATTEMPTS):
+            if conn is not None and reads_in_transaction:
+                # what stands in the way may be this transaction's own, which no other connection sees
+                stored = await self.fetch_from_store_in_transaction(entity_id, conn=conn)
+            else:
+                stored = await self.fetch_from_store(entity_id)
+            theirs = None if stored is None else l2_order_of(stored)
+            if stored is None or theirs is None or theirs < ours or theirs.epoch != ours.epoch:
+                return 0
+            if theirs == ours and _same_change(stored, new_row):
+                # a write sent again after it had landed
+                return 0
+            entry = await kv.get_entry(key=key)
+            if entry is None or entry[1] != ours.revision:
+                return 0
+            held = await self._decoded_l2_value(entry[0])
+            if isinstance(held, _AbsentMarker) or not _same_change(held, new_row):
+                return 0
+            new_row.update(with_l2_order(new_row, L2Order(theirs.epoch, theirs.revision + 1)))
+            rows = await self.save_ordered_to_store(new_row, conn=conn)
+            if rows != 0:
+                log.info(
+                    "L2 was emptied and kept its creation time; a swap is stored above the order of before",
+                    extra={
+                        "extra_data": {
+                            "entity_id": str(entity_id),  # convert at border: log extra_data field
+                            "table": self.table_name,
+                            "won": str(ours),
+                            "stored": str(theirs),
+                        }
+                    },
+                )
+                return rows
+        raise ConcurrentModificationError(self.table_name, entity_id, ours.epoch)
 
     async def _confirm_superseded(self, entity_id: Any, new_row: dict[str, Any]) -> None:
         """confirm that an ordered persist which wrote nothing was refused for a newer stored order.

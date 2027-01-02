@@ -25,6 +25,7 @@ from threetears.agent.acl import (
     PLATFORM_BUILTIN_TOOL_USER_ROLE_NAME,
     PLATFORM_BUILTIN_TOOL_USER_ROLE_PERMISSIONS,
     ensure_platform_builtin_tool_user_role,
+    ensure_platform_role,
 )
 
 
@@ -130,3 +131,30 @@ class TestEnsurePlatformBuiltinToolUserRole:
         result = await ensure_platform_builtin_tool_user_role(coll)
         assert result == canonical_id
         assert isinstance(result, UUID)
+
+
+class TestEnsurePlatformRole:
+    """a role of an application's own, ensured the same way."""
+
+    @pytest.mark.asyncio
+    async def test_a_lost_race_answers_the_winner_and_announces_it(self) -> None:
+        """the insert the unique name absorbs answers the row that holds the name."""
+        winner = uuid7()
+        pool = AsyncMock()
+        pool.fetch.side_effect = [[], [{"role_id": winner}]]
+        pool.execute.return_value = "INSERT 0 0"
+        coll = _StubRoleCollection(pool=pool)
+        result = await ensure_platform_role(coll, name="BoxOpener", description="opens", permissions={"box": ["open"]})
+        assert result == winner
+        coll.invalidate_cache.assert_awaited_once_with(winner)
+
+    @pytest.mark.asyncio
+    async def test_an_absorbed_insert_with_no_holder_is_an_error(self) -> None:
+        """an insert that wrote nothing while no role holds the name never answers an id of no row."""
+        pool = AsyncMock()
+        pool.fetch.return_value = []
+        pool.execute.return_value = "INSERT 0 0"
+        with pytest.raises(RuntimeError, match="BoxOpener"):
+            await ensure_platform_role(
+                _StubRoleCollection(pool=pool), name="BoxOpener", description="opens", permissions={"box": ["open"]}
+            )

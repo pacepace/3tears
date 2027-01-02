@@ -135,7 +135,7 @@ ACL_TABLES_DDL: tuple[str, ...] = (
     )
     """,
     "-- purpose: packages/agent/acl/src/threetears/agent/acl/collections.py::RoleCollection.find_platform_by_name;"
-    " packages/agent/acl/src/threetears/agent/acl/builtin_roles.py::ensure_platform_builtin_tool_user_role\n"
+    " packages/agent/acl/src/threetears/agent/acl/builtin_roles.py::_platform_role_id\n"
     "-- plan_test: packages/agent/acl/tests/integration/test_index_plans.py::test_roles_platform_name\n"
     "CREATE UNIQUE INDEX IF NOT EXISTS uq_roles_platform_name ON roles (name) WHERE customer_id IS NULL",
     "-- purpose: constraint\n"

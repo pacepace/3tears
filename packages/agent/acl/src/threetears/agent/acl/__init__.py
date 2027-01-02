@@ -46,6 +46,8 @@ public surface — delegation ceiling (write path, not evaluation):
   demonstrably holds across their customer, answered by the evaluator
   and quantified over every namespace a grant could reach, returned as
   :class:`HeldPermissions` with the contributing trails.
+- :func:`resolve_held_beneath` — the same for a grant on one namespace
+  and everything beneath it, what is made there later included.
 - :func:`enforce_within_held_permissions` — refuse a permissions map
   that exceeds that ceiling, raising :class:`PermissionEscalation`
   carrying :class:`EscalationViolation` detail plus the trails;
@@ -153,6 +155,7 @@ from threetears.agent.acl.builtin_roles import (
     PLATFORM_BUILTIN_TOOL_USER_ROLE_NAME,
     PLATFORM_BUILTIN_TOOL_USER_ROLE_PERMISSIONS,
     ensure_platform_builtin_tool_user_role,
+    ensure_platform_role,
 )
 from threetears.agent.acl.access_shapes import (
     AccessShape,
@@ -208,6 +211,7 @@ from threetears.agent.acl.delegation import (
     enforce_within_held_permissions,
     escalating_permissions,
     held_actions_on,
+    resolve_held_beneath,
     resolve_held_permissions,
 )
 from threetears.agent.acl.entities import (
@@ -374,6 +378,7 @@ __all__ = [
     "enforce_declared_permissions",
     "enforce_within_held_permissions",
     "ensure_platform_builtin_tool_user_role",
+    "ensure_platform_role",
     "escalating_permissions",
     "evaluate_decision",
     "evaluate_file_access",
@@ -382,6 +387,7 @@ __all__ = [
     "evict_after_rbac_write",
     "held_actions_on",
     "register_rbac_l1_tables",
+    "resolve_held_beneath",
     "resolve_held_permissions",
     "row_scope_for_customer",
     "three_scope_visibility_clause",

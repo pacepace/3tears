@@ -30,3 +30,6 @@ packages/scheduled-jobs/src/threetears/scheduled_jobs/background.py:*:Background
 
 # rationale: DerivedCollection's '_inflight' maps a key to the in-process asyncio.Lock that makes one derivation per pod (single-flight), not a buffer of pending writes; the sleep loop the fingerprint pairs it with is _await_peer_derivation polling the durable tier for a peer pod's value while that peer still holds the build lock. Nothing is buffered or flushed, so ConversationWriteBuffer names no reachable change. Flagged once the bounded for-loop became a wait for as long as the peer's lease is held.
 packages/core/src/threetears/core/collections/derived.py:*:DerivedCollection
+
+# rationale: the connector is a program beside one agent on a person's machine and depends on iam, interfaces and observe only, never threetears.core, so the traced wrapper is unreachable. Service is the one class in the package that opens a client, with a timeout on every call; link.py repeats the calls that may be repeated, in order, after a wait
+packages/connector/src/threetears/connector/service.py:*:Service

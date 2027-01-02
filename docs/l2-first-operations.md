@@ -120,7 +120,8 @@ registry.set_generation_source(source)
 ```
 
 A source without `restored_from_l3` declares a lost log again under a new incarnation, and every follower
-is then behind (`replaced`) until it restarts. With it, a write while the log is lost waits up to
+is then behind (`replaced`) until it restarts; `TableFollower.needs_restart`
+says so, and the messaging service ends itself on it. With it, a write while the log is lost waits up to
 `restore_wait` (10 s) for the keeper, then fails with an ERROR (its rows are committed, with their epochs); a
 read of the generation fails at once and its caller asks L3.
 

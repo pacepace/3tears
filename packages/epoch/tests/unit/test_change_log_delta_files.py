@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+from typing import Any
 
 from threetears.core.backends.broker_generation import naming_commit_s_max, naming_commit_s_min
 from threetears.core.collections.epoch_change import ChangedRow, advance_recording, read_epoch_change_body
 from threetears.core.collections.generation import advance_for_write
 from threetears.core.ddl.row_epoch import next_epoch
-from threetears.core.testing.kv import FakeNatsClient
+from threetears.core.testing.kv import FakeChangeLog, FakeNatsClient
 from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationReader, EpochGenerationSource
 
 _TABLE = "delta_files_test_results"
@@ -212,6 +213,60 @@ async def test_concurrent_commits_of_a_table_interleave_and_each_record_names_it
         first = int(mine[0].token.rpartition(":")[2])
         assert [change.part for change in mine] == [(index, len(mine)) for index in range(len(mine))]
         assert [change.part_from for change in mine] == [None] + [first] * (len(mine) - 1)
+
+
+class _EmptiedOnce(FakeChangeLog):
+    """a log that loses what it holds right after the ``after``-th append, as when every server restarts just then."""
+
+    def __init__(self, bucket: str, after: int) -> None:
+        super().__init__(bucket)
+        self._left = after
+        #: what each append asked to have kept
+        self.asked_kept: tuple[bool, ...] = ()
+
+    async def append(self, key: str, value: bytes, *, keep: bool = False, **how: Any) -> int:
+        self.asked_kept = (*self.asked_kept, keep)
+        seq = await super().append(key, value, keep=keep, **how)
+        self._left -= 1
+        if self._left == 0:
+            self.empty_as_it_was()
+        return seq
+
+
+class _OneLog(FakeNatsClient):
+    """a client whose change log is the one it is given."""
+
+    def __init__(self, log: FakeChangeLog) -> None:
+        super().__init__()
+        self._log = log
+
+    def change_log(self, name: str) -> FakeChangeLog:
+        return self._log
+
+
+async def test_a_commit_appended_again_to_a_log_that_was_lost_is_kept_and_names_its_parts_as_at_first() -> None:
+    """Flips if the records put into the log that took the lost one's place age out, or a later one does not say where
+    its commit began: the writer rebuilding the file would then not find the whole commit."""
+    rows = [ChangedRow(ids=[f"{i:06d}" + "k" * 200]) for i in range(3_000)]
+    counted = FakeNatsClient()
+    await EpochGenerationSource(counted).advance_with_change(_TABLE, rows, delta_file=_FILE)
+    whole = await counted.change_log(EPOCH_CHANGES_BUCKET).state()
+    assert whole is not None and whole.last_seq > 1
+
+    log = _EmptiedOnce(EPOCH_CHANGES_BUCKET, after=1 + whole.last_seq)
+    source = EpochGenerationSource(_OneLog(log))
+    await source.start_log()
+    await log.raise_bound(64 * 1024 * 1024, rollups=True, keep_records=True)
+    # so that the log is labelled, and the one that takes its place is another
+    before = await source.advance_with_change("another", [ChangedRow(ids=["k"])])
+    await source.start_log()
+    written = await source.advance_with_change(_TABLE, rows, delta_file=_FILE, keep=True)
+    incarnation = written.rpartition(":")[0]
+    assert incarnation != before.rpartition(":")[0]
+    walk = await EpochGenerationReader(_OneLog(log)).changes_after(_TABLE, f"{incarnation}:0", written)
+    assert [change.part for change in walk.changes] == [(at, whole.last_seq) for at in range(whole.last_seq)]
+    assert [change.part_from for change in walk.changes] == [None] + [1] * (whole.last_seq - 1)
+    assert log.asked_kept[-whole.last_seq :] == (True,) * whole.last_seq
 
 
 async def test_a_one_record_commit_naming_a_file_is_its_only_part_and_one_naming_none_names_no_part() -> None:

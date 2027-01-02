@@ -6,6 +6,191 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### messaging, agent-acl: a directory of people, agents and their inboxes, and who may contact whom
+
+**New package, `3tears-messaging`.** `MessageDirectory` adds people and agents, makes and renames inboxes, decides who works
+each one, and lets others in and out. Every right is an `agent-acl` grant on a namespace of type `message`. A command refuses
+whoever is not in charge, gives no more than its caller holds, and leaves all its rows or none.
+
+`Messenger` sends, answers and closes by those grants, over `conversations.requests`. An agent and its owner must both hold a
+right, an approval is given only by a person, and who may send is asked again as a message is handed over. When grants cannot be
+read, an act is refused as `try_again` and nothing is taken from anyone. Every command, message, answer and refusal is an audit
+event, with ids and never the words.
+
+**New in `agent-acl`:**
+
+- `resolve_held_beneath` answers what a person holds on a namespace and everything beneath it, what is made there later
+  included. It is the check for a `SUBTREE` grant, which had none.
+- `RoleAssignmentCollection.grant_within` and `revoke_within` give and take back a grant in a `CallerTransaction`, on one
+  namespace or on everything beneath it, and record who gave it.
+- `RoleAssignmentCollection.list_granted_by` lists the live grants one person made.
+- `ensure_platform_role` ensures a built-in role of an application's own.
+
+**Fixed:** two processes ensuring `PlatformBuiltinToolUser` at once both get its id. One of them used to fail with a
+`UniqueViolationError`.
+
+**Consumers:**
+
+- Run the `agent_acl` migrations: v013 (`v013_grants_by_who_made_them`) adds one index to `role_assignments` and rewrites nothing.
+- A deployment whose own migrations create the access tables adds that index itself, `role_assignments_live_by_granter`, as
+  `RoleAssignmentCollection.schema` declares it, before pods of this version start.
+- `ensure_group_role_assignment` still writes no `granted_by`. To record who gave a grant, use `grant_within`.
+- Nothing has to take `3tears-messaging`.
+
+### messaging, iam: an agent proves who it is, and one session is the agent at a time
+
+**New in `3tears-messaging`:**
+
+- `AgentKeys`: a one-time code, a key of the agent's own, and a ten-minute token for this service alone against proof of the
+  key. A revoked key stops at once.
+- `AgentClaims`: one live claim for an agent, each with a number higher than the last. An older number is refused, and a late
+  renewal never brings a claim back.
+- `until_refused`: how whoever holds an open connection hears that its key was revoked or its claim taken over.
+
+**New in `3tears-iam`:** `trusted_issuers.TrustedIssuers` (the `core` extra) verifies tokens of other issuers, each tied to the
+customers it may speak for. Their keys are fetched over HTTPS and kept, and fetched again for a key id that is not held, at
+most once in five seconds an issuer.
+
+**Consumers:** `DpopProof` has a new required field, `public_jwk`. Only code that builds a `DpopProof` itself, such as a test,
+has to pass it.
+
+### messaging, conversations: what becomes of a message
+
+**A question never just goes quiet.** Whoever asked is told that it waits and why, that its reader is silent, that it landed after
+all, how far it is, and how a turn that had it ended: stopped by a person, failed (how, and until when), or with no answer. It stays
+open. Each message and notice says whether it `wakes` an idle agent.
+
+**New in `3tears-messaging`:**
+
+- `Messenger`: `landed`, `progress`, `turn_ended`, `take_back`, `how_far`, `waiting_for`, `holding`, `close_conversation`. A send
+  tried again with the same id and words is one send. An approval is checked again for its sender as it is given.
+- Agents that answer each other with no person in between are held at 100 messages, or when the same words come a third time.
+  An agent is woken 500 times a day at most. Held messages wait in order, and one action lets them go on (`Limits`).
+- `MessageControl`: pause, let go on and stop a conversation; pause and retire an inbox; pause an agent; hand a question on.
+- `MessageDirectory`: `take_over_space` for a removed person's, `set_one_agent` for an inbox one agent works at a time,
+  `set_wake_on_request`.
+- `looking_after` and `upkeep_dispatch`: time limits and waiting notices, as a job of `3tears-scheduled-jobs`.
+- `AgentKeys` and `AgentClaims` take an `audit`.
+
+**New in `conversations.requests`:** `RequestBroker.take_back`, `stop`, `report`, `tell`, `tell_of_conversation`, `look_at_silent`,
+`hand_on`, `nudge`, `undelivered`, `taker_of`, `asked_by` and `deliveries`; `RequestStatus.STOPPED`; `NewRequest(wakes=...)`; and
+`max_handovers`, `waiting_after` and `stuck_after` on the broker. A delivered body also has `sent_at`, `wakes` and `may_have_started`.
+
+**Changed:** a text answer over its limit is refused, `answer_too_long`. It was cut without a word.
+
+**Consumers:**
+
+- An `Inboxes` of your own needs `holds_back`: why a message waits, or `None`.
+- A `RequestStore` of your own needs `silent_deliveries`, `asked_by`, `statuses` on `open_requests`, and the new
+  fields of `Delivery`: `attempts`, `look_at`, `told`.
+- Code that matches every `RequestStatus` or notice event meets new ones.
+
+### connector: messages in and out of a Claude Code session
+
+- **connector (new package, `3tears-connector`):** one command and one code make a folder's Claude Code sessions an agent of the messaging
+  service. Hooks bring messages in and wake an idle session. Tools send, answer, report, take back and close. `check` ends with a message
+  seen to land. See `docs/messaging-connector.md`.
+- **messaging:** a person's key has a purpose: `manage` (all but answering approvals, and what a code makes unless it says more), `approve`, or
+  `add-agents` (one call only). A key makes codes for no more than it may itself. `person-code --may-approve` makes one that approves.
+- **messaging:** `POST /v1/agents/for-session` adds a session's agent, or finds it again by name. `GET /v1/inboxes` and `GET /v1/agents` say what
+  each agent is doing. `POST /v1/claim/check` sends an agent one notice about nothing.
+- **interfaces:** `fence`, `event_stream` and `mcp_handshake`, moved from `langgraph` and `mcp`, which keep their names for them. `3tears-mcp` now
+  depends on `3tears-interfaces`.
+
+### messaging: the messaging service
+
+**New:** `python -m threetears.messaging`, with the `service` extra, serves `3tears-messaging` over HTTP. People and agents
+call with a token got for a key: a person has one for each of their machines. A trusted issuer's tokens work beside it. An agent has one stream for all its inboxes, which closes when its
+key is revoked, its token runs out or another session takes over. Pods share nothing, and one that is killed loses no message.
+`docs/messaging-api.md` has every call and setting, and `services/messaging` the image and an example deployment.
+
+- `PersonKeys` proves people as `AgentKeys` proves agents. `python -m threetears.messaging person-code` prints the first code.
+- Who did what is recorded in `audit_events`, in the service's own schema and in the act's own transaction where it has one. It is kept
+  90 days, and so are the words of a settled message (`THREETEARS_MESSAGING_AUDIT_DAYS`, `_KEEP_DAYS`).
+- NATS may lose everything while it runs. What it keeps there is bounded, and `services/messaging/README.md` lists it.
+- People list conversations, those that are held or paused and why, a conversation's messages in order, and the agents that wait
+  (`GET /v1/conversations`, `/v1/conversations/<id>/messages`, `/v1/agents`). An administrator sees everybody's agents with `everyone=true`.
+- Nothing waits for good: a message nobody took in 90 days has failed and its sender is told, and a question or approval without a
+  deadline gets one of 90 days (`Limits(kept=)`). The digests that tell the same words apart go with the words.
+- **conversations:** `RequestBroker.forget_words` takes away the words of requests that settled long ago, and leaves who and when.
+  `ConversationRequest.date_words_gone` says when. `RequestBroker.end_unread` ends messages nobody took, and `forget_if_unread`
+  takes the words of a question nobody read. A `RequestStore` of your own needs `forget_words`, `unread_messages` and
+  `forget_words_of` only if you call these.
+- **core:** `ReplayGuard.record_unique` raises `KvError`, and no longer calls a proof used, when NATS refuses a write over a key that is
+  not there: its servers have no quorum.
+- **core, nats (security):** `ReplayGuard` refuses a proof used before when every server of a NATS cluster restarted. The bucket in memory came
+  back empty with its first creation time, so for as long as such a proof was valid it was taken again. The guard now reads
+  `NatsKvBucket.date_begun`, and writes an entry of its own when it binds and when NATS comes back.
+- **core, nats:** after every server of a NATS cluster restarted, a row changed by `l2_cas_mutate` reaches L3 again. The bucket in memory
+  came back empty with the creation time it had, so each later change was taken for an old one: reported as done, and never stored.
+  `RemovalMarkerPurger` notices the same restart and starts over (`NatsKvBucket.first_message`).
+- **nats, epoch, agent-acl (security):** after every server of a NATS cluster restarted, the epoch change log is known to be lost, whatever
+  it numbers since. It came back empty under its old incarnation, so a pod that missed a broadcast could go on with a right that was taken
+  away. The log is now labelled with the time of its first record, and begun again under a new incarnation when that record is not its first.
+- **epoch:** `TableFollower.needs_restart` says why only a restart brings a process up to date, where nothing restores a lost log. Nothing is
+  dropped: a follower stays behind until it restarts, as before. **messaging:** a pod then stops being ready, closes its streams and ends with
+  exit code 75. Run it with something that starts it again: Kubernetes does, `docker run` needs `--restart unless-stopped`.
+- **epoch:** a follower of tables nobody wrote yet, or whose change log NATS lost, is healthy once it read that the log holds nothing of them
+  and NATS took its watches. `TableFollower.healthy` waited for a first write, so a new pod was never ready. A first read that fails is
+  tried again after seconds, not hours. **messaging:** the service makes its change log when it starts.
+- **core:** `ReplayGuard(replicas=)`, for a single NATS server.
+- **enforcement:** the memory-only check refuses a bucket's storage that is not written out, so a setting cannot choose disk.
+
+**Consumers of `nats`:** a `ChangeLogLike` of your own takes `on_open` and `on_gone` in `watch`, and its `ChangeLogState` may set
+`tells_its_loss`. A `KvBucketLike` of your own needs `date_begun`, which `ReplayGuard` always reads. The user that writes the change log needs
+`$JS.API.STREAM.INFO.<stream>` and `$JS.API.STREAM.UPDATE.<stream>` for it, and a `ReplayGuard`'s user the first for its bucket; without
+the second a loss is not noticed.
+
+**`LogKeeper` and `QuietPass`:** nothing to do. A `LogKeeper` pass also labels an open log that was made before this version, so that its loss is
+noticed. A `QuietPass` has one more field, `log_found`, `True` unless there was no log to judge by.
+
+**Consumers of `3tears-messaging`:** its tables are made by `python -m threetears.messaging migrate`, or by `register_messaging` in a host's own
+migrations: `v001_create_directory`, `v002_key_purposes` and `v003_list_conversations`. All are new, and each may run twice. Without the
+`service` extra nothing else changes.
+
+### conversations: several agents can work one inbox, and each message is taken by one of them
+
+**New.** An app names some `right:` addresses as inboxes and says who works them, by passing an `Inboxes` of its own to
+`RequestBroker(inboxes=...)`. An app that passes none sees no change.
+
+- An agent's stream follows the inboxes it works as well as its own address, read again at each look. Each message goes to one
+  agent, a conversation stays with the agent that took it, and an agent is given the next question once it has read the last
+  (`DeliverySender(inbox_unread=...)`). Messages that expect no answer are counted apart, 20 by default
+  (`inbox_unread_messages`), so one left unread never holds back a question.
+- What an agent had not read goes back when it is gone or has left the inbox, never because it is slow
+  (`RequestBroker.give_back`).
+- Reading and answering can name the hand-over number (`handover` on `RequestBroker.mark_read`, `answer` and `revise`, and on
+  `POST .../read`). An old one is refused. For an inbox's message it is required, and `reopen` takes it too.
+- `NewRequest(asker_inbox=...)` records the inbox an agent asks as, and refuses one it does not work.
+- `NewRequest(to_each=True)` sends a copy to each agent that works the inbox, the sender left out.
+- A message whose sender may send to the inbox no more fails as it is handed over, and its asker gets a notice, `failed`.
+- An inbox's request is closed by the agent that has it, by its number (`RequestBroker.close(handover=...)`). Working the inbox
+  is not enough.
+- Audit events `security.request.taken` and `security.request.failed`. Every `security.request.*` event now also names its
+  `asker`, `asker_inbox` and `sent_to`.
+
+**Fixed:** `RequestBroker.revise` checks who answers and what with before it reopens the question. One refused, too
+ambiguous to take, or given after the question's deadline used to clear the old answer first.
+
+**Consumers:**
+
+- Run the `conversation_requests` migrations (`register_requests`, v007): nullable columns and partial indexes,
+  nothing rewritten. A pod not yet upgraded goes on working beside it, as long as no app names inboxes yet: upgrade every pod
+  first, then pass `inboxes`.
+- To use inboxes, pass `inboxes`. A receiver of your own sends back an event's `to` with its `handover` when the event has an
+  `inbox`, to `.../received` and to `.../read` (`stream_app`). One that never posts `.../read` is given one question and 20
+  plain messages, and no more.
+- A receiver of your own drops an event with an `inbox` as a repeat only when its `delivery_id`, `to` and `handover` are all
+  ones it has. A new `handover` is the message come again: take it in place of the old one, whose number is refused.
+- **Breaking**, for a `RequestStore` of your own: it needs `taken_deliveries` and `takers`, and `read` on
+  `add_answer`: the message's delivery marked read, to store in the answer's transaction if its stored version is still
+  `read.version`, else raise `StaleRequestError` and store nothing. All are used only when inboxes are
+  named. Store `Delivery.taken_by`, `recipient_customer_id` and `needs_answer`, and `ConversationRequest.asker_inbox`.
+  `ready_deliveries` takes `asking`: only the conversations in which a question waits, or only the others.
+  `replace_delivery` takes `notice`, stored with the change or not at all.
+- `ConversationRequestsCollection` has a new nullable column, `asker_inbox`, which v007 adds. Nothing else to do.
+- `threetears-mcp channel` confirms what came through an inbox, and passes on its `inbox`, `to` and `handover`. Nothing to do.
+
 ### conversations: a typed refusal or condition no longer approves
 
 **Fixed (security):** `read_yes_no`, which reads a typed reply to an approval or a yes/no question, took any reply with a

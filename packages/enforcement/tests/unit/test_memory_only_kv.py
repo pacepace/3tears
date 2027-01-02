@@ -64,6 +64,15 @@ class TestTheWalkerCatchesWhatItMust:
         )
         assert file_backed_kv_calls(source) == [(2, "__init__(storage default)")]
 
+    @pytest.mark.parametrize("value", ["cfg.storage", "storage", "'fi' + 'le'", "'file' if cfg.disk else 'memory'"])
+    def test_a_storage_that_is_not_a_literal_is_caught(self, tmp_path: Path, value: str) -> None:
+        """a setting said ``file`` and the gate, which looked for the word, let it by."""
+        source = tmp_path / "computed.py"
+        source.write_text(
+            f'async def go(nc, cfg, storage):\n    return await nc.kv_bucket(name="x", storage={value})\n'
+        )
+        assert file_backed_kv_calls(source) == [(2, "kv_bucket(storage is not a literal)")]
+
     @pytest.mark.parametrize("keyword", ["replicas", "num_replicas"])
     def test_a_store_declared_on_fewer_than_three_servers_is_caught(self, tmp_path: Path, keyword: str) -> None:
         source = tmp_path / "r1.py"
@@ -113,11 +122,19 @@ class TestTheWalkerLeavesTheCompliantAlone:
         source.write_text('def go(x):\n    return configure_blobs(x, storage="file")\n')
         assert file_backed_kv_calls(source) == []
 
-    def test_a_computed_storage_value_is_left_alone(self, tmp_path: Path) -> None:
-        """deliberate: the walker cannot evaluate it, and a guess either fails a legitimate
-        caller or reports a location nobody can act on."""
-        source = tmp_path / "computed.py"
-        source.write_text('async def go(nc, cfg):\n    return await nc.kv_bucket(name="x", storage=cfg.storage)\n')
+    def test_an_opener_hands_on_the_storage_it_was_given(self, tmp_path: Path) -> None:
+        """each call of the opener is looked at, so its own body need not say the value."""
+        source = tmp_path / "opener.py"
+        source.write_text(
+            "class Client:\n"
+            '    async def ensure_kv_bucket(self, *, name, storage="memory"):\n'
+            "        return await NatsKvBucket.open(self, name=name, storage=storage)\n"
+        )
+        assert file_backed_kv_calls(source) == []
+
+    def test_the_memory_constant_passes_like_the_literal(self, tmp_path: Path) -> None:
+        source = tmp_path / "typed.py"
+        source.write_text("def go():\n    return StreamConfig(name='x', storage=StorageType.MEMORY)\n")
         assert file_backed_kv_calls(source) == []
 
     def test_an_unparseable_module_is_skipped_rather_than_crashing_the_gate(self, tmp_path: Path) -> None:

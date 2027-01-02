@@ -1,9 +1,9 @@
 """iam's base install imports and runs without core, NATS or the agent layer.
 
-Only ``dpop``, ``stores.attempt_limiter`` and TOTP seed sealing build on core, and they are the
+Only ``dpop``, ``stores.attempt_limiter``, ``trusted_issuers`` and TOTP seed sealing build on core, and they are the
 ``core`` extra. Everything else -- sign-in, OIDC, sessions, client IPs, the store Protocols and
 the in-memory stores -- must import and work with none of core, the NATS client, the agent
-layer, sqlalchemy or asyncpg installed, and the three that need core must say which extra is
+layer, sqlalchemy or asyncpg installed, and those that need core must say which extra is
 missing rather than fail three frames down.
 
 Each check runs in a fresh interpreter with those modules refused at import, as an install
@@ -133,6 +133,12 @@ def test_the_base_modules_import_and_work_without_core_nats_or_the_agent_layer()
 
 def test_dpop_without_core_names_the_extra() -> None:
     result = _run(_expect_the_core_extra_named("import threetears.iam.dpop"))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "refused"
+
+
+def test_trusted_issuers_without_core_names_the_extra() -> None:
+    result = _run(_expect_the_core_extra_named("import threetears.iam.trusted_issuers"))
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "refused"
 

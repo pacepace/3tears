@@ -1363,3 +1363,17 @@ async def test_role_assignments_live_page(conn: asyncpg.Connection) -> None:
     await assignments.backfill_customers(limit=_LIVE_PAGE)
     plan = recorder.plans[0]
     assert plan_uses_index(plan, "role_assignments_live_by_id") and _within_its_page(plan), json.dumps(plan.plan)[:2500]
+
+
+async def test_role_assignments_by_granter(conn: asyncpg.Connection) -> None:
+    """Flips if the read of the live grants one person made (RoleAssignmentCollection.list_granted_by) stops reading
+    role_assignments_live_by_granter (agent_acl v013): no other index leads with who made a grant."""
+    await _seed_assignments(conn)
+    await conn.execute("UPDATE role_assignments SET granted_by = md5((hashtext(managed_by) % 400)::text)::uuid")
+    await conn.execute("ANALYZE role_assignments")
+    granter = await conn.fetchval("SELECT granted_by FROM role_assignments ORDER BY assignment_id LIMIT 1")
+    assignments, recorder = _recorded(acl.RoleAssignmentCollection, conn)
+    assert await assignments.list_granted_by(granter)
+    assert recorder.plans
+    for plan in recorder.plans:
+        assert plan_uses_index(plan, "role_assignments_live_by_granter"), _outline(plan.plan)

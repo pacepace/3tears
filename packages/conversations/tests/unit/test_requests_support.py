@@ -45,7 +45,7 @@ class TestRequestTablesMigration:
         assert agent.depends_on == ()
         platform = register_requests(MigrationRunner(), scope=MigrationScope.PLATFORM)
         assert platform.scope is MigrationScope.PLATFORM
-        assert set(platform.versions) == {1, 2, 3, 4, 5, 6}
+        assert set(platform.versions) == {1, 2, 3, 4, 5, 6, 7, 8}
 
     @pytest.mark.asyncio
     async def test_v002_adds_the_life_columns_idempotently(self) -> None:
@@ -202,5 +202,7 @@ class TestWordsAndShapes:
         with pytest.raises(RequestRefused, match="bad_answer_shape"):
             AnswerShape(type=AnswerShapeType.CHOOSE_ONE, choices=("only",))
         text = AnswerShape(type=AnswerShapeType.TEXT, max_length=3)
-        assert text.check_value("  hello ") == "hel"
+        assert text.check_value("  hel ") == "hel"
+        with pytest.raises(RequestRefused, match="answer_too_long"):  # never cut: nobody would know what was left out
+            text.check_value("hell")
         assert AnswerShape.from_json(pick.to_json()) == pick

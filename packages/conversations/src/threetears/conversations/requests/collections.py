@@ -28,6 +28,8 @@ how the store's guarantees are met here:
   request stays pending but holds no key.
 - **a request lands whole.** ``insert`` writes the request and its delivery rows in one transaction, the caller's
   (``conn``) or one of its own on a pooled connection: a refused row leaves none of them.
+- **an answer and the reading it was given from.** ``add_answer`` handed ``read`` saves the copy, fenced on its version,
+  in the answer's transaction or savepoint: a copy that changed stores no answer, a refused answer leaves the copy.
 - **joining a caller's transaction.** handed ``conn``, ``insert``, ``replace`` and ``add_answer`` write on it
   through ``save_entity(conn=)``, and ``get`` and ``answers`` read on it, so the caller's transaction sees its
   own uncommitted request and answer. the writes the database may refuse (a duplicate pending key, on an insert
@@ -44,8 +46,8 @@ how the store's guarantees are met here:
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Collection, Iterable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Collection, Iterable, Mapping, Sequence
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from typing import Any, Final
@@ -72,6 +74,7 @@ from threetears.conversations.requests.store import (
     StoredNotice,
     duplicate_pending,
 )
+from threetears.conversations.requests.forgetting import answer_without_words, request_without_words
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.flush import WriteBuffer
 from threetears.core.collections.registry import CollectionRegistry
@@ -91,7 +94,17 @@ from threetears.core.config import CoreConfig
 from threetears.core.eviction import Declared, Policy
 from threetears.core.entities.base import BaseEntity
 from threetears.core.exceptions import ConcurrentModificationError
-from threetears.core.keyed import AnyOf, Fragment, Sort, keyset_page, keyset_rows, read_row
+from threetears.core.keyed import (
+    AnyOf,
+    Fragment,
+    Sort,
+    keyset_page,
+    keyset_rows,
+    latest_per_key,
+    read_row,
+    read_step,
+    update_keyed,
+)
 from threetears.core.tenancy import TENANT_BY_SCHEMA
 from threetears.observe import get_logger
 
@@ -245,12 +258,33 @@ class ConversationRequestsCollection(_RequestCollectionBase):
             Column("date_closed", DATETIMETZ_TYPE, nullable=True),  # v002
             Column("close_note", STRING_TYPE, nullable=True),  # v002
             Column("dedupe_key", STRING_TYPE, nullable=True, immutable=True),  # v004
+            Column("asker_inbox", STRING_TYPE, nullable=True, immutable=True),  # v007
+            Column("date_words_gone", DATETIMETZ_TYPE, nullable=True),  # v007
         ],
         cas_column="date_updated",
         indexes=(
             SchemaIndex("idx_conv_requests_open", "customer_id", "conversation_id", "status"),
             SchemaIndex("idx_conv_requests_due", "status", "expires_at"),
             SchemaIndex("idx_conv_requests_addressed", "customer_id", "status", "date_created", "request_id"),  # v003
+            SchemaIndex(
+                "idx_conv_requests_asked",
+                "customer_id",
+                "asker",
+                "date_created",
+                "request_id",
+                where="status = 'pending'",
+            ),  # v007
+            SchemaIndex(
+                "idx_conv_requests_words",
+                "date_settled",
+                "customer_id",
+                "request_id",
+                where="date_settled IS NOT NULL AND date_words_gone IS NULL",
+                asc=("date_settled",),
+            ),  # v007
+            SchemaIndex(
+                "idx_conv_requests_in_conversation", "customer_id", "conversation_id", "date_created", "request_id"
+            ),  # v008
             SchemaIndex(
                 PENDING_DEDUPE_INDEX,
                 "customer_id",
@@ -355,6 +389,12 @@ class RequestDeliveriesCollection(_RequestCollectionBase):
             Column("conversation_id", UUID_TYPE, nullable=True, immutable=True),  # v006
             Column("handover", INT_TYPE, server_default="0"),  # v006
             Column("confirm_by", DATETIMETZ_TYPE, nullable=True),  # v006
+            Column("taken_by", STRING_TYPE, nullable=True),  # v007
+            Column("recipient_customer_id", UUID_TYPE, nullable=True, immutable=True),  # v007
+            Column("needs_answer", BOOL_TYPE, nullable=True, immutable=True),  # v007
+            Column("attempts", INT_TYPE, nullable=True),  # v007
+            Column("look_at", DATETIMETZ_TYPE, nullable=True),  # v007
+            Column("told", STRING_TYPE, nullable=True),  # v007
         ],
         cas_column="date_updated",
         # a pod hearing that a row changed knows from it whether there is anything for its recipient's stream to do
@@ -373,6 +413,30 @@ class RequestDeliveriesCollection(_RequestCollectionBase):
                 "request_id",
                 where="status IN ('pending', 'claimed')",
             ),  # v006
+            SchemaIndex(
+                "idx_conv_request_deliveries_taken",
+                "recipient",
+                "date_created",
+                "customer_id",
+                "request_id",
+                where="taken_by IS NOT NULL AND status IN ('claimed', 'sent')",
+            ),  # v007
+            SchemaIndex(
+                "idx_conv_request_deliveries_takers",
+                "recipient",
+                "conversation_id",
+                "date_sent",
+                where="taken_by IS NOT NULL AND date_sent IS NOT NULL",
+            ),  # v007
+            SchemaIndex(
+                "idx_conv_request_deliveries_silent",
+                "look_at",
+                "customer_id",
+                "request_id",
+                "recipient",
+                asc=("look_at",),
+                where="look_at IS NOT NULL",
+            ),  # v007
         ),
         l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
@@ -402,6 +466,18 @@ class RequestDeliveriesCollection(_RequestCollectionBase):
 _REQUEST_COLUMNS: Final[tuple[str, ...]] = tuple(
     column.name for column in ConversationRequestsCollection.schema.columns
 )
+#: what changes of a request, and of an answer, when its words go
+_WORDS_OF_A_REQUEST: Final[tuple[str, ...]] = (
+    "payload",
+    "answer_shape",
+    "details",
+    "made_against",
+    "outcome",
+    "close_note",
+    "date_words_gone",
+    "date_updated",
+)
+_WORDS_OF_AN_ANSWER: Final[tuple[str, ...]] = ("decisions", "value", "text", "details")
 _ANSWER_COLUMNS: Final[tuple[str, ...]] = tuple(column.name for column in RequestAnswersCollection.schema.columns)
 _DELIVERY_COLUMNS: Final[tuple[str, ...]] = tuple(column.name for column in RequestDeliveriesCollection.schema.columns)
 
@@ -449,6 +525,8 @@ def _request_row(request: ConversationRequest) -> dict[str, Any]:
         "date_closed": request.date_closed,
         "close_note": request.close_note,
         "dedupe_key": request.dedupe_key,
+        "asker_inbox": str(request.asker_inbox) if request.asker_inbox is not None else None,
+        "date_words_gone": request.date_words_gone,
     }
 
 
@@ -464,6 +542,7 @@ def _request_of(row: dict[str, Any]) -> ConversationRequest:
     made_against = row.get("made_against")
     yolo_by = row.get("yolo_by")
     closed_by = row.get("closed_by")
+    asker_inbox = row.get("asker_inbox")
     return ConversationRequest(
         customer_id=UUID(str(row["customer_id"])),
         request_id=UUID(str(row["request_id"])),
@@ -498,6 +577,8 @@ def _request_of(row: dict[str, Any]) -> ConversationRequest:
         date_closed=row.get("date_closed"),
         close_note=row.get("close_note"),
         dedupe_key=row.get("dedupe_key"),
+        asker_inbox=Address.parse(asker_inbox) if asker_inbox else None,
+        date_words_gone=row.get("date_words_gone"),
     )
 
 
@@ -582,7 +663,47 @@ def _delivery_row(delivery: Delivery, *, date_created: datetime, conversation_id
         "conversation_id": conversation_id,
         "handover": delivery.handover,
         "confirm_by": delivery.confirm_by,
+        "taken_by": str(delivery.taken_by) if delivery.taken_by is not None else None,
+        "recipient_customer_id": delivery.recipient_customer_id,
+        "needs_answer": delivery.needs_answer,
+        "attempts": delivery.attempts,
+        "look_at": delivery.look_at,
+        "told": delivery.told,
     }
+
+
+def _read_in(customer_id: UUID) -> Fragment:
+    """
+    the delivery rows whose recipient is in a tenant. a row that names none was written when the two were always one.
+
+    :param customer_id: the recipient's tenant
+    :ptype customer_id: UUID
+    :return: the condition
+    :rtype: Fragment
+    """
+    return Fragment('COALESCE(t."recipient_customer_id", t."customer_id") = $1', (customer_id,))
+
+
+def _in_lane(recipient: Address, asking: bool) -> Fragment:
+    """
+    a recipient's waiting rows of the conversations in which a question waits, or of all the others.
+
+    a row of no conversation is one by itself. one that does not say whether it needs an answer is taken to.
+
+    :param recipient: whose rows
+    :ptype recipient: Address
+    :param asking: the conversations in which a question waits, or the others
+    :ptype asking: bool
+    :return: the condition
+    :rtype: Fragment
+    """
+    asks = (
+        '(COALESCE(t."needs_answer", TRUE) OR t."conversation_id" IN ('
+        'SELECT q."conversation_id" FROM conversation_request_deliveries q WHERE q."recipient" = $1'
+        " AND q.\"status\" IN ('pending', 'claimed') AND COALESCE(q.\"needs_answer\", TRUE)))"
+    )
+    # no conversation to look for, or a question of none in the list, makes the second half unknown and not false
+    return Fragment(asks if asking else f"NOT COALESCE({asks}, FALSE)", (str(recipient),))
 
 
 def _delivery_of(row: dict[str, Any]) -> Delivery:
@@ -594,6 +715,8 @@ def _delivery_of(row: dict[str, Any]) -> Delivery:
     :return: the delivery
     :rtype: Delivery
     """
+    conversation_id, taken_by = row.get("conversation_id"), row.get("taken_by")
+    recipient_customer_id = row.get("recipient_customer_id")
     return Delivery(
         customer_id=UUID(str(row["customer_id"])),
         request_id=UUID(str(row["request_id"])),
@@ -608,6 +731,13 @@ def _delivery_of(row: dict[str, Any]) -> Delivery:
         version=row["date_updated"],
         handover=int(row.get("handover") or 0),
         confirm_by=row.get("confirm_by"),
+        conversation_id=UUID(str(conversation_id)) if conversation_id else None,
+        taken_by=Address.parse(taken_by) if taken_by else None,
+        recipient_customer_id=UUID(str(recipient_customer_id)) if recipient_customer_id else None,
+        needs_answer=row.get("needs_answer"),
+        attempts=int(row.get("attempts") or 0),
+        look_at=row.get("look_at"),
+        told=row.get("told"),
     )
 
 
@@ -855,7 +985,14 @@ class CollectionRequestStore:
             raise await self._held_key(request, exc, conn=conn) from exc
         return replace(request, version=version)
 
-    async def add_answer(self, answer: Answer, *, conn: Any = None, notice: StoredNotice | None = None) -> bool:
+    async def add_answer(
+        self,
+        answer: Answer,
+        *,
+        conn: Any = None,
+        notice: StoredNotice | None = None,
+        read: Delivery | None = None,
+    ) -> bool:
         """
         store an answer once per answerer per revision.
 
@@ -868,8 +1005,12 @@ class CollectionRequestStore:
         :ptype conn: Any
         :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
         :ptype notice: StoredNotice | None
+        :param read: the inbox's copy it was given from, marked read, its ``version`` the one it was read at: stored with
+            the answer or not at all; ``None`` for an answer given from no inbox
+        :ptype read: Delivery | None
         :return: whether this answer was the one stored
         :rtype: bool
+        :raises StaleRequestError: when the copy's stored version moved on; nothing is stored
         """
         answer_id = answer_id_for(answer.request_id, answer.answerer, answer.revision)
         held = await read_row(
@@ -881,11 +1022,14 @@ class CollectionRequestStore:
         if held is not None:
             return False
         entity = self._answers.create(_answer_row(replace(answer, answer_id=answer_id)))
+        row = None if read is None else await self._changed_row(read)  # before a transaction holds a connection
         try:
-            if conn is None and notice is None:
+            if conn is None and notice is None and row is None:
                 await self._answers.save_entity(entity)
             else:
                 async with self._together(conn) as joined:
+                    if read is not None and row is not None:
+                        await self._fenced_save(self._deliveries, row, read.version, conn=joined)
                     await self._answers.save_entity(entity, conn=joined)
                     if notice is not None:
                         await self._write_new(notice.request, notice.deliveries, conn=joined)
@@ -936,7 +1080,9 @@ class CollectionRequestStore:
         )
         return [_delivery_of(row) for row in self._deliveries.coerced(rows)]
 
-    async def replace_delivery(self, delivery: Delivery, *, expected: datetime) -> Delivery:
+    async def replace_delivery(
+        self, delivery: Delivery, *, expected: datetime, notice: StoredNotice | None = None
+    ) -> Delivery:
         """
         compare-and-set one delivery row on ``date_updated``.
 
@@ -944,34 +1090,87 @@ class CollectionRequestStore:
         :ptype delivery: Delivery
         :param expected: the version it was read at
         :ptype expected: datetime
+        :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
+        :ptype notice: StoredNotice | None
         :return: the stored row
         :rtype: Delivery
         :raises StaleRequestError: when the stored version moved on
+        """
+        row = await self._changed_row(delivery)
+        if notice is None:
+            version = await self._fenced_save(self._deliveries, row, expected)
+        else:
+            async with self._together(None) as joined:
+                version = await self._fenced_save(self._deliveries, row, expected, conn=joined)
+                await self._write_new(notice.request, notice.deliveries, conn=joined)
+        return replace(delivery, version=version)
+
+    async def _changed_row(self, delivery: Delivery) -> dict[str, Any]:
+        """
+        the whole row a changed delivery is written as, with what only the stored row holds.
+
+        :param delivery: the changed delivery
+        :ptype delivery: Delivery
+        :return: the row
+        :rtype: dict[str, Any]
+        :raises StaleRequestError: when there is no such row any more
         """
         current = await self._deliveries.get((delivery.customer_id, delivery.request_id, str(delivery.recipient)))
         if current is None:
             raise StaleRequestError(f"delivery {delivery.request_id}/{delivery.recipient} is gone")
         held = current.to_dict()
-        row = _delivery_row(delivery, date_created=held["date_created"], conversation_id=held.get("conversation_id"))
-        version = await self._fenced_save(self._deliveries, row, expected)
-        return replace(delivery, version=version)
+        return _delivery_row(delivery, date_created=held["date_created"], conversation_id=held.get("conversation_id"))
 
-    async def open_requests(self, customer_id: UUID, conversation_id: UUID) -> list[ConversationRequest]:
+    async def asked_by(self, customer_id: UUID, asker: Address) -> list[ConversationRequest]:
         """
-        a conversation's pending requests, oldest first, read from L3.
+        what somebody asked that is pending and not closed, oldest first, read from L3.
 
         :param customer_id: the tenant
         :ptype customer_id: UUID
-        :param conversation_id: the conversation
-        :ptype conversation_id: UUID
-        :return: the pending requests
+        :param asker: who asked
+        :ptype asker: Address
+        :return: the requests
         :rtype: list[ConversationRequest]
         """
         rows = await keyset_rows(
             self._requests.required_l3_pool,
             "conversation_requests",
             columns=_REQUEST_COLUMNS,
-            by={"customer_id": customer_id, "conversation_id": conversation_id, "status": RequestStatus.PENDING.value},
+            by={"customer_id": customer_id, "asker": str(asker)},
+            # literals, not parameters: the partial index's predicate is proved from them on every plan
+            where=[Fragment("t.\"status\" = 'pending'"), Fragment('t."closed_by" IS NULL')],
+            order=[Sort("date_created", cast="timestamptz"), Sort("request_id", cast="uuid")],
+        )
+        return [_request_of(row) for row in self._requests.coerced(rows)]
+
+    async def open_requests(
+        self,
+        customer_id: UUID,
+        conversation_id: UUID,
+        *,
+        statuses: Collection[RequestStatus] = (RequestStatus.PENDING,),
+    ) -> list[ConversationRequest]:
+        """
+        a conversation's requests in these statuses, oldest first, read from L3.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param conversation_id: the conversation
+        :ptype conversation_id: UUID
+        :param statuses: the statuses wanted; only pending by default
+        :ptype statuses: Collection[RequestStatus]
+        :return: the requests
+        :rtype: list[ConversationRequest]
+        """
+        rows = await keyset_rows(
+            self._requests.required_l3_pool,
+            "conversation_requests",
+            columns=_REQUEST_COLUMNS,
+            by={
+                "customer_id": customer_id,
+                "conversation_id": conversation_id,
+                "status": AnyOf([status.value for status in statuses]),
+            },
             order=[Sort("date_created", cast="timestamptz"), Sort("request_id", cast="uuid")],
         )
         return [_request_of(row) for row in self._requests.coerced(rows)]
@@ -1045,6 +1244,137 @@ class CollectionRequestStore:
                 order=order,
             )
         return [_request_of(row) for row in self._requests.coerced(rows)]
+
+    async def forget_words(
+        self, before: datetime, limit: int, *, now: datetime, keep: Collection[str] = ()
+    ) -> list[ConversationRequest]:
+        """
+        take away the words of requests that settled before an instant, the longest settled first, every tenant.
+
+        each is changed with its answers in a transaction of its own, over the version read. a message that nobody has
+        been given yet is left as it is: its words are still to be read.
+
+        :param before: the instant
+        :ptype before: datetime
+        :param limit: the most to change
+        :ptype limit: int
+        :param now: the current instant
+        :ptype now: datetime
+        :param keep: the fields of a payload that hold no words, by the app that wrote them
+        :ptype keep: Collection[str]
+        :return: the requests as they are now
+        :rtype: list[ConversationRequest]
+        """
+        done: list[ConversationRequest] = []
+        async with aclosing(self._with_words(before, limit)) as found:
+            async for request, waits in found:
+                if not waits and (left := await self.forget_words_of(request, now=now, keep=keep)) is not None:
+                    done.append(left)
+                if len(done) == limit:
+                    break
+        return done
+
+    async def unread_messages(self, before: datetime, limit: int) -> list[ConversationRequest]:
+        """
+        messages sent before an instant that somebody was never given, the oldest first, every tenant.
+
+        :param before: the instant
+        :ptype before: datetime
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the messages
+        :rtype: list[ConversationRequest]
+        """
+        unread: list[ConversationRequest] = []
+        async with aclosing(self._with_words(before, limit)) as found:
+            async for request, waits in found:
+                if waits:
+                    unread.append(request)
+                if len(unread) == limit:
+                    break
+        return unread
+
+    async def _with_words(self, before: datetime, page_of: int) -> AsyncGenerator[tuple[ConversationRequest, bool]]:
+        """
+        the requests that settled before an instant and still have their words, the longest settled first.
+
+        :param before: the instant
+        :ptype before: datetime
+        :param page_of: how many one statement reads
+        :ptype page_of: int
+        :return: each, and whether it is a message somebody was not given yet
+        :rtype: AsyncGenerator[tuple[ConversationRequest, bool]]
+        """
+        cursor: str | None = None
+        while True:
+            # every tenant on purpose: one sweep takes whichever settled longest ago
+            page = await keyset_page(
+                self._requests.required_l3_pool,
+                "conversation_requests",
+                columns=_REQUEST_COLUMNS,
+                by={},
+                where=[
+                    Fragment('t."date_settled" IS NOT NULL'),
+                    Fragment('t."date_words_gone" IS NULL'),
+                    Fragment('t."date_settled" < $1', (before,)),
+                ],
+                order=[
+                    Sort("date_settled", cast="timestamptz"),
+                    Sort("customer_id", cast="uuid"),
+                    Sort("request_id", cast="uuid"),
+                ],
+                limit=page_of,
+                cursor=cursor,
+            )
+            for request in map(_request_of, self._requests.coerced(page.rows)):
+                waits = request.kind is RequestKind.MESSAGE and any(
+                    copy.status in (DeliveryStatus.PENDING, DeliveryStatus.CLAIMED)
+                    for copy in await self.deliveries(request.customer_id, request.request_id)
+                )
+                yield request, waits
+            cursor = page.next_cursor
+            if cursor is None:
+                return
+
+    async def forget_words_of(
+        self, request: ConversationRequest, *, now: datetime, keep: Collection[str] = ()
+    ) -> ConversationRequest | None:
+        """
+        take away the words of one settled request and its answers', over the version read.
+
+        :param request: the request as read
+        :ptype request: ConversationRequest
+        :param now: the current instant
+        :ptype now: datetime
+        :param keep: the fields of its payload that hold no words, by the app that wrote them
+        :ptype keep: Collection[str]
+        :return: the request as it is now, or ``None`` when it was changed meanwhile; the next sweep looks again
+        :rtype: ConversationRequest | None
+        """
+        key = (request.customer_id, request.request_id)
+        without = request_without_words(request, now=now, keep=keep)
+        left = _request_row(without)
+        async with self._together(None) as conn:
+            async with self._requests.bypassing_write(key, conn=conn):
+                # cache-bypass: columns no other write may change; the row leaves every cache once it lands
+                written = await update_keyed(
+                    conn,
+                    REQUESTS_TABLE,
+                    values={name: left[name] for name in _WORDS_OF_A_REQUEST},
+                    by={"customer_id": key[0], "request_id": key[1], "date_updated": request.version},
+                )
+            if written.count:
+                for answer in await self.answers(*key, conn=conn):
+                    kept = _answer_row(answer_without_words(answer))
+                    async with self._answers.bypassing_write((*key, answer.answer_id), conn=conn):
+                        # cache-bypass: as above
+                        await update_keyed(
+                            conn,
+                            ANSWERS_TABLE,
+                            values={name: kept[name] for name in _WORDS_OF_AN_ANSWER},
+                            by={"customer_id": key[0], "request_id": key[1], "answer_id": answer.answer_id},
+                        )
+        return without if written.count else None
 
     async def claims_of(self, workers: Iterable[str]) -> list[Delivery]:
         """
@@ -1135,7 +1465,13 @@ class CollectionRequestStore:
         return [_delivery_of(row) for row in self._deliveries.coerced(page.rows)]
 
     async def ready_deliveries(
-        self, recipient: Address, *, now: datetime, limit: int, customer_id: UUID | None = None
+        self,
+        recipient: Address,
+        *,
+        now: datetime,
+        limit: int,
+        customer_id: UUID | None = None,
+        asking: bool | None = None,
     ) -> list[Delivery]:
         """
         one recipient's rows that may be handed over now, in the order they were recorded, read from L3.
@@ -1151,16 +1487,18 @@ class CollectionRequestStore:
         :ptype limit: int
         :param customer_id: only this tenant's rows, or ``None`` for every tenant's
         :ptype customer_id: UUID | None
+        :param asking: only the conversations in which a question waits, or only the others; ``None`` for all
+        :ptype asking: bool | None
         :return: the rows, at most one of a conversation
         :rtype: list[Delivery]
         """
         ready: list[Delivery] = []
         gate = ConversationGate(now)
-        by: dict[str, Any] = {"recipient": str(recipient)}
-        if customer_id is not None:
-            by["customer_id"] = customer_id
         # literals, not parameters: the partial index's predicate is proved from them on every plan
         waiting = Fragment("t.\"status\" IN ('pending', 'claimed')")
+        only = [] if customer_id is None else [_read_in(customer_id)]
+        if asking is not None:
+            only.append(_in_lane(recipient, asking))
         cursor: str | None = None
         held: list[Fragment] = []
         while True:
@@ -1168,8 +1506,8 @@ class CollectionRequestStore:
                 self._deliveries.required_l3_pool,
                 "conversation_request_deliveries",
                 columns=_DELIVERY_COLUMNS,
-                by=by,
-                where=[waiting, *held],
+                by={"recipient": str(recipient)},
+                where=[waiting, *only, *held],
                 order=[
                     Sort("date_created", cast="timestamptz"),
                     Sort("customer_id", cast="uuid"),
@@ -1219,6 +1557,96 @@ class CollectionRequestStore:
             limit=limit,
         )
         return [_delivery_of(row) for row in self._deliveries.coerced(page.rows)]
+
+    async def silent_deliveries(self, now: datetime, limit: int) -> list[Delivery]:
+        """
+        rows whose ``look_at`` has passed, earliest first, every tenant, read from L3.
+
+        :param now: the current instant
+        :ptype now: datetime
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the rows
+        :rtype: list[Delivery]
+        """
+        # every tenant on purpose: one sweep looks at whichever has been silent longest
+        page = await keyset_page(
+            self._deliveries.required_l3_pool,
+            "conversation_request_deliveries",
+            columns=_DELIVERY_COLUMNS,
+            by={},
+            where=[Fragment('t."look_at" IS NOT NULL'), Fragment('t."look_at" <= $1', (now,))],
+            order=[
+                Sort("look_at", cast="timestamptz"),
+                Sort("customer_id", cast="uuid"),
+                Sort("request_id", cast="uuid"),
+                Sort("recipient"),
+            ],
+            limit=limit,
+        )
+        return [_delivery_of(row) for row in self._deliveries.coerced(page.rows)]
+
+    async def taken_deliveries(self, customer_id: UUID, inbox: Address) -> list[Delivery]:
+        """
+        an inbox's rows that an agent has and has not read, in the order they were recorded, read from L3.
+
+        :param customer_id: the inbox's tenant
+        :ptype customer_id: UUID
+        :param inbox: whose rows
+        :ptype inbox: Address
+        :return: the rows
+        :rtype: list[Delivery]
+        """
+        rows = await keyset_rows(
+            self._deliveries.required_l3_pool,
+            "conversation_request_deliveries",
+            columns=_DELIVERY_COLUMNS,
+            by={"recipient": str(inbox)},
+            where=[
+                Fragment('t."taken_by" IS NOT NULL'),
+                Fragment("t.\"status\" IN ('claimed', 'sent')"),
+                _read_in(customer_id),
+            ],
+            order=[
+                Sort("date_created", cast="timestamptz"),
+                Sort("customer_id", cast="uuid"),
+                Sort("request_id", cast="uuid"),
+            ],
+        )
+        return [_delivery_of(row) for row in self._deliveries.coerced(rows)]
+
+    async def takers(
+        self, customer_id: UUID, inbox: Address, conversations: Collection[UUID]
+    ) -> Mapping[UUID, Address]:
+        """
+        who was last given a message of each conversation in an inbox, read from L3.
+
+        :param customer_id: the inbox's tenant
+        :ptype customer_id: UUID
+        :param inbox: the inbox
+        :ptype inbox: Address
+        :param conversations: the conversations asked about
+        :ptype conversations: Collection[UUID]
+        :return: the agent by conversation
+        :rtype: Mapping[UUID, Address]
+        """
+        if not conversations:
+            return {}
+        last = latest_per_key(
+            "conversation_request_deliveries",
+            key=["conversation_id"],
+            order=[Sort("date_sent", descending=True)],
+            columns=["conversation_id", "taken_by"],
+            where=[
+                Fragment('t."recipient" = $1', (str(inbox),)),
+                Fragment('t."conversation_id" = ANY($1::uuid[])', (sorted(conversations),)),
+                Fragment('t."taken_by" IS NOT NULL'),
+                Fragment('t."date_sent" IS NOT NULL'),
+                _read_in(customer_id),
+            ],
+        )
+        rows = await read_step(self._deliveries.required_l3_pool, last)
+        return {UUID(str(row["conversation_id"])): Address.parse(row["taken_by"]) for row in rows}
 
     @staticmethod
     async def _fenced_save(

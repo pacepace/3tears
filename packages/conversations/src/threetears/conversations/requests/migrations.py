@@ -45,11 +45,26 @@ version history:
   lapses. ``idx_conv_request_deliveries_waiting`` holds waiting rows alone, by recipient
   in recorded order. additive: an older pod's rows read as hand-over 0 with no
   conversation, so they are delivered, each on its own.
+- v007 -- inboxes several agents work. on deliveries, ``taken_by`` is the agent that has an inbox's message,
+  ``recipient_customer_id`` the recipient's tenant and ``needs_answer`` whether an answer is expected, so questions and
+  plain messages are counted apart; on requests, ``asker_inbox`` is the inbox the asker spoke as.
+  ``idx_conv_request_deliveries_taken`` holds what an inbox's agents have and have not read,
+  ``idx_conv_request_deliveries_takers`` who last took each of its conversations. additive and nullable: a row
+  written before it, or by an older pod, was taken by nobody, its recipient is in the request's tenant, and it is
+  taken to need an answer. an app
+  with no inboxes never puts a row in either index. ``attempts`` counts a row's hand-overs, a repeat to the same
+  receiver included. ``look_at`` is when a silent row is looked at next and ``told`` what its asker was last told of it;
+  ``idx_conv_request_deliveries_silent`` holds the rows to look at, none for a broker that looks at none.
+  ``idx_conv_requests_asked`` holds what each asker still waits for. ``date_words_gone`` is when a settled request's
+  words were taken away, and ``idx_conv_requests_words`` holds the settled ones that still have them.
+- v008 -- ``idx_conv_requests_in_conversation``: one conversation's requests in the order they were recorded.
 
 Forward-only: 3tears migrations do not declare downgrades.
 """
 
 from __future__ import annotations
+
+from typing import Final
 
 from threetears.core.data.migrations import MigrationRunner, MigrationScope, PackageMigrations
 from threetears.core.data.store import DataStore
@@ -194,7 +209,7 @@ _ADD_LISTING_INDEXES_SQL: tuple[str, ...] = (
     "date_updated, across every recipient\n"
     "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_pending "
     "ON conversation_request_deliveries (status, date_updated)",
-    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.unread_deliveries\n"
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.unread_deliveries; packages/messaging/src/threetears/messaging/service/reading.py::Reading._page\n"
     "-- plan_test: tests/integration/test_index_plans_generated.py::test_idx_conv_request_deliveries_unread\n"
     "-- reason: the only index serving CollectionRequestStore.unread_deliveries's read of one recipient's sent rows "
     "ordered by date_sent\n"
@@ -301,6 +316,87 @@ async def _hand_over_in_order(store: DataStore) -> None:
     log.info("conversation_requests v006: complete")
 
 
+_SHARE_INBOXES_SQL: tuple[str, ...] = (
+    "ALTER TABLE conversation_requests ADD COLUMN IF NOT EXISTS asker_inbox TEXT",
+    "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS taken_by TEXT",
+    "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS recipient_customer_id UUID",
+    "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS needs_answer BOOLEAN",
+    "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS attempts INTEGER",
+    "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS look_at TIMESTAMPTZ",
+    "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS told TEXT",
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.silent_deliveries\n"
+    "-- plan_test: packages/conversations/tests/integration/test_requests_inboxes.py::test_idx_conv_request_deliveries_silent\n"
+    "-- reason: the few rows that were silent too long, earliest first, looked for every minute without reading the rest\n"
+    "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_silent "
+    "ON conversation_request_deliveries (look_at ASC, customer_id, request_id, recipient) WHERE look_at IS NOT NULL",
+    "ALTER TABLE conversation_requests ADD COLUMN IF NOT EXISTS date_words_gone TIMESTAMPTZ",
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore._with_words\n"
+    "-- plan_test: packages/conversations/tests/integration/test_requests_words.py::test_idx_conv_requests_words\n"
+    "-- reason: the requests whose words are still there, the longest settled first, looked for every minute without "
+    "reading those whose words went\n"
+    "CREATE INDEX IF NOT EXISTS idx_conv_requests_words "
+    "ON conversation_requests (date_settled ASC, customer_id, request_id) "
+    "WHERE date_settled IS NOT NULL AND date_words_gone IS NULL",
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.asked_by\n"
+    "-- plan_test: packages/conversations/tests/integration/test_requests_inboxes.py::test_idx_conv_requests_asked\n"
+    "-- reason: what one agent still waits for, read at each of its turns, without the tenant's other open requests\n"
+    "CREATE INDEX IF NOT EXISTS idx_conv_requests_asked "
+    "ON conversation_requests (customer_id, asker, date_created, request_id) WHERE status = 'pending'",
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.taken_deliveries; packages/messaging/src/threetears/messaging/service/reading.py::Reading._page\n"
+    "-- plan_test: packages/conversations/tests/integration/test_requests_inboxes.py::test_idx_conv_request_deliveries_taken\n"
+    "-- reason: what an inbox's agents have and have not read, read each time one of them looks, without the inbox's "
+    "waiting rows or its history\n"
+    "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_taken "
+    "ON conversation_request_deliveries (recipient, date_created, customer_id, request_id) "
+    "WHERE taken_by IS NOT NULL AND status IN ('claimed', 'sent')",
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.takers\n"
+    "-- plan_test: packages/conversations/tests/integration/test_requests_inboxes.py::test_idx_conv_request_deliveries_takers\n"
+    "-- reason: the agent that last took each of an inbox's conversations, so the next message goes to it, without "
+    "reading the inbox's other conversations\n"
+    "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_takers "
+    "ON conversation_request_deliveries (recipient, conversation_id, date_sent) "
+    "WHERE taken_by IS NOT NULL AND date_sent IS NOT NULL",
+)
+
+
+async def _share_inboxes(store: DataStore) -> None:
+    """
+    add what an inbox several agents work needs to the requests and deliveries (v007).
+
+    :param store: DataStore bound to the target schema via search_path
+    :ptype store: DataStore
+    :return: nothing
+    :rtype: None
+    """
+    log.info("conversation_requests v007: an inbox's messages are each taken by one of its agents")
+    for sql in _SHARE_INBOXES_SQL:
+        await store.execute(sql)
+    log.info("conversation_requests v007: complete")
+
+
+_READ_A_CONVERSATION_SQL: Final[str] = (
+    "-- purpose: packages/messaging/src/threetears/messaging/service/overview.py::Overview.messages\n"
+    "-- plan_test: packages/messaging/tests/integration/test_service_reads_by_index.py::test_a_conversation_is_read_in_order\n"
+    "-- reason: one conversation's messages in the order they were sent, a page at a time, without sorting them all\n"
+    "CREATE INDEX IF NOT EXISTS idx_conv_requests_in_conversation "
+    "ON conversation_requests (customer_id, conversation_id, date_created, request_id)"
+)
+
+
+async def _read_a_conversation(store: DataStore) -> None:
+    """
+    add the index that reads a conversation in order (v008).
+
+    :param store: DataStore bound to the target schema via search_path
+    :ptype store: DataStore
+    :return: nothing
+    :rtype: None
+    """
+    log.info("conversation_requests v008: a conversation is read in order")
+    await store.execute(_READ_A_CONVERSATION_SQL)
+    log.info("conversation_requests v008: complete")
+
+
 async def _create_conversation_request_tables(store: DataStore) -> None:
     """
     create the three request tables and their indexes.
@@ -338,5 +434,7 @@ def register_requests(runner: MigrationRunner, *, scope: MigrationScope = Migrat
     pkg.version(4)(_add_pending_dedupe)
     pkg.version(5)(_free_the_key_on_close)
     pkg.version(6)(_hand_over_in_order)
+    pkg.version(7)(_share_inboxes)
+    pkg.version(8)(_read_a_conversation)
     runner.register(pkg)
     return pkg

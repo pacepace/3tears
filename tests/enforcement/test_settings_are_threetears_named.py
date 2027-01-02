@@ -66,6 +66,13 @@ THIRD_PARTY: dict[str, str] = {
     "CLAUDE_CODE_MAX_RETRIES": "the Claude CLI's retry count, set in the CLI's environment",
     "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "the Claude CLI's output cap, set in the CLI's environment",
     "MAX_STRUCTURED_OUTPUT_RETRIES": "the Claude CLI's structured-answer attempts, set in the CLI's environment",
+    # what Claude Code tells the programs it starts, and where it keeps its own files
+    "CLAUDE_CODE_ENTRYPOINT": "how the Claude Code session was started, set by Claude Code",
+    "CLAUDE_CODE_SESSION_ID": "the Claude Code session's id, set by Claude Code",
+    "CLAUDE_CONFIG_DIR": "where Claude Code keeps its settings and records, named by Claude Code",
+    "CLAUDE_PID": "the Claude Code process a hook is of, set by Claude Code",
+    "CLAUDE_PLUGIN_ROOT": "where the plugin that started the program lies, set by Claude Code",
+    "CLAUDE_PROJECT_DIR": "the folder the Claude Code session is in, set by Claude Code",
     # libraries a pool worker bounds before they load
     "OPENBLAS_NUM_THREADS": "OpenBLAS's thread count",
     "OMP_NUM_THREADS": "OpenMP's thread count, which sizes Arrow's CPU pool",

@@ -129,6 +129,14 @@ class _MarkerAgingBucket(Protocol):
         """
         ...
 
+    async def first_message(self) -> tuple[int, datetime] | None:
+        """the sequence and the time of the oldest message the stream holds, read fresh.
+
+        :return: both, or ``None`` for an empty stream
+        :rtype: tuple[int, datetime] | None
+        """
+        ...
+
     async def purge_aged_removal_markers(
         self, *, before: datetime, from_sequence: int = 1, max_messages: int, apply: bool = True
     ) -> AgedMarkerPurge:
@@ -233,6 +241,8 @@ class RemovalMarkerPurger:
         self._clock = clock if clock is not None else (lambda: datetime.now(UTC))
         self._next_sequence = 1
         self._created: datetime | None = None
+        # every message below the position was stored before this
+        self._walked_before: datetime | None = None
 
     async def run_pass(self, *, apply: bool = True) -> MarkerPurgePass:
         """purge (or, without ``apply``, count) the markers older than the age, under the lease when there is one.
@@ -308,8 +318,16 @@ class RemovalMarkerPurger:
         :return: what the walk did (its ``seconds`` unset)
         :rtype: MarkerPurgePass
         """
-        created = await self._bucket.date_created()
-        if created != self._created:
+        created, first = await self._bucket.date_created(), await self._bucket.first_message()
+        # a stream emptied by a restart of every server keeps its creation time, and starts its sequences over too: then
+        # a message below the position is younger than all that were there
+        emptied = (
+            first is not None
+            and self._walked_before is not None
+            and first[0] < self._next_sequence
+            and first[1] >= self._walked_before
+        )
+        if created != self._created or emptied:
             # a stream created again starts its sequences over: a position in the old one means nothing here
             self._created = created
             self._next_sequence = 1
@@ -330,7 +348,7 @@ class RemovalMarkerPurger:
             )
             sequence = page.next_sequence
             if apply:
-                self._next_sequence = sequence
+                self._next_sequence, self._walked_before = sequence, before
             purged += page.purged
             read += page.read
             if oldest is None:

@@ -1247,3 +1247,66 @@ class TestACredentialRenewal:
 
         assert never.store == {}
         assert kv.store == {"k": (b"w", 2)}
+
+
+# parity-exempt: minimal NatsClient stand-in answering one STREAM.INFO request for the date_begun read; full NatsClient parity would be over-mocking
+class _InfoClient:
+    def __init__(self, answer: dict[str, object]) -> None:
+        self.raw = object()
+        self.is_closed = False
+        self._answer = answer
+
+    async def request_raw(self, *, subject: object, payload: bytes, timeout: timedelta) -> bytes:
+        assert str(subject) == "$JS.API.STREAM.INFO.KV_ns-b"
+        return json.dumps(self._answer).encode()
+
+
+def _aged(created: datetime, **state: object) -> NatsKvBucket:
+    """a bucket over a stream of this age and state."""
+    client = _InfoClient({"created": created.isoformat(), "state": state})
+    return NatsKvBucket(kv=object(), full_name="ns-b", client=client, ttl=None)  # type: ignore[arg-type]
+
+
+async def _begun(created: datetime, **state: object) -> datetime:
+    """what a bucket over a stream of this age and state says it began."""
+    return await _aged(created, **state).date_begun()
+
+
+class TestDateBegun:
+    """since when a bucket holds what was written to it: its creation time does not tell after a whole cluster restarted."""
+
+    _CREATED = datetime(2026, 1, 1, tzinfo=UTC)
+    _LATER = datetime(2026, 3, 1, tzinfo=UTC)
+
+    @pytest.mark.asyncio
+    async def test_the_first_message_s_time_while_it_is_there(self) -> None:
+        began = await _begun(self._CREATED, messages=4, first_seq=1, last_seq=4, first_ts=self._LATER.isoformat())
+        assert began == self._LATER
+
+    @pytest.mark.asyncio
+    async def test_the_creation_time_once_the_first_message_is_gone(self) -> None:
+        began = await _begun(self._CREATED, messages=2, first_seq=3, last_seq=4, first_ts=self._LATER.isoformat())
+        assert began == self._CREATED
+
+    @pytest.mark.asyncio
+    async def test_the_creation_time_when_every_message_is_gone(self) -> None:
+        began = await _begun(self._CREATED, messages=0, first_seq=5, last_seq=4, first_ts="0001-01-01T00:00:00Z")
+        assert began == self._CREATED
+
+    @pytest.mark.asyncio
+    async def test_now_when_nothing_was_ever_written(self) -> None:
+        before = datetime.now(UTC)
+        began = await _begun(self._CREATED, messages=0, first_seq=0, last_seq=0, first_ts="0001-01-01T00:00:00Z")
+        assert began >= before
+
+    @pytest.mark.asyncio
+    async def test_the_first_message_is_its_number_and_its_time(self) -> None:
+        bucket = _aged(self._CREATED, messages=2, first_seq=3, last_seq=4, first_ts=self._LATER.isoformat())
+        assert await bucket.first_message() == (3, self._LATER)
+        emptied = _aged(self._CREATED, messages=0, first_seq=5, last_seq=4, first_ts="0001-01-01T00:00:00Z")
+        assert await emptied.first_message() is None
+
+    @pytest.mark.asyncio
+    async def test_an_answer_without_times_is_an_error(self) -> None:
+        with pytest.raises(KvError):
+            await _begun(self._CREATED, messages=1, first_seq=1, last_seq=1)

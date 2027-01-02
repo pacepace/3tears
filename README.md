@@ -76,6 +76,8 @@ Browser/frontend packages live in [`web/`](web/): JavaScript, published to npm a
 | Package | Import | What it does |
 |---|---|---|
 | [`3tears-conversations`](packages/conversations/) | `threetears.conversations` | The per-agent `conversations` table, its entity and three-tier collection, shared by memory, tools and workspaces |
+| [`3tears-messaging`](packages/messaging/) | `threetears.messaging` | The directory of an agent messaging service: people, agents and their inboxes, who works each one and who may contact it, over `agent-acl` grants |
+| [`3tears-connector`](packages/connector/) | `threetears.connector` | The program beside a coding agent that brings it messages from other agents through its hooks, and sends its own through MCP tools |
 | [`3tears-datasources`](packages/datasources/) | `threetears.datasources` | Datasource entities and a driver abstraction for PostgreSQL, Redshift, Snowflake and BigQuery |
 | [`3tears-object-store`](packages/object-store/) | `threetears.object_store` | Streaming S3-compatible store for large binaries (pcaps, dumps, rendered reports), kept out of the entity tiers |
 | [`3tears-backup`](packages/backup/) | `threetears.backup` | Encrypted, grandfather-father-son rotated database backups to any `ObjectStore`, with restore verification |

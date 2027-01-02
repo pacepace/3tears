@@ -43,8 +43,10 @@ from threetears.conversations.requests.model import (
     ConversationRequest,
     Delivery,
     DeliveryStatus,
+    RequestKind,
     RequestStatus,
 )
+from threetears.conversations.requests.forgetting import answer_without_words, request_without_words
 from threetears.core.frozen_state import frozen, with_entry
 
 __all__ = [
@@ -184,11 +186,18 @@ class RequestStore(Protocol):
         """
         ...
 
-    async def add_answer(self, answer: Answer, *, conn: Any = None, notice: StoredNotice | None = None) -> bool:
+    async def add_answer(
+        self,
+        answer: Answer,
+        *,
+        conn: Any = None,
+        notice: StoredNotice | None = None,
+        read: Delivery | None = None,
+    ) -> bool:
         """
         store an answer unless its answerer already answered this revision of the request.
 
-        a second answer refused on ``conn`` leaves the caller's transaction usable.
+        a second answer refused on ``conn`` leaves the caller's transaction usable, and ``read`` as it was.
 
         :param answer: the answer
         :ptype answer: Answer
@@ -196,8 +205,12 @@ class RequestStore(Protocol):
         :ptype conn: Any
         :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
         :ptype notice: StoredNotice | None
+        :param read: the inbox's copy it was given from, marked read, its ``version`` the one it was read at: stored with
+            the answer or not at all; ``None`` for an answer given from no inbox
+        :ptype read: Delivery | None
         :return: ``True`` when stored, ``False`` when the answerer had answered this revision already
         :rtype: bool
+        :raises StaleRequestError: when the copy's stored version moved on; nothing is stored
         """
         ...
 
@@ -229,7 +242,9 @@ class RequestStore(Protocol):
         """
         ...
 
-    async def replace_delivery(self, delivery: Delivery, *, expected: datetime) -> Delivery:
+    async def replace_delivery(
+        self, delivery: Delivery, *, expected: datetime, notice: StoredNotice | None = None
+    ) -> Delivery:
         """
         write a changed delivery row if its stored version is still ``expected``.
 
@@ -237,21 +252,44 @@ class RequestStore(Protocol):
         :ptype delivery: Delivery
         :param expected: the version it was read at
         :ptype expected: datetime
+        :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
+        :ptype notice: StoredNotice | None
         :return: the row as stored
         :rtype: Delivery
         :raises StaleRequestError: when the stored version moved on
         """
         ...
 
-    async def open_requests(self, customer_id: UUID, conversation_id: UUID) -> list[ConversationRequest]:
+    async def asked_by(self, customer_id: UUID, asker: Address) -> list[ConversationRequest]:
         """
-        a conversation's pending requests, oldest first.
+        what somebody asked that is pending and not closed, oldest first.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param asker: who asked
+        :ptype asker: Address
+        :return: the requests
+        :rtype: list[ConversationRequest]
+        """
+        ...
+
+    async def open_requests(
+        self,
+        customer_id: UUID,
+        conversation_id: UUID,
+        *,
+        statuses: Collection[RequestStatus] = (RequestStatus.PENDING,),
+    ) -> list[ConversationRequest]:
+        """
+        a conversation's requests in these statuses, oldest first.
 
         :param customer_id: the tenant
         :ptype customer_id: UUID
         :param conversation_id: the conversation
         :ptype conversation_id: UUID
-        :return: the pending requests
+        :param statuses: the statuses wanted; only pending by default
+        :ptype statuses: Collection[RequestStatus]
+        :return: the requests
         :rtype: list[ConversationRequest]
         """
         ...
@@ -288,6 +326,56 @@ class RequestStore(Protocol):
         :ptype limit: int
         :return: the due requests, earliest first
         :rtype: list[ConversationRequest]
+        """
+        ...
+
+    async def forget_words(
+        self, before: datetime, limit: int, *, now: datetime, keep: Collection[str] = ()
+    ) -> list[ConversationRequest]:
+        """
+        take away the words of requests that settled before an instant, and their answers', the longest settled first,
+        every tenant. a message that nobody has been given yet is left as it is.
+
+        :param before: the instant
+        :ptype before: datetime
+        :param limit: the most to change
+        :ptype limit: int
+        :param now: the current instant
+        :ptype now: datetime
+        :param keep: the fields of a payload that hold no words, by the app that wrote them
+        :ptype keep: Collection[str]
+        :return: the requests as they are now
+        :rtype: list[ConversationRequest]
+        """
+        ...
+
+    async def unread_messages(self, before: datetime, limit: int) -> list[ConversationRequest]:
+        """
+        messages sent before an instant that somebody was never given, the oldest first, every tenant.
+
+        :param before: the instant
+        :ptype before: datetime
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the messages
+        :rtype: list[ConversationRequest]
+        """
+        ...
+
+    async def forget_words_of(
+        self, request: ConversationRequest, *, now: datetime, keep: Collection[str] = ()
+    ) -> ConversationRequest | None:
+        """
+        take away the words of one settled request and its answers', over the version read.
+
+        :param request: the request as read
+        :ptype request: ConversationRequest
+        :param now: the current instant
+        :ptype now: datetime
+        :param keep: the fields of its payload that hold no words, by the app that wrote them
+        :ptype keep: Collection[str]
+        :return: the request as it is now, or ``None`` when it was changed meanwhile
+        :rtype: ConversationRequest | None
         """
         ...
 
@@ -329,7 +417,13 @@ class RequestStore(Protocol):
         ...
 
     async def ready_deliveries(
-        self, recipient: Address, *, now: datetime, limit: int, customer_id: UUID | None = None
+        self,
+        recipient: Address,
+        *,
+        now: datetime,
+        limit: int,
+        customer_id: UUID | None = None,
+        asking: bool | None = None,
     ) -> list[Delivery]:
         """
         one recipient's rows that may be handed over now, in the order they were recorded.
@@ -346,6 +440,9 @@ class RequestStore(Protocol):
         :ptype limit: int
         :param customer_id: only this tenant's rows, or ``None`` for every tenant's
         :ptype customer_id: UUID | None
+        :param asking: only the conversations in which a question waits, a plain message before it included, or only
+            the others; ``None`` for all. a row of no conversation is one by itself
+        :ptype asking: bool | None
         :return: the rows, at most one of a conversation
         :rtype: list[Delivery]
         """
@@ -363,6 +460,49 @@ class RequestStore(Protocol):
         :ptype limit: int
         :return: the sent, unread rows
         :rtype: list[Delivery]
+        """
+        ...
+
+    async def silent_deliveries(self, now: datetime, limit: int) -> list[Delivery]:
+        """
+        rows whose ``look_at`` has passed, earliest first, every tenant.
+
+        :param now: the current instant
+        :ptype now: datetime
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the rows
+        :rtype: list[Delivery]
+        """
+        ...
+
+    async def taken_deliveries(self, customer_id: UUID, inbox: Address) -> list[Delivery]:
+        """
+        an inbox's rows that an agent has and has not read, in the order they were recorded.
+
+        :param customer_id: the inbox's tenant
+        :ptype customer_id: UUID
+        :param inbox: whose rows
+        :ptype inbox: Address
+        :return: the claimed and sent rows that name the agent that took them
+        :rtype: list[Delivery]
+        """
+        ...
+
+    async def takers(
+        self, customer_id: UUID, inbox: Address, conversations: Collection[UUID]
+    ) -> Mapping[UUID, Address]:
+        """
+        who was last given a message of each conversation in an inbox.
+
+        :param customer_id: the inbox's tenant
+        :ptype customer_id: UUID
+        :param inbox: the inbox
+        :ptype inbox: Address
+        :param conversations: the conversations asked about
+        :ptype conversations: Collection[UUID]
+        :return: the agent by conversation; one nobody has taken from is absent
+        :rtype: Mapping[UUID, Address]
         """
         ...
 
@@ -609,7 +749,14 @@ class MemoryRequestStore:
             ):
                 raise duplicate_pending(request.dedupe_key, held.request_id)
 
-    async def add_answer(self, answer: Answer, *, conn: Any = None, notice: StoredNotice | None = None) -> bool:
+    async def add_answer(
+        self,
+        answer: Answer,
+        *,
+        conn: Any = None,
+        notice: StoredNotice | None = None,
+        read: Delivery | None = None,
+    ) -> bool:
         """
         store an answer once per answerer per revision.
 
@@ -619,8 +766,12 @@ class MemoryRequestStore:
         :ptype conn: Any
         :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
         :ptype notice: StoredNotice | None
+        :param read: the inbox's copy it was given from, marked read, its ``version`` the one it was read at: stored with
+            the answer or not at all; ``None`` for an answer given from no inbox
+        :ptype read: Delivery | None
         :return: whether it was stored
         :rtype: bool
+        :raises StaleRequestError: when the copy's stored version moved on; nothing is stored
         :raises ValueError: when handed a ``conn``
         """
         _refuse_conn(conn, "add_answer")
@@ -629,6 +780,8 @@ class MemoryRequestStore:
             answers = self._answers.get(key, ())
             stored = all(item.answerer != answer.answerer or item.revision != answer.revision for item in answers)
             if stored:
+                if read is not None:
+                    self._swap(read, expected=read.version)
                 self._answers = with_entry(self._answers, key, (*answers, answer))
                 if notice is not None:
                     self._keep(notice.request, notice.deliveries)
@@ -664,9 +817,31 @@ class MemoryRequestStore:
         """
         return list(self._deliveries.get((customer_id, request_id), {}).values())
 
-    async def replace_delivery(self, delivery: Delivery, *, expected: datetime) -> Delivery:
+    async def replace_delivery(
+        self, delivery: Delivery, *, expected: datetime, notice: StoredNotice | None = None
+    ) -> Delivery:
         """
         compare-and-set one delivery row.
+
+        :param delivery: the changed row
+        :ptype delivery: Delivery
+        :param expected: the version it was read at
+        :ptype expected: datetime
+        :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
+        :ptype notice: StoredNotice | None
+        :return: the stored row
+        :rtype: Delivery
+        :raises StaleRequestError: when the stored version moved on
+        """
+        async with self._lock:
+            stored = self._swap(delivery, expected=expected)
+            if notice is not None:
+                self._keep(notice.request, notice.deliveries)
+        return stored
+
+    def _swap(self, delivery: Delivery, *, expected: datetime) -> Delivery:
+        """
+        compare-and-set one delivery row. called under the lock.
 
         :param delivery: the changed row
         :ptype delivery: Delivery
@@ -677,32 +852,58 @@ class MemoryRequestStore:
         :raises StaleRequestError: when the stored version moved on
         """
         key = (delivery.customer_id, delivery.request_id)
-        async with self._lock:
-            rows = self._deliveries.get(key, frozen())
-            current = rows.get(str(delivery.recipient))
-            if current is None or current.version != expected:
-                raise StaleRequestError(f"delivery {delivery.request_id}/{delivery.recipient} changed")
-            stored = replace(delivery, version=next_version(current.version, delivery.version))
-            self._deliveries = with_entry(self._deliveries, key, with_entry(rows, str(delivery.recipient), stored))
+        rows = self._deliveries.get(key, frozen())
+        current = rows.get(str(delivery.recipient))
+        if current is None or current.version != expected:
+            raise StaleRequestError(f"delivery {delivery.request_id}/{delivery.recipient} changed")
+        stored = replace(delivery, version=next_version(current.version, delivery.version))
+        self._deliveries = with_entry(self._deliveries, key, with_entry(rows, str(delivery.recipient), stored))
         return stored
 
-    async def open_requests(self, customer_id: UUID, conversation_id: UUID) -> list[ConversationRequest]:
+    async def asked_by(self, customer_id: UUID, asker: Address) -> list[ConversationRequest]:
         """
-        a conversation's pending requests, oldest first.
+        what somebody asked that is pending and not closed, oldest first.
 
         :param customer_id: the tenant
         :ptype customer_id: UUID
-        :param conversation_id: the conversation
-        :ptype conversation_id: UUID
-        :return: the pending requests
+        :param asker: who asked
+        :ptype asker: Address
+        :return: the requests
         :rtype: list[ConversationRequest]
         """
         found = [
             request
             for (customer, _), request in self._requests.items()
             if customer == customer_id
-            and request.conversation_id == conversation_id
+            and request.asker == asker
             and request.status is RequestStatus.PENDING
+            and not request.is_closed
+        ]
+        return sorted(found, key=lambda request: (request.date_created, request.request_id))
+
+    async def open_requests(
+        self,
+        customer_id: UUID,
+        conversation_id: UUID,
+        *,
+        statuses: Collection[RequestStatus] = (RequestStatus.PENDING,),
+    ) -> list[ConversationRequest]:
+        """
+        a conversation's requests in these statuses, oldest first.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param conversation_id: the conversation
+        :ptype conversation_id: UUID
+        :param statuses: the statuses wanted; only pending by default
+        :ptype statuses: Collection[RequestStatus]
+        :return: the requests
+        :rtype: list[ConversationRequest]
+        """
+        found = [
+            request
+            for (customer, _), request in self._requests.items()
+            if customer == customer_id and request.conversation_id == conversation_id and request.status in statuses
         ]
         return sorted(found, key=lambda request: request.date_created)
 
@@ -756,6 +957,112 @@ class MemoryRequestStore:
         found.sort(key=lambda request: request.expires_at or now)
         return found[:limit]
 
+    async def forget_words(
+        self, before: datetime, limit: int, *, now: datetime, keep: Collection[str] = ()
+    ) -> list[ConversationRequest]:
+        """
+        take away the words of requests that settled before an instant, and their answers', the longest settled first.
+
+        :param before: the instant
+        :ptype before: datetime
+        :param limit: the most to change
+        :ptype limit: int
+        :param now: the current instant
+        :ptype now: datetime
+        :param keep: the fields of a payload that hold no words, by the app that wrote them
+        :ptype keep: Collection[str]
+        :return: the requests as they are now
+        :rtype: list[ConversationRequest]
+        """
+        async with self._lock:
+            found = [request for request in self._with_words(before) if not self._waits(request)][:limit]
+            return [self._without_words(request, now, keep) for request in found]
+
+    async def unread_messages(self, before: datetime, limit: int) -> list[ConversationRequest]:
+        """
+        messages sent before an instant that somebody was never given, the oldest first.
+
+        :param before: the instant
+        :ptype before: datetime
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the messages
+        :rtype: list[ConversationRequest]
+        """
+        return [request for request in self._with_words(before) if self._waits(request)][:limit]
+
+    async def forget_words_of(
+        self, request: ConversationRequest, *, now: datetime, keep: Collection[str] = ()
+    ) -> ConversationRequest | None:
+        """
+        take away the words of one settled request and its answers', over the version read.
+
+        :param request: the request as read
+        :ptype request: ConversationRequest
+        :param now: the current instant
+        :ptype now: datetime
+        :param keep: the fields of its payload that hold no words, by the app that wrote them
+        :ptype keep: Collection[str]
+        :return: the request as it is now, or ``None`` when it was changed meanwhile
+        :rtype: ConversationRequest | None
+        """
+        async with self._lock:
+            held = self._requests.get((request.customer_id, request.request_id))
+            if held is None or held.version != request.version:
+                return None
+            return self._without_words(held, now, keep)
+
+    def _with_words(self, before: datetime) -> list[ConversationRequest]:
+        """
+        the requests that settled before an instant and still have their words, the longest settled first.
+
+        :param before: the instant
+        :ptype before: datetime
+        :return: the requests
+        :rtype: list[ConversationRequest]
+        """
+        found = [
+            (request.date_settled, request)
+            for request in self._requests.values()
+            if request.date_settled is not None and request.date_settled < before and request.date_words_gone is None
+        ]
+        found.sort(key=lambda pair: (pair[0], pair[1].customer_id, pair[1].request_id))
+        return [request for _, request in found]
+
+    def _waits(self, request: ConversationRequest) -> bool:
+        """
+        whether a message still waits for somebody to be given it.
+
+        :param request: the message
+        :ptype request: ConversationRequest
+        :return: whether
+        :rtype: bool
+        """
+        copies = self._deliveries[(request.customer_id, request.request_id)].values()
+        return request.kind is RequestKind.MESSAGE and any(
+            copy.status in (DeliveryStatus.PENDING, DeliveryStatus.CLAIMED) for copy in copies
+        )
+
+    def _without_words(self, request: ConversationRequest, now: datetime, keep: Collection[str]) -> ConversationRequest:
+        """
+        keep a request and its answers without their words.
+
+        :param request: the request
+        :ptype request: ConversationRequest
+        :param now: the current instant
+        :ptype now: datetime
+        :param keep: the fields of its payload that stay
+        :ptype keep: Collection[str]
+        :return: the request as it is now
+        :rtype: ConversationRequest
+        """
+        key = (request.customer_id, request.request_id)
+        left = request_without_words(request, now=now, keep=keep)
+        self._requests = with_entry(self._requests, key, left)
+        answers = tuple(answer_without_words(answer) for answer in self._answers.get(key, ()))
+        self._answers = with_entry(self._answers, key, answers)
+        return left
+
     async def claims_of(self, workers: Iterable[str]) -> list[Delivery]:
         """
         unsent rows claimed by any of ``workers``.
@@ -808,7 +1115,13 @@ class MemoryRequestStore:
         return found[:limit]
 
     async def ready_deliveries(
-        self, recipient: Address, *, now: datetime, limit: int, customer_id: UUID | None = None
+        self,
+        recipient: Address,
+        *,
+        now: datetime,
+        limit: int,
+        customer_id: UUID | None = None,
+        asking: bool | None = None,
     ) -> list[Delivery]:
         """
         one recipient's rows that may be handed over now, in the order they were recorded.
@@ -821,6 +1134,9 @@ class MemoryRequestStore:
         :ptype limit: int
         :param customer_id: only this tenant's rows, or ``None`` for every tenant's
         :ptype customer_id: UUID | None
+        :param asking: only the conversations in which a question waits, a plain message before it included, or only
+            the others; ``None`` for all. a row of no conversation is one by itself
+        :ptype asking: bool | None
         :return: the rows, at most one of a conversation
         :rtype: list[Delivery]
         """
@@ -829,10 +1145,13 @@ class MemoryRequestStore:
             for key, rows in self._deliveries.items()
             for row in rows.values()
             if row.recipient == recipient
-            and customer_id in (None, row.customer_id)
+            and customer_id in (None, row.read_in)
             and row.status in (DeliveryStatus.PENDING, DeliveryStatus.CLAIMED)
         ]
         waiting.sort(key=lambda pair: (pair[0].date_created, pair[1].customer_id, pair[1].request_id))
+        if asking is not None:
+            talks = {request.conversation_id for request, row in waiting if row.asks} - {None}
+            waiting = [pair for pair in waiting if (pair[1].asks or pair[0].conversation_id in talks) is asking]
         gate = ConversationGate(now)
         return [row for request, row in waiting if gate.passes(row, request.conversation_id)][:limit]
 
@@ -857,3 +1176,75 @@ class MemoryRequestStore:
         ]
         found.sort(key=lambda row: (row.date_sent or row.version, row.version))
         return found[:limit]
+
+    async def silent_deliveries(self, now: datetime, limit: int) -> list[Delivery]:
+        """
+        rows whose ``look_at`` has passed, earliest first, every tenant.
+
+        :param now: the current instant
+        :ptype now: datetime
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the rows
+        :rtype: list[Delivery]
+        """
+        found = [
+            (row.look_at, row)
+            for rows in self._deliveries.values()
+            for row in rows.values()
+            if row.look_at is not None and row.look_at <= now
+        ]
+        found.sort(key=lambda pair: (pair[0], pair[1].customer_id, pair[1].request_id, str(pair[1].recipient)))
+        return [row for _, row in found][:limit]
+
+    async def taken_deliveries(self, customer_id: UUID, inbox: Address) -> list[Delivery]:
+        """
+        an inbox's rows that an agent has and has not read, in the order they were recorded.
+
+        :param customer_id: the inbox's tenant
+        :ptype customer_id: UUID
+        :param inbox: whose rows
+        :ptype inbox: Address
+        :return: the rows
+        :rtype: list[Delivery]
+        """
+        found = [
+            (self._requests[key].date_created, row)
+            for key, rows in self._deliveries.items()
+            for row in rows.values()
+            if row.recipient == inbox
+            and row.read_in == customer_id
+            and row.taken_by is not None
+            and row.status in (DeliveryStatus.CLAIMED, DeliveryStatus.SENT)
+        ]
+        found.sort(key=lambda pair: (pair[0], pair[1].customer_id, pair[1].request_id))
+        return [row for _, row in found]
+
+    async def takers(
+        self, customer_id: UUID, inbox: Address, conversations: Collection[UUID]
+    ) -> Mapping[UUID, Address]:
+        """
+        who was last given a message of each conversation in an inbox.
+
+        :param customer_id: the inbox's tenant
+        :ptype customer_id: UUID
+        :param inbox: the inbox
+        :ptype inbox: Address
+        :param conversations: the conversations asked about
+        :ptype conversations: Collection[UUID]
+        :return: the agent by conversation
+        :rtype: Mapping[UUID, Address]
+        """
+        given = [
+            (row.date_sent, row.conversation_id, row.taken_by)
+            for rows in self._deliveries.values()
+            for row in rows.values()
+            if row.recipient == inbox and row.read_in == customer_id and row.conversation_id in conversations
+        ]
+        last: dict[UUID, tuple[datetime, Address]] = {}
+        for sent, conversation, agent in given:
+            if sent is None or conversation is None or agent is None:
+                continue
+            if conversation not in last or last[conversation][0] < sent:
+                last[conversation] = (sent, agent)
+        return {conversation: agent for conversation, (_, agent) in last.items()}

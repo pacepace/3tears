@@ -6,10 +6,10 @@ CREATE and never reconciled, so the mistake outlives every later deploy that wou
 it: a wrong value is not a bug you fix by shipping a fix, it is one you fix by deleting live
 state. That asymmetry is why this is a gate rather than a convention.
 
-Only a literal is reported. A computed value (``storage=cfg.storage``) is left alone
-deliberately: the walker cannot evaluate it, and guessing would either fail a legitimate caller
-or report a location nobody can act on. The literal form is what every occurrence in this estate
-has used, and it is the form somebody reaches for when they want durability in a hurry.
+A value that is not a literal (``storage=cfg.storage``) is reported too. The walker cannot evaluate it,
+and that is the reason: a setting read from the environment put buckets on file storage past a gate that
+looked for the word ``"file"``. A call that opens a store says ``"memory"``, or nothing. The one place that
+may hand a value on is an opener itself (:data:`KV_OPENING_CALLS`), since each call of it is looked at.
 """
 
 from __future__ import annotations
@@ -30,9 +30,12 @@ __all__ = [
     "scan_for_file_backed_kv",
 ]
 
-#: The storage value this gate refuses. ``"memory"`` is the contract and the ``kv_bucket``
-#: default, so an absent keyword is always compliant.
+#: The storage value no ``storage`` parameter may default to. ``"memory"`` is the contract and the
+#: ``kv_bucket`` default, so an absent keyword is always compliant.
 DURABLE_STORAGE = "file"
+
+#: The one storage value a call may name.
+MEMORY_STORAGE = "memory"
 
 #: The keyword whose value decides a bucket's tier for its whole lifetime.
 STORAGE_KEYWORD = "storage"
@@ -61,6 +64,8 @@ KV_OPENING_CALLS = frozenset(
         "StreamConfig",
         "_NatsStreamConfig",
         "add_stream",
+        # opens its stream through ensure_jetstream_stream, with the storage it is given
+        "start_audit_persister",
     }
 )
 
@@ -120,6 +125,35 @@ def _is_file_storage(value: ast.expr) -> bool:
     return isinstance(value, ast.Attribute) and value.attr == "FILE"
 
 
+def _is_memory_storage(value: ast.expr) -> bool:
+    """whether a storage value says memory outright: the literal ``"memory"`` or ``StorageType.MEMORY``.
+
+    :param value: the keyword's value
+    :ptype value: ast.expr
+    :return: whether it does
+    :rtype: bool
+    """
+    if isinstance(value, ast.Constant):
+        return value.value == MEMORY_STORAGE
+    return isinstance(value, ast.Attribute) and value.attr == "MEMORY"
+
+
+def _inside_openers(tree: ast.Module) -> frozenset[ast.Call]:
+    """the calls made by an opener's own body, which may hand on the storage it was given.
+
+    :param tree: the module
+    :ptype tree: ast.Module
+    :return: the calls
+    :rtype: frozenset[ast.Call]
+    """
+    openers = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and node.name in KV_OPENING_CALLS
+    ]
+    return frozenset(call for opener in openers for call in ast.walk(opener) if isinstance(call, ast.Call))
+
+
 def _is_opener(node: ast.Call) -> str | None:
     """the opener a call is, or ``None`` when it opens no store.
 
@@ -161,7 +195,8 @@ def _file_storage_defaults(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool
 
 
 def file_backed_kv_calls(path: Path) -> list[tuple[int, str]]:
-    """every store-opening call in one module that asks for file storage or fewer than three servers.
+    """every store-opening call in one module that asks for file storage or fewer than three servers, or whose storage is
+    not a literal.
 
     Reported too: a function whose ``storage`` parameter defaults to file storage.
 
@@ -183,6 +218,7 @@ def file_backed_kv_calls(path: Path) -> list[tuple[int, str]]:
             return []
 
     found: list[tuple[int, str]] = []
+    handed_on = _inside_openers(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and _file_storage_defaults(node):
             found.append((node.lineno, f"{node.name}(storage default)"))
@@ -196,6 +232,8 @@ def file_backed_kv_calls(path: Path) -> list[tuple[int, str]]:
             value = keyword.value
             if keyword.arg == STORAGE_KEYWORD and _is_file_storage(value):
                 found.append((node.lineno, name))
+            elif keyword.arg == STORAGE_KEYWORD and not _is_memory_storage(value) and node not in handed_on:
+                found.append((node.lineno, f"{name}(storage is not a literal)"))
             elif (
                 keyword.arg in _REPLICAS_KEYWORDS
                 and isinstance(value, ast.Constant)

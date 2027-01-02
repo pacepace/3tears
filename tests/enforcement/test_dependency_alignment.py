@@ -86,7 +86,7 @@ _DEPENDENCY_FLOORS = (
     ),
     DependencyFloor(
         package="packages/mcp",
-        allowed=("3tears-observe", "mcp", "httpx", "starlette", "uvicorn", "jsonschema"),
+        allowed=("3tears-interfaces", "3tears-observe", "mcp", "httpx", "starlette", "uvicorn", "jsonschema"),
         rationale=(
             "owner ruling 2026-10-17: a host that wants an MCP server -- testament, which is outside "
             "the family's platform -- takes the server, the tools, identity and PlatformHttpClient and "
@@ -96,7 +96,8 @@ _DEPENDENCY_FLOORS = (
             "server, though a server with its own Authorizer loads none of them. jsonschema added by "
             "owner ruling 2026-10-22: mcp 2.x's low-level server no longer checks a call's arguments against "
             "the tool's inputSchema, so McpServer does, with the library mcp itself depends on "
-            "(mcp requires jsonschema>=4.20) -- declared, it adds nothing to an install"
+            "(mcp requires jsonschema>=4.20) -- declared, it adds nothing to an install. interfaces is dependency-free: "
+            "the event-stream reader and the handshake the channel bridge shares with the messaging connector"
         ),
     ),
     DependencyFloor(
@@ -109,6 +110,40 @@ _DEPENDENCY_FLOORS = (
             "reports a coercion fallback through observe's contain() and reads declared types through tool-schema; "
             "the REST face's type comes from core for type checking only. The MCP face rides the [mcp] extra. "
             "tests/enforcement/test_tool_contract_installs_light.py checks what the lock resolves an install to"
+        ),
+    ),
+    DependencyFloor(
+        package="packages/messaging",
+        allowed=(
+            "3tears",
+            "3tears-agent-acl",
+            "3tears-agent-audit",
+            "3tears-conversations",
+            "3tears-iam",
+            "3tears-observe",
+            "3tears-scheduled-jobs",
+            "asyncpg",
+        ),
+        rationale=(
+            "the messaging directory is rows and grants: its tables are core collections, and who may do what is "
+            "agent-acl's namespaces, groups, roles and grants, so neither can be left out. conversations stores and "
+            "delivers the messages these rules let through, and agent-audit types the event each command and refusal is "
+            "recorded as. iam[core] is how an agent proves who it is: its one-time code, the proof of its key and its "
+            "token. asyncpg is imported for its error types: the loser of two commands making one row runs again, "
+            "and rights that cannot be read are not a no. observe logs. scheduled-jobs runs the time "
+            "limits and the notices of what waits on one pod at a time. A message broker client is not declared: this "
+            "package opens no connection to one"
+        ),
+    ),
+    DependencyFloor(
+        package="packages/connector",
+        allowed=("3tears-iam", "3tears-interfaces", "3tears-observe", "cryptography", "httpx", "joserfc"),
+        rationale=(
+            "one of these runs beside every session, so it takes what calling the service needs and nothing of the service: "
+            "iam's dpop_client makes the proofs of the agent's key, cryptography reads that key from its file and joserfc, which iam brings anyway, writes it, httpx carries the "
+            "calls and the stream, interfaces has the fence, the event-stream reader and the MCP handshake, and observe the "
+            "logger and contain(). The MCP SDK and 3tears-mcp are left out on purpose: they bring a web server and pydantic's "
+            "start-up time to a program that starts with every session"
         ),
     ),
     DependencyFloor(

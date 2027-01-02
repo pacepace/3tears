@@ -238,3 +238,11 @@ def test_no_grant_index_holds_live_rows_alone() -> None:
         stored = serving_index("role_assignments", pins, [])
         assert live is not None and live == stored, (pins, live, stored)
         assert not live.live, (pins, live)
+
+
+async def test_a_person_s_grants_read_the_granter_index() -> None:
+    """Flips if the read of the grants one person made is not hinted to role_assignments_live_by_granter."""
+    reader = _Yugabyte()
+    await _assignments(reader).list_granted_by(uuid7())
+    (read,) = reader.sent
+    assert read.startswith(_hint("t", "role_assignments_live_by_granter")), read
