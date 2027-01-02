@@ -2,7 +2,7 @@
 delivery: a request pushed to each recipient, and a notice back to an agent that asked.
 
 the broker announces what happens to a request to its listeners (:class:`RequestEvent`: ``recorded`` with
-its delivery rows, ``answered``, ``settled``, ``withdrawn``, ``expired``). a :class:`DeliverySender` is one
+its delivery rows, ``answered``, ``settled``, ``withdrawn``, ``expired``, ``failed``). a :class:`DeliverySender` is one
 such listener: on ``recorded`` it claims each pending delivery (``claim_delivery``, so of any number of
 senders one wins), sends it through the channel routed for the recipient, and records the outcome --
 ``mark_sent(channel=...)``, ``release_delivery`` when nobody is there to take it yet or the send failed, or
@@ -87,12 +87,14 @@ class RequestEvent:
     """
     one thing that happened to a request, as the broker announces it.
 
-    :ivar kind: ``recorded``, ``answered``, ``settled``, ``withdrawn`` or ``expired``
+    :ivar kind: ``recorded``, ``answered``, ``settled``, ``withdrawn``, ``expired`` or ``failed`` (a copy could not be
+        delivered, and its asker is told)
     :ivar request: the request as it stands after it
     :ivar deliveries: the delivery rows written (``recorded`` only)
     :ivar answer: the answer given (``answered``, and ``settled`` when an answer settled it)
     :ivar by: who did it, or ``None`` for the system (a timeout)
     :ivar notice: what was stored for the asker with it; its message is delivered in place of a live notice
+    :ivar failure: why a copy could not be delivered (``failed`` only)
     """
 
     kind: EventKind
@@ -101,6 +103,7 @@ class RequestEvent:
     answer: Answer | None = None
     by: Address | None = None
     notice: StoredNotice | None = None
+    failure: str | None = None
 
 
 class RequestListener(Protocol):
@@ -131,7 +134,7 @@ INBOX_UNREAD: Final = 1
 INBOX_UNREAD_MESSAGES: Final = 20
 
 #: the events an agent that asked hears about
-_NOTICE_EVENTS: Final = frozenset({"answered", "settled", "withdrawn", "expired"})
+_NOTICE_EVENTS: Final = frozenset({"answered", "settled", "withdrawn", "expired", "failed"})
 
 
 class DeliverySender:
@@ -228,7 +231,12 @@ class DeliverySender:
                 return  # an asker withdrawing its own request knows
             await self.notify(
                 Notice(
-                    to=event.request.asker, event=event.kind, request=event.request, answer=event.answer, by=event.by
+                    to=event.request.asker,
+                    event=event.kind,
+                    request=event.request,
+                    answer=event.answer,
+                    by=event.by,
+                    failure=event.failure,
                 )
             )
 
@@ -314,6 +322,7 @@ class DeliverySender:
             return None
         # asked before the claim: a question the app cannot answer leaves the row waiting
         welcome = await self._broker.may_receive(request, delivery.recipient)
+        allowed = await self._broker.may_still_send(request, delivery.recipient)
         claimed = await self._broker.claim_delivery(
             delivery.customer_id,
             delivery.request_id,
@@ -326,6 +335,9 @@ class DeliverySender:
             return None
         if not welcome:
             return await self._broker.mark_failed(claimed, failure="the recipient no longer works the inbox it came to")
+        if not allowed:
+            failure = "whoever sent it may no longer send to the inbox it waited in"
+            return await self._broker.mark_failed(claimed, failure=failure, tell=request)
         if request.kind is not RequestKind.MESSAGE and request.status is not RequestStatus.PENDING:
             return await self._broker.mark_failed(claimed, failure=f"the request was {request.status.value} first")
         try:

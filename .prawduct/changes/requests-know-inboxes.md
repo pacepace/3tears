@@ -15,6 +15,12 @@ title: Several agents can work one inbox, and each message is taken by one of th
   recipient's tenant.
 - **conversations:** questions and messages that expect no answer are counted apart (`DeliverySender(inbox_unread=...,
   inbox_unread_messages=...)`, 1 and 20), so an unread message never holds back a question.
+- **conversations:** a message can go to each agent of an inbox (`NewRequest(to_each=True)`).
+- **conversations:** a message whose sender may send to the inbox no more fails as it is handed over, and its asker is told
+  (`Inboxes.may_send`, a `failed` notice).
+- **conversations:** an inbox's request is closed by the agent that has it, not by any that works the inbox.
+- **conversations:** audit events for a message taken from an inbox and for one that failed this way; every request event
+  names who asked, as which inbox, and whom.
 - **conversations:** migration v007 of `conversation_requests`, additive: four nullable columns and two partial indexes that
   only an inbox's rows enter.
 - **conversations:** a refused or ambiguous `revise` leaves the old answer standing; an inbox's question is reopened only by
@@ -29,5 +35,5 @@ Run the `conversation_requests` migrations (v007). An app that names no inboxes 
 - Upgrade every pod before passing `inboxes`: an older pod does not know who took a message.
 - A receiver of your own sends back an event's `to` and `handover` when the event has an `inbox`, and takes one
   with a new `handover` in place of the one it had.
-- A `RequestStore` of your own needs `taken_deliveries` and `takers`, and `read` on `add_answer`, stored with
-  the answer or not at all.
+- A `RequestStore` of your own needs `taken_deliveries` and `takers`, `read` on `add_answer` and `notice`
+  on `replace_delivery`, each stored with the write or not at all, and `asking` on `ready_deliveries`.

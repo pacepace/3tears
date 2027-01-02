@@ -240,7 +240,9 @@ class RequestStore(Protocol):
         """
         ...
 
-    async def replace_delivery(self, delivery: Delivery, *, expected: datetime) -> Delivery:
+    async def replace_delivery(
+        self, delivery: Delivery, *, expected: datetime, notice: StoredNotice | None = None
+    ) -> Delivery:
         """
         write a changed delivery row if its stored version is still ``expected``.
 
@@ -248,6 +250,8 @@ class RequestStore(Protocol):
         :ptype delivery: Delivery
         :param expected: the version it was read at
         :ptype expected: datetime
+        :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
+        :ptype notice: StoredNotice | None
         :return: the row as stored
         :rtype: Delivery
         :raises StaleRequestError: when the stored version moved on
@@ -727,7 +731,9 @@ class MemoryRequestStore:
         """
         return list(self._deliveries.get((customer_id, request_id), {}).values())
 
-    async def replace_delivery(self, delivery: Delivery, *, expected: datetime) -> Delivery:
+    async def replace_delivery(
+        self, delivery: Delivery, *, expected: datetime, notice: StoredNotice | None = None
+    ) -> Delivery:
         """
         compare-and-set one delivery row.
 
@@ -735,12 +741,17 @@ class MemoryRequestStore:
         :ptype delivery: Delivery
         :param expected: the version it was read at
         :ptype expected: datetime
+        :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
+        :ptype notice: StoredNotice | None
         :return: the stored row
         :rtype: Delivery
         :raises StaleRequestError: when the stored version moved on
         """
         async with self._lock:
-            return self._swap(delivery, expected=expected)
+            stored = self._swap(delivery, expected=expected)
+            if notice is not None:
+                self._keep(notice.request, notice.deliveries)
+        return stored
 
     def _swap(self, delivery: Delivery, *, expected: datetime) -> Delivery:
         """

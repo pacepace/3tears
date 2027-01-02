@@ -79,8 +79,8 @@ class _Door:
 
         self.app = stream_app(channel=stream, sender=sender, broker=self.broker, authenticate=authenticate)
 
-    async def say(self, to: Address) -> UUID:
-        new = NewRequest(customer_id=_CUSTOMER, kind=RequestKind.MESSAGE, asker=_ASKER, to=[to], text="hello")
+    async def say(self, to: Address, kind: RequestKind = RequestKind.MESSAGE) -> UUID:
+        new = NewRequest(customer_id=_CUSTOMER, kind=kind, asker=_ASKER, to=[to], text="hello")
         return (await self.broker.record(new)).request_id
 
     async def first(self) -> str:
@@ -110,9 +110,9 @@ async def test_a_message_from_an_inbox_is_confirmed_and_read_by_its_number() -> 
 
 
 async def test_an_answer_or_read_frees_the_agent_for_the_next_at_once() -> None:
-    """with looks far apart, the next message of the inbox comes because the last was read."""
+    """with looks far apart, the next question of the inbox comes because the last was read."""
     door = _Door(StaticInboxes({_REVIEWS: [_ANN]}))
-    first, second = str(await door.say(_REVIEWS)), str(await door.say(_REVIEWS))
+    first, second = [str(await door.say(_REVIEWS, RequestKind.QUESTION)) for _ in range(2)]
     got: asyncio.Queue[str] = asyncio.Queue()
     gone = asyncio.Event()
 
@@ -181,6 +181,6 @@ async def test_v007_only_adds_and_can_run_again() -> None:
             executed.append(sql)
 
     await register_requests(MigrationRunner()).versions[7](_Store())  # type: ignore[arg-type]
-    assert len(executed) == 5
+    assert len(executed) == 6
     assert all("ADD COLUMN IF NOT EXISTS" in sql or "CREATE INDEX IF NOT EXISTS" in sql for sql in executed)
     assert not any("NOT NULL" in sql for sql in executed if "ADD COLUMN" in sql)

@@ -1017,7 +1017,9 @@ class CollectionRequestStore:
         )
         return [_delivery_of(row) for row in self._deliveries.coerced(rows)]
 
-    async def replace_delivery(self, delivery: Delivery, *, expected: datetime) -> Delivery:
+    async def replace_delivery(
+        self, delivery: Delivery, *, expected: datetime, notice: StoredNotice | None = None
+    ) -> Delivery:
         """
         compare-and-set one delivery row on ``date_updated``.
 
@@ -1025,11 +1027,19 @@ class CollectionRequestStore:
         :ptype delivery: Delivery
         :param expected: the version it was read at
         :ptype expected: datetime
+        :param notice: what its asker is told of it, stored with it or not at all; ``None`` for nothing
+        :ptype notice: StoredNotice | None
         :return: the stored row
         :rtype: Delivery
         :raises StaleRequestError: when the stored version moved on
         """
-        version = await self._fenced_save(self._deliveries, await self._changed_row(delivery), expected)
+        row = await self._changed_row(delivery)
+        if notice is None:
+            version = await self._fenced_save(self._deliveries, row, expected)
+        else:
+            async with self._together(None) as joined:
+                version = await self._fenced_save(self._deliveries, row, expected, conn=joined)
+                await self._write_new(notice.request, notice.deliveries, conn=joined)
         return replace(delivery, version=version)
 
     async def _changed_row(self, delivery: Delivery) -> dict[str, Any]:

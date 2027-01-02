@@ -46,6 +46,12 @@ whoever is not in charge, gives no more than its caller holds, and leaves all it
 - Reading and answering can name the hand-over number (`handover` on `RequestBroker.mark_read`, `answer` and `revise`, and on
   `POST .../read`). An old one is refused. For an inbox's message it is required, and `reopen` takes it too.
 - `NewRequest(asker_inbox=...)` records the inbox an agent asks as, and refuses one it does not work.
+- `NewRequest(to_each=True)` sends a copy to each agent that works the inbox, the sender left out.
+- A message whose sender may send to the inbox no more fails as it is handed over, and its asker gets a notice, `failed`.
+- An inbox's request is closed by the agent that has it, by its number (`RequestBroker.close(handover=...)`). Working the inbox
+  is not enough.
+- Audit events `security.request.taken` and `security.request.failed`. Every `security.request.*` event now also names its
+  `asker`, `asker_inbox` and `sent_to`.
 
 **Fixed:** `RequestBroker.revise` checks who answers and what with before it reopens the question. One refused, too
 ambiguous to take, or given after the question's deadline used to clear the old answer first.
@@ -65,6 +71,7 @@ ambiguous to take, or given after the question's deadline used to clear the old 
   `read.version`, else raise `StaleRequestError` and store nothing. All are used only when inboxes are
   named. Store `Delivery.taken_by`, `recipient_customer_id` and `needs_answer`, and `ConversationRequest.asker_inbox`.
   `ready_deliveries` takes `asking`: only the conversations in which a question waits, or only the others.
+  `replace_delivery` takes `notice`, stored with the change or not at all.
 - `ConversationRequestsCollection` has a new nullable column, `asker_inbox`, which v007 adds. Nothing else to do.
 - `threetears-mcp channel` confirms what came through an inbox, and passes on its `inbox`, `to` and `handover`. Nothing to do.
 

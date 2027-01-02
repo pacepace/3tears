@@ -156,6 +156,7 @@ class _World:
         kind: RequestKind = RequestKind.MESSAGE,
         asker_inbox: Address | None = None,
         needs: int = 1,
+        to_each: bool = False,
     ) -> UUID:
         request = await self.broker.record(
             NewRequest(
@@ -166,6 +167,7 @@ class _World:
                 text="hello",
                 conversation_id=conversation,
                 asker_inbox=asker_inbox,
+                to_each=to_each,
                 policy="any" if needs == 1 else "n_of",
                 policy_args={} if needs == 1 else {"n": needs},
             )
@@ -403,6 +405,106 @@ async def test_only_the_agent_that_has_it_clears_an_answer(store: RequestStore, 
         assert await store.get(_CUSTOMER, request_id) == settled
     done = await clear(_ANN, sent.handover)
     assert done.request.revision == 1 and done.settled is (call == "revise")
+
+
+async def test_only_the_agent_that_has_it_closes_it(store: RequestStore) -> None:
+    """working the inbox is not enough to end another agent's question; its asker still may, and a person working it."""
+    world = _World(store)
+    request_id = await world.say(uuid7(), kind=RequestKind.QUESTION)
+
+    async def close(who: Address, handover: int | None = None) -> Any:
+        proof = Answerer(address=who, proved_by="session")
+        return await world.broker.close(_CUSTOMER, request_id, proof, note="done", handover=handover)
+
+    async def refused(who: Address, handover: int | None = None) -> str:
+        with pytest.raises(RequestRefused) as caught:
+            await close(who, handover)
+        return caught.value.code
+
+    assert await refused(_ANN) == "not_a_party"
+    sent = await world.have(request_id, _ANN)
+    assert await refused(_BOB) == "not_a_party"
+    assert await refused(_BOB, sent.handover) == "old_handover"
+    assert await refused(_ANN) == "handover_needed"
+    world.rules.owner_refused = frozenset({_ANN})
+    assert await refused(_ANN, sent.handover) == "not_a_party"
+    world.rules.owner_refused = frozenset()
+    assert (await close(_ANN, sent.handover)).closed_by == _ANN
+    assert (await close(_ASKER)).closed_by == _ASKER
+    person = Address.user(uuid7())
+    assert await refused(person) == "not_a_party"
+    people = StaticAddressResolver(rights={_REVIEWS.value: [person]})
+    world.broker = RequestBroker(
+        store=store, resolver=people, verifier=SessionVerifier(), clock=world.clock, inboxes=world.rules
+    )
+    assert (await close(person)).closed_by == person
+
+
+class _Heard:
+    """keeps what the broker audits and announces."""
+
+    def __init__(self) -> None:
+        self.events: list[Any] = []
+        self.announced: list[Any] = []
+
+    async def emit(self, event: Any) -> None:
+        self.events.append(event)
+
+    async def on_event(self, event: Any) -> None:
+        self.announced.append(event)
+
+
+async def test_a_message_whose_sender_may_send_no_more_fails_and_they_are_told(store: RequestStore) -> None:
+    """asked as it is handed over; the answer to what the sender was asked itself is delivered all the same."""
+    heard = _Heard()
+    world = _World(store, stores_notices_for=lambda asker: asker.is_agent, audit=heard, listeners=[heard])
+    stream = StreamChannel()
+    sender = DeliverySender(broker=world.broker, store=store, routes={"agent": stream}, worker="pod-a")
+    talk = uuid7()
+    lost = await world.say(talk, kind=RequestKind.QUESTION)
+    behind = await world.say(talk, asker=Address.agent(uuid7()))
+    world.rules.shut_out = frozenset({_ASKER})
+    reading = stream.follow(_ANN, look=partial(sender.sweep, recipient=_ANN), confirms=True, customer_id=_CUSTOMER)
+    async with asyncio.timeout(5):
+        got = await anext(reading)
+    assert got is not None and got["request_id"] == str(behind)  # what waited behind it moves on
+    row = await world.row(lost)
+    assert row.status is DeliveryStatus.FAILED and "no longer send" in (row.failure or "")
+    ((notice, told),) = await world.broker.ready(_ASKER)
+    body = delivery_body(notice, told)
+    assert (body["type"], body["event"], body["request_id"]) == ("notice", "failed", str(lost))
+    assert body["failure"] == row.failure
+    question = await store.get(_CUSTOMER, lost)
+    assert question is not None and question.status is RequestStatus.PENDING
+    assert [event.kind for event in heard.announced if event.request.request_id == lost] == ["recorded", "failed"]
+    of_it = [event for event in heard.events if event.correlation_id == lost]
+    assert [event.event_type.rpartition(".")[2] for event in of_it] == ["created", "taken", "failed"]
+    assert of_it[1].details["decided_by"] == str(_ANN) and of_it[1].details["sent_to"] == [str(_REVIEWS)]
+    assert "hello" not in json.dumps([event.details for event in heard.events])
+
+
+async def test_what_an_inbox_is_told_of_its_question_is_never_asked_about(store: RequestStore) -> None:
+    """an answer needs no right to send back: one that goes to the inbox asked from is handed over."""
+    world = _World(store, stores_notices_for=lambda asker: asker.is_agent)
+    asked = await world.say(uuid7(), asker=_ANN, asker_inbox=_REVIEWS, to=[_ASKER], kind=RequestKind.QUESTION)
+    world.rules.workers[_REVIEWS] = frozenset({_BOB})
+    world.rules.shut_out = frozenset({_ANN, _ASKER})
+    await world.broker.answer(_CUSTOMER, asked, Answerer(address=_ASKER, proved_by="session"), text="yes")
+    notice, row = [pair async for pair in world.broker.ready_from(_CUSTOMER, _REVIEWS, _BOB)][0]
+    assert await world.broker.may_still_send(notice, row.recipient)
+
+
+async def test_a_message_sent_to_each_goes_to_every_agent_but_its_sender(store: RequestStore) -> None:
+    """one copy each, by the inbox's own rule: one agent's copy holds up no other's."""
+    world = _World(store)
+    request_id = await world.say(uuid7(), to_each=True, asker=_ANN, asker_inbox=_REVIEWS)
+    assert [row.recipient for row in await store.deliveries(_CUSTOMER, request_id)] == [_BOB]
+    ((request, row),) = await world.broker.ready(_BOB)
+    assert delivery_body(request, row)["inbox"] == str(_REVIEWS)
+    world.rules.workers[_REVIEWS] = frozenset({_ANN})
+    with pytest.raises(RequestRefused) as caught:
+        await world.say(uuid7(), to_each=True, asker=_ANN)
+    assert caught.value.code == "no_recipients"
 
 
 class _Chat:

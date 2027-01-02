@@ -3,8 +3,8 @@ inboxes: an address several agents work, each message of it taken by one of them
 
 an inbox is a ``right:`` address the app names as one (``right:message.work@<namespace>``): whoever holds the right
 works the inbox. the broker knows nothing of how the app keeps them. it asks an :class:`Inboxes`, which the app gives
-it, which addresses are inboxes, which of them an agent works, whether an agent may still take from one, and whether
-an agent is gone. an app that gives none has no inboxes, and nothing here applies to it.
+it, which addresses are inboxes, which of them an agent works and who works one, whether an agent may still take from
+one, whether whoever sent a message still may, and whether an agent is gone. an app that gives none has no inboxes, and nothing here applies to it.
 
 the app is asked each time, never once at connection: as a stream looks for messages, as one is handed over, and as
 one is read or answered. so a right taken away stops at the next check, and what the agent had not read goes back.
@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from typing import Protocol
 from uuid import UUID
 
-from threetears.conversations.requests.model import Address
+from threetears.conversations.requests.model import Address, ConversationRequest
 
 __all__ = [
     "Inboxes",
@@ -51,6 +51,34 @@ class Inboxes(Protocol):
         :ptype agent: Address
         :return: their addresses
         :rtype: Sequence[Address]
+        """
+        ...
+
+    async def agents_of(self, customer_id: UUID, inbox: Address) -> Sequence[Address]:
+        """
+        the agents that work an inbox now: who a message sent to each of them goes to.
+
+        :param customer_id: the inbox's tenant
+        :ptype customer_id: UUID
+        :param inbox: the inbox
+        :ptype inbox: Address
+        :return: their ``agent:`` addresses
+        :rtype: Sequence[Address]
+        """
+        ...
+
+    async def may_send(self, request: ConversationRequest, inbox: Address) -> bool:
+        """
+        whether who sent a waiting message may still send to the inbox it waits in, asked as it is handed over.
+
+        never asked about an answer: giving one needs no right to reach the asker.
+
+        :param request: the message
+        :ptype request: ConversationRequest
+        :param inbox: the inbox it was sent to
+        :ptype inbox: Address
+        :return: whether
+        :rtype: bool
         """
         ...
 

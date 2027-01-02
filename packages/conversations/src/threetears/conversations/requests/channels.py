@@ -35,19 +35,20 @@ __all__ = [
     "register_channel",
 ]
 
-EventKind = Literal["recorded", "answered", "settled", "withdrawn", "expired"]
+EventKind = Literal["recorded", "answered", "settled", "withdrawn", "expired", "failed"]
 
 
 @dataclass(frozen=True)
 class Notice:
     """
-    what an agent that asked hears: its request was answered or settled.
+    what an agent that asked hears: its request was answered or settled, or could not be delivered.
 
     :ivar to: the asker
     :ivar event: the event kind
     :ivar request: the request as it stands
     :ivar answer: the answer, when one was given
     :ivar by: who answered or settled it
+    :ivar failure: why it could not be delivered (``failed``)
     """
 
     to: Address
@@ -55,6 +56,7 @@ class Notice:
     request: ConversationRequest
     answer: Answer | None = None
     by: Address | None = None
+    failure: str | None = None
 
 
 class DeliveryRefused(Exception):
@@ -210,7 +212,7 @@ def notice_body(notice: Notice) -> dict[str, Any]:
     :rtype: dict[str, Any]
     """
     answer = notice.answer
-    return {
+    body: dict[str, Any] = {
         "type": "notice",
         "event": notice.event,
         "request_id": str(notice.request.request_id),
@@ -223,3 +225,4 @@ def notice_body(notice: Notice) -> dict[str, Any]:
         "outcome": notice.request.outcome,
         "conversation_id": str(notice.request.conversation_id) if notice.request.conversation_id else None,
     }
+    return body if notice.failure is None else body | {"failure": notice.failure}

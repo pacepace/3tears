@@ -538,6 +538,8 @@ class NewRequest:
         such rule. settling, expiring, withdrawing or closing a request frees its key. a message is never pending, so
         it takes none
     :ivar asker_inbox: the inbox the asking agent speaks as, or ``None`` for itself. it must work it
+    :ivar to_each: send what goes to an inbox to each agent that works it now, the asker left out, in place of the one
+        copy that one of them takes
     """
 
     customer_id: UUID
@@ -562,6 +564,7 @@ class NewRequest:
     closers: Sequence[Address] = ()
     dedupe_key: str | None = None
     asker_inbox: Address | None = None
+    to_each: bool = False
 
 
 @dataclass(frozen=True)

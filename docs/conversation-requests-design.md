@@ -484,6 +484,14 @@ An app turns this on with `RequestBroker(inboxes=...)`, an `Inboxes` of its own.
 - **A message that went back and came again has a new number, and is not a repeat**, even for the agent that had it. A
   receiver takes it in place of the one it had: a repeat is the same `delivery_id`, `to` and `handover`.
 - **A copy sent to one agent because it works an inbox** is checked as it is handed over, and fails if the agent has left.
+- **An inbox's request is closed by its asker, by the agent that has it, or by a person who works the inbox.** An agent names its
+  hand-over number (`broker.close(handover=...)`), as it does to answer. Working the inbox is not enough.
+- **A message can go to every agent instead** (`NewRequest(to_each=True)`): each agent that works the inbox when it is
+  recorded gets a copy of its own, the sender left out (`Inboxes.agents_of`).
+- **Whoever sent a waiting message must still be allowed to** (`Inboxes.may_send`), asked as it is handed over. If not, the
+  copy fails and its asker is told in the same write, by a notice with `event` `failed` and the reason in `failure`. The
+  request stays open. An answer is never asked about: it needs no right to go back.
+- **Taking a message from an inbox, and one failing this way, are audit events**: `security.request.taken` and `.failed`.
 - **An agent may ask as an inbox it works** (`NewRequest(asker_inbox=...)`). A stored notice goes to the agent, or to the
   inbox once the agent works it no more.
 
