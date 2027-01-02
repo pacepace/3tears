@@ -181,6 +181,6 @@ async def test_v007_only_adds_and_can_run_again() -> None:
             executed.append(sql)
 
     await register_requests(MigrationRunner()).versions[7](_Store())  # type: ignore[arg-type]
-    assert len(executed) == 6
+    assert len(executed) == 11
     assert all("ADD COLUMN IF NOT EXISTS" in sql or "CREATE INDEX IF NOT EXISTS" in sql for sql in executed)
     assert not any("NOT NULL" in sql for sql in executed if "ADD COLUMN" in sql)

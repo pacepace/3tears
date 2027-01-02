@@ -4,7 +4,8 @@ integration: an inbox several agents work, the same on both stores.
 each case runs on the in-memory store and on the collection store over a real database: each message is taken by one
 agent; a conversation stays with the agent that took it while that one works the inbox; what an agent that left, or is
 gone, had not read goes back, and what a slow one has does not; a read and an answer name the hand-over they are for.
-two pods share one inbox over one database. v007 is run over rows written before it, and each of its indexes is the
+what becomes of a question
+short of its answer is told to whoever asked, which wakes them or not. two pods share one inbox over one database. v007 is run over rows written before it, and each of its indexes is the
 one its read uses.
 """
 
@@ -42,6 +43,7 @@ from threetears.conversations.requests import (
     RequestStore,
     SessionVerifier,
     StreamChannel,
+    TakenBack,
     delivery_body,
     register_requests,
 )
@@ -157,6 +159,7 @@ class _World:
         asker_inbox: Address | None = None,
         needs: int = 1,
         to_each: bool = False,
+        wakes: bool | None = None,
     ) -> UUID:
         request = await self.broker.record(
             NewRequest(
@@ -168,6 +171,7 @@ class _World:
                 conversation_id=conversation,
                 asker_inbox=asker_inbox,
                 to_each=to_each,
+                wakes=wakes,
                 policy="any" if needs == 1 else "n_of",
                 policy_args={} if needs == 1 else {"n": needs},
             )
@@ -820,9 +824,17 @@ class _Reader:
 class _Pod:
     """a pod: a broker, a sender and a stream on one store."""
 
-    def __init__(self, store: RequestStore, rules: StaticInboxes, name: str = "pod-a", **sending: Any) -> None:
+    def __init__(
+        self,
+        store: RequestStore,
+        rules: StaticInboxes,
+        name: str = "pod-a",
+        *,
+        broker: RequestBroker | None = None,
+        **sending: Any,
+    ) -> None:
         self.store = store
-        self.broker = RequestBroker(
+        self.broker = broker or RequestBroker(
             store=store, resolver=StaticAddressResolver(), verifier=SessionVerifier(), inboxes=rules
         )
         self.stream = StreamChannel(heartbeat=600, look_every=0.2)
@@ -1074,3 +1086,403 @@ async def test_idx_conv_request_deliveries_takers(pool: Any) -> None:
     assert await _collection_store(captured).takers(_CUSTOMER, _REVIEWS, talks[:3]) == dict.fromkeys(talks[:3], _BOB)
     plan = await _plan_of_the_one_read(pool, captured)
     assert plan_uses_index(plan, "idx_conv_request_deliveries_takers"), json.dumps(plan.plan)
+
+
+async def test_idx_conv_request_deliveries_silent(pool: Any) -> None:
+    """Flips if ``CollectionRequestStore.silent_deliveries`` stops reading idx_conv_request_deliveries_silent: of all
+    that was ever delivered, the few rows to look at now."""
+    await _seed(pool)
+    now = datetime.now(UTC)
+    await pool.execute(
+        "UPDATE conversation_request_deliveries SET look_at = $1 WHERE request_id IN"
+        " (SELECT request_id FROM conversation_request_deliveries LIMIT 5)",
+        now,
+    )
+    await pool.execute("ANALYZE conversation_request_deliveries")
+    captured = CapturedL3(real=pool)
+    assert len(await _collection_store(captured).silent_deliveries(now, 100)) == 5
+    plan = await _plan_of_the_one_read(pool, captured)
+    assert plan_uses_index(plan, "idx_conv_request_deliveries_silent"), json.dumps(plan.plan)
+
+
+async def test_idx_conv_requests_asked(pool: Any) -> None:
+    """Flips if ``CollectionRequestStore.asked_by`` stops reading idx_conv_requests_asked: what one of a tenant's many
+    askers still waits for, and nobody else's."""
+    world = _World(_collection_store(pool))
+    mine = await world.say(kind=RequestKind.QUESTION)
+    columns = [
+        row["column_name"]
+        for row in await pool.fetch(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'conversation_requests'"
+            " AND table_schema = current_schema()"
+        )
+    ]
+    others = ", ".join(
+        {"request_id": "gen_random_uuid()", "asker": "'agent:' || gen_random_uuid()"}.get(name, name)
+        for name in columns
+    )
+    await pool.execute(
+        f"INSERT INTO conversation_requests ({', '.join(columns)})"
+        f" SELECT {others} FROM conversation_requests, generate_series(1, 5000)"
+    )
+    await pool.execute("ANALYZE conversation_requests")
+    captured = CapturedL3(real=pool)
+    assert [item.request_id for item in await _collection_store(captured).asked_by(_CUSTOMER, _ASKER)] == [mine]
+    plan = await _plan_of_the_one_read(pool, captured)
+    assert plan_uses_index(plan, "idx_conv_requests_asked"), json.dumps(plan.plan)
+
+
+# ------------------------------------------------------------------ what becomes of a question
+
+
+_LATE = timedelta(minutes=10)
+
+
+def _told(store: RequestStore, **kwargs: Any) -> _World:
+    """a world whose agents are told of what they asked by stored messages, and where silence is looked at."""
+    return _World(
+        store,
+        stores_notices_for=lambda address: address.is_agent or address in (_REVIEWS, _BUILDS),
+        waiting_after=_LATE,
+        stuck_after=_LATE,
+        **kwargs,
+    )
+
+
+async def _notices(world: _World, to: Address = _ASKER) -> list[tuple[str, bool]]:
+    """the notices that wait for somebody, in order, and whether each wakes them. they are read by it."""
+    found = []
+    for request, row in await world.broker.ready(to):
+        while row is not None:
+            assert request.notice is not None and delivery_body(request, row)["wakes"] is request.notice["wakes"]
+            found.append((str(request.notice["event"]), request.wakes))
+            claimed = await world.broker.claim_delivery(_CUSTOMER, request.request_id, to, worker="pod-a")
+            assert claimed is not None
+            await world.broker.mark_sent(claimed)
+            # the next of its conversation is ready now
+            more = [pair for pair in await world.broker.ready(to) if pair[0].conversation_id == request.conversation_id]
+            if not more:
+                break
+            request, row = more[0]
+    return found
+
+
+async def _why(request: Any, row: Delivery) -> str:
+    return "nobody is connected"
+
+
+async def _asked(world: _World, **kwargs: Any) -> tuple[UUID, Delivery]:
+    """a question an agent has and read."""
+    request_id = await world.say(uuid7(), kind=RequestKind.QUESTION, **kwargs)
+    had = await world.have(request_id, _ANN)
+    read = await world.read(request_id, _ANN, had.handover)
+    assert read is not None
+    return request_id, read
+
+
+async def test_what_is_sent_says_whether_it_wakes_and_when_it_was_sent(store: RequestStore) -> None:
+    world = _World(store)
+    for kind, asked, wakes in (
+        (RequestKind.QUESTION, None, True),
+        (RequestKind.MESSAGE, None, False),
+        (RequestKind.MESSAGE, True, True),
+    ):
+        request_id = await world.say(uuid7(), kind=kind, wakes=asked)
+        request = await world.broker.get(_CUSTOMER, request_id)
+        assert request is not None
+        row = await world.take(request_id, _ANN)
+        assert row is not None
+        body = delivery_body(request, row)
+        assert (body["wakes"], body["sent_at"]) == (wakes, request.date_created.isoformat())
+        assert body["may_have_started"] is False
+    world.clock.now += _WITHIN + timedelta(seconds=1)
+    row = await world.take(request_id, _ANN)
+    assert row is not None and request is not None and delivery_body(request, row)["may_have_started"] is True
+
+
+@pytest.mark.parametrize(
+    ("event", "about"),
+    [
+        ("turn_stopped", {}),
+        ("turn_failed", {"how": "usage_limit", "until": "2027-01-02T12:00:00Z"}),
+        ("turn_ended", {}),
+    ],
+)
+async def test_a_turn_that_ends_without_an_answer_is_told_once_and_leaves_it_open(
+    store: RequestStore, event: Any, about: dict[str, str]
+) -> None:
+    world = _told(store)
+    request_id, had = await _asked(world)
+    for first in (True, False):
+        told = await world.broker.report(_CUSTOMER, request_id, _ANN, event, handover=had.handover, about=about)
+        assert told is first
+    assert await _notices(world) == [(event, True)]
+    assert (await world.answer(request_id, _ANN, had.handover)).settled
+    assert not await world.broker.report(_CUSTOMER, request_id, _ANN, event, handover=had.handover, about={"n": 1})
+
+
+async def test_only_the_agent_that_has_it_reports_on_it(store: RequestStore) -> None:
+    world = _told(store)
+    request_id, had = await _asked(world)
+    for agent, handover, code in (
+        (_BOB, had.handover, "old_handover"),
+        (_ANN, had.handover + 1, "old_handover"),
+        (_ANN, None, "handover_needed"),
+    ):
+        with pytest.raises(RequestRefused) as refused:
+            await world.broker.report(_CUSTOMER, request_id, agent, "turn_ended", handover=handover)
+        assert refused.value.code == code
+    assert await _notices(world) == []
+
+
+async def test_progress_wakes_nobody_and_starts_the_clock_of_silence_anew(store: RequestStore) -> None:
+    world = _told(store)
+    request_id, had = await _asked(world)
+    for _ in range(3):  # far longer than the limit in all, never silent for as long
+        world.clock.now += _LATE - timedelta(minutes=1)
+        assert await world.broker.report(
+            _CUSTOMER, request_id, _ANN, "progress", handover=had.handover, text="half way"
+        )
+        assert await world.broker.look_at_silent(_why) == []
+    assert await _notices(world) == [("progress", False)] * 3
+    world.clock.now += _LATE + timedelta(minutes=1)
+    (stuck,) = await world.broker.look_at_silent(_why)
+    assert stuck[0].request_id == request_id and stuck[1].reader == _ANN
+    world.clock.now += _LATE * 10
+    assert await world.broker.look_at_silent(_why) == []  # said once
+    assert await _notices(world) == [("stuck", False)]
+    # silence is not an end: it is still hers, and when she is heard of again whoever asked is told that too
+    assert await world.read(request_id, _ANN, had.handover) is not None
+    assert await _notices(world) == [("landed", False)]
+    assert (await world.answer(request_id, _ANN, had.handover)).settled
+
+
+async def test_what_waits_is_told_with_its_reason_once_and_then_that_it_landed(store: RequestStore) -> None:
+    world = _told(store)
+    request_id = await world.say(uuid7(), kind=RequestKind.QUESTION)
+    await world.say(uuid7())  # a plain message may wait
+    reasons = iter(["nobody is connected", "nobody is connected", "paused"])
+
+    async def why(request: Any, row: Delivery) -> str:
+        return next(reasons)
+
+    assert await world.broker.look_at_silent(why) == [] == await _notices(world)
+    for days, expected in ((1, [("waiting", False)]), (3, []), (9, [("waiting", False)])):
+        world.clock.now += timedelta(days=days)
+        assert await world.broker.look_at_silent(why) == []
+        assert await _notices(world) == expected
+    had = await world.have(request_id, _ANN)
+    assert await _notices(world) == []  # it has reached her stream, she has not read it
+    await world.read(request_id, _ANN, had.handover)
+    assert await _notices(world) == [("landed", False)]
+    await world.read(request_id, _ANN, had.handover)
+    assert await _notices(world) == []
+
+
+async def test_five_hand_overs_without_being_read_are_a_failure_and_the_next_goes_on(store: RequestStore) -> None:
+    world = _told(store, max_handovers=5)
+    pod = _Pod(store, world.rules, broker=world.broker)
+    talk = uuid7()
+    first = await world.say(talk, kind=RequestKind.QUESTION)
+    second = await world.say(talk, kind=RequestKind.QUESTION)
+    for _ in range(5):
+        assert await world.take(first, _ANN) is not None
+        world.clock.now += _WITHIN + timedelta(seconds=1)
+        assert second not in await world.waiting(_ANN)
+    ann = _Reader(pod, _ANN)
+    assert await ann.until(1) == [str(second)]
+    await ann.leave()
+    assert (await world.row(first)).status is DeliveryStatus.FAILED
+    assert await _notices(world) == [("failed", True)]
+
+
+async def test_one_given_back_by_its_sender_does_not_count_as_a_hand_over(store: RequestStore) -> None:
+    world = _told(store, max_handovers=1)
+    request_id = await world.say(uuid7())
+    for _ in range(3):
+        claimed = await world.take(request_id, _ANN)
+        assert claimed is not None and not world.broker.handed_over_too_often(claimed)
+        await world.broker.release_delivery(claimed)
+
+
+async def test_a_failure_is_told_when_no_copy_is_left_and_never_of_a_notice(store: RequestStore) -> None:
+    world = _told(store)
+    request_id = await world.say(to=(_ANN, _BOB), kind=RequestKind.QUESTION)
+    request = await world.broker.get(_CUSTOMER, request_id)
+    assert request is not None
+    for agent, told in ((_ANN, []), (_BOB, [("failed", True)])):
+        claimed = await world.broker.claim_delivery(_CUSTOMER, request_id, agent, worker="pod-a")
+        assert claimed is not None
+        await world.broker.mark_failed(claimed, failure="refused", tell=request)
+        assert await _notices(world) == told
+    asked, had = await _asked(world)
+    await world.broker.report(_CUSTOMER, asked, _ANN, "turn_ended", handover=had.handover)
+    ((notice, row),) = await world.broker.ready(_ASKER)
+    claimed = await world.broker.claim_delivery(_CUSTOMER, row.request_id, _ASKER, worker="pod-a")
+    assert claimed is not None
+    await world.broker.mark_failed(claimed, failure="refused", tell=notice)
+    assert await _notices(world, _ANN) == []
+
+
+@pytest.mark.parametrize("kind", [RequestKind.QUESTION, RequestKind.MESSAGE])
+async def test_taking_back_says_what_can_be_known(store: RequestStore, kind: RequestKind) -> None:
+    world = _told(store)
+    waits, taken, arrived, read = [await world.say(uuid7(), kind=kind) for _ in range(4)]
+    await world.take(taken, _ANN)
+    await world.have(arrived, _ANN)
+    had = await world.have(read, _ANN)
+    await world.read(read, _ANN, had.handover)
+    with pytest.raises(RequestRefused, match="not_the_asker"):
+        await world.broker.take_back(_CUSTOMER, waits, by=_ANN)
+    for _ in range(2):  # its first reply may have been lost
+        for request_id, expected in (
+            (waits, TakenBack.TAKEN_BACK),
+            (taken, TakenBack.UNKNOWN),
+            (arrived, TakenBack.UNKNOWN),
+            (read, TakenBack.LANDED),
+        ):
+            assert await world.broker.take_back(_CUSTOMER, request_id, by=_ASKER) is expected
+    assert await world.waiting(_BOB) == []
+    asks = kind is RequestKind.QUESTION
+    assert await _notices(world, _ANN) == ([("withdrawn", False)] * 2 if asks else [])  # those she was given
+    if asks:
+        with pytest.raises(RequestRefused, match="not_pending"):
+            await world.answer(read, _ANN, had.handover)
+
+
+async def test_what_is_stopped_is_told_to_both_and_never_runs_again(store: RequestStore) -> None:
+    world = _told(store)
+    boss = Address.user(uuid7())
+    request_id, had = await _asked(world)
+    message = await world.say(uuid7())
+    for each in (request_id, message, request_id, message):
+        await world.broker.stop(_CUSTOMER, each, by=boss, why="enough")
+    stopped = await world.broker.get(_CUSTOMER, request_id)
+    assert stopped is not None and (stopped.status, stopped.settled_by) == (RequestStatus.STOPPED, str(boss))
+    assert await _notices(world) == [("stopped", True)] * 2
+    assert await _notices(world, _ANN) == [("stopped", True)]
+    assert await world.waiting(_BOB) == []
+    who = Answerer(address=_ANN, proved_by="session")
+    with pytest.raises(RequestRefused, match="stopped"):
+        await world.broker.reopen(_CUSTOMER, request_id, who, handover=had.handover)
+    quiet = await world.say(uuid7(), kind=RequestKind.QUESTION)
+    await world.broker.stop(_CUSTOMER, quiet, by=boss, why="enough", tell=False)
+    assert await _notices(world) == []
+
+
+async def test_closing_a_question_tells_the_other_side(store: RequestStore) -> None:
+    world = _told(store)
+    hers, had = await _asked(world)
+    mine, _ = await _asked(world)
+    await world.broker.close(
+        _CUSTOMER, hers, Answerer(address=_ANN, proved_by="session"), note="no need", handover=had.handover
+    )
+    await world.broker.close(_CUSTOMER, mine, Answerer(address=_ASKER, proved_by="session"), note="found it")
+    await world.broker.close(_CUSTOMER, mine, Answerer(address=_ASKER, proved_by="session"), note="found it myself")
+    assert await _notices(world) == [("closed", True)]
+    assert await _notices(world, _ANN) == [("closed", True)]
+    unseen = await world.say(uuid7(), kind=RequestKind.QUESTION)
+    await world.broker.close(_CUSTOMER, unseen, Answerer(address=_ASKER, proved_by="session"), note="found it")
+    assert await world.broker.asked_by(_CUSTOMER, _ASKER) == []
+    pod = _Pod(store, world.rules, broker=world.broker)
+    ann = _Reader(pod, _ANN)
+    other = await pod.say(_REVIEWS)
+    assert await ann.until(1) == [other]  # a closed question is given to nobody
+    await ann.leave()
+    assert (await world.row(unseen)).failure == "the request was closed first"
+
+
+async def test_what_is_held_back_waits_in_order_and_hides_nothing(store: RequestStore) -> None:
+    world = _told(store)
+    talks = [uuid7() for _ in range(25)]
+    for talk in talks:
+        await world.say(talk)
+        await world.say(talk, to=(_ANN,))
+    world.rules.held = dict.fromkeys(talks, "paused")
+    free, own = await world.say(uuid7()), await world.say(uuid7(), to=(_ANN,))
+    assert await world.waiting(_ANN) == [free]
+    assert [row.request_id for _, row in await world.broker.ready(_ANN, limit=5)] == [own]
+    world.rules.held = {}
+    before = {row.request_id: row.version for row in await store.pending_deliveries(limit=100, recipient=_REVIEWS)}
+    await world.broker.nudge(_CUSTOMER, _REVIEWS)
+    after = {row.request_id: row.version for row in await store.pending_deliveries(limit=100, recipient=_REVIEWS)}
+    assert sum(before[key] != after[key] for key in before) == 1  # one row's change has every stream look
+    assert len(await world.waiting(_ANN)) == 26
+
+
+async def test_an_answer_goes_to_another_agent_of_the_inbox_once_its_asker_has_left(store: RequestStore) -> None:
+    world = _told(store)
+    request_id = await world.say(uuid7(), to=(_BOB,), asker=_ANN, kind=RequestKind.QUESTION, asker_inbox=_BUILDS)
+    await world.answer(request_id, _BOB, None)
+    world.clock.now += _LATE * 2
+    await world.broker.look_at_silent(_why)
+    assert await world.waiting(_ASKER, of=_BUILDS) == []  # she is only away: it stays hers
+    assert len(await world.broker.ready(_ANN)) == 1
+    world.rules.workers[_BUILDS] = frozenset({_ASKER})
+    world.clock.now += timedelta(hours=2)
+    await world.broker.look_at_silent(_why)
+    assert await world.broker.ready(_ANN) == []
+    ((notice, row),) = [pair async for pair in world.broker.ready_from(_CUSTOMER, _BUILDS, _ASKER)]
+    assert notice.notice is not None and notice.notice["event"] == "answered" and notice.wakes
+    assert delivery_body(notice, row)["answer"] == "done"
+
+
+async def test_a_question_handed_on_is_the_other_agents(store: RequestStore) -> None:
+    world = _told(store)
+    boss = Address.user(uuid7())
+    request_id, had = await _asked(world)
+    request = await world.broker.get(_CUSTOMER, request_id)
+    assert request is not None
+    behind = await world.say(request.conversation_id)
+    with pytest.raises(RequestRefused, match="not_an_addressee"):
+        await world.broker.hand_on(_CUSTOMER, request_id, inbox=_REVIEWS, to=Address.agent(uuid7()), by=boss)
+    await world.broker.hand_on(_CUSTOMER, request_id, inbox=_REVIEWS, to=_BOB, by=boss)
+    with pytest.raises(RequestRefused, match="old_handover"):
+        await world.answer(request_id, _ANN, had.handover)
+    assert await world.waiting(_ANN) == [] and await world.waiting(_BOB) == [request_id]
+    again = await world.have(request_id, _BOB)
+    assert delivery_body(request, again)["may_have_started"]  # she may have begun it
+    assert await world.waiting(_BOB) == [behind] and await world.waiting(_ANN) == []
+    assert await _notices(world, _ANN) == [("handed_on", False)]
+    assert (await world.answer(request_id, _BOB, again.handover)).settled
+
+
+async def test_a_question_handed_on_and_back_has_a_new_number(store: RequestStore) -> None:
+    """what its first agent still says of the copy it lost is refused, though it has the question again."""
+    world = _told(store)
+    boss = Address.user(uuid7())
+    request_id, had = await _asked(world)
+    for to in (_BOB, _ANN):
+        await world.broker.hand_on(_CUSTOMER, request_id, inbox=_REVIEWS, to=to, by=boss)
+    with pytest.raises(RequestRefused, match="old_handover"):
+        await world.answer(request_id, _ANN, had.handover)
+    again = await world.have(request_id, _ANN)
+    assert (await world.answer(request_id, _ANN, again.handover)).settled
+
+
+async def test_one_that_cannot_expire_keeps_no_other_from_it(
+    store: RequestStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _told(store)
+    due = []
+    for minutes in (1, 2):
+        new = NewRequest(
+            customer_id=_CUSTOMER,
+            kind=RequestKind.QUESTION,
+            asker=_ASKER,
+            to=[_ANN],
+            text="hello",
+            expires_at=world.clock.now + timedelta(minutes=minutes),
+        )
+        due.append((await world.broker.record(new)).request_id)
+    expire = world.broker.expire
+
+    async def expires(customer_id: UUID, request_id: UUID) -> Any:
+        if request_id == due[0]:
+            raise RequestRefused("not_pending", "answered as it ran out")
+        return await expire(customer_id, request_id)
+
+    monkeypatch.setattr(world.broker, "expire", expires)
+    world.clock.now += timedelta(minutes=5)
+    assert [item.request.request_id for item in await world.broker.expire_due()] == [due[1]]
+    assert await _notices(world) == [("expired", True)]

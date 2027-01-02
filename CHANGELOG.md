@@ -54,6 +54,37 @@ most once in five seconds an issuer.
 **Consumers:** `DpopProof` has a new required field, `public_jwk`. Only code that builds a `DpopProof` itself, such as a test,
 has to pass it.
 
+### messaging, conversations: what becomes of a message
+
+**A question never just goes quiet.** Whoever asked is told that it waits and why, that its reader is silent, that it landed after
+all, how far it is, and how a turn that had it ended: stopped by a person, failed (how, and until when), or with no answer. It stays
+open. Each message and notice says whether it `wakes` an idle agent.
+
+**New in `3tears-messaging`:**
+
+- `Messenger`: `landed`, `progress`, `turn_ended`, `take_back`, `how_far`, `waiting_for`, `holding`, `close_conversation`. A send
+  tried again with the same id and words is one send. An approval is checked again for its sender as it is given.
+- Agents that answer each other with no person in between are held at 100 messages, or when the same words come a third time.
+  An agent is woken 500 times a day at most. Held messages wait in order, and one action lets them go on (`Limits`).
+- `MessageControl`: pause, let go on and stop a conversation; pause and retire an inbox; pause an agent; hand a question on.
+- `MessageDirectory`: `take_over_space` for a removed person's, `set_one_agent` for an inbox one agent works at a time,
+  `set_wake_on_request`.
+- `ensure_upkeep` and `upkeep_dispatch`: time limits and waiting notices, as a job of `3tears-scheduled-jobs`.
+- `AgentKeys` and `AgentClaims` take an `audit`.
+
+**New in `conversations.requests`:** `RequestBroker.take_back`, `stop`, `report`, `tell`, `tell_of_conversation`, `look_at_silent`,
+`hand_on`, `nudge`, `undelivered`, `taker_of`, `asked_by` and `deliveries`; `RequestStatus.STOPPED`; `NewRequest(wakes=...)`; and
+`max_handovers`, `waiting_after` and `stuck_after` on the broker. A delivered body also has `sent_at`, `wakes` and `may_have_started`.
+
+**Changed:** a text answer over its limit is refused, `answer_too_long`. It was cut without a word.
+
+**Consumers:**
+
+- An `Inboxes` of your own needs `holds_back`: why a message waits, or `None`.
+- A `RequestStore` of your own needs `silent_deliveries`, `asked_by`, `statuses` on `open_requests`, and the new
+  fields of `Delivery`: `attempts`, `look_at`, `told`.
+- Code that matches every `RequestStatus` or notice event meets new ones.
+
 ### messaging: the messaging service
 
 **New:** `python -m threetears.messaging`, with the `service` extra, serves `3tears-messaging` over HTTP. People and agents
@@ -10527,7 +10558,7 @@ waiting, and where the cut stands, read from its listing (`FileSetWriter.live_po
 `advance_behind`: every cut behind tried once a pass, at most `concurrency` held at once; a cut another process holds
 is skipped with nothing read; a lost lease cancels the work and nothing more is listed; an advance whose listing is not
 what it answered fails), `CutKey`, `CutStanding` (`NoFile` or `Recorded`), `CutPosition`, `Advance`, `CutOutcome`,
-`Outcome`, `ListingWithoutPositionsError`, `standing_of`, `reaches`, `cut_lease_key` and the lease's
+`Outcome`, `ListingWithoutPositionsError`, `how_far`, `reaches`, `cut_lease_key` and the lease's
 `CUT_LEASE_PREFIX`, `CUT_LEASE_TTL` (30 s) and `CUT_LEASE_RENEW_EVERY` (10 s).
 
 **Fixed:** `delta_files.read_delta_key_rows` raised `TypeError` on every file on this line (a merge joined it with

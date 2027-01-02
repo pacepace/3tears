@@ -95,6 +95,16 @@ async def _remove_person(world: World) -> _Command:
     return lambda: world.directory.remove_person(world.admin, world.bob.user_id, take_back=made)
 
 
+async def _take_over_space(world: World) -> _Command:
+    await world.directory.remove_person(world.admin, world.bob.user_id)
+    return lambda: world.directory.take_over_space(world.admin, world.bob_space.space_id)
+
+
+async def _pause_agent(world: World) -> _Command:
+    agent = await world.directory.add_agent(world.ann, "new")
+    return lambda: world.directory.set_agent_paused(world.ann, agent.agent_id, True)
+
+
 @pytest.mark.parametrize(
     ("prepare", "writes"),
     [
@@ -110,6 +120,8 @@ async def _remove_person(world: World) -> _Command:
         (_let_in, 3),
         (_take_out, 3),
         (_remove_person, 10),
+        (_take_over_space, 2),
+        (_pause_agent, 2),
     ],
 )
 async def test_a_command_stopped_after_any_write_leaves_nothing(

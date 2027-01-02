@@ -39,6 +39,7 @@ __all__ = [
     "RequestRefused",
     "RequestStatus",
     "SETTLED_BY_TIMEOUT",
+    "TakenBack",
 ]
 
 #: the ``settled_by`` value of a request its timeout settled: no person or agent answered it.
@@ -47,7 +48,7 @@ SETTLED_BY_TIMEOUT: Final[str] = "system:timeout"
 #: the most choices a ``choose_one`` or ``pick`` shape offers.
 _MAX_CHOICES: Final[int] = 50
 
-#: the longest typed answer a ``text`` shape keeps when it names no limit of its own.
+#: the longest typed answer a ``text`` shape takes when it names no limit of its own.
 _DEFAULT_MAX_TEXT: Final[int] = 8000
 
 
@@ -77,6 +78,7 @@ class RequestStatus(StrEnum):
     :cvar SENT: a message was recorded; it takes no answer
     :cvar EXPIRED: its time ran out with ``on_timeout="expire"``
     :cvar WITHDRAWN: the asker took it back before it settled
+    :cvar STOPPED: somebody in charge ended it before it settled (:meth:`RequestBroker.stop`); never opened again
     """
 
     PENDING = "pending"
@@ -87,6 +89,21 @@ class RequestStatus(StrEnum):
     SENT = "sent"
     EXPIRED = "expired"
     WITHDRAWN = "withdrawn"
+    STOPPED = "stopped"
+
+
+class TakenBack(StrEnum):
+    """
+    what came of taking a message back.
+
+    :cvar TAKEN_BACK: nobody was given it, and nobody will be
+    :cvar LANDED: a receiver read it
+    :cvar UNKNOWN: it was handed over and whoever had it may have read it. never to be shown as taken back
+    """
+
+    TAKEN_BACK = "taken_back"
+    LANDED = "landed"
+    UNKNOWN = "unknown"
 
 
 class OnTimeout(StrEnum):
@@ -406,7 +423,7 @@ class AnswerShape:
     :ivar allowed_decisions: the HITL decisions an ``approve_reject`` answer may use
     :ivar min_picks: fewest options a ``pick`` answer takes
     :ivar max_picks: most options a ``pick`` answer takes, or ``None`` for any number
-    :ivar max_length: longest ``text`` answer kept
+    :ivar max_length: longest ``text`` answer taken; a longer one is refused, never cut
     :ivar details: the app's own shape fields
     """
 
@@ -443,7 +460,7 @@ class AnswerShape:
         :ptype value: Any
         :return: the answer to store (a ``text`` answer trimmed; a ``pick`` answer as a list)
         :rtype: Any
-        :raises RequestRefused: ``answer_does_not_fit`` when it does not fit
+        :raises RequestRefused: ``answer_does_not_fit`` when it does not fit; ``answer_too_long`` for words over the limit
         """
         result: Any = value
         if self.type is AnswerShapeType.YES_NO:
@@ -455,7 +472,13 @@ class AnswerShape:
         elif self.type is AnswerShapeType.TEXT:
             if not isinstance(value, str) or not value.strip():
                 raise RequestRefused("answer_does_not_fit", "a text answer has words")
-            result = value.strip()[: self.max_length]
+            result = value.strip()
+            if len(result) > self.max_length:
+                raise RequestRefused(
+                    "answer_too_long",
+                    f"the answer is {len(result)} characters and {self.max_length} is the most: nothing was stored, send"
+                    " a shorter one",
+                )
         elif self.type is AnswerShapeType.PICK:
             picks = list(value) if isinstance(value, (list, tuple)) else None
             top = self.max_picks if self.max_picks is not None else len(self.choices)
@@ -540,6 +563,8 @@ class NewRequest:
     :ivar asker_inbox: the inbox the asking agent speaks as, or ``None`` for itself. it must work it
     :ivar to_each: send what goes to an inbox to each agent that works it now, the asker left out, in place of the one
         copy that one of them takes
+    :ivar wakes: whether it wakes an idle agent, for whoever hands it over; ``None`` for a question or an approval does,
+        and a message does not
     """
 
     customer_id: UUID
@@ -565,6 +590,7 @@ class NewRequest:
     dedupe_key: str | None = None
     asker_inbox: Address | None = None
     to_each: bool = False
+    wakes: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -645,6 +671,39 @@ class ConversationRequest:
     close_note: str | None = None
     dedupe_key: str | None = None
     asker_inbox: Address | None = None
+
+    @property
+    def _block(self) -> Mapping[str, Any]:
+        """
+        the block of the payload only the broker writes.
+
+        :return: the block
+        :rtype: Mapping[str, Any]
+        """
+        block = self.payload.get("request")
+        return block if isinstance(block, Mapping) else {}
+
+    @property
+    def notice(self) -> Mapping[str, Any] | None:
+        """
+        what it tells of another request or of a conversation, when it is a notice the broker stored.
+
+        :return: the notice's body, or ``None`` for what somebody sent
+        :rtype: Mapping[str, Any] | None
+        """
+        notice = self._block.get("notice")
+        return notice if isinstance(notice, Mapping) else None
+
+    @property
+    def wakes(self) -> bool:
+        """
+        whether it wakes an idle agent. one that does not say, as a row written before it was recorded, goes by its kind.
+
+        :return: whether
+        :rtype: bool
+        """
+        said = self._block.get("wakes")
+        return said if isinstance(said, bool) else self.kind is not RequestKind.MESSAGE
 
     @property
     def is_open(self) -> bool:
@@ -764,6 +823,9 @@ class Delivery:
         :attr:`read_in` is the one to read
     :ivar needs_answer: whether the request expects an answer, or ``None`` on a row written before it was recorded:
         :attr:`asks` is the one to read
+    :ivar attempts: how many times it was handed to a receiver that confirms, a repeat to the same one included
+    :ivar look_at: when it is next looked at for having heard nothing, or ``None`` for never
+    :ivar told: what its asker was last told of it while it was silent, or ``None``
     """
 
     customer_id: UUID
@@ -783,6 +845,9 @@ class Delivery:
     taken_by: Address | None = None
     recipient_customer_id: UUID | None = None
     needs_answer: bool | None = None
+    attempts: int = 0
+    look_at: datetime | None = None
+    told: str | None = None
 
     @property
     def asks(self) -> bool:

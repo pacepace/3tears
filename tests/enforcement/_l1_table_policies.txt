@@ -75,6 +75,7 @@ packages/mcp/src/threetears/mcp/rbac.py:mcp_tool_grants EVICTABLE
 packages/messaging/src/threetears/messaging/collections.py:message_agent_keys PASSED_ON
 packages/messaging/src/threetears/messaging/collections.py:message_agents PASSED_ON
 packages/messaging/src/threetears/messaging/collections.py:message_claims PASSED_ON
+packages/messaging/src/threetears/messaging/collections.py:message_conversations PASSED_ON
 packages/messaging/src/threetears/messaging/collections.py:message_customers PASSED_ON
 packages/messaging/src/threetears/messaging/collections.py:message_inboxes PASSED_ON
 packages/messaging/src/threetears/messaging/collections.py:message_names PASSED_ON

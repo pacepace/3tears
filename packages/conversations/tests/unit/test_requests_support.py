@@ -157,5 +157,7 @@ class TestWordsAndShapes:
         with pytest.raises(RequestRefused, match="bad_answer_shape"):
             AnswerShape(type=AnswerShapeType.CHOOSE_ONE, choices=("only",))
         text = AnswerShape(type=AnswerShapeType.TEXT, max_length=3)
-        assert text.check_value("  hello ") == "hel"
+        assert text.check_value("  hel ") == "hel"
+        with pytest.raises(RequestRefused, match="answer_too_long"):  # never cut: nobody would know what was left out
+            text.check_value("hell")
         assert AnswerShape.from_json(pick.to_json()) == pick

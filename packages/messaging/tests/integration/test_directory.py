@@ -8,6 +8,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -270,6 +271,13 @@ async def test_every_command_refuses_who_is_not_in_charge(world: World) -> None:
         lambda: d.take_out(bob, who=mine, on=target),
         lambda: d.grants_made_by(bob, world.ann.user_id),
         lambda: d.remove_person(bob, world.ann.user_id),
+        lambda: d.set_wake_on_request(bob, target, False),
+        lambda: d.set_one_agent(bob, target, True),
+        lambda: d.set_inbox_paused(bob, target, True),
+        lambda: d.set_retired(bob, target),
+        lambda: d.set_agent_paused(bob, agent.agent_id, True),
+        lambda: d.allow_more_wakes(bob, agent.agent_id),
+        lambda: d.take_over_space(bob, space),
     ]
     for command in commands:
         await _refused_leaving_nothing(world, Refusal.NOT_YOURS, command())
@@ -838,3 +846,40 @@ async def test_an_administrator_takes_another_out(world: World) -> None:
     await _second_administrator(world)
     await d.remove_person(world.admin, world.bob.user_id)
     await _refused_leaving_nothing(world, Refusal.NOT_YOURS, d.add_agent(world.bob, "x", system=True))
+
+
+# ---- taking over, retiring and pausing
+
+
+async def test_an_administrator_takes_over_a_removed_person_s_space_and_nothing_else_they_had(world: World) -> None:
+    """they may read and end what is open there. What others let the removed person in to is not theirs."""
+    d, admin = world.directory, world.admin
+    left, hers = await world.inbox("bob/bob"), await world.inbox("ann/ann")
+    await d.let_in(world.ann, who=world.bob_space.space_id, on=hers.inbox_id, role=MessageRole.MANAGER)
+    await _refused_leaving_nothing(world, Refusal.NOT_REMOVED, d.take_over_space(admin, world.bob_space.space_id))
+    await d.remove_person(admin, world.bob.user_id)
+    assert await world.may(left, admin) == NONE
+    await _refused_leaving_nothing(world, Refusal.NOT_YOURS, d.take_over_space(world.ann, world.bob_space.space_id))
+    await d.take_over_space(admin, world.bob_space.space_id)
+    assert await world.may(left, admin) == ALL and await world.may(hers, admin) == NONE
+    assert (await d.set_retired(admin, left.inbox_id)).retired
+    root = (await world.inbox("root/root")).space_id
+    await d.take_out(admin, who=root, on=world.bob_space.space_id)
+    assert await world.may(left, admin) == NONE
+
+
+async def test_who_is_in_charge_sets_how_an_inbox_and_an_agent_work(world: World) -> None:
+    """each setting is there for whoever reads next, and no other changes with it."""
+    d, ann = world.directory, world.ann
+    agent = await d.add_agent(ann, "mine")
+    inbox = await world.inbox("ann/mine")
+    assert (inbox.wake_on_request, inbox.one_agent, inbox.paused, inbox.retired) == (True, False, False, False)
+    now = replace(inbox, wake_on_request=False)
+    assert await d.set_wake_on_request(ann, inbox.inbox_id, False) == now == await world.inbox("ann/mine")
+    now = replace(now, one_agent=True)
+    assert await d.set_one_agent(ann, inbox.inbox_id, True) == now == await world.inbox("ann/mine")
+    now = replace(now, paused=True)
+    assert await d.set_inbox_paused(ann, inbox.inbox_id, True) == now == await world.inbox("ann/mine")
+    assert await d.set_agent_paused(world.admin, agent.agent_id, True) == replace(agent, paused=True)
+    assert await d.agent(ann.customer_id, agent.agent_id) == replace(agent, paused=True)
+    assert await d.set_agent_paused(ann, agent.agent_id, False) == agent

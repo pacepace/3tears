@@ -1038,6 +1038,7 @@ dependencies = [
     { name = "3tears-conversations" },
     { name = "3tears-iam", extra = ["core"] },
     { name = "3tears-observe" },
+    { name = "3tears-scheduled-jobs" },
     { name = "asyncpg" },
 ]
 
@@ -1067,6 +1068,7 @@ requires-dist = [
     { name = "3tears-interfaces", marker = "extra == 'service'", editable = "packages/interfaces" },
     { name = "3tears-nats", extras = ["client"], marker = "extra == 'service'", editable = "packages/nats" },
     { name = "3tears-observe", editable = "packages/observe" },
+    { name = "3tears-scheduled-jobs", editable = "packages/scheduled-jobs" },
     { name = "asyncpg" },
     { name = "httpx", marker = "extra == 'service'", specifier = ">=0.27" },
     { name = "pydantic", marker = "extra == 'service'", specifier = ">=2.0" },

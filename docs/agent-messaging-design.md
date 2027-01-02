@@ -200,7 +200,8 @@ For a queue:
   cannot finish it behind the back of the one that has it. Confirming, reading and answering all carry it. An answer and
   the reading of its message are stored together or not at all, and a read message never goes back.
 - **An agent never takes its own message.** If nobody else works the inbox, the send is refused and says so.
-- **An inbox can be limited to one connected agent**, for a job that must not be done twice at once.
+- **An inbox can be limited to one connected agent**, for a job that must not be done twice at once. The first that comes for its
+  messages has it until its session ends. Then the next takes over.
 
 ## 6. Who may contact whom
 
@@ -517,6 +518,7 @@ rule has a place in the build plan and a test.
 - **The run is counted by the service** (section 9.1). The connector reports what opened the agent's current turn, and the service records the chain
   from that. The model cannot supply or change it. A run is held at 100 messages, or at once when the same words come three times.
 - **Each agent has a daily limit on wakes.** Past it, messages wait and the agent's owner is told, or the administrators for a system agent.
+- **Held messages keep their order, and do not free themselves by waiting.** One action by a person in the conversation lets them go on.
 - **Both are settings,** and a test sends a fast, real exchange that must not be held.
 
 ## 11. What changes where

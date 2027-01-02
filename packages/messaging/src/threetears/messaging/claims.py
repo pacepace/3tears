@@ -8,6 +8,8 @@
   session claims again under a new number. A renewal is written only over the row it read, so one that was on its way when the
   claim ended does not land.
 - **It is all in the database.** Who seems to be connected decides nothing.
+
+The audit trail has each claim and each end of one, and every refusal. A renewal that went well is not recorded.
 """
 
 from __future__ import annotations
@@ -17,8 +19,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
+from threetears.conversations.requests import AuditSink
 from threetears.core.collections.caller_transaction import CallerTransaction
 
+from threetears.messaging.audit import Act, audited
 from threetears.messaging.directory import DirectoryTables
 from threetears.messaging.identity import IdentityRefusal, IdentityRefused, ProvenAgent
 from threetears.messaging.rows import add_row, again, agent_row, change_row, claim_row
@@ -44,14 +48,19 @@ class Claim:
 class AgentClaims:
     """the claims on a service's agents. See the module."""
 
-    def __init__(self, tables: DirectoryTables, *, lasts: timedelta = timedelta(seconds=90)) -> None:
+    def __init__(
+        self, tables: DirectoryTables, *, lasts: timedelta = timedelta(seconds=90), audit: AuditSink | None = None
+    ) -> None:
         """keep claims.
 
         :param tables: the collections
         :ptype tables: DirectoryTables
         :param lasts: how long a claim lasts without a renewal
         :ptype lasts: timedelta
+        :param audit: where it is recorded; ``None`` for nowhere
+        :ptype audit: AuditSink | None
         """
+        self._audit = audit
         self._tables = tables
         self._lasts = lasts
 
@@ -92,7 +101,8 @@ class AgentClaims:
                     await change_row(conn, self._tables.claims, held, **row)
             return to
 
-        return await again(once)
+        async with audited(self._audit, _act("take_over_claim" if take_over else "claim", proven)):
+            return await again(once)
 
     async def renew(self, proven: ProvenAgent, generation: int) -> Claim:
         """keep a claim that is still this session's.
@@ -105,7 +115,8 @@ class AgentClaims:
         :rtype: Claim
         :raises IdentityRefused: when it ran out, was ended or was taken over
         """
-        to = await self._change(proven, generation, lambda now: now + self._lasts)
+        async with audited(self._audit, _act("renew_claim", proven, generation), done=False):
+            to = await self._change(proven, generation, lambda now: now + self._lasts)
         return Claim(generation, to)
 
     async def end(self, proven: ProvenAgent, generation: int) -> None:
@@ -119,7 +130,8 @@ class AgentClaims:
         :rtype: None
         :raises IdentityRefused: when it was over already
         """
-        await self._change(proven, generation, lambda _now: _ENDED)
+        async with audited(self._audit, _act("end_claim", proven, generation)):
+            await self._change(proven, generation, lambda _now: _ENDED)
 
     async def check(self, proven: ProvenAgent, generation: int) -> None:
         """refuse what a session sends unless it is the agent now.
@@ -132,7 +144,8 @@ class AgentClaims:
         :rtype: None
         :raises IdentityRefused: when its claim ran out, was ended or was taken over
         """
-        await self._current(proven, generation)
+        async with audited(self._audit, _act("check_claim", proven, generation), done=False):
+            await self._current(proven, generation)
 
     async def _current(self, proven: ProvenAgent, generation: int) -> dict[str, Any]:
         """the row of a claim that stands.
@@ -175,3 +188,26 @@ class AgentClaims:
             return expires_at
 
         return await again(once)
+
+
+def _act(name: str, proven: ProvenAgent, generation: int | None = None) -> Act:
+    """what an agent asked for, as the audit trail names it.
+
+    :param name: what
+    :ptype name: str
+    :param proven: the agent
+    :ptype proven: ProvenAgent
+    :param generation: the claim's number, when it named one
+    :ptype generation: int | None
+    :return: the act
+    :rtype: Act
+    """
+    agent = proven.agent
+    return Act(
+        name=name,
+        customer_id=agent.customer_id,
+        by_user=agent.owner_user_id,
+        by_agent=agent.agent_id,
+        agent_id=agent.agent_id,
+        generation=generation,
+    )

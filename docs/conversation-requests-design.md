@@ -289,7 +289,7 @@ Three tables in the `conversation_requests` migration package. Every table is pa
 | `customer_id` | UUID | partition; PK part 1 |
 | `request_id` | UUID | PK part 2; an app may pass its own (keeps ids, §8.2) |
 | `kind` | TEXT | `approval` / `question` / `message` |
-| `status` | TEXT | `pending`, `approved`, `denied`, `partial`, `answered`, `sent`, `expired`, `withdrawn` |
+| `status` | TEXT | `pending`, `approved`, `denied`, `partial`, `answered`, `sent`, `expired`, `withdrawn`, `stopped` |
 | `conversation_id` | UUID NULL | where it was asked |
 | `interrupt_id` | TEXT NULL | the LangGraph interrupt it resumes |
 | `asker` | TEXT | address of who asked (`agent:<id>` or `user:<id>`) |
@@ -344,7 +344,9 @@ INTEGER (how many times it was claimed for a receiver that confirms) and `confir
 claim lapses). A partial index holds the `pending` and `claimed` rows by recipient in recorded order. v007 adds
 `taken_by` TEXT NULL (the agent that has an inbox's message) and `recipient_customer_id` UUID NULL (the recipient's
 tenant; the request's where it is NULL), `needs_answer` BOOLEAN NULL (whether the request expects one; a row that does not
-say is taken to), and two partial indexes that only an inbox's rows enter. On requests it adds
+say is taken to), `attempts` INTEGER NULL (how often it was handed over without being read), `look_at` TIMESTAMPTZ NULL
+(when silence about it is next looked at), `told` TEXT NULL (what its asker was last told of it), and the indexes
+those need. On requests it adds
 `asker_inbox` TEXT NULL (the inbox the asker spoke as).
 `right:` recipients get one row per address, since the holders are not enumerable; the channel
 that serves it decides who sees it.
@@ -494,6 +496,21 @@ An app turns this on with `RequestBroker(inboxes=...)`, an `Inboxes` of its own.
 - **Taking a message from an inbox, and one failing this way, are audit events**: `security.request.taken` and `.failed`.
 - **An agent may ask as an inbox it works** (`NewRequest(asker_inbox=...)`). A stored notice goes to the agent, or to the
   inbox once the agent works it no more.
+
+#### What becomes of a question short of its answer
+
+- **The question stays open, and its asker is told.** The agent that has it, or its connector, calls
+  `broker.report(...)`: `progress`, or how the turn that had it ended (`turn_stopped`, `turn_failed`, `turn_ended`). The same end said
+  twice is told once.
+- **Silence is looked at on a schedule** (`broker.look_at_silent`), with `waiting_after` and `stuck_after` on the broker. The asker
+  hears once for each reason that it waits, and once that its reader is stuck. If it is read after that, they hear that it landed.
+  A notice whose reader works the inbox no more goes to the inbox.
+- **A message handed over `max_handovers` times without being read has failed.** Its asker is told, and the next one moves on.
+- **The app can hold a message back** (`Inboxes.holds_back`): it waits in its place, and `broker.nudge` has the streams look again.
+- **`broker.stop` ends a request because somebody in charge says so.** `broker.take_back` is its asker's, and answers `taken_back`, `landed`
+  or `unknown`. `broker.hand_on` gives it to another agent of the inbox, under a new number.
+- **Each delivered body says** whether it `wakes` an idle agent, when it was sent (`sent_at`), and whether its work
+  `may_have_started`, as it was handed over before.
 
 ### 6.3 Answer and resolve
 

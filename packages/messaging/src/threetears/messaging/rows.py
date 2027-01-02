@@ -24,6 +24,7 @@ from threetears.messaging.collections import (
     MessageAgentKeysCollection,
     MessageAgentsCollection,
     MessageClaimsCollection,
+    MessageConversationsCollection,
     MessagePersonKeysCollection,
     MessageSpacesCollection,
 )
@@ -34,12 +35,35 @@ __all__ = [
     "agent_row",
     "change_row",
     "claim_row",
+    "conversation_row",
     "key_row",
     "key_rows",
     "person_key_row",
     "person_key_rows",
     "person_row",
 ]
+
+
+async def conversation_row(
+    conversations: MessageConversationsCollection, customer_id: UUID, conversation_id: UUID
+) -> dict[str, Any] | None:
+    """a conversation's row, a closed one's too.
+
+    :param conversations: the conversations
+    :ptype conversations: MessageConversationsCollection
+    :param customer_id: the customer
+    :ptype customer_id: UUID
+    :param conversation_id: the conversation
+    :ptype conversation_id: UUID
+    :return: the row, or ``None``
+    :rtype: dict[str, Any] | None
+    """
+    found = await read_by(
+        conversations.required_l3_pool,
+        "message_conversations",
+        by={"customer_id": customer_id, "conversation_id": conversation_id},
+    )
+    return next(iter(conversations.coerced(found)), None)
 
 
 async def agent_row(agents: MessageAgentsCollection, customer_id: UUID, agent_id: UUID) -> dict[str, Any] | None:

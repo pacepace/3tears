@@ -3,7 +3,7 @@ the audit trail of requests.
 
 every state change of a request is one ``security.request.*`` event:
 ``created``, ``answered``, ``approved``, ``denied``, ``expired``, ``withdrawn``,
-``reopened``, ``closed``, and for an inbox ``taken`` and ``failed``.
+``reopened``, ``closed``, ``stopped``, ``failed``, and for an inbox ``taken``.
 each carries the request's kind and whether yolo auto-approved it, so an
 auto-approval is as visible as an approval a person gave.
 
@@ -38,6 +38,7 @@ __all__ = [
     "EVENT_REQUEST_EXPIRED",
     "EVENT_REQUEST_FAILED",
     "EVENT_REQUEST_REOPENED",
+    "EVENT_REQUEST_STOPPED",
     "EVENT_REQUEST_TAKEN",
     "EVENT_REQUEST_WITHDRAWN",
 ]
@@ -66,10 +67,13 @@ EVENT_REQUEST_REOPENED: Final[str] = "security.request.reopened"
 #: a party closed a request: done with it.
 EVENT_REQUEST_CLOSED: Final[str] = "security.request.closed"
 
+#: somebody in charge ended a request, or what was still waiting of a message.
+EVENT_REQUEST_STOPPED: Final[str] = "security.request.stopped"
+
 #: an agent was handed an inbox's message.
 EVENT_REQUEST_TAKEN: Final[str] = "security.request.taken"
 
-#: a message waiting in an inbox failed: whoever sent it may send there no more.
+#: a copy of a request can never be delivered.
 EVENT_REQUEST_FAILED: Final[str] = "security.request.failed"
 
 #: the hub broker's name for a recorded approval, emitted alongside for one release.

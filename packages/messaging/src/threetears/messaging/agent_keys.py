@@ -13,21 +13,23 @@
 - **A revoked key is never registered again.**
 - **Registering a key and removing its agent take turns,** on the agent's row, so no key outlives the agent it is for.
 
-No code, proof, token or key is ever logged.
+No code, proof, token or key is ever logged or recorded. The audit trail names the agent: when a code was made, a key
+registered or revoked, a token given, and when a revoked key was tried. What nobody can be named for is only logged.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from typing import Any, Final
+from typing import Final
 from uuid import UUID
 
+from threetears.conversations.requests import AuditSink
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.coordination import ReplayLedger
 from threetears.iam.stores import SingleUseTicketStore
 from threetears.observe import get_logger
 
+from threetears.messaging.audit import Act, audited
 from threetears.messaging.directory import DirectoryTables, MessageDirectory
 from threetears.messaging.identity import IdentityRefusal, IdentityRefused, ProvenAgent
 from threetears.messaging.key_tokens import KeyToken, KeyTokens, bad_code, bad_token
@@ -60,6 +62,7 @@ class AgentKeys:
         register_url: str,
         token_url: str,
         code_lasts: timedelta = timedelta(minutes=15),
+        audit: AuditSink | None = None,
     ) -> None:
         """prove agents to one service.
 
@@ -81,10 +84,13 @@ class AgentKeys:
         :ptype token_url: str
         :param code_lasts: how long a code works
         :ptype code_lasts: timedelta
+        :param audit: where it is recorded, done or refused; ``None`` for nowhere
+        :ptype audit: AuditSink | None
         :raises ValueError: when the secret is too short, or both addresses are the same
         """
         self._directory = directory
         self._tables = tables
+        self._audit = audit
         self._tokens = KeyTokens(
             codes,
             proofs,
@@ -109,10 +115,11 @@ class AgentKeys:
         :rtype: str
         :raises DirectoryRefused: when they may not
         """
-        await self._directory.agent_of(caller, agent_id)
-        return await self._tokens.make_code(
-            {"customer_id": f"{caller.customer_id}", "agent_id": f"{agent_id}", "made_by": f"{caller.user_id}"}
-        )
+        async with audited(self._audit, _act("make_code", caller, agent_id)):
+            await self._directory.agent_of(caller, agent_id)
+            return await self._tokens.make_code(
+                {"customer_id": f"{caller.customer_id}", "agent_id": f"{agent_id}", "made_by": f"{caller.user_id}"}
+            )
 
     async def register(self, code: str, proof: str) -> Agent:
         """register the key a proof was signed with, for the agent a code is for.
@@ -168,8 +175,9 @@ class AgentKeys:
                 )
             return agent
 
-        agent = await again(once)
-        log.info("an agent's key was registered", extra={"extra_data": _ids(agent.customer_id, agent.agent_id)})
+        async with audited(self._audit, _act("register_key", caller, agent_id, by_agent=agent_id)):
+            agent = await again(once)
+        log.info("an agent's key was registered", extra={"extra_data": _ids(caller.customer_id, agent_id)})
         return agent
 
     async def token(self, customer_id: UUID, agent_id: UUID, proof: str) -> KeyToken:
@@ -186,7 +194,11 @@ class AgentKeys:
         :raises IdentityRefused: when the proof is no good, or its key is not one of the agent's
         """
         thumbprint = await self._tokens.thumbprint(proof)
-        await self._live(customer_id, agent_id, thumbprint)
+        act = Act(name="token", customer_id=customer_id, by_agent=agent_id, agent_id=agent_id)
+        # one this agent never had is somebody else's word for who they are, and no event names an agent on that
+        known = await key_row(self._tables.keys, customer_id, agent_id, thumbprint) is not None
+        async with audited(self._audit if known else None, act):
+            await self._live(customer_id, agent_id, thumbprint)
         return self._tokens.mint(customer_id, agent_id, thumbprint)
 
     async def prove(self, token: str) -> ProvenAgent:
@@ -248,7 +260,8 @@ class AgentKeys:
                     if key["date_revoked"] is None:
                         await change_row(conn, self._tables.keys, key, date_revoked=datetime.now(UTC))
 
-        await again(once)
+        async with audited(self._audit, _act("revoke_key", caller, agent_id)):
+            await again(once)
         log.info("an agent's keys were revoked", extra={"extra_data": _ids(caller.customer_id, agent_id)})
 
     async def _live(self, customer_id: UUID, agent_id: UUID, thumbprint: str) -> Agent:
@@ -271,7 +284,24 @@ class AgentKeys:
         return agent
 
 
-def _ids(customer_id: UUID, agent_id: UUID) -> Mapping[str, Any]:
+def _act(name: str, caller: Person, agent_id: UUID, *, by_agent: UUID | None = None) -> Act:
+    """what was asked for, as the audit trail names it.
+
+    :param name: what
+    :ptype name: str
+    :param caller: the person who asked, or who made the code it is asked with
+    :ptype caller: Person
+    :param agent_id: the agent
+    :ptype agent_id: UUID
+    :param by_agent: the agent when it asks itself
+    :ptype by_agent: UUID | None
+    :return: the act
+    :rtype: Act
+    """
+    return Act(name=name, customer_id=caller.customer_id, by_user=caller.user_id, by_agent=by_agent, agent_id=agent_id)
+
+
+def _ids(customer_id: UUID, agent_id: UUID) -> dict[str, str]:
     """what a log line names an agent by.
 
     :param customer_id: the customer
@@ -279,7 +309,7 @@ def _ids(customer_id: UUID, agent_id: UUID) -> Mapping[str, Any]:
     :param agent_id: the agent
     :ptype agent_id: UUID
     :return: the ids
-    :rtype: Mapping[str, Any]
+    :rtype: dict[str, str]
     """
     return {"customer_id": f"{customer_id}", "agent_id": f"{agent_id}"}
 

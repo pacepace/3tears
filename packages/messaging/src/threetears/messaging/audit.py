@@ -50,6 +50,9 @@ class Act:
     :ivar from_inbox: the inbox a message is sent from
     :ivar to_inbox: the inbox a message is sent to
     :ivar request_id: the message answered or closed
+    :ivar conversation_id: the conversation it is about
+    :ivar generation: the number of an agent's claim
+    :ivar to: what something was set to
     """
 
     name: str
@@ -69,6 +72,9 @@ class Act:
     from_inbox: UUID | None = None
     to_inbox: UUID | None = None
     request_id: UUID | None = None
+    conversation_id: UUID | None = None
+    generation: int | None = None
+    to: bool | None = None
 
 
 def _text(of: UUID | None) -> str | None:
@@ -121,6 +127,9 @@ def act_event(act: Act, *, refusal: str | None = None) -> AuditEvent:
             "from_inbox": _text(act.from_inbox),
             "to_inbox": _text(act.to_inbox),
             "request_id": _text(act.request_id),
+            "conversation_id": _text(act.conversation_id),
+            "generation": act.generation,
+            "to": act.to,
         },
     )
 

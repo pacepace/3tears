@@ -41,6 +41,8 @@ class StaticInboxes(Inboxes):
         self.gone: frozenset[Address] = frozenset()
         #: senders that may send no more
         self.shut_out: frozenset[Address] = frozenset()
+        #: why each conversation is held back
+        self.held: Mapping[UUID | None, str] = {}
         self.broken = False
         #: run once, as the next question about the right is answered
         self.meanwhile: Callable[[], Awaitable[object]] | None = None
@@ -94,6 +96,19 @@ class StaticInboxes(Inboxes):
         :rtype: bool
         """
         return request.asker not in self.shut_out
+
+    async def holds_back(self, request: ConversationRequest, reader: Address) -> str | None:
+        """
+        why a message's conversation is held back.
+
+        :param request: the message
+        :ptype request: ConversationRequest
+        :param reader: who would get it (unused)
+        :ptype reader: Address
+        :return: why, or ``None``
+        :rtype: str | None
+        """
+        return self.held.get(request.conversation_id)
 
     async def may_work(self, customer_id: UUID, inbox: Address, agent: Address) -> bool:
         """

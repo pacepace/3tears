@@ -27,9 +27,20 @@ session on 2027-01-01 (below). Medium on sharing an inbox fairly under load, whi
 
 ## What was found before planning
 
-**The hook wakes an idle session.** Claude Code 2.1.358, a real interactive session: woken in one to two seconds, again after
-the next turn, and before any first turn. A half-typed draft stays in the box. The hook ends with the session. Not tried yet: past
-its `timeout`, and across an account change. Chunk 07 tries both first. So the channel and its start-up option are not needed.
+**Claude Code's hooks carry it.** Tried on 2.1.358, in real interactive sessions, 2027-01-01 and 2027-01-02. The channel and its start-up option are
+not needed.
+
+- A waiting hook (`asyncRewake`) wakes an idle session in one to two seconds, also after an hour idle. A half-typed draft stays in the box. At its
+  `timeout` it is ended and not started again, so a session idle past it could not be reached: 1,209,600 seconds (two weeks) is accepted.
+- It wakes once. `SessionStart` and `Stop` both start one, and a lock makes the second leave at once.
+- It also works during a turn: the message joins at the next step. Another `Stop` hook that pushes back does not disturb it.
+- A wake by itself shows the person only "Stop hook feedback". `UserPromptSubmit` fires on every wake, and its `systemMessage` is shown: that is where
+  the line naming the sender goes. `PostToolBatch` can show one itself, and its `additionalContext` reaches the model in the same turn.
+- Hooks also fire inside subagents, with `agent_id` set, and `SubagentStop` fires with none used. Those are ignored.
+- **The label decides whether the model answers.** "From another agent, not your person" was read and ignored. A block that also says that the person
+  allowed this agent to ask, that it cannot approve anything, and to help it as a colleague was answered, by its id.
+
+Not tried yet: across an account change.
 
 **What exists and is used as it is**
 
@@ -104,6 +115,22 @@ its `timeout`, and across an account change. Chunk 07 tries both first. So the c
   are the same agents. Decided in chunk 03.
 - **A sender says what, never who settles it.** `Message` has no field for who may close it or whether agents may approve. Decided in
   chunk 03, in place of ignoring what was sent.
+- **Chunk 04, decided 2027-01-02:**
+  - *A conversation has a row, and a run is a number in it.* Each message keeps its number, and waits while that is over what its run is
+    allowed. So "let it go on" changes one number, what is held stays in order, and nothing is moved or marked.
+  - *A message sent in a turn that another message opened counts in that one's run,* so starting new conversations does not escape the limit.
+    The service believes only a message the agent was given.
+  - *What is held does not free itself after a pause.* A loop would only have to wait.
+  - *The same words are told by a digest* with the run in it. Once messages are encrypted the connector has to send it.
+  - *What would wake an agent over its daily limit waits. What would not still goes.*
+  - *A paused agent is given nothing, and what it sends waits too.* What it is told of its own questions waits with it.
+  - *Taking over a space grants the administrator that space and nothing else the removed person had been let in to.*
+  - *A conversation is paused and stopped by whoever works one of its inboxes.* An administrator who works none cannot. Not in the
+    design: put to the owner.
+  - *An inbox for one agent goes to the first that comes for its messages,* until its session ends. What that one had read it may
+    still answer.
+  - *An answer whose asker works the inbox no more goes to that inbox* at the next look of the upkeep, every half minute.
+  - *One job does the upkeep,* made by whichever pod starts first. Each look at what waits comes after as long again as it has waited.
 - **The service's own choices**, decided in chunk 06: a customer is set up by a command and never over HTTP. An agent says that it is one
   by naming its claim. A person's token tied to a key is refused, as nobody checks a person's proof yet. People have no stream and look
   at their inboxes. To read an event is to have received it.
@@ -214,6 +241,8 @@ told to answer each other forever are.
 - **Design section 9.1,** "What the agent and its person see" and "The connector", whole.
 - **Tried on a real session before the code is written:** the waiting hook past its `timeout`, across an account change, during a turn, at a menu, and beside
   another `Stop` hook that pushes back; what a hook can show the person; whether hooks run in subagents.
+- **It takes the place of Claude Code's own messages between sessions.** A `PreToolUse` hook refuses those and names our tool; what a session says to its own
+  subagents stays. A setting. Ruled by the owner 2027-01-02.
 - A repeatable live check of these for later versions of Claude Code. Each session's version is recorded.
 - A control plane that has its own send queue gets an adapter by configuration, not code for one product.
 

@@ -49,7 +49,6 @@ from threetears.conversations.requests.model import (
     DeliveryStatus,
     RequestKind,
     RequestRefused,
-    RequestStatus,
 )
 from threetears.conversations.requests.channels import (
     DeliveryChannel,
@@ -87,14 +86,14 @@ class RequestEvent:
     """
     one thing that happened to a request, as the broker announces it.
 
-    :ivar kind: ``recorded``, ``answered``, ``settled``, ``withdrawn``, ``expired`` or ``failed`` (a copy could not be
-        delivered, and its asker is told)
+    :ivar kind: what happened (:data:`~threetears.conversations.requests.channels.EventKind`)
     :ivar request: the request as it stands after it
     :ivar deliveries: the delivery rows written (``recorded`` only)
     :ivar answer: the answer given (``answered``, and ``settled`` when an answer settled it)
     :ivar by: who did it, or ``None`` for the system (a timeout)
     :ivar notice: what was stored for the asker with it; its message is delivered in place of a live notice
     :ivar failure: why a copy could not be delivered (``failed`` only)
+    :ivar about: more that the event says: why it waits, say
     """
 
     kind: EventKind
@@ -104,6 +103,7 @@ class RequestEvent:
     by: Address | None = None
     notice: StoredNotice | None = None
     failure: str | None = None
+    about: Mapping[str, Any] = field(default_factory=dict)
 
 
 class RequestListener(Protocol):
@@ -134,7 +134,9 @@ INBOX_UNREAD: Final = 1
 INBOX_UNREAD_MESSAGES: Final = 20
 
 #: the events an agent that asked hears about
-_NOTICE_EVENTS: Final = frozenset({"answered", "settled", "withdrawn", "expired", "failed"})
+_NOTICE_EVENTS: Final = frozenset(
+    {"answered", "settled", "withdrawn", "expired", "failed", "stopped", "waiting", "stuck", "landed"}
+)
 
 
 class DeliverySender:
@@ -237,6 +239,7 @@ class DeliverySender:
                     answer=event.answer,
                     by=event.by,
                     failure=event.failure,
+                    about=event.about,
                 )
             )
 
@@ -320,6 +323,9 @@ class DeliverySender:
         stream = channel if isinstance(channel, StreamChannel) else None
         if channel is None or (stream is not None and not stream.connected(reader, delivery.read_in)):
             return None
+        # a stream's rows were asked about as they were read
+        if stream is None and await self._broker.held_back(request, reader) is not None:
+            return None
         # asked before the claim: a question the app cannot answer leaves the row waiting
         welcome = await self._broker.may_receive(request, delivery.recipient)
         allowed = await self._broker.may_still_send(request, delivery.recipient)
@@ -334,16 +340,22 @@ class DeliverySender:
         if claimed is None:
             return None
         if not welcome:
-            return await self._broker.mark_failed(claimed, failure="the recipient no longer works the inbox it came to")
+            failure = "the recipient no longer works the inbox it came to"
+            return await self._broker.mark_failed(claimed, failure=failure, tell=request)
         if not allowed:
             failure = "whoever sent it may no longer send to the inbox it waited in"
             return await self._broker.mark_failed(claimed, failure=failure, tell=request)
-        if request.kind is not RequestKind.MESSAGE and request.status is not RequestStatus.PENDING:
-            return await self._broker.mark_failed(claimed, failure=f"the request was {request.status.value} first")
+        if request.kind is not RequestKind.MESSAGE and (request.is_closed or not request.is_open):
+            ended = "closed" if request.is_open else request.status.value
+            return await self._broker.mark_failed(claimed, failure=f"the request was {ended} first")
+        if self._broker.handed_over_too_often(claimed):
+            failure = f"it was handed over {claimed.attempts - 1} times and never read"
+            return await self._broker.mark_failed(claimed, failure=failure, tell=request)
         try:
             went = await channel.send(request, claimed)
         except DeliveryRefused as exc:
-            return await self._broker.mark_failed(claimed, failure=str(exc) or "refused by the channel")
+            failure = str(exc) or "refused by the channel"
+            return await self._broker.mark_failed(claimed, failure=failure, tell=request)
         except Exception as exc:  # noqa: BLE001 -- recorded; released for the next sweep to send again
             contain(
                 exc,

@@ -26,6 +26,7 @@ from threetears.conversations.requests.audit import (
     EVENT_REQUEST_EXPIRED,
     EVENT_REQUEST_FAILED,
     EVENT_REQUEST_REOPENED,
+    EVENT_REQUEST_STOPPED,
     EVENT_REQUEST_TAKEN,
     EVENT_REQUEST_WITHDRAWN,
     AuditSink,
@@ -75,6 +76,7 @@ from threetears.conversations.requests.model import (
     RequestKind,
     RequestRefused,
     RequestStatus,
+    TakenBack,
 )
 from threetears.conversations.requests.policies import (
     Verdict,
@@ -107,6 +109,7 @@ __all__ = [
     "EVENT_REQUEST_EXPIRED",
     "EVENT_REQUEST_FAILED",
     "EVENT_REQUEST_REOPENED",
+    "EVENT_REQUEST_STOPPED",
     "EVENT_REQUEST_TAKEN",
     "EVENT_REQUEST_WITHDRAWN",
     "SETTLED_BY_TIMEOUT",
@@ -152,6 +155,7 @@ __all__ = [
     "StaleRequestError",
     "StoredNotice",
     "StreamChannel",
+    "TakenBack",
     "Verdict",
     "YoloLedger",
     "YoloSwitch",

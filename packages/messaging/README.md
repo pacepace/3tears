@@ -58,12 +58,12 @@ await directory.let_in(ann, who=bobs_space_id, on=agent.inbox_id, role=MessageRo
 | `add_person` | the person |
 | `add_agent` | its owner; an administrator for a system agent |
 | `make_inbox` | whoever is in charge of the space |
-| `rename_inbox`, `set_topic` | whoever is in charge of the inbox |
+| `rename_inbox`, `set_topic`, `set_wake_on_request`, `set_one_agent` | whoever is in charge of the inbox |
 | `add_worker` a person | whoever is in charge of the inbox |
 | `add_worker` an agent | its owner (an administrator, for a system agent), if they work the inbox or are in charge of it |
 | `remove_worker` | whoever is in charge of the inbox; anybody for themselves and their own agents |
 | `let_in`, `take_out` | whoever is in charge of the inbox, or of the whole space |
-| `grants_made_by`, `remove_person` | an administrator |
+| `grants_made_by`, `remove_person`, `take_over_space` (a removed person's) | an administrator |
 
 - **A command refused** raises `DirectoryRefused`, whose `refusal` is a word a program can read. Nothing was written. An id of
   another customer's, an id nobody has, and one the caller may not touch get the same answer.
@@ -111,6 +111,50 @@ asked = await messenger.send(
 **Every command, message, answer, hand-over and refusal is an audit event** when an `audit` is given (to `MessageDirectory` too):
 `messaging.*` and `security.request.*`. They hold ids, never words or readable names.
 
+## What becomes of a message
+
+**A question stays open** until it is answered, closed, stopped, taken back or runs out. Short of that, whoever asked is told what
+happens, in messages like any other. Each message and notice says whether it `wakes` an idle agent.
+
+The agent's connector calls these, each with the hand-over number (`handover`) the message came with:
+
+| Call | When |
+|---|---|
+| `messenger.landed(speaker, request_id, handover=, woke=)` | it is in the agent's context. Refused with `old_handover`: show the agent nothing |
+| `messenger.progress(speaker, request_id, text, handover=)` | the agent is at it. Nobody is woken |
+| `messenger.turn_ended(speaker, request_id, end, handover=, failure=, until=, text=)` | the turn that had it ended with no answer: `TurnEnd.STOPPED`, `FAILED` or `NO_ANSWER` |
+| `messenger.holding(speaker)` | its memory was cut: the questions it still has to answer |
+| `messenger.waiting_for(speaker, to_inbox=)` | each turn, and before it asks again: what it asked and how far each got |
+
+Whoever sent it can ask how far it got (`how_far`), take it back (`take_back`: taken back, already landed, or unknown) and end the
+conversation (`close_conversation`). A send tried again with the same `request_id` and words is one send.
+
+**Agents that answer each other for ever are held.** The messages agents send each other with no person in between are a run.
+
+- A run is held at 100 messages, or when the same words come a third time. A person's message ends it, and so does a pause of 15
+  minutes. The time an agent works on a message is no pause.
+- Pass `turn=Turn(TurnOpener.MESSAGE, request_id)` to `send`, so that a run through several conversations is one.
+- An agent is woken 500 times a day at most.
+- **Held is not dropped.** It waits in order, the people in charge are told once, and one action lets it go on.
+
+All of these are `Limits`, given to `MessageRights(tables, cache, limits=...)`.
+
+**What people do** goes through `MessageControl(messenger, directory, audit=sink)`:
+
+| Command | Who may | What it does |
+|---|---|---|
+| `set_conversation_paused`, `let_go_on` | whoever works one of its inboxes | holds its messages, or lets them go |
+| `stop_conversation` | the same | ends it and everything in it, for good |
+| `set_inbox_paused`, `retire_inbox`, `hand_on` | whoever is in charge of the inbox | holds it; ends it and what is open in it; gives a question to another of its agents |
+| `set_agent_paused`, `allow_more_wakes` | its owner, or an administrator | holds it both ways; starts its count for today again |
+
+**Time limits and "it still waits" need a job** of `3tears-scheduled-jobs`:
+
+```python
+await ensure_upkeep(jobs)                                               # when a pod starts
+await scheduled_tick_job(jobs, fires, {UPKEEP_JOB: upkeep_dispatch(messenger)}, nats_client=nats)
+```
+
 ## Proving who an agent is
 
 `AgentKeys` gives an agent a key of its own, and a ten-minute token against proof that it holds the key.
@@ -131,6 +175,7 @@ await keys.revoke(ann, agent.agent_id)                         # its keys stop, 
 - **A code** works once, for 15 minutes. The agent's owner makes it, or an administrator for a system agent.
 - **A proof** works once, at the one address it was made for.
 - **A revoked key** stops at once: every call reads its row. The owner or an administrator revokes it. It is never registered again.
+- **Each is an audit event** when an `audit` is given, here and to `AgentClaims`. No code, proof, token or key is in one.
 - **A refusal** raises `IdentityRefused`, whose `refusal` says what to do next: another code, another proof, try again, or stop.
 
 **People prove themselves the same way** with `PersonKeys`, where no other service signs them in. A person has a key for each machine, with

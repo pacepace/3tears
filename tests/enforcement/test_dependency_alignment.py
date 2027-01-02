@@ -120,6 +120,7 @@ _DEPENDENCY_FLOORS = (
             "3tears-conversations",
             "3tears-iam",
             "3tears-observe",
+            "3tears-scheduled-jobs",
             "asyncpg",
         ),
         rationale=(
@@ -128,7 +129,8 @@ _DEPENDENCY_FLOORS = (
             "delivers the messages these rules let through, and agent-audit types the event each command and refusal is "
             "recorded as. iam[core] is how an agent proves who it is: its one-time code, the proof of its key and its "
             "token. asyncpg is imported for its error types: the loser of two commands making one row runs again, "
-            "and rights that cannot be read are not a no. observe logs. A message broker client is not declared: this "
+            "and rights that cannot be read are not a no. observe logs. scheduled-jobs runs the time "
+            "limits and the notices of what waits on one pod at a time. A message broker client is not declared: this "
             "package opens no connection to one"
         ),
     ),

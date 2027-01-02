@@ -52,7 +52,10 @@ version history:
   ``idx_conv_request_deliveries_takers`` who last took each of its conversations. additive and nullable: a row
   written before it, or by an older pod, was taken by nobody, its recipient is in the request's tenant, and it is
   taken to need an answer. an app
-  with no inboxes never puts a row in either index.
+  with no inboxes never puts a row in either index. ``attempts`` counts a row's hand-overs, a repeat to the same
+  receiver included. ``look_at`` is when a silent row is looked at next and ``told`` what its asker was last told of it;
+  ``idx_conv_request_deliveries_silent`` holds the rows to look at, none for a broker that looks at none.
+  ``idx_conv_requests_asked`` holds what each asker still waits for.
 
 Forward-only: 3tears migrations do not declare downgrades.
 """
@@ -314,6 +317,19 @@ _SHARE_INBOXES_SQL: tuple[str, ...] = (
     "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS taken_by TEXT",
     "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS recipient_customer_id UUID",
     "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS needs_answer BOOLEAN",
+    "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS attempts INTEGER",
+    "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS look_at TIMESTAMPTZ",
+    "ALTER TABLE conversation_request_deliveries ADD COLUMN IF NOT EXISTS told TEXT",
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.silent_deliveries\n"
+    "-- plan_test: packages/conversations/tests/integration/test_requests_inboxes.py::test_idx_conv_request_deliveries_silent\n"
+    "-- reason: the few rows that were silent too long, earliest first, looked for every minute without reading the rest\n"
+    "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_silent "
+    "ON conversation_request_deliveries (look_at, customer_id, request_id, recipient) WHERE look_at IS NOT NULL",
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.asked_by\n"
+    "-- plan_test: packages/conversations/tests/integration/test_requests_inboxes.py::test_idx_conv_requests_asked\n"
+    "-- reason: what one agent still waits for, read at each of its turns, without the tenant's other open requests\n"
+    "CREATE INDEX IF NOT EXISTS idx_conv_requests_asked "
+    "ON conversation_requests (customer_id, asker, date_created, request_id) WHERE status = 'pending'",
     "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.taken_deliveries; packages/messaging/src/threetears/messaging/service/reading.py::Reading._page\n"
     "-- plan_test: packages/conversations/tests/integration/test_requests_inboxes.py::test_idx_conv_request_deliveries_taken\n"
     "-- reason: what an inbox's agents have and have not read, read each time one of them looks, without the inbox's "
