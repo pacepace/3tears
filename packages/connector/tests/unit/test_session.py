@@ -101,7 +101,7 @@ def test_a_turn_goes_on_with_what_wakes_and_ends_with_what_does_not(at: Driven) 
     at.comes("and this?")
     said = at.hook("Stop")
     assert said is not None
-    assert said["decision"] == "block" and "and this?" in said["reason"]
+    assert "and this?" in said["hookSpecificOutput"]["additionalContext"]
 
 
 def test_a_question_left_is_named_once_and_then_reported(at: Driven) -> None:
@@ -109,7 +109,7 @@ def test_a_question_left_is_named_once_and_then_reported(at: Driven) -> None:
     _woken(at)
     at.told()
     said = at.hook("Stop", stop_hook_active=False)
-    assert said is not None and question.id in said["reason"]
+    assert said is not None and question.id in said["hookSpecificOutput"]["additionalContext"]
     assert at.hook("Stop", stop_hook_active=True) is None
     [(path, body)] = at.told()
     assert (path, body["end"]) == (f"/v1/messages/{question.message_id}/turn-ended", "turn_ended")
@@ -146,6 +146,20 @@ def test_an_open_question_is_given_back_when_the_memory_was_cut(at: Driven, sour
         return
     assert "still open" in text
     assert "memory was cut" in text if source == "compact" else "earlier session" in text
+
+
+def test_a_start_two_hooks_bring_gives_a_question_back_once(at: Driven) -> None:
+    at.comes()
+    _woken(at)
+    event = {"hook_event_name": "SessionStart", "source": "compact", "session_id": "s"}
+    at.hook("Stop")
+    at.hook("Stop")
+    assert at.session.missed_start(event)
+    at.hook("SessionStart", source="compact")
+    assert at.session.wake() is not None
+    assert not at.session.missed_start(event)
+    at.hook("SessionStart", source="compact")
+    assert at.session.wake() is None
 
 
 def test_another_session_has_what_this_one_left(at: Driven) -> None:
@@ -282,3 +296,13 @@ def test_what_the_service_has_open_is_taken_over(at: Driven) -> None:
     assert not gone.open
     assert at.session.spool.asked["m7"].how == "landed"
     assert "from before" in at.lands(at.hook("PostToolBatch"))
+
+
+def test_a_check_has_landed_only_when_the_session_took_it(at: Driven) -> None:
+    check = {"type": "notice", "event": "check", "check": "c1", "delivery_id": "n1", "by": "agent:me", "to": "agent:me"}
+    item = at.session.arrived(check | {"wakes": True, "handover": 1})
+    assert item is not None and item.state is State.WAITING
+    text = at.session.wake()
+    assert item.state is not State.DONE
+    at.hook("UserPromptSubmit", prompt=f"<task-notification>{text}")
+    assert item.state is State.DONE

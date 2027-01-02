@@ -41,6 +41,9 @@ _ONE_STEP: Final[float] = 60
 #: a limit that does not say when it lifts is tried again after this long, and after twice as long each time
 _LIMIT: Final[float] = 1800
 
+#: two hooks that bring the same start do so within this time, in seconds
+_ONE_START: Final[float] = 10
+
 #: an item no sign is seen of is shown again after so many steps and seconds
 _LOST_STEPS: Final[int] = 3
 _LOST_SECONDS: Final[float] = 20
@@ -140,7 +143,7 @@ class Session:
         self._limits = 0
         self._lines: list[str] = []
         self._subagents: set[str] = set()
-        self._started = 0.0
+        self._started = ("", ""), 0.0
         self._recall("session")
 
     # ---- from the service
@@ -177,7 +180,8 @@ class Session:
         if event == "answered" and asked is not None:
             self.spool.talked(asked.to, item.body.get("conversation_id"), self._now())
         quiet = event == "landed" or (event == "settled" and item.body.get("answer") is not None)
-        mine = item.body.get("by") == item.body.get("to")  # the agent did it itself
+        # the agent did it itself. A check is its connector's doing, and has to be seen to land
+        mine = event != "check" and item.body.get("by") == item.body.get("to")
         had = self.spool.about(about)
         if had is not None and event in {"withdrawn", "closed", "stopped", "handed_on"}:
             had.open = False
@@ -307,11 +311,24 @@ class Session:
         :return: whether
         :rtype: bool
         """
-        return event.get("hook_event_name") == "SessionStart" and self._now() - self._started > 10
+        return event.get("hook_event_name") == "SessionStart" and not self._heard_start(event)
+
+    def _heard_start(self, event: Mapping[str, Any]) -> bool:
+        """whether this start was heard already: two hooks bring each, in any order.
+
+        :param event: a hook's input
+        :ptype event: Mapping[str, Any]
+        :return: whether
+        :rtype: bool
+        """
+        which = (str(event.get("session_id")), str(event.get("source")))
+        return which == self._started[0] and self._now() - self._started[1] < _ONE_START
 
     def _on_start(self, event: Mapping[str, Any]) -> dict[str, Any] | None:
         """a session began, or its memory was cut."""
-        self._started = self._now()
+        if self._heard_start(event):
+            return self._says("SessionStart", None if self.turn is None else self._show("step"))
+        self._started = (str(event.get("session_id")), str(event.get("source"))), self._now()
         if event.get("source") == "compact":
             # not a new session, and not an idle one when its turn goes on
             self._recall("compact")
@@ -355,8 +372,7 @@ class Session:
         self._quiet_until = 0.0
         self.turn.holds += [item.id for item in woke if item.id not in self.turn.holds]
         self._write_turn()
-        if not self._lines and woke:
-            self._lines = [line_of(item) for item in woke]
+        self._lines += [line_of(item) for item in woke]
         return self._says("UserPromptSubmit", self._show("step"), self._waits_for())
 
     def _on_step(self, event: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -509,7 +525,6 @@ class Session:
         for item in self.spool.that(State.SHOWN):
             if item.shown_by in ("wake", "deliver"):
                 item.state = State.WAITING
-        self._lines = []
 
     # ---- what is shown
 
@@ -534,7 +549,8 @@ class Session:
             room -= len(text) + 2
             said.append(text)
             item.state, item.shown, item.shown_by, item.steps, item.first = State.SHOWN, now, by, 0, False
-            self._lines.append(line_of(item))
+            if by == "step":  # one that wakes is named when its prompt comes
+                self._lines.append(line_of(item))
             if self.turn is not None and by == "step":
                 self.turn.holds.append(item.id)
         if not said:
@@ -595,14 +611,14 @@ class Session:
         return said or None
 
     def _goes_on(self, why: str) -> dict[str, Any]:
-        """keep a turn from ending.
+        """keep a turn from ending. A hook that blocks does so too, and is shown to the person as a problem.
 
         :param why: what the agent reads
         :ptype why: str
         :return: the hook's output
         :rtype: dict[str, Any]
         """
-        return {"decision": "block", "reason": why} | (self._says("Stop") or {})
+        return self._says("Stop", why) or {}
 
     # ---- what landed, and how a turn ended
 

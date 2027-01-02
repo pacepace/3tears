@@ -179,7 +179,7 @@ class Reading:
         found = await read_by(
             claims.required_l3_pool,
             "message_claims",
-            by={"customer_id": customer_id, "agent_id": AnyOf(sorted(agents))},
+            by={"customer_id": customer_id, "agent_id": AnyOf(sorted(agents), cast="uuid")},
         )
         said = {
             row["agent_id"]: str(row["session"].get("state") or "connected")

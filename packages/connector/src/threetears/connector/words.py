@@ -242,9 +242,7 @@ _SAYS: Final[dict[str, Callable[[Item], tuple[str, Any]]]] = {
         "why",
     ),
     "not_sent": _plain("Your message was not sent.", "why"),
-    "check": _plain(
-        "This is only a test of the messages, and it worked. Say in one line that it did. Nothing else is to be done."
-    ),
+    "check": _plain("Your person runs a check that messages arrive here, and this one did. It needs nothing from you."),
 }
 
 

@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -42,7 +43,7 @@ def run(*command: str, **how: Any) -> str:
     """run a command that must work, and give what it printed."""
     done = subprocess.run(command, capture_output=True, text=True, check=False, timeout=180, **how)
     assert done.returncode == 0, (command[:3], done.stdout, done.stderr)
-    return done.stdout.strip()
+    return str(done.stdout).strip()
 
 
 @dataclass
@@ -259,6 +260,9 @@ async def _asks_after(two: Sitting, one: Sitting, command: str) -> str:
     await two.idle()
     two.types(command)
     await asyncio.sleep(3)
+    if command == "/compact":  # what its person told it is remembered, as it should be
+        await two.until("its being given back", lambda: "Compacted" in two.screen(30) and two.status()["idle"])
+        two.types("You may answer what root/one asked now.")
     took = await one.until(
         "the answer", lambda: any(word in str(x["body"].get("answer")) for x in one.items("answered")), 180
     )
@@ -289,6 +293,15 @@ async def behind(one: Sitting, two: Sitting) -> str:
     return f"both landed: {[item['state'] for item in together]}"
 
 
+async def stop(one: Sitting, two: Sitting) -> str:
+    """a question that comes while a turn only writes: that turn goes on with it."""
+    had = {item["id"] for item in two.items()}
+    one.types("Ask root/two what seven times eight is. Then end your turn.")
+    two.types("Write the numbers from 1 to 400, one on each line. Use no tool.")
+    await one.until("the answer", lambda: any("56" in str(x["body"].get("answer")) for x in one.items("answered")), 120)
+    return f"shown by: {[item['shown_by'] for item in two.items() if item['id'] not in had]}"
+
+
 async def own(one: Sitting, two: Sitting) -> str:
     """Claude Code's own message to another session is refused, and the model uses ours by itself."""
     had = len(two.items())
@@ -305,7 +318,7 @@ async def check(one: Sitting, _two: Sitting) -> str:
 
 
 SCENARIOS: Final[dict[str, Callable[[Sitting, Sitting], Awaitable[str]]]] = {
-    each.__name__: each for each in (exchange, behind, esc, clear, compact, own, check)
+    each.__name__: each for each in (exchange, behind, stop, esc, clear, compact, own, check)
 }
 
 
@@ -317,12 +330,15 @@ async def _main() -> int:
     parser.add_argument("scenarios", nargs="*", default=[])
     asked = parser.parse_args()
     asked.folder.mkdir(parents=True, exist_ok=True)
-    failed = 0
+    failed, me = 0, asyncio.current_task()
+    assert me is not None
+    for each_signal in (signal.SIGTERM, signal.SIGINT):  # so that nothing is left behind
+        asyncio.get_running_loop().add_signal_handler(each_signal, me.cancel)
     async with _world(asked.folder.resolve(), asked.model) as world:
         sittings = [Sitting(world, name) for name in ("one", "two")]
-        for each in sittings:
-            each.start()
         try:
+            for each in sittings:
+                each.start()
             for each in sittings:
                 await each.ready()
             sys.stdout.write(f"{run('claude', '--version')}, at {world.url}, home {world.home}\n")
