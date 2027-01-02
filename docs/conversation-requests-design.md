@@ -343,7 +343,8 @@ PK `(customer_id, request_id, recipient)`. Columns: `status` (`pending`, `claime
 INTEGER (how many times it was claimed for a receiver that confirms) and `confirm_by` TIMESTAMPTZ NULL (when such a
 claim lapses). A partial index holds the `pending` and `claimed` rows by recipient in recorded order. v007 adds
 `taken_by` TEXT NULL (the agent that has an inbox's message) and `recipient_customer_id` UUID NULL (the recipient's
-tenant; the request's where it is NULL), and two partial indexes that only an inbox's rows enter. On requests it adds
+tenant; the request's where it is NULL), `needs_answer` BOOLEAN NULL (whether the request expects one; a row that does not
+say is taken to), and two partial indexes that only an inbox's rows enter. On requests it adds
 `asker_inbox` TEXT NULL (the inbox the asker spoke as).
 `right:` recipients get one row per address, since the holders are not enumerable; the channel
 that serves it decides who sees it.
@@ -463,9 +464,12 @@ An app turns this on with `RequestBroker(inboxes=...)`, an `Inboxes` of its own.
 - **An agent's stream follows its inboxes too.** They are read again at each look, so joining or leaving one needs no
   reconnect. A stream must have proved its tenant (`follow(customer_id=...)`, which `stream_app` does).
 - **One agent takes a message, on one of its streams.** The row's `taken_by` names it. It is never given a message it sent.
-- **An agent is given the next of an inbox once it has read the last**, so the next goes to an agent that is free.
+- **An agent is given an inbox's next question once it has read the last**, so the next goes to an agent that is free.
   `DeliverySender(inbox_unread=...)` lets it have more. A receiver that never says it has read gets no more. The
   number is a target: two streams of one agent that look at the same moment may each take one.
+- **Messages that expect no answer are counted apart**, 20 by default (`inbox_unread_messages`), and never hold back a
+  question: an idle agent is not woken by one, and may leave it unread for long. One that waits in front of a question in its
+  conversation is taken with the questions, whatever the agent has unread, so the order holds.
 - **A conversation stays with the agent that last had a message of it**, while that one is there and works the inbox.
 - **What an agent had not read goes back when it is gone or has left the inbox**, in order. The next of the inbox's agents to
   look gives it back; an app that wants it at once calls `broker.give_back(customer_id, inbox)`. A slow agent keeps what it has.

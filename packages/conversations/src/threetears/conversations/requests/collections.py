@@ -360,6 +360,7 @@ class RequestDeliveriesCollection(_RequestCollectionBase):
             Column("confirm_by", DATETIMETZ_TYPE, nullable=True),  # v006
             Column("taken_by", STRING_TYPE, nullable=True),  # v007
             Column("recipient_customer_id", UUID_TYPE, nullable=True, immutable=True),  # v007
+            Column("needs_answer", BOOL_TYPE, nullable=True, immutable=True),  # v007
         ],
         cas_column="date_updated",
         # a pod hearing that a row changed knows from it whether there is anything for its recipient's stream to do
@@ -607,6 +608,7 @@ def _delivery_row(delivery: Delivery, *, date_created: datetime, conversation_id
         "confirm_by": delivery.confirm_by,
         "taken_by": str(delivery.taken_by) if delivery.taken_by is not None else None,
         "recipient_customer_id": delivery.recipient_customer_id,
+        "needs_answer": delivery.needs_answer,
     }
 
 
@@ -620,6 +622,28 @@ def _read_in(customer_id: UUID) -> Fragment:
     :rtype: Fragment
     """
     return Fragment('COALESCE(t."recipient_customer_id", t."customer_id") = $1', (customer_id,))
+
+
+def _in_lane(recipient: Address, asking: bool) -> Fragment:
+    """
+    a recipient's waiting rows of the conversations in which a question waits, or of all the others.
+
+    a row of no conversation is one by itself. one that does not say whether it needs an answer is taken to.
+
+    :param recipient: whose rows
+    :ptype recipient: Address
+    :param asking: the conversations in which a question waits, or the others
+    :ptype asking: bool
+    :return: the condition
+    :rtype: Fragment
+    """
+    asks = (
+        '(COALESCE(t."needs_answer", TRUE) OR t."conversation_id" IN ('
+        'SELECT q."conversation_id" FROM conversation_request_deliveries q WHERE q."recipient" = $1'
+        " AND q.\"status\" IN ('pending', 'claimed') AND COALESCE(q.\"needs_answer\", TRUE)))"
+    )
+    # no conversation to look for, or a question of none in the list, makes the second half unknown and not false
+    return Fragment(asks if asking else f"NOT COALESCE({asks}, FALSE)", (str(recipient),))
 
 
 def _delivery_of(row: dict[str, Any]) -> Delivery:
@@ -650,6 +674,7 @@ def _delivery_of(row: dict[str, Any]) -> Delivery:
         conversation_id=UUID(str(conversation_id)) if conversation_id else None,
         taken_by=Address.parse(taken_by) if taken_by else None,
         recipient_customer_id=UUID(str(recipient_customer_id)) if recipient_customer_id else None,
+        needs_answer=row.get("needs_answer"),
     )
 
 
@@ -1202,7 +1227,13 @@ class CollectionRequestStore:
         return [_delivery_of(row) for row in self._deliveries.coerced(page.rows)]
 
     async def ready_deliveries(
-        self, recipient: Address, *, now: datetime, limit: int, customer_id: UUID | None = None
+        self,
+        recipient: Address,
+        *,
+        now: datetime,
+        limit: int,
+        customer_id: UUID | None = None,
+        asking: bool | None = None,
     ) -> list[Delivery]:
         """
         one recipient's rows that may be handed over now, in the order they were recorded, read from L3.
@@ -1218,6 +1249,8 @@ class CollectionRequestStore:
         :ptype limit: int
         :param customer_id: only this tenant's rows, or ``None`` for every tenant's
         :ptype customer_id: UUID | None
+        :param asking: only the conversations in which a question waits, or only the others; ``None`` for all
+        :ptype asking: bool | None
         :return: the rows, at most one of a conversation
         :rtype: list[Delivery]
         """
@@ -1225,7 +1258,9 @@ class CollectionRequestStore:
         gate = ConversationGate(now)
         # literals, not parameters: the partial index's predicate is proved from them on every plan
         waiting = Fragment("t.\"status\" IN ('pending', 'claimed')")
-        tenant = [] if customer_id is None else [_read_in(customer_id)]
+        only = [] if customer_id is None else [_read_in(customer_id)]
+        if asking is not None:
+            only.append(_in_lane(recipient, asking))
         cursor: str | None = None
         held: list[Fragment] = []
         while True:
@@ -1234,7 +1269,7 @@ class CollectionRequestStore:
                 "conversation_request_deliveries",
                 columns=_DELIVERY_COLUMNS,
                 by={"recipient": str(recipient)},
-                where=[waiting, *tenant, *held],
+                where=[waiting, *only, *held],
                 order=[
                     Sort("date_created", cast="timestamptz"),
                     Sort("customer_id", cast="uuid"),

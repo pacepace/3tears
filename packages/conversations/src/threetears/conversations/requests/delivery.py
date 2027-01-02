@@ -121,10 +121,14 @@ class RequestListener(Protocol):
 #: how long a receiver that confirms has to say it holds a copy before the copy may be handed over again
 CONFIRM_WITHIN: Final = timedelta(seconds=30)
 
-#: how many messages of one inbox an agent may have and not have read before it is given no more: one, so the next goes
+#: how many questions of one inbox an agent may have and not have read before it is given no more: one, so the next goes
 #: to an agent that is free. a target, not a hard limit: two streams of one agent that look at the same moment may each
 #: take one. nothing is lost by it, and neither is given more until the agent has read down to the number
 INBOX_UNREAD: Final = 1
+
+#: how many messages of one inbox that expect no answer an agent may have and not have read. counted apart: an idle agent
+#: is not woken by one and may leave it unread for long, which must not hold back a question
+INBOX_UNREAD_MESSAGES: Final = 20
 
 #: the events an agent that asked hears about
 _NOTICE_EVENTS: Final = frozenset({"answered", "settled", "withdrawn", "expired"})
@@ -143,9 +147,12 @@ class DeliverySender:
     :ptype worker: str
     :param confirm_within: how long a receiver that confirms has before its copy may be handed over again
     :ptype confirm_within: timedelta
-    :param inbox_unread: how many messages of one inbox an agent may have and not have read; a target, not a hard
+    :param inbox_unread: how many questions of one inbox an agent may have and not have read; a target, not a hard
         limit (:data:`INBOX_UNREAD`)
     :ptype inbox_unread: int
+    :param inbox_unread_messages: how many of its messages that expect no answer, counted apart
+        (:data:`INBOX_UNREAD_MESSAGES`)
+    :ptype inbox_unread_messages: int
     """
 
     def __init__(
@@ -157,6 +164,7 @@ class DeliverySender:
         worker: str,
         confirm_within: timedelta = CONFIRM_WITHIN,
         inbox_unread: int = INBOX_UNREAD,
+        inbox_unread_messages: int = INBOX_UNREAD_MESSAGES,
     ) -> None:
         """
         keep the collaborators.
@@ -171,9 +179,11 @@ class DeliverySender:
         :ptype worker: str
         :param confirm_within: how long a receiver that confirms has
         :ptype confirm_within: timedelta
-        :param inbox_unread: how many messages of one inbox an agent may have and not have read; a target, not a hard
+        :param inbox_unread: how many questions of one inbox an agent may have and not have read; a target, not a hard
             limit (:data:`INBOX_UNREAD`)
         :ptype inbox_unread: int
+        :param inbox_unread_messages: how many of its messages that expect no answer, counted apart
+        :ptype inbox_unread_messages: int
         """
         self._broker = broker
         self._store = store
@@ -183,6 +193,7 @@ class DeliverySender:
         self._worker = worker
         self._confirm_within = confirm_within
         self._inbox_unread = inbox_unread
+        self._inbox_unread_messages = inbox_unread_messages
 
     def channel_for(self, address: Address) -> DeliveryChannel | None:
         """
@@ -470,14 +481,19 @@ class DeliverySender:
             inboxes = await self._broker.inboxes_of(customer_id, agent)
             stream.works(agent, customer_id, inboxes)  # first, so a message recorded from here on stirs it
             for inbox in inboxes:
-                moved += await self._take_from(stream, agent, customer_id, inbox)
+                for asking in (True, False):  # questions first
+                    moved += await self._take_from(stream, agent, customer_id, inbox, asking=asking)
         return moved
 
     async def _take_from(
-        self, stream: StreamChannel, agent: Address, customer_id: UUID, inbox: Address
+        self, stream: StreamChannel, agent: Address, customer_id: UUID, inbox: Address, *, asking: bool
     ) -> list[Delivery]:
         """
         take what an inbox has for an agent, in order, until it has all it may have unread or nothing waits.
+
+        questions and messages that expect no answer are counted apart. a message that waits in front of a question in its
+        conversation is taken with the questions, whatever the agent has unread: order would else have it hold the
+        question back.
 
         :param stream: the channel its address routes to
         :ptype stream: StreamChannel
@@ -487,6 +503,8 @@ class DeliverySender:
         :ptype customer_id: UUID
         :param inbox: one it works
         :ptype inbox: Address
+        :param asking: take from the conversations in which a question waits, or from the others
+        :ptype asking: bool
         :return: the rows that moved
         :rtype: list[Delivery]
         """
@@ -495,10 +513,11 @@ class DeliverySender:
         while looking and stream.has_room(agent, customer_id):
             looking = False
             held = await self._broker.give_back(customer_id, inbox)
-            spare = self._inbox_unread - sum(row.taken_by == agent for row in held)
+            most = self._inbox_unread if asking else self._inbox_unread_messages
+            spare = most - sum(row.taken_by == agent and row.asks is asking for row in held)
             if spare <= 0:
                 break
-            async with aclosing(self._broker.ready_from(customer_id, inbox, agent)) as ready:
+            async with aclosing(self._broker.ready_from(customer_id, inbox, agent, asking=asking)) as ready:
                 async for request, row in ready:
                     done = await self._try(request, row, taken_by=agent)
                     if done is None:
@@ -507,8 +526,10 @@ class DeliverySender:
                     moved.append(done)
                     if done.status is DeliveryStatus.PENDING:  # given back: tried at the next look, never again now
                         return moved
-                    if done.status is not DeliveryStatus.FAILED:
+                    if done.status is not DeliveryStatus.FAILED and done.asks is asking:
                         spare -= 1
+                    # it is out of the way of the next in its conversation, which was not ready when these were read
+                    looking = looking or done.status in (DeliveryStatus.SENT, DeliveryStatus.FAILED)
                     if spare <= 0 or not stream.has_room(agent, customer_id):
                         return moved
         return moved

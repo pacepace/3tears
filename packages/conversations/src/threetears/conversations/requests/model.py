@@ -759,6 +759,8 @@ class Delivery:
         and for a recipient that is its own reader
     :ivar recipient_customer_id: the recipient's tenant, or ``None`` on a row written before it was recorded:
         :attr:`read_in` is the one to read
+    :ivar needs_answer: whether the request expects an answer, or ``None`` on a row written before it was recorded:
+        :attr:`asks` is the one to read
     """
 
     customer_id: UUID
@@ -777,6 +779,17 @@ class Delivery:
     conversation_id: UUID | None = None
     taken_by: Address | None = None
     recipient_customer_id: UUID | None = None
+    needs_answer: bool | None = None
+
+    @property
+    def asks(self) -> bool:
+        """
+        whether it waits for an answer, so that a plain message never holds it back. one that does not say is taken to.
+
+        :return: whether
+        :rtype: bool
+        """
+        return self.needs_answer is not False
 
     @property
     def read_in(self) -> UUID:

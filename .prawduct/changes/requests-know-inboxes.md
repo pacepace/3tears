@@ -13,7 +13,9 @@ title: Several agents can work one inbox, and each message is taken by one of th
 - **conversations:** reading and answering name the hand-over number, and an old one is refused.
 - **conversations:** a request records the inbox its asker spoke as (`NewRequest(asker_inbox=...)`), and a delivery the
   recipient's tenant.
-- **conversations:** migration v007 of `conversation_requests`, additive: three nullable columns and two partial indexes that
+- **conversations:** questions and messages that expect no answer are counted apart (`DeliverySender(inbox_unread=...,
+  inbox_unread_messages=...)`, 1 and 20), so an unread message never holds back a question.
+- **conversations:** migration v007 of `conversation_requests`, additive: four nullable columns and two partial indexes that
   only an inbox's rows enter.
 - **conversations:** a refused or ambiguous `revise` leaves the old answer standing; an inbox's question is reopened only by
   the agent that has it.

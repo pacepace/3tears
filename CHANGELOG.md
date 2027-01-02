@@ -38,8 +38,9 @@ whoever is not in charge, gives no more than its caller holds, and leaves all it
 `RequestBroker(inboxes=...)`. An app that passes none sees no change.
 
 - An agent's stream follows the inboxes it works as well as its own address, read again at each look. Each message goes to one
-  agent, a conversation stays with the agent that took it, and an agent is given the next once it has read the last
-  (`DeliverySender(inbox_unread=...)`).
+  agent, a conversation stays with the agent that took it, and an agent is given the next question once it has read the last
+  (`DeliverySender(inbox_unread=...)`). Messages that expect no answer are counted apart, 20 by default
+  (`inbox_unread_messages`), so one left unread never holds back a question.
 - What an agent had not read goes back when it is gone or has left the inbox, never because it is slow
   (`RequestBroker.give_back`).
 - Reading and answering can name the hand-over number (`handover` on `RequestBroker.mark_read`, `answer` and `revise`, and on
@@ -55,13 +56,15 @@ ambiguous to take, or given after the question's deadline used to clear the old 
   nothing rewritten. A pod not yet upgraded goes on working beside it, as long as no app names inboxes yet: upgrade every pod
   first, then pass `inboxes`.
 - To use inboxes, pass `inboxes`. A receiver of your own sends back an event's `to` with its `handover` when the event has an
-  `inbox`, to `.../received` and to `.../read` (`stream_app`). One that never posts `.../read` is given one message and no more.
+  `inbox`, to `.../received` and to `.../read` (`stream_app`). One that never posts `.../read` is given one question and 20
+  plain messages, and no more.
 - A receiver of your own drops an event with an `inbox` as a repeat only when its `delivery_id`, `to` and `handover` are all
   ones it has. A new `handover` is the message come again: take it in place of the old one, whose number is refused.
 - **Breaking**, for a `RequestStore` of your own: it needs `taken_deliveries` and `takers`, and `read` on
   `add_answer`: the message's delivery marked read, to store in the answer's transaction if its stored version is still
   `read.version`, else raise `StaleRequestError` and store nothing. All are used only when inboxes are
-  named. Store `Delivery.taken_by` and `recipient_customer_id`, and `ConversationRequest.asker_inbox`.
+  named. Store `Delivery.taken_by`, `recipient_customer_id` and `needs_answer`, and `ConversationRequest.asker_inbox`.
+  `ready_deliveries` takes `asking`: only the conversations in which a question waits, or only the others.
 - `ConversationRequestsCollection` has a new nullable column, `asker_inbox`, which v007 adds. Nothing else to do.
 - `threetears-mcp channel` confirms what came through an inbox, and passes on its `inbox`, `to` and `handover`. Nothing to do.
 

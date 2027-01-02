@@ -191,6 +191,7 @@ def _delivery_rows(request: ConversationRequest, now: datetime) -> list[Delivery
             version=now,
             conversation_id=request.conversation_id,
             recipient_customer_id=request.customer_id,
+            needs_answer=request.kind is not RequestKind.MESSAGE,
         )
         for recipient in request.recipients
     ]
@@ -2017,7 +2018,7 @@ class RequestBroker:
         return tuple(await self._inboxes.worked_by(customer_id, agent))
 
     async def ready_from(
-        self, customer_id: UUID, inbox: Address, agent: Address, *, page: int = 20
+        self, customer_id: UUID, inbox: Address, agent: Address, *, asking: bool | None = None, page: int = 20
     ) -> AsyncGenerator[tuple[ConversationRequest, Delivery]]:
         """
         what an agent may take from an inbox now, in the order it was recorded, each with its request.
@@ -2031,6 +2032,8 @@ class RequestBroker:
         :ptype inbox: Address
         :param agent: the agent
         :ptype agent: Address
+        :param asking: only the conversations in which a question waits, or only the others; ``None`` for all
+        :ptype asking: bool | None
         :param page: the rows read first; more are read only while every one of them is for others
         :ptype page: int
         :return: ``(request, delivery)`` pairs
@@ -2041,7 +2044,9 @@ class RequestBroker:
         seen: set[tuple[UUID, UUID]] = set()
         working: dict[Address, bool] = {}
         while True:
-            rows = await self._store.ready_deliveries(inbox, now=self._clock(), limit=page, customer_id=customer_id)
+            rows = await self._store.ready_deliveries(
+                inbox, now=self._clock(), limit=page, customer_id=customer_id, asking=asking
+            )
             fresh = [row for row in rows if (row.customer_id, row.request_id) not in seen]
             seen.update((row.customer_id, row.request_id) for row in fresh)
             # asked after the rows were read: a conversation's next message is ready only once the one before it was
