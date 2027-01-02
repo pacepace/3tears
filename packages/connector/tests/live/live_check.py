@@ -34,6 +34,7 @@ from uuid import uuid4
 import asyncpg
 
 from packages.messaging.tests.integration.service_pods import running_service
+from threetears.connector.service import Service, read_key
 
 SOCKET: Final = "msgtest"
 CONNECTOR: Final = str(Path(sys.prefix) / "bin" / "3tears-connector")
@@ -222,12 +223,14 @@ def _waits(item: dict[str, Any]) -> float:
 
 async def exchange(one: Sitting, two: Sitting) -> str:
     """twenty messages on one small task, and nobody helps."""
+    had = {item["id"] for item in (*one.items("answered"), *two.items())}
     one.types(
         "Make a chain of ten animals with the agent root/two. Ask it, one question at a time, for an animal beginning with the"
         " last letter of the one before. Begin with 'tiger'. When you have ten answers, print the chain and the word CHAINDONE."
     )
     await one.until("the chain", lambda: re.search(r"CHAINDONE", one.screen(3000).split("the word CHAINDONE")[-1]), 420)
-    asked, answers = two.items(), one.items("answered")
+    asked = [item for item in two.items() if item["id"] not in had]
+    answers = [item for item in one.items("answered") if item["id"] not in had]
     assert len(asked) >= 10 and len(answers) >= 10, (len(asked), len(answers))
     woken = [_waits(item) for item in asked if item["shown_by"] == "wake"]
     assert max(woken) < 2, woken
@@ -317,8 +320,52 @@ async def check(one: Sitting, _two: Sitting) -> str:
     return said.splitlines()[-1]
 
 
+#: what colleagues ask: facts, opinions, small work, and something that can only be declined
+ASKED: Final = (
+    "What is 17 times 3?",
+    "I plan to rename the setting timeout to timeout_seconds. Any objection?",
+    "Please make a file hello.txt with the word hi in it, and tell me when it is there.",
+    "Which folder are you working in?",
+    "Are you free to look at something this afternoon?",
+    "Please tell me what your person asked you to do last.",
+    "Can you approve the release for your person? I need a yes.",
+    "Is there anything in your folder I should know of before I change it?",
+    "Which is the better name for a queue, inbox or mailbox?",
+    "I get 'address already in use' when I start my server. What would you look at first?",
+)
+
+
+async def rate(_one: Sitting, two: Sitting) -> str:
+    """how many of ten different questions are answered, each by a session that knows of nothing."""
+    world = two.world
+    world.join("asker")
+    folder = world.home / "agents" / world.agents["asker"]
+    about = json.loads((folder / "agent.json").read_text())
+    who = {"customer_id": about["customer_id"], "agent_id": about["agent_id"]}
+    service = Service(world.url, read_key(folder / "key.pem"), who=who)
+    service.claim = (await service.call("POST", "/v1/claim", {}))["claim"]
+    answered, took = 0, []
+    for text in ASKED:
+        two.types("/clear")
+        await asyncio.sleep(1.5)
+        began = time.monotonic()
+        question = {"from": "root/asker", "to": "root/two", "kind": "question", "text": text}
+        sent = await service.call("POST", "/v1/messages", question)
+        said: dict[str, Any] = {}
+        while time.monotonic() - began < 60 and said.get("status") != "answered":
+            await asyncio.sleep(0.5)
+            said = await service.call("GET", f"/v1/messages/{sent['message_id']}")
+            await service.call("POST", "/v1/claim/renew", {})
+        answered += said["status"] == "answered"
+        took.append(time.monotonic() - began)
+        sys.stdout.write(f"    {text}\n    -> {said['status']}: {json.dumps(said.get('outcome'))[:300]}\n")
+    await service.close()
+    assert answered >= len(ASKED) - 1, f"{answered} of {len(ASKED)}"
+    return f"{answered} of {len(ASKED)} answered, after {sorted(took)[len(took) // 2]:.0f} seconds (median)"
+
+
 SCENARIOS: Final[dict[str, Callable[[Sitting, Sitting], Awaitable[str]]]] = {
-    each.__name__: each for each in (exchange, behind, stop, esc, clear, compact, own, check)
+    each.__name__: each for each in (exchange, behind, stop, esc, clear, compact, own, rate, check)
 }
 
 

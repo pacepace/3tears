@@ -388,10 +388,15 @@ class Tools:
         :return: a sentence
         :rtype: str
         """
-        try:
-            said = await self._link.service.call("GET", f"/v1/messages/{message_id}/how-far")
-        except Refused, NotReached:
-            return "Nothing more is known of it yet."
+        said: dict[str, Any] = {}
+        for wait in (0.1, 0.5, 0):  # one that is just being handed over looks as if it waited
+            try:
+                said = await self._link.service.call("GET", f"/v1/messages/{message_id}/how-far")
+            except Refused, NotReached:
+                return "Nothing more is known of it yet."
+            if said.get("how_far") != "waiting" or said.get("why") not in (None, "busy"):
+                break
+            await asyncio.sleep(wait)
         return _far(said, to)
 
     # ---- answering

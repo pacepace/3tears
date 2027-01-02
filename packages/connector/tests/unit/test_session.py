@@ -301,8 +301,8 @@ def test_what_the_service_has_open_is_taken_over(at: Driven) -> None:
 def test_a_check_has_landed_only_when_the_session_took_it(at: Driven) -> None:
     check = {"type": "notice", "event": "check", "check": "c1", "delivery_id": "n1", "by": "agent:me", "to": "agent:me"}
     item = at.session.arrived(check | {"wakes": True, "handover": 1})
-    assert item is not None and item.state is State.WAITING
+    assert item is not None
     text = at.session.wake()
-    assert item.state is not State.DONE
+    assert at.told() == []
     at.hook("UserPromptSubmit", prompt=f"<task-notification>{text}")
-    assert item.state is State.DONE
+    assert [path for path, _ in at.told()] == ["/v1/read"]

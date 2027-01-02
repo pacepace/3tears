@@ -101,7 +101,8 @@ def _parser() -> argparse.ArgumentParser:
     add("uninstall", "take the hooks and tools out of Claude Code. Keys and messages stay")
     setting = add("set", "choose how it behaves: " + "; ".join(f"{name}: {words}" for name, words in _CHOICES.items()))
     setting.add_argument("name", choices=sorted(_CHOICES))
-    setting.add_argument("value", nargs="*", help="nothing for what it is by itself")
+    # all that follows, as a program's own arguments may begin with a dash
+    setting.add_argument("value", nargs=argparse.REMAINDER, help="nothing for what it is by itself")
     add("mcp", "the process beside a session. Claude Code starts it")
     add("sign-in", "a person: sign in on this machine, with a code", "address", "code")
     add("sign-out", "a person: forget your key on this machine")
