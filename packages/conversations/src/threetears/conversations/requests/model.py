@@ -635,6 +635,7 @@ class ConversationRequest:
     :ivar dedupe_key: the app's key for "the same request", or ``None``: no two pending, unclosed requests in a
         tenant share one
     :ivar asker_inbox: the inbox the asking agent spoke as, or ``None``
+    :ivar date_words_gone: when its words were taken away, long after it settled; ``None`` while they are there
     """
 
     customer_id: UUID
@@ -671,6 +672,7 @@ class ConversationRequest:
     close_note: str | None = None
     dedupe_key: str | None = None
     asker_inbox: Address | None = None
+    date_words_gone: datetime | None = None
 
     @property
     def _block(self) -> Mapping[str, Any]:
