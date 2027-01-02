@@ -89,15 +89,22 @@ _DIRECTORY: Final[Mapping[Refusal, tuple[int, str | None]]] = MappingProxyType(
         Refusal.WHOLE_SPACE: (422, None),
         Refusal.UNDECIDED_GRANTS: (409, None),
         Refusal.LAST_ADMINISTRATOR: (409, None),
+        Refusal.HAS_A_KEY: (409, "the person, from a machine that is signed in"),
     }
 )
 
-#: the status of each refusal of an agent's identity
+#: who makes a code: for an agent, and for a machine of a person
+_MAKES_CODES: Final[str] = (
+    "whoever is in charge of the agent, by making a code for a new key; for a person's machine, the person from another one,"
+    " or an administrator"
+)
+
+#: the status of each refusal of an agent's identity, or of a person's by their key
 _IDENTITY: Final[Mapping[IdentityRefusal, tuple[int, str | None]]] = MappingProxyType(
     {
-        IdentityRefusal.BAD_CODE: (401, "whoever is in charge of the agent, by making another code"),
+        IdentityRefusal.BAD_CODE: (401, _MAKES_CODES),
         IdentityRefusal.BAD_PROOF: (401, None),
-        IdentityRefusal.BAD_KEY: (401, "whoever is in charge of the agent, by making a code for a new key"),
+        IdentityRefusal.BAD_KEY: (401, _MAKES_CODES),
         IdentityRefusal.BAD_TOKEN: (401, None),
         IdentityRefusal.CLAIMED: (409, None),
         IdentityRefusal.CLAIM_LOST: (409, None),

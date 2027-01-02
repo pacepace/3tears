@@ -45,10 +45,17 @@ def test_settings_are_read_with_their_defaults_and_show_no_secret() -> None:
     assert "the-password" not in repr(settings) and _SECRET not in repr(settings)
 
 
-@pytest.mark.parametrize("name", sorted(_GOOD))
+@pytest.mark.parametrize("name", sorted(_GOOD.keys() - {"THREETEARS_MESSAGING_TRUSTED_ISSUERS"}))
 def test_it_does_not_start_without_a_setting_it_needs(name: str) -> None:
     with pytest.raises(SettingRefused, match=name):
         ServiceSettings.read({key: value for key, value in _GOOD.items() if key != name})
+
+
+def test_it_trusts_no_issuer_and_keeps_its_record_when_nothing_else_is_said() -> None:
+    settings = ServiceSettings.read(
+        {key: value for key, value in _GOOD.items() if key != "THREETEARS_MESSAGING_TRUSTED_ISSUERS"}
+    )
+    assert (settings.issuers, settings.audit, settings.audit_kept.days) == ((), True, 90)
 
 
 @pytest.mark.parametrize(
@@ -59,6 +66,8 @@ def test_it_does_not_start_without_a_setting_it_needs(name: str) -> None:
         ("PORT", "-1"),
         ("PUBLIC_URL", "messages.example"),
         ("DATABASE_SCHEMA", 'x"; DROP'),
+        ("AUDIT", "false"),
+        ("AUDIT_DAYS", "0"),
         ("TRUSTED_ISSUERS", "[{}]"),
         ("TRUSTED_ISSUERS", "nonsense"),
     ],

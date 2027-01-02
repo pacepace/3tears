@@ -138,6 +138,7 @@ _CONFIG = CacheEnforcementConfig(
         "message_inboxes": "MessageInboxesCollection",
         "message_agents": "MessageAgentsCollection",
         "message_agent_keys": "MessageAgentKeysCollection",
+        "message_person_keys": "MessagePersonKeysCollection",
         "message_claims": "MessageClaimsCollection",
         "message_conversations": "MessageConversationsCollection",
     },

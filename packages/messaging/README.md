@@ -178,6 +178,14 @@ await keys.revoke(ann, agent.agent_id)                         # its keys stop, 
 - **Each is an audit event** when an `audit` is given, here and to `AgentClaims`. No code, proof, token or key is in one.
 - **A refusal** raises `IdentityRefused`, whose `refusal` says what to do next: another code, another proof, try again, or stop.
 
+**People prove themselves the same way** with `PersonKeys`, where no other service signs them in. A person has a key for each machine, with
+a name, and a token lasts an hour. It is another class on purpose: neither takes the other's codes, keys or tokens.
+
+- **A person's key belongs on the person's machine, never beside an agent,** which could read it and be them.
+- **A code** is made by the person on a machine that is signed in (`make_code`), by an administrator for who has no working key, or by the
+  service's own command (`make_first_code`).
+- **Revoking a key** cuts off one machine, and ends every code made before. Removing a person revokes all of theirs.
+
 `AgentClaims` lets one session be the agent at a time:
 
 ```python

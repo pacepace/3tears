@@ -1,45 +1,30 @@
-# The messaging service on Kubernetes: an example to copy, with every name and address yours to fill in.
+# The messaging service on a plain Kubernetes cluster: an example to copy. Yours to fill in: the image, the address
+# (messages.example, twice), NATS's address and the Secret.
 #
-# Order, on the first install and on every upgrade: the Job has finished, then the Deployment rolls. A customer is added
-# once, with the same image and settings:
-#   python -m threetears.messaging add-customer <customer id> --administrator <person's id>=<name>
+# It needs what you have already: a PostgreSQL or YugabyteDB database whose user may create a schema, NATS with JetStream
+# and file storage, and an ingress controller. The pods speak plain HTTP, so TLS ends at the Ingress. No other sign-in
+# service is needed: people sign in by a key of their own machine.
 #
-# It needs PostgreSQL or YugabyteDB, NATS with JetStream, and TLS in front: tokens and messages cross this API, and the
-# pods speak plain HTTP.
+# 1. The Secret, never committed. database-url is a postgresql:// address; token-secret is 32 random characters or more,
+#    used for nothing else:
+#      kubectl create secret generic messaging --from-file=database-url --from-file=token-secret
+# 2. Apply this file. A pod waits for its own migrate step, so there is no order to keep, now or on an upgrade.
+# 3. Once, a customer and its first administrator, each with a new UUID:
+#      kubectl exec deploy/messaging -- python -m threetears.messaging add-customer <customer id> --administrator <person's id>=<name>
+# 4. A code for the administrator's own machine. It is printed once and works once, for 15 minutes:
+#      kubectl exec deploy/messaging -c messaging -- python -m threetears.messaging person-code <name>
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: messaging
 data:
   THREETEARS_NATS_URL: nats://nats:4222
+  # this deployment's alone: no other program uses it
   THREETEARS_NATS_SUBJECT_NAMESPACE: messaging
   THREETEARS_MESSAGING_PUBLIC_URL: https://messages.example
-  THREETEARS_MESSAGING_TRUSTED_ISSUERS: >-
-    [{"issuer": "https://sign-in.example", "jwks_url": "https://sign-in.example/jwks",
-      "customers": ["00000000-0000-0000-0000-000000000000"]}]
-  # files of the Secret below, mounted where k8s:// references are read from
+  # files of the Secret, mounted where k8s:// references are read from
   THREETEARS_MESSAGING_DATABASE_REF: k8s://messaging/database-url
   THREETEARS_MESSAGING_TOKEN_SECRET_REF: k8s://messaging/token-secret
----
-# Made by you, never committed: database-url is a postgresql:// address, token-secret at least 32 random characters, the
-# same for every pod and used for nothing else.
-#   kubectl create secret generic messaging --from-file=database-url --from-file=token-secret
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: messaging-migrate
-spec:
-  backoffLimit: 2
-  template:
-    spec:
-      restartPolicy: Never
-      containers:
-        - name: migrate
-          image: threetears-messaging:latest
-          args: ["python", "-m", "threetears.messaging", "migrate"]
-          envFrom: [{configMapRef: {name: messaging}}]
-          volumeMounts: [{name: secrets, mountPath: /var/run/secrets/3tears/messaging, readOnly: true}]
-      volumes: [{name: secrets, secret: {secretName: messaging}}]
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -52,22 +37,57 @@ spec:
   template:
     metadata: {labels: {app: messaging}}
     spec:
+      automountServiceAccountToken: false
       # a pod closes its streams at once and is gone within seconds
       terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        # the image's own user, by number: a name cannot be checked not to be root
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: {matchLabels: {app: messaging}}
+      initContainers:
+        # makes the tables and the audit stream, or brings them up to date. Two at once take turns
+        - name: migrate
+          image: threetears-messaging:latest
+          args: ["python", "-m", "threetears.messaging", "migrate"]
+          envFrom: [{configMapRef: {name: messaging}}]
+          volumeMounts:
+            - {name: secrets, mountPath: /var/run/secrets/3tears/messaging, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+          resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: "1", memory: 512Mi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
       containers:
         - name: messaging
           image: threetears-messaging:latest
           envFrom: [{configMapRef: {name: messaging}}]
           ports: [{name: http, containerPort: 8080}]
-          volumeMounts: [{name: secrets, mountPath: /var/run/secrets/3tears/messaging, readOnly: true}]
+          volumeMounts:
+            - {name: secrets, mountPath: /var/run/secrets/3tears/messaging, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
           startupProbe: {httpGet: {path: /healthz/live, port: http}, periodSeconds: 2, failureThreshold: 60}
           livenessProbe: {httpGet: {path: /healthz/live, port: http}, periodSeconds: 10, timeoutSeconds: 5}
           readinessProbe: {httpGet: {path: /healthz/ready, port: http}, periodSeconds: 5, timeoutSeconds: 5}
-          securityContext:
-            allowPrivilegeEscalation: false
-            runAsNonRoot: true
-            capabilities: {drop: [ALL]}
-      volumes: [{name: secrets, secret: {secretName: messaging}}]
+          resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: "1", memory: 512Mi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+      volumes:
+        - {name: secrets, secret: {secretName: messaging, defaultMode: 0440}}
+        - {name: tmp, emptyDir: {}}
+---
+# a node that is emptied takes one pod at a time
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: messaging
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: messaging}}
 ---
 apiVersion: v1
 kind: Service
@@ -76,3 +96,26 @@ metadata:
 spec:
   selector: {app: messaging}
   ports: [{name: http, port: 80, targetPort: http}]
+---
+# An agent's stream is one answer that never ends, so nothing in front may hold it back or cut it. These annotations are
+# ingress-nginx's; whatever you use, turn off buffering and let a silent connection live longer than the 15 seconds
+# between two signs of life.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: messaging
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  tls: [{hosts: [messages.example], secretName: messages-example-tls}]
+  rules:
+    - host: messages.example
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: messaging, port: {name: http}}}

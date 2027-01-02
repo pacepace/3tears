@@ -26,10 +26,14 @@ __all__ = [
     "KeyBody",
     "MessageBody",
     "NameBody",
+    "NewPersonBody",
+    "PersonKeyBody",
+    "PersonTokenBody",
     "ReadBody",
     "ReceivedBody",
     "RemovePersonBody",
     "RevokeBody",
+    "RevokePersonKeyBody",
     "TakeOutBody",
     "TokenBody",
     "TopicBody",
@@ -61,6 +65,20 @@ class TokenBody(TolerantWireModel):
     agent_id: UUID
 
 
+class PersonKeyBody(_CallBody):
+    """register a machine of a person. ``name`` is the machine's, for people to read."""
+
+    code: str
+    name: str
+
+
+class PersonTokenBody(TolerantWireModel):
+    """get a person's token: like :class:`TokenBody`, the proof decides whether it is them."""
+
+    customer_id: UUID
+    person_id: UUID
+
+
 class ClaimBody(_CallBody):
     """be the agent from now on. ``session`` is shown to people and proves nothing."""
 
@@ -73,6 +91,32 @@ class NameBody(_CallBody):
     """a person adding themselves, or an inbox's new name."""
 
     name: str
+
+
+class NewPersonBody(_CallBody):
+    """an administrator adding somebody. ``person_id`` is theirs where another sign-in service has one for them already."""
+
+    name: str
+    person_id: UUID | None = None
+
+
+class RevokePersonKeyBody(_CallBody):
+    """stop one key of a person, or all of them. All is said, so that a misspelt field is not taken for it."""
+
+    thumbprint: str | None = None
+    every: StrictBool = False
+
+    @model_validator(mode="after")
+    def _one(self) -> Self:
+        """refuse neither and both.
+
+        :return: itself
+        :rtype: Self
+        :raises ValueError: when it is not clear which keys are meant
+        """
+        if (self.thumbprint is None) != self.every:
+            raise ValueError("name one key's thumbprint, or say every: true")
+        return self
 
 
 class AgentBody(_CallBody):

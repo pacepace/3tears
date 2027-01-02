@@ -79,6 +79,7 @@ packages/messaging/src/threetears/messaging/collections.py:message_conversations
 packages/messaging/src/threetears/messaging/collections.py:message_customers PASSED_ON
 packages/messaging/src/threetears/messaging/collections.py:message_inboxes PASSED_ON
 packages/messaging/src/threetears/messaging/collections.py:message_names PASSED_ON
+packages/messaging/src/threetears/messaging/collections.py:message_person_keys PASSED_ON
 packages/messaging/src/threetears/messaging/collections.py:message_spaces PASSED_ON
 packages/registry/src/threetears/registry/l1_cache.py:pod_heartbeats KEEP
 packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py:job_fires EVICTABLE

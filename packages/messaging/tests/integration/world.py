@@ -45,6 +45,7 @@ TABLES = (
     "message_inboxes",
     "message_agents",
     "message_agent_keys",
+    "message_person_keys",
     "message_claims",
     "message_conversations",
     "namespaces",

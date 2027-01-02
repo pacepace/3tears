@@ -52,7 +52,7 @@ from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.schema_backed import SchemaBackedCollection
 from threetears.core.config import CoreConfig
-from threetears.core.keyed import read_by
+from threetears.core.keyed import Sort, keyset_page, read_by
 from threetears.observe import get_logger
 
 from threetears.messaging.audit import Act, act_event
@@ -65,6 +65,7 @@ from threetears.messaging.collections import (
     MessageCustomersCollection,
     MessageInboxesCollection,
     MessageNamesCollection,
+    MessagePersonKeysCollection,
     MessageSpacesCollection,
 )
 from threetears.messaging.model import Agent, DirectoryRefused, Grant, Inbox, Person, Refusal, Space
@@ -75,7 +76,7 @@ from threetears.messaging.permissions import (
     named_id,
     stored_name,
 )
-from threetears.messaging.rows import add_row, again, change_row
+from threetears.messaging.rows import add_row, again, change_row, person_key_rows
 
 __all__ = ["DirectoryTables", "MessageDirectory"]
 
@@ -112,6 +113,7 @@ class DirectoryTables:
     inboxes: MessageInboxesCollection
     agents: MessageAgentsCollection
     keys: MessageAgentKeysCollection
+    person_keys: MessagePersonKeysCollection
     claims: MessageClaimsCollection
     conversations: MessageConversationsCollection
     namespaces: NamespaceCollection
@@ -140,6 +142,7 @@ class DirectoryTables:
             inboxes=MessageInboxesCollection(registry, config, nats_client),
             agents=MessageAgentsCollection(registry, config, nats_client),
             keys=MessageAgentKeysCollection(registry, config, nats_client),
+            person_keys=MessagePersonKeysCollection(registry, config, nats_client),
             claims=MessageClaimsCollection(registry, config, nats_client),
             conversations=MessageConversationsCollection(registry, config, nats_client),
             namespaces=NamespaceCollection(registry, config, nats_client),
@@ -971,25 +974,32 @@ class MessageDirectory:
         await self._record(Act(name="set_up_customer", customer_id=customer_id, space_id=made.space_id))
         return made
 
-    async def add_person(self, person: Person, name: str) -> Space:
+    async def add_person(self, person: Person, name: str, *, by: Person | None = None) -> Space:
         """give a person their space, their groups and an inbox of their own name.
 
-        The service writes these first grants, as somebody new holds nothing. A person can only add themselves. Somebody
-        already added gets the space they have.
+        The service writes these first grants, as somebody new holds nothing. People add themselves, and an administrator
+        adds others. Somebody already added gets the space they have.
 
         :param person: who
         :ptype person: Person
         :param name: their readable name
         :ptype name: str
+        :param by: the administrator who adds them, of the same customer; ``None`` for the person themselves
+        :ptype by: Person | None
         :return: their space
         :rtype: Space
-        :raises DirectoryRefused: when the name cannot be had, the customer is not set up, or they were removed
+        :raises DirectoryRefused: when the name cannot be had, the customer is not set up, they were removed, or ``by`` may not
         """
+        caller = by or person
+        if caller.customer_id != person.customer_id:
+            raise _not_yours()
 
-        async def plan(reading: _CustomerReading, _system: Space) -> _Work[Space]:
+        async def plan(reading: _CustomerReading, system: Space) -> _Work[Space]:
+            if caller != person and not await reading.manages(caller, system):
+                raise _not_yours()
             had = await reading.person(person.user_id)
             if had is not None and had.removed:
-                raise DirectoryRefused(Refusal.REMOVED, "you were removed from this directory")
+                raise DirectoryRefused(Refusal.REMOVED, "this person was removed from this directory")
             if had is None:
                 await self._free(reading, _checked(name))
 
@@ -1000,7 +1010,7 @@ class MessageDirectory:
 
             return work
 
-        return await self._command(person, plan, _act("add_person", person, user_id=person.user_id))
+        return await self._command(caller, plan, _act("add_person", caller, user_id=person.user_id))
 
     async def add_agent(self, caller: Person, name: str, *, system: bool = False) -> Agent:
         """add an agent, with an inbox of its own name.
@@ -1353,6 +1363,80 @@ class MessageDirectory:
         """
         return await _CustomerReading(self._tables, customer_id).agent(agent_id)
 
+    async def person(self, customer_id: UUID, user_id: UUID) -> Space | None:
+        """a person of the directory now, by their space. Who may know of them is for the caller to decide.
+
+        :param customer_id: the customer
+        :ptype customer_id: UUID
+        :param user_id: the person
+        :ptype user_id: UUID
+        :return: their space, or ``None``: also for one who was removed
+        :rtype: Space | None
+        """
+        space = await _CustomerReading(self._tables, customer_id).person(user_id)
+        return None if space is None or space.removed else space
+
+    async def only_customer(self) -> UUID | None:
+        """the one customer of a service that has one. For its own commands.
+
+        :return: the customer, or ``None`` when there is none or more than one
+        :rtype: UUID | None
+        """
+        customers = self._tables.customers
+        page = await keyset_page(
+            customers.required_l3_pool,
+            "message_customers",
+            columns=("customer_id",),
+            by={},
+            order=[Sort("customer_id", cast="uuid")],
+            limit=2,
+        )
+        return page.rows[0]["customer_id"] if len(page.rows) == 1 else None
+
+    async def person_called(self, customer_id: UUID, called: str) -> UUID:
+        """the person an id or a readable name is of. For the service's own commands: it tells who is there.
+
+        :param customer_id: the customer
+        :ptype customer_id: UUID
+        :param called: the id, or the name of their space
+        :ptype called: str
+        :return: the person
+        :rtype: UUID
+        :raises DirectoryRefused: when it is nobody in the directory now
+        """
+        reading = _CustomerReading(self._tables, customer_id)
+        try:
+            space = await reading.person(UUID(called))
+        except ValueError:
+            # NOSILENT: what is not an id is a name, which is looked up here
+            named = await reading.names_id(called)
+            space = None if named is None else await reading.space(named)
+        if space is None or space.removed or space.owner_user_id is None:
+            raise DirectoryRefused(Refusal.NOBODY, "nobody in this directory has that id or name")
+        return space.owner_user_id
+
+    async def administers(self, caller: Person) -> bool:
+        """whether somebody is an administrator of their customer.
+
+        :param caller: who
+        :ptype caller: Person
+        :return: whether they are
+        :rtype: bool
+        :raises DirectoryRefused: when the customer is not set up
+        """
+        reading = _CustomerReading(self._tables, caller.customer_id)
+        return await reading.manages(caller, await self._system_space(reading))
+
+    async def agents_of(self, person: Person) -> list[Agent]:
+        """the agents a person owns that were not removed.
+
+        :param person: the person
+        :ptype person: Person
+        :return: the agents
+        :rtype: list[Agent]
+        """
+        return await _CustomerReading(self._tables, person.customer_id).agents_of(person.user_id)
+
     async def agent_of(self, caller: Person, agent_id: UUID, *, or_administrator: bool = False) -> Agent:
         """an agent the caller is in charge of: their own, or a system agent when they are an administrator.
 
@@ -1607,7 +1691,7 @@ class MessageDirectory:
         keep: Collection[UUID] = (),
         take_back: Collection[UUID] = (),
     ) -> None:
-        """remove a person and their agents: out of every group of the directory, the agents' keys revoked.
+        """remove a person and their agents: out of every group of the directory, their keys and the agents' revoked.
 
         Their space, its inboxes and their names stay, as do the grants others made to them, which now reach nobody. What
         they granted is named, each grant to keep or to take back, so that nobody removes a person without having seen it.
@@ -1661,6 +1745,11 @@ class MessageDirectory:
                         await writing.change(self._tables.agents, row, date_removed=writing.now)
                 for row in await _space_rows(self._tables, writing.conn, caller.customer_id, space.space_id):
                     await writing.change(self._tables.spaces, row, date_removed=writing.now)
+                # after their space's row was changed, which a key's registration changes too: none is missed
+                own = await person_key_rows(self._tables.person_keys, caller.customer_id, user_id, conn=writing.conn)
+                for key in own:
+                    if key["date_revoked"] is None:
+                        await writing.change(self._tables.person_keys, key, date_revoked=writing.now)
                 for grant, row_scope in made:
                     if grant.grant_id in taken:
                         await self._tables.assignments.delete((row_scope, grant.grant_id), conn=writing.conn)

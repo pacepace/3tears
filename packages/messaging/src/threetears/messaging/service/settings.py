@@ -92,8 +92,24 @@ class _Environment:
         """
         return resolve_secret(self.text(name))
 
+    def switch(self, name: str, default: bool) -> bool:
+        """a setting that is on or off.
+
+        :param name: the part of its name after ``THREETEARS_MESSAGING_``
+        :ptype name: str
+        :param default: what it is when it is not set
+        :ptype default: bool
+        :return: whether it is on
+        :rtype: bool
+        :raises SettingRefused: when it is neither
+        """
+        value = self.text(name, "on" if default else "off")
+        if value not in {"on", "off"}:
+            raise SettingRefused(f"{_OWN}{name} is on or off")
+        return value == "on"
+
     def issuers(self) -> tuple[TrustedIssuer, ...]:
-        """who signs people in, and for which customers.
+        """who signs people in beside this service, and for which customers. Nobody else has to.
 
         :return: the issuers
         :rtype: tuple[TrustedIssuer, ...]
@@ -101,10 +117,8 @@ class _Environment:
         """
         name = f"{_OWN}TRUSTED_ISSUERS"
         try:
-            listed: Any = json.loads(self.text("TRUSTED_ISSUERS"))
+            listed: Any = json.loads(self.text("TRUSTED_ISSUERS", "[]"))
             return tuple(TrustedIssuer(one["issuer"], one["jwks_url"], frozenset(one["customers"])) for one in listed)
-        except SettingRefused:
-            raise
         except (KeyError, TypeError, ValueError) as exc:
             raise SettingRefused(
                 f'{name} is a JSON list of {{"issuer": "...", "jwks_url": "https://...", "customers": ["<id>"]}}: '
@@ -124,9 +138,9 @@ class ServiceSettings:
     :ivar nats_user: the NATS user, or ``None`` for none
     :ivar nats_password: its password, or ``None``. A secret
     :ivar public_url: the address people and agents call, with no slash at its end. Proofs of a key are made for it
-    :ivar audience: what a person's token must be made out to
-    :ivar issuers: who signs people in, and for which customers
-    :ivar token_secret: what agents' tokens are signed with, the same on every pod. A secret
+    :ivar audience: what a person's token of a trusted issuer must be made out to
+    :ivar issuers: who signs people in beside this service, and for which customers
+    :ivar token_secret: what the tokens this service gives are signed with, the same on every pod. A secret
     :ivar host: the interface to listen on
     :ivar port: the port to listen on
     :ivar max_text: the most characters one text may have. A longer one is refused
@@ -135,6 +149,8 @@ class ServiceSettings:
     :ivar look_every: how often a stream looks for messages when nothing told it to
     :ivar confirm_within: how long a handed-over message waits for its confirmation before it is sent again
     :ivar inbox_unread: how many unread messages an agent has from one inbox before it is given no more
+    :ivar audit: whether every act is recorded. When it is, the service does not start without the stream that keeps them
+    :ivar audit_kept: how long the stream keeps them
     :ivar stops_within: how long a stopping pod waits for calls it is answering
     """
 
@@ -157,6 +173,8 @@ class ServiceSettings:
     look_every: float = 15.0
     confirm_within: timedelta = field(default=timedelta(seconds=30))
     inbox_unread: int = 1
+    audit: bool = True
+    audit_kept: timedelta = field(default=timedelta(days=90))
     stops_within: int = 5
 
     @classmethod
@@ -202,4 +220,6 @@ class ServiceSettings:
             look_every=own.number("LOOK_SECONDS", 15, least=0.1),
             confirm_within=timedelta(seconds=own.number("CONFIRM_SECONDS", 30, least=1)),
             inbox_unread=int(own.number("INBOX_UNREAD", 1, least=1)),
+            audit=own.switch("AUDIT", True),
+            audit_kept=timedelta(days=own.number("AUDIT_DAYS", 90, least=1)),
         )
