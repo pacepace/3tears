@@ -27,7 +27,7 @@ __all__ = [
     "RightsUnknown",
     "Space",
     "Speaker",
-    "Standing",
+    "HowFar",
     "Turn",
     "TurnEnd",
     "TurnOpener",
@@ -152,7 +152,7 @@ class TurnEnd(StrEnum):
     NO_ANSWER = "turn_ended"
 
 
-class Standing(StrEnum):
+class HowFar(StrEnum):
     """how far something somebody asked has got."""
 
     WAITING = "waiting"
@@ -166,12 +166,12 @@ class OpenQuestion:
     """a question somebody still waits for.
 
     :ivar request: the question, as stored; ``date_created`` is when it was asked
-    :ivar standing: how far it got
+    :ivar how_far: how far it got
     :ivar why: why it waits or failed, for a program; ``None`` for one that landed or is on its way
     """
 
     request: ConversationRequest
-    standing: Standing
+    how_far: HowFar
     why: str | None = None
 
 

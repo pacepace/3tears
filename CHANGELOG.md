@@ -62,7 +62,7 @@ open. Each message and notice says whether it `wakes` an idle agent.
 
 **New in `3tears-messaging`:**
 
-- `Messenger`: `landed`, `progress`, `turn_ended`, `take_back`, `standing_of`, `waiting_for`, `holding`, `close_conversation`. A send
+- `Messenger`: `landed`, `progress`, `turn_ended`, `take_back`, `how_far`, `waiting_for`, `holding`, `close_conversation`. A send
   tried again with the same id and words is one send. An approval is checked again for its sender as it is given.
 - Agents that answer each other with no person in between are held at 100 messages, or when the same words come a third time.
   An agent is woken 500 times a day at most. Held messages wait in order, and one action lets them go on (`Limits`).
@@ -10544,7 +10544,7 @@ waiting, and where the cut stands, read from its listing (`FileSetWriter.live_po
 `advance_behind`: every cut behind tried once a pass, at most `concurrency` held at once; a cut another process holds
 is skipped with nothing read; a lost lease cancels the work and nothing more is listed; an advance whose listing is not
 what it answered fails), `CutKey`, `CutStanding` (`NoFile` or `Recorded`), `CutPosition`, `Advance`, `CutOutcome`,
-`Outcome`, `ListingWithoutPositionsError`, `standing_of`, `reaches`, `cut_lease_key` and the lease's
+`Outcome`, `ListingWithoutPositionsError`, `how_far`, `reaches`, `cut_lease_key` and the lease's
 `CUT_LEASE_PREFIX`, `CUT_LEASE_TTL` (30 s) and `CUT_LEASE_RENEW_EVERY` (10 s).
 
 **Fixed:** `delta_files.read_delta_key_rows` raised `TypeError` on every file on this line (a merge joined it with

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
@@ -66,7 +66,7 @@ class Office:
     messenger: Messenger
 
     @classmethod
-    async def open(cls, world: World) -> Office:
+    async def open(cls, world: World) -> Self:
         office = cls()
         office.world = world
         d = world.directory

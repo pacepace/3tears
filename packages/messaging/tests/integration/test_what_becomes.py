@@ -7,7 +7,7 @@ Two agents, Ann's and Bob's, may message each other. A clock that only the test 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any
@@ -43,16 +43,15 @@ from threetears.messaging import (
     Person,
     Refusal,
     Speaker,
-    Standing,
+    HowFar,
     Turn,
     TurnEnd,
     TurnOpener,
     ensure_upkeep,
     inbox_address,
-    look_after,
     upkeep_dispatch,
 )
-from threetears.scheduled_jobs import JobFireCollection, ScheduledJobCollection, scheduled_tick_job
+from threetears.scheduled_jobs import JobFireCollection, JobTrigger, ScheduledJobCollection, scheduled_tick_job
 
 from .office import APPROVAL, Office, refused, speaker_of
 from .world import World, directory_on
@@ -156,7 +155,16 @@ def _because_of(request: ConversationRequest) -> Turn:
 
 async def _why(talk: Talk, agent: Agent, request: ConversationRequest) -> str | None:
     """why something one agent sent waits."""
-    return (await talk.messenger.standing_of(speaker_of(agent), request.request_id)).why
+    return (await talk.messenger.how_far(speaker_of(agent), request.request_id)).why
+
+
+async def _looked_for(talk: Talk, request: ConversationRequest, act: Awaitable[Any]) -> bool:
+    """whether an act has every process look for a waiting message again, which hears of it as its row changes."""
+    talk.now += timedelta(seconds=1)
+    [before] = await talk.store.deliveries(talk.customer, request.request_id)
+    await act
+    [after] = await talk.store.deliveries(talk.customer, request.request_id)
+    return after.version > before.version
 
 
 async def _exchange(talk: Talk, messages: int, pace: timedelta = timedelta(), *, apart: bool = False) -> list[str]:
@@ -208,7 +216,8 @@ async def test_what_is_held_goes_on_in_order_when_a_person_says_so(world: World)
     assert await talk.words(talk.taker) == ["0", "1", "2"]
     assert await _why(talk, talk.mine, sent[3]) == "held"
     assert await refused(talk.control.let_go_on(world.admin, conversation)) == "no_such_conversation"
-    await talk.control.let_go_on(world.bob, conversation)
+    assert len(await talk.told(world.bob, "held")) == 1
+    assert await _looked_for(talk, sent[3], talk.control.let_go_on(world.bob, conversation))
     assert await talk.words(talk.taker) == ["3", "4"]
     for n in range(5, 9):
         await talk.say(talk.mine, f"{n}", conversation_id=conversation)
@@ -236,9 +245,9 @@ async def test_a_person_ends_the_run_and_what_it_held_goes(world: World, how: Ca
     talk = await Talk.start(world, run=3)
     first = await talk.say(talk.mine, "0")
     for n in range(1, 4):
-        await talk.say(talk.mine, f"{n}", conversation_id=first.request_id)
+        last = await talk.say(talk.mine, f"{n}", conversation_id=first.request_id)
     assert await talk.words(talk.taker) == ["0", "1", "2"]
-    await how(talk, first.request_id)
+    assert await _looked_for(talk, last, how(talk, first.request_id))
     assert (await talk.words(talk.taker))[0] == "3"
 
 
@@ -348,7 +357,7 @@ async def test_what_is_paused_waits_over_a_restart_and_goes_on_in_order(world: W
     await talk.say(talk.mine, "1", conversation_id=conversation)
     talk.serve(Limits(), (await directory_on(world.pool))[0])
     assert await talk.words(talk.taker) == [] and await _why(talk, talk.mine, sent) == why
-    await paused(False)
+    assert await _looked_for(talk, sent, paused(False))
     assert await talk.words(talk.taker) == ["0", "1"]
 
 
@@ -373,13 +382,13 @@ async def test_what_wakes_an_idle_agent(world: World) -> None:
     talk = await Talk.start(world)
     out_of_the_blue = await talk.say(talk.mine, "0")
     assert not out_of_the_blue.wakes and (await talk.say(talk.mine, "1", QUESTION)).wakes
-    same = {"conversation_id": out_of_the_blue.request_id}
+    same: dict[str, Any] = {"conversation_id": out_of_the_blue.request_id}
     assert not (await talk.say(talk.mine, "2", **same)).wakes  # only one side wrote
     talk.now += _MINUTE
     assert (await talk.say(talk.taker, "3", **same)).wakes and (await talk.say(talk.mine, "4", **same)).wakes
     for asks in (False, True):
         news = Message(MESSAGE, "news", wake=asks, **same)
-        ends = {"from_inbox": talk.hers.inbox_id, "to_inbox": talk.theirs.inbox_id}
+        ends: dict[str, Any] = {"from_inbox": talk.hers.inbox_id, "to_inbox": talk.theirs.inbox_id}
         assert (await talk.messenger.send(speaker_of(talk.mine), news, **ends, topic=True)).wakes is asks
     talk.now += 16 * _MINUTE
     assert not (await talk.say(talk.mine, "5", **same)).wakes
@@ -461,7 +470,7 @@ async def test_a_message_that_went_to_another_has_not_landed(world: World) -> No
     for who, handover in ((talk.taker, row.handover + 1), (talk.deploy, row.handover)):
         landed = talk.messenger.landed(speaker_of(who), asked.request_id, handover=handover)
         assert await refused(landed) == "old_handover"
-    assert (await talk.messenger.standing_of(speaker_of(talk.mine), asked.request_id)).standing is Standing.HANDED_OVER
+    assert (await talk.messenger.how_far(speaker_of(talk.mine), asked.request_id)).how_far is HowFar.HANDED_OVER
 
 
 async def test_a_message_handed_over_too_often_has_failed_and_its_sender_is_told(world: World) -> None:
@@ -500,9 +509,9 @@ async def test_an_agent_is_reminded_of_what_it_waits_for(world: World) -> None:
     await talk.say(talk.mine, "no question")
     me = speaker_of(talk.mine)
     waiting = await talk.messenger.waiting_for(me)
-    assert [(one.request.request_id, one.standing, one.why) for one in waiting] == [
-        (first.request_id, Standing.LANDED, None),
-        (second.request_id, Standing.WAITING, "busy"),
+    assert [(one.request.request_id, one.how_far, one.why) for one in waiting] == [
+        (first.request_id, HowFar.LANDED, None),
+        (second.request_id, HowFar.WAITING, "busy"),
     ]
     assert await talk.messenger.waiting_for(me, to_inbox=talk.queue.inbox_id) == []
     assert len(await talk.messenger.waiting_for(me, to_inbox=talk.theirs.inbox_id)) == 2
@@ -688,7 +697,7 @@ async def test_an_approval_is_checked_for_its_sender_as_it_is_given(world: World
     talk = await Talk.start(world)
     bob = Speaker(talk.customer, world.bob.user_id)
     kept, lost = [await talk.say(talk.mine, "may I?", APPROVAL_KIND, payload=APPROVAL) for _ in range(2)]
-    yes = {"decisions": [{"type": "approve"}]}
+    yes: dict[str, Any] = {"decisions": [{"type": "approve"}]}
     assert (await talk.messenger.answer(bob, kept.request_id, **yes)).request.status is RequestStatus.APPROVED
     await world.directory.take_out(world.bob, who=world.ann_space.space_id, on=talk.theirs.inbox_id)
     assert await refused(talk.messenger.answer(bob, lost.request_id, **yes)) == "asker_shut_out"
@@ -725,8 +734,17 @@ async def test_the_upkeep_runs_as_a_job_and_tells_who_waits_why(world: World) ->
     assert (waiting["request_id"], waiting["why"], waiting["wakes"]) == (str(waits.request_id), "busy", False)
 
     talk.now += timedelta(hours=1)  # by now the session is gone as well
+    again = JobTrigger(
+        job_id=uuid.uuid4(),
+        partition_key=uuid.uuid4(),
+        kind=UPKEEP_JOB,
+        payload={},
+        schedule_type="interval",
+        fired_at=talk.now,
+        scheduled_fire_at=talk.now,
+    )
     for _ in range(2):
-        await look_after(talk.messenger)
+        await upkeep_dispatch(talk.messenger)(again, uuid.uuid4())
     assert [one["why"] for one in await talk.told(talk.mine, "waiting")] == ["busy", "nobody_connected"]
     [stuck] = await talk.told(talk.mine, "stuck")
     assert stuck["request_id"] == str(had.request_id) and not stuck["wakes"]

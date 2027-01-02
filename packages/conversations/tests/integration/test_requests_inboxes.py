@@ -1447,6 +1447,19 @@ async def test_a_question_handed_on_is_the_other_agents(store: RequestStore) -> 
     assert (await world.answer(request_id, _BOB, again.handover)).settled
 
 
+async def test_a_question_handed_on_and_back_has_a_new_number(store: RequestStore) -> None:
+    """what its first agent still says of the copy it lost is refused, though it has the question again."""
+    world = _told(store)
+    boss = Address.user(uuid7())
+    request_id, had = await _asked(world)
+    for to in (_BOB, _ANN):
+        await world.broker.hand_on(_CUSTOMER, request_id, inbox=_REVIEWS, to=to, by=boss)
+    with pytest.raises(RequestRefused, match="old_handover"):
+        await world.answer(request_id, _ANN, had.handover)
+    again = await world.have(request_id, _ANN)
+    assert (await world.answer(request_id, _ANN, again.handover)).settled
+
+
 async def test_one_that_cannot_expire_keeps_no_other_from_it(
     store: RequestStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:

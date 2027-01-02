@@ -17,7 +17,7 @@ from threetears.scheduled_jobs.entities import ScheduledJobEntity
 from threetears.messaging.messenger import Messenger
 from threetears.messaging.permissions import named_id
 
-__all__ = ["UPKEEP_JOB", "ensure_upkeep", "look_after", "upkeep_dispatch"]
+__all__ = ["UPKEEP_JOB", "ensure_upkeep", "upkeep_dispatch"]
 
 #: the kind of the job, which a service's tick routes by
 UPKEEP_JOB: Final[str] = "messaging.look_after"
@@ -27,7 +27,7 @@ _PARTITION: Final[UUID] = UUID("0c5d6ad0-6f0b-5a3f-9f0e-6a1f5f6c2b11")
 _JOB: Final[UUID] = UUID("0c5d6ad0-6f0b-5a3f-9f0e-6a1f5f6c2b12")
 
 
-async def look_after(messenger: Messenger) -> None:
+async def _look_after(messenger: Messenger) -> None:
     """look once at everything that is open. Safe to do twice: each thing is told once.
 
     :param messenger: the messenger
@@ -63,7 +63,7 @@ def upkeep_dispatch(messenger: Messenger) -> DispatchCallback:
     """
 
     async def dispatch(_trigger: JobTrigger, _fire_id: UUID) -> JobFireResult:
-        await look_after(messenger)
+        await _look_after(messenger)
         return JobFireResult(status="succeeded")
 
     return dispatch

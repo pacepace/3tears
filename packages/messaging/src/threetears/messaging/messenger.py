@@ -48,7 +48,7 @@ from threetears.messaging.model import (
     Message,
     OpenQuestion,
     Speaker,
-    Standing,
+    HowFar,
     Turn,
     TurnEnd,
     TurnOpener,
@@ -601,7 +601,7 @@ class Messenger:
             await self._sent_by(speaker, request_id)
             return await self.broker.take_back(speaker.customer_id, request_id, by=speaker.address)
 
-    async def standing_of(self, speaker: Speaker, request_id: UUID) -> OpenQuestion:
+    async def how_far(self, speaker: Speaker, request_id: UUID) -> OpenQuestion:
         """how far something one sent has got, and why it waits.
 
         :param speaker: who sent it
@@ -612,8 +612,8 @@ class Messenger:
         :rtype: OpenQuestion
         :raises RequestRefused: ``not_found``: also when somebody else sent it
         """
-        async with self._asked(self._act("standing_of", speaker, request_id=request_id)):
-            return await self._standing(await self._sent_by(speaker, request_id))
+        async with self._asked(self._act("how_far", speaker, request_id=request_id)):
+            return await self._reached(await self._sent_by(speaker, request_id))
 
     async def waiting_for(self, speaker: Speaker, *, to_inbox: UUID | None = None) -> list[OpenQuestion]:
         """what somebody asked and still has no answer to, oldest first: what an agent is reminded of at each turn.
@@ -628,7 +628,7 @@ class Messenger:
         async with self._asked(self._act("waiting_for", speaker, to_inbox=to_inbox)):
             asked = await self.broker.asked_by(speaker.customer_id, speaker.address)
             return [
-                await self._standing(request)
+                await self._reached(request)
                 for request in asked
                 if to_inbox is None or to_inbox in {named_id(address.namespace) for address in request.to}
             ]
@@ -667,7 +667,7 @@ class Messenger:
             raise RequestRefused("not_found", "there is no such message of yours")
         return request
 
-    async def _standing(self, request: ConversationRequest) -> OpenQuestion:
+    async def _reached(self, request: ConversationRequest) -> OpenQuestion:
         """how far something has got: as far as the copy that got furthest.
 
         :param request: what was sent
@@ -678,13 +678,13 @@ class Messenger:
         rows = await self.broker.deliveries(request.customer_id, request.request_id)
         by_status = {row.status: row for row in rows}
         if DeliveryStatus.READ in by_status:
-            return OpenQuestion(request, Standing.LANDED)
+            return OpenQuestion(request, HowFar.LANDED)
         if DeliveryStatus.SENT in by_status or DeliveryStatus.CLAIMED in by_status:
-            return OpenQuestion(request, Standing.HANDED_OVER)
+            return OpenQuestion(request, HowFar.HANDED_OVER)
         if (waits := by_status.get(DeliveryStatus.PENDING)) is not None:
-            return OpenQuestion(request, Standing.WAITING, await self.why_waiting(request, waits))
+            return OpenQuestion(request, HowFar.WAITING, await self.why_waiting(request, waits))
         failed = by_status.get(DeliveryStatus.FAILED)
-        return OpenQuestion(request, Standing.FAILED, None if failed is None else failed.failure)
+        return OpenQuestion(request, HowFar.FAILED, None if failed is None else failed.failure)
 
     async def why_waiting(self, request: ConversationRequest, row: Delivery) -> str:
         """why nobody was given a message yet.

@@ -123,7 +123,7 @@ The agent's connector calls these, each with the hand-over number (`handover`) t
 | `messenger.holding(speaker)` | its memory was cut: the questions it still has to answer |
 | `messenger.waiting_for(speaker, to_inbox=)` | each turn, and before it asks again: what it asked and how far each got |
 
-Whoever sent it can ask how far it got (`standing_of`), take it back (`take_back`: taken back, already landed, or unknown) and end the
+Whoever sent it can ask how far it got (`how_far`), take it back (`take_back`: taken back, already landed, or unknown) and end the
 conversation (`close_conversation`). A send tried again with the same `request_id` and words is one send.
 
 **Agents that answer each other for ever are held.** The messages agents send each other with no person in between are a run.

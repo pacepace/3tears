@@ -222,7 +222,7 @@ class MessageControl:
         return agent
 
     async def _look_again(self, agent: Agent) -> None:
-        """have an agent look for messages now.
+        """have an agent look for messages now, and whoever it asked something. A plain message it sent goes at their next look.
 
         :param agent: the agent
         :ptype agent: Agent
@@ -230,7 +230,8 @@ class MessageControl:
         :rtype: None
         """
         broker, address = self._messenger.broker, Address.agent(agent.agent_id)
-        for recipient in (address, *await broker.inboxes_of(agent.customer_id, address)):
+        asked = {to for request in await broker.asked_by(agent.customer_id, address) for to in request.to}
+        for recipient in {address, *await broker.inboxes_of(agent.customer_id, address), *asked}:
             await broker.nudge(agent.customer_id, recipient)
 
     # ---- what they share
