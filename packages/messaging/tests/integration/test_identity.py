@@ -367,6 +367,27 @@ async def test_a_key_registered_twice_is_registered(door: Door) -> None:
     assert (await door.keys.prove(await door.token(agent, other))).agent == agent
 
 
+async def test_revoking_every_key_includes_one_registered_meanwhile(
+    door: Door, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = door.world
+    agent, _ = await door.registered()
+    late, code = new_holder_key(), await door.keys.make_code(w.ann, agent.agent_id)
+    waiting = [True]
+
+    class AfterRegistration(CallerTransaction):
+        async def __aenter__(self) -> Any:
+            if waiting:
+                waiting.clear()
+                await door.keys.register(code, _proof(late, _REGISTER))
+            return await super().__aenter__()
+
+    monkeypatch.setattr("threetears.messaging.agent_keys.CallerTransaction", AfterRegistration)
+    await door.keys.revoke(w.ann, agent.agent_id)
+    with refused(IdentityRefusal.BAD_KEY):
+        await door.token(agent, late)
+
+
 async def test_who_may_revoke(door: Door) -> None:
     """the owner and an administrator; nobody else, and nobody a key that is not there."""
     w = door.world
@@ -481,6 +502,25 @@ async def test_a_late_renewal_never_brings_a_claim_back(
     row = await door.world.pool.fetchrow("SELECT * FROM message_claims WHERE agent_id = $1", proven.agent.agent_id)
     assert row["generation"] == first.generation + (ending == "taken over")
     assert (row["expires_at"] > datetime.now(UTC)) == (ending == "taken over")
+
+
+async def test_an_agent_s_very_first_claim_is_given_once(door: Door, monkeypatch: pytest.MonkeyPatch) -> None:
+    """two sessions found no claim there, and the other's landed first."""
+    claims, proven = AgentClaims(door.world.tables), await door.proven()
+    first: list[Claim] = []
+    waiting = [True]
+
+    class AfterAnother(CallerTransaction):
+        async def __aenter__(self) -> Any:
+            if waiting:
+                waiting.clear()
+                first.append(await claims.claim(proven, {"machine": "one"}))
+            return await super().__aenter__()
+
+    monkeypatch.setattr("threetears.messaging.claims.CallerTransaction", AfterAnother)
+    with refused(IdentityRefusal.CLAIMED):
+        await claims.claim(proven, {"machine": "two"})
+    await claims.check(proven, first[0].generation)
 
 
 async def test_sessions_that_claim_at_once_get_one_claim(door: Door, pool: asyncpg.Pool) -> None:

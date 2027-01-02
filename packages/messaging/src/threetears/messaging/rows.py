@@ -1,4 +1,7 @@
-"""how this package reads a row to decide on and writes it back: from the database, and only over the version it read."""
+"""how this package reads a row to decide on and writes it back.
+
+Each read asks the database itself, never a row some cache still holds, and each change is only over the version read.
+"""
 
 from __future__ import annotations
 
@@ -16,35 +19,92 @@ from threetears.core.exceptions import ConcurrentModificationError
 from threetears.core.keyed import read_by
 from threetears.core.utils.serialization_retry import retry_serialization_conflicts
 
-from threetears.messaging.collections import DirectoryCollection
+from threetears.messaging.collections import (
+    DirectoryCollection,
+    MessageAgentKeysCollection,
+    MessageAgentsCollection,
+    MessageClaimsCollection,
+)
 
-__all__ = ["add_row", "again", "change_row", "read_row", "read_rows"]
-
-
-async def read_rows(collection: DirectoryCollection, **by: Any) -> list[dict[str, Any]]:
-    """rows, from the database itself and never ones some cache still holds.
-
-    :param collection: the table's collection
-    :ptype collection: DirectoryCollection
-    :param by: the columns of its key they share, from the first
-    :ptype by: Any
-    :return: the rows
-    :rtype: list[dict[str, Any]]
-    """
-    return collection.coerced(await read_by(collection.required_l3_pool, collection.table_name, by=by))
+__all__ = ["add_row", "again", "agent_row", "change_row", "claim_row", "key_row", "key_rows"]
 
 
-async def read_row(collection: DirectoryCollection, **by: Any) -> dict[str, Any] | None:
-    """one row, read as :func:`read_rows` reads.
+async def agent_row(agents: MessageAgentsCollection, customer_id: UUID, agent_id: UUID) -> dict[str, Any] | None:
+    """an agent's row, a removed one's too.
 
-    :param collection: the table's collection
-    :ptype collection: DirectoryCollection
-    :param by: the whole of its key
-    :ptype by: Any
+    :param agents: the agents
+    :ptype agents: MessageAgentsCollection
+    :param customer_id: the customer
+    :ptype customer_id: UUID
+    :param agent_id: the agent
+    :ptype agent_id: UUID
     :return: the row, or ``None``
     :rtype: dict[str, Any] | None
     """
-    return next(iter(await read_rows(collection, **by)), None)
+    found = await read_by(
+        agents.required_l3_pool, "message_agents", by={"customer_id": customer_id, "agent_id": agent_id}
+    )
+    return next(iter(agents.coerced(found)), None)
+
+
+async def key_rows(keys: MessageAgentKeysCollection, customer_id: UUID, agent_id: UUID) -> list[dict[str, Any]]:
+    """the rows of every key an agent was given, revoked ones too.
+
+    :param keys: the keys
+    :ptype keys: MessageAgentKeysCollection
+    :param customer_id: the customer
+    :ptype customer_id: UUID
+    :param agent_id: the agent
+    :ptype agent_id: UUID
+    :return: the rows
+    :rtype: list[dict[str, Any]]
+    """
+    found = await read_by(
+        keys.required_l3_pool, "message_agent_keys", by={"customer_id": customer_id, "agent_id": agent_id}
+    )
+    return keys.coerced(found)
+
+
+async def key_row(
+    keys: MessageAgentKeysCollection, customer_id: UUID, agent_id: UUID, thumbprint: str
+) -> dict[str, Any] | None:
+    """the row of one key of an agent, a revoked one's too.
+
+    :param keys: the keys
+    :ptype keys: MessageAgentKeysCollection
+    :param customer_id: the customer
+    :ptype customer_id: UUID
+    :param agent_id: the agent
+    :ptype agent_id: UUID
+    :param thumbprint: the key
+    :ptype thumbprint: str
+    :return: the row, or ``None``
+    :rtype: dict[str, Any] | None
+    """
+    found = await read_by(
+        keys.required_l3_pool,
+        "message_agent_keys",
+        by={"customer_id": customer_id, "agent_id": agent_id, "thumbprint": thumbprint},
+    )
+    return next(iter(keys.coerced(found)), None)
+
+
+async def claim_row(claims: MessageClaimsCollection, customer_id: UUID, agent_id: UUID) -> dict[str, Any] | None:
+    """the row of an agent's newest claim, over or not.
+
+    :param claims: the claims
+    :ptype claims: MessageClaimsCollection
+    :param customer_id: the customer
+    :ptype customer_id: UUID
+    :param agent_id: the agent
+    :ptype agent_id: UUID
+    :return: the row, or ``None`` when nobody ever claimed it
+    :rtype: dict[str, Any] | None
+    """
+    found = await read_by(
+        claims.required_l3_pool, "message_claims", by={"customer_id": customer_id, "agent_id": agent_id}
+    )
+    return next(iter(claims.coerced(found)), None)
 
 
 async def add_row(conn: Any, collection: SchemaBackedCollection[Any], customer_id: UUID, **row: Any) -> None:

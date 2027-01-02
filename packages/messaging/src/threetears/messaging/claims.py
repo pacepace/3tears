@@ -21,7 +21,7 @@ from threetears.core.collections.caller_transaction import CallerTransaction
 
 from threetears.messaging.directory import DirectoryTables
 from threetears.messaging.identity import IdentityRefusal, IdentityRefused, ProvenAgent
-from threetears.messaging.rows import add_row, again, change_row, read_row
+from threetears.messaging.rows import add_row, again, agent_row, change_row, claim_row
 
 __all__ = ["AgentClaims", "Claim"]
 
@@ -68,11 +68,11 @@ class AgentClaims:
         :rtype: Claim
         :raises IdentityRefused: when another session has one and this is no takeover, or the agent was removed
         """
-        key = {"customer_id": proven.agent.customer_id, "agent_id": proven.agent.agent_id}
+        customer_id, agent_id = proven.agent.customer_id, proven.agent.agent_id
 
         async def once() -> Claim:
-            agent = await read_row(self._tables.agents, **key)
-            held = await read_row(self._tables.claims, **key)
+            agent = await agent_row(self._tables.agents, customer_id, agent_id)
+            held = await claim_row(self._tables.claims, customer_id, agent_id)
             now = datetime.now(UTC)
             if agent is None or agent["date_removed"] is not None:
                 raise IdentityRefused(IdentityRefusal.BAD_KEY, "this agent was removed")
@@ -87,7 +87,7 @@ class AgentClaims:
                 if held is None:
                     # there is no claim to write over, so two first ones take turns on the agent's row
                     await change_row(conn, self._tables.agents, agent)
-                    await add_row(conn, self._tables.claims, agent["customer_id"], agent_id=agent["agent_id"], **row)
+                    await add_row(conn, self._tables.claims, customer_id, agent_id=agent_id, **row)
                 else:
                     await change_row(conn, self._tables.claims, held, **row)
             return to
@@ -145,8 +145,7 @@ class AgentClaims:
         :rtype: dict[str, Any]
         :raises IdentityRefused: when it does not
         """
-        agent = proven.agent
-        held = await read_row(self._tables.claims, customer_id=agent.customer_id, agent_id=agent.agent_id)
+        held = await claim_row(self._tables.claims, proven.agent.customer_id, proven.agent.agent_id)
         if held is None or held["generation"] != generation or held["expires_at"] <= datetime.now(UTC):
             raise IdentityRefused(
                 IdentityRefusal.CLAIM_LOST,

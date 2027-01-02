@@ -81,6 +81,14 @@ its `timeout`, and across an account change. Chunk 07 tries both first. So the c
 - **What earlier systems learned is design section 9.1**, and each rule there is placed in a chunk below. Decided 2027-01-02, before chunk 03: an unread
   plain message no longer holds back a question, an answer wakes its asker, messages over a limit are held and not refused, and the limit is on a
   run of 100 and not a depth of 5.
+- **Chunk 05, decided 2027-01-02:**
+  - *A key's row is the one place that says it is revoked,* read from the database on every call. `RevocationGuard` is not used: it would
+    be a second record, which removing a person would have to write too, in another transaction.
+  - *Open connections look for themselves,* once a second (`until_refused`). That works across pods with no message to lose. An error
+    while looking closes the connection. It also ends with its token, as a stolen one would otherwise hold it for ever.
+  - *Tokens are signed with a secret only this service has* (HS256), as nobody else has to verify them.
+  - *An administrator may revoke anybody's key, and may make a code for system agents only.*
+  - *A code is used up by a registration that is refused after it.* A bad proof is refused before it.
 - **Messages are kept 90 days after they settle**, then the words go and the record stays. The period is a setting.
 - **Small installs wait.** The request tables do not run on SQLite as written, and key proof needs NATS. Not part of this step.
 

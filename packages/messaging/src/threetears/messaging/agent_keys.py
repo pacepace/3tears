@@ -45,7 +45,7 @@ from threetears.observe import get_logger
 from threetears.messaging.directory import DirectoryTables, MessageDirectory
 from threetears.messaging.identity import IdentityRefusal, IdentityRefused, ProvenAgent
 from threetears.messaging.model import Agent, DirectoryRefused, Person, Refusal
-from threetears.messaging.rows import add_row, again, change_row, read_row, read_rows
+from threetears.messaging.rows import add_row, again, agent_row, change_row, key_row, key_rows
 
 __all__ = ["AgentKeys", "AgentToken"]
 
@@ -186,7 +186,7 @@ class AgentKeys:
         agent_id = UUID(ticket["agent_id"])
 
         async def once() -> Agent:
-            row = await read_row(self._tables.agents, customer_id=caller.customer_id, agent_id=agent_id)
+            row = await agent_row(self._tables.agents, caller.customer_id, agent_id)
             try:
                 # asked again: whoever made the code may have lost the agent since
                 agent = await self._directory.agent_of(caller, agent_id)
@@ -194,9 +194,7 @@ class AgentKeys:
                 raise _bad_code() from refused
             if row is None:
                 raise _bad_code()
-            held = await read_row(
-                self._tables.keys, customer_id=caller.customer_id, agent_id=agent_id, thumbprint=proven.jkt
-            )
+            held = await key_row(self._tables.keys, caller.customer_id, agent_id, proven.jkt)
             if held is not None:
                 if held["date_revoked"] is not None:
                     raise _bad_key()
@@ -302,14 +300,14 @@ class AgentKeys:
         """
 
         async def once() -> None:
-            row = await read_row(self._tables.agents, customer_id=caller.customer_id, agent_id=agent_id)
+            row = await agent_row(self._tables.agents, caller.customer_id, agent_id)
             await self._directory.agent_of(caller, agent_id, or_administrator=True)
-            keys = await read_rows(self._tables.keys, customer_id=caller.customer_id, agent_id=agent_id)
+            keys = await key_rows(self._tables.keys, caller.customer_id, agent_id)
             named = [key for key in keys if thumbprint in {None, key["thumbprint"]}]
             if row is None or (thumbprint is not None and not named):
                 raise DirectoryRefused(Refusal.NOT_YOURS, "that agent has no such key")
             async with self._tables.keys.required_l3_pool.acquire() as conn, CallerTransaction(conn):
-                # a key being registered at this moment is one of all of them: it goes first, or finds itself too late
+                # over the version read above, so a key registered since is seen and is one of all of them
                 await change_row(conn, self._tables.agents, row)
                 for key in named:
                     if key["date_revoked"] is None:
@@ -354,7 +352,7 @@ class AgentKeys:
         :rtype: Agent
         :raises IdentityRefused: when the key was revoked or never registered, or the agent was removed
         """
-        key = await read_row(self._tables.keys, customer_id=customer_id, agent_id=agent_id, thumbprint=thumbprint)
+        key = await key_row(self._tables.keys, customer_id, agent_id, thumbprint)
         agent = await self._directory.agent(customer_id, agent_id)
         if key is None or key["date_revoked"] is not None or agent is None:
             raise _bad_key()

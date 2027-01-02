@@ -32,6 +32,23 @@ whoever is not in charge, gives no more than its caller holds, and leaves all it
 - `ensure_group_role_assignment` still writes no `granted_by`. To record who gave a grant, use `grant_within`.
 - Nothing has to take `3tears-messaging`.
 
+### messaging, iam: an agent proves who it is, and one session is the agent at a time
+
+**New in `3tears-messaging`:**
+
+- `AgentKeys`: a one-time code, a key of the agent's own, and a ten-minute token for this service alone against proof of the
+  key. A revoked key stops at once.
+- `AgentClaims`: one live claim for an agent, each with a number higher than the last. An older number is refused, and a late
+  renewal never brings a claim back.
+- `until_refused`: how whoever holds an open connection hears that its key was revoked or its claim taken over.
+
+**New in `3tears-iam`:** `trusted_issuers.TrustedIssuers` (the `core` extra) verifies tokens of other issuers, each tied to the
+customers it may speak for. Their keys are fetched over HTTPS and kept, and fetched again for a key id that is not held, at
+most once in five seconds an issuer.
+
+**Consumers:** `DpopProof` has a new required field, `public_jwk`. Only code that builds a `DpopProof` itself, such as a test,
+has to pass it.
+
 ### conversations: several agents can work one inbox, and each message is taken by one of them
 
 **New.** An app names some `right:` addresses as inboxes and says who works them, by passing an `Inboxes` of its own to

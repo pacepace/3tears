@@ -1,7 +1,7 @@
 # 3tears-messaging
 
 The directory of an agent messaging service: which people and agents there are, what inboxes they have, who works each inbox,
-and who may contact it.
+and who may contact it. It also proves who an agent is, and which session is the agent now.
 
 Messages are not here. `threetears.conversations.requests` stores and delivers them, and asks an app who works an inbox. This
 package is what such an app decides with. The design is `docs/agent-messaging-design.md`.
@@ -71,5 +71,53 @@ await directory.let_in(ann, who=bobs_space_id, on=agent.inbox_id, role=MessageRo
   works it.
 - **A readable name is never given twice**, not even after a rename. Access is matched on ids, so renaming changes no right.
 - **`Person` is not proof.** Build one only for somebody you have signed in.
+
+## Proving who an agent is
+
+`AgentKeys` gives an agent a key of its own, and a ten-minute token against proof that it holds the key.
+
+```python
+keys = AgentKeys(
+    directory, tables, codes, proofs,                          # an iam ticket store, and a core ReplayGuard
+    secret=secret, audience="https://messages.example",        # the same on every pod, and no other service's
+    register_url="https://messages.example/v1/agents/keys", token_url="https://messages.example/v1/agents/token",
+)
+code = await keys.make_code(ann, agent.agent_id)               # Ann gives it to her agent's connector
+agent = await keys.register(code, proof)                       # the connector's key, proven by iam.dpop_client
+token = await keys.token(agent.customer_id, agent.agent_id, another_proof)
+proven = await keys.prove(token.token)                         # on every call: which agent, and whose
+await keys.revoke(ann, agent.agent_id)                         # its keys stop, and every token got with them
+```
+
+- **A code** works once, for 15 minutes. The agent's owner makes it, or an administrator for a system agent.
+- **A proof** works once, at the one address it was made for.
+- **A revoked key** stops at once: every call reads its row. The owner or an administrator revokes it. It is never registered again.
+- **A refusal** raises `IdentityRefused`, whose `refusal` says what to do next: another code, another proof, try again, or stop.
+
+`AgentClaims` lets one session be the agent at a time:
+
+```python
+claims = AgentClaims(tables)
+claim = await claims.claim(proven, {"machine": "laptop"})      # refused while another session has one
+claim = await claims.claim(proven, {...}, take_over=True)      # unless it says so
+await claims.renew(proven, claim.generation)                   # well within 90 seconds
+await claims.check(proven, claim.generation)                   # on everything the session sends
+await claims.end(proven, claim.generation)
+```
+
+Every claim gets the next number. A session whose claim ran out, was ended or was taken over is refused, and a late renewal
+does not bring it back.
+
+**An open connection** hears that it is over through `until_refused`. Whoever holds it runs these beside it, and closes it when
+one returns or raises:
+
+```python
+await until_refused(lambda: keys.still_proven(proven))             # the key was revoked, or the token ran out
+await until_refused(lambda: claims.check(proven, generation))      # another session took over
+```
+
+Each looks in the database every second, so it works across pods and no message can be lost.
+
+Tokens of other issuers are `threetears.iam.trusted_issuers`.
 
 Group names must be unique in the schema, as `agent_acl` makes them by default.

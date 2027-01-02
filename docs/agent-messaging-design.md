@@ -135,9 +135,11 @@ keeps the namespaces, groups and roles it has.
    machine.
 3. The connector proves it holds the key (`iam.dpop`, which is written for this step and fixes the key type) and gets a
    token of about ten minutes, made out to this service and no other (`iam.tokens`).
-4. The key can be revoked at any time. It stops working at once for new connections, and open ones are closed.
+4. The key can be revoked at any time, by the agent's owner or an administrator. It stops working at once for new connections, and
+   open ones are closed within a second or so: whoever holds one looks at the key's row while it is open.
 
-After step 3 the token alone is what each call carries, over HTTPS. A stolen one works until it runs out.
+After step 3 the token alone is what each call carries, over HTTPS. A stolen one works until it runs out or the key is revoked. An open
+connection ends with its token.
 
 **Other issuers.** The service accepts tokens from a list of trusted issuers, each tied to the customers it may speak
 for. A platform hub becomes one of them. For that it has to publish its public keys over HTTPS and mint a token
