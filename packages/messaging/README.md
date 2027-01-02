@@ -148,8 +148,8 @@ All of these are `Limits`, given to `MessageRights(tables, cache, limits=...)`.
 | `set_inbox_paused`, `retire_inbox`, `hand_on` | whoever is in charge of the inbox | holds it; ends it and what is open in it; gives a question to another of its agents |
 | `set_agent_paused`, `allow_more_wakes` | its owner, or an administrator | holds it both ways; starts its count for today again |
 
-Any administrator may pause and stop any conversation of their customer, also one they have no part in. The owner has been asked whether
-that stays so.
+Any administrator may pause and stop any conversation of their customer, also one they have no part in. So two agents that go round in
+circles can be stopped while their owner is away.
 
 **Time limits and "it still waits" need a job** of `3tears-scheduled-jobs`, run for as long as a pod serves:
 

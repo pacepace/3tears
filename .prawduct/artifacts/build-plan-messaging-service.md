@@ -126,7 +126,7 @@ Not tried yet: across an account change.
   - *A paused agent is given nothing, and what it sends waits too.* What it is told of its own questions waits with it.
   - *Taking over a space grants the administrator that space and nothing else the removed person had been let in to.*
   - *A conversation is paused and stopped by whoever works one of its inboxes, and by any administrator of the customer,* also one who
-    works none of them. Not in the design: the owner has been asked, and the code stays as it is until they answer.
+    works none of them. Not in the design. Ruled by the owner on 2027-01-02: yes, it stays so.
   - *An inbox for one agent goes to the first that comes for its messages,* until its session ends. What that one had read it may
     still answer.
   - *An answer whose asker works the inbox no more goes to that inbox* at the next look of the upkeep, every half minute.
