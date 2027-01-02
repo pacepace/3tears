@@ -112,7 +112,7 @@ Take it out with `3tears-connector uninstall`. Keys and messages stay until you 
 
 - **The tools' server is the connector.** Claude Code starts it with the session and ends it with the session, so nothing runs by itself. It holds the
   key, the one connection, and a file of what was delivered and what landed.
-- **A hook is a tiny script** that asks that process over a local socket, and takes about 8 ms. It waits a second at most, and whatever goes wrong it
+- **A hook is a tiny script** that asks that process over a local socket, and takes about 10 ms. It waits a second at most, and whatever goes wrong it
   says nothing and lets Claude go on.
 - **A message is marked read when it is in the session's own record**, or in the prompt it woke the session with. Not when a hook printed it.
 - Each new version of Claude Code is tried with `python -m packages.connector.tests.live.live_check`, which runs real sessions. Last: 2.1.358, 2027-01-02.

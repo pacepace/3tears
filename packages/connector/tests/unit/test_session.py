@@ -104,6 +104,34 @@ def test_a_turn_goes_on_with_what_wakes_and_ends_with_what_does_not(at: Driven) 
     assert "and this?" in said["hookSpecificOutput"]["additionalContext"]
 
 
+def test_tools_that_run_after_a_turn_are_not_shown_a_message_and_it_wakes_at_once(at: Driven) -> None:
+    at.hook("UserPromptSubmit", prompt="do it")
+    at.hook("PostToolBatch")
+    at.hook("Stop")
+    at.hook("PostToolBatch")
+    question = at.comes("what colour is it?")
+    assert at.hook("PostToolBatch") is None
+    said = at.session.wake()
+    assert said is not None and question.id in said
+    for _ in range(4):  # nor do they count as steps in which it should have been seen
+        at.clock += 10
+        at.hook("PostToolBatch")
+    assert question.state is State.SHOWN
+
+
+def test_an_agent_nobody_typed_to_is_told_once_who_set_the_messages_up(at: Driven) -> None:
+    at.hook("SessionStart", source="startup")
+    at.comes()
+    said = at.session.wake()
+    assert said is not None and said.startswith("Your person made this session ann/builder")
+    at.hook("UserPromptSubmit", prompt=f"<task-notification>{said}")
+    while at.hook("Stop") is not None:
+        pass
+    at.comes("one more")
+    said = at.session.wake()
+    assert said is not None and said.startswith("<message id=")
+
+
 def test_a_question_left_is_named_once_and_then_reported(at: Driven) -> None:
     question = at.comes()
     _woken(at)

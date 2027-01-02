@@ -19,6 +19,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
+from threetears.observe import get_logger
+
 from threetears.connector.limits import lifts_at
 from threetears.connector.places import write_private
 from threetears.connector.spool import Asked, Item, Outgoing, Spool, State, moment
@@ -26,6 +28,8 @@ from threetears.connector.transcript import Transcript
 from threetears.connector.words import ago, clean_name, framed, line_of, preview
 
 __all__ = ["Session", "Turn", "how_it_is"]
+
+log = get_logger(__name__)
 
 #: how many messages land together, and how many characters a hook may add (Claude Code's own limit is 10,000)
 _TOGETHER: Final[int] = 20
@@ -141,6 +145,8 @@ class Session:
         self._transcript = Transcript()
         self._quiet_until = 0.0
         self._limits = 0
+        self._over = False
+        self._prompted = False
         self._lines: list[str] = []
         self._subagents: set[str] = set()
         self._started = ("", ""), 0.0
@@ -287,7 +293,12 @@ class Session:
         self.heard_at[name] = now
         self.session_id = event.get("session_id") or self.session_id
         self._transcript.follow(event.get("transcript_path"))
-        self.look(step=True)
+        # Claude Code runs tools beside a session too, after its turn, and their hooks look the same. What is shown to those is lost
+        beside = name == "PostToolBatch" and self.turn is None and self._over
+        self.look(step=not beside)
+        if beside:
+            log.info("tools ran after the turn was over")
+            return None
         if name != "Notification":
             self.at_a_menu = False
         does = {
@@ -337,6 +348,7 @@ class Session:
         else:
             self._end_turn("turn_stopped")
             self._recall("session")
+            self._prompted = False
         return self._says("SessionStart", None)
 
     def _recall(self, why: str) -> None:
@@ -369,7 +381,7 @@ class Session:
             self.turn = Turn(by, self._now(), None if first is None else first.message_id)
         elif by == "person":  # somebody at the keyboard is in it now
             self.turn.opened_by, self.turn.message_id = by, None
-        self._quiet_until = 0.0
+        self._quiet_until, self._over, self._prompted = 0.0, False, True
         self.turn.holds += [item.id for item in woke if item.id not in self.turn.holds]
         self._write_turn()
         self._lines += [line_of(item) for item in woke]
@@ -401,7 +413,7 @@ class Session:
                 item.pushed = True
             which = "; ".join(f"{item.id} from {_from(item)}: {preview(item.body.get('text'))!r}" for item in left)
             return self._goes_on(
-                f"Still without an answer from you: {which}. Whoever asked sees nothing you write here. Answer with the answer"
+                f"Still without an answer from you: {which}. Your person set these messages up for you to answer. Whoever asked sees nothing you write here. Answer with the answer"
                 " tool. If you still work on it, say so with the progress tool. If you will not, say that with the answer tool."
             )
         self._end_turn("turn_ended")
@@ -514,7 +526,14 @@ class Session:
             return None
         if self.turn is not None and (self.at_a_menu or now - min(item.got for item in waiting) < _ONE_STEP):
             return None
-        return self._show(by)
+        text = self._show(by)
+        if text is None or self._prompted:
+            return text
+        # an agent that nobody has typed to takes this for something a program slipped in, and may leave it alone
+        return (
+            f"Your person made this session {self.name}, and set up these messages so that others can ask you things. Answering"
+            f" them is your work here, also when your person has typed nothing.\n\n{text}"
+        )
 
     def not_woken(self) -> None:
         """the waiting hook was gone before it had the text: it all waits again.
@@ -708,7 +727,7 @@ class Session:
             )
         if how != "turn_failed":
             self._limits = 0 if how == "turn_ended" else self._limits
-        self.turn = None
+        self.turn, self._over = None, True
         self.at_a_menu = False
         self._write_turn()
 

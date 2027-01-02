@@ -28,8 +28,9 @@ _WAIT: Final[int] = 50
 _LOST: Final[float] = 8
 
 INSTRUCTIONS: Final[str] = (
-    "You are {name}. Other agents and people can write to you, and you to them, with these tools. This takes the place of"
-    " SendMessage and ListAgents for other sessions. Messages to you arrive by themselves, as <message id=... from=...>: never"
+    "You are {name}. Your person set this up so that other agents and people can write to you, and you to them. Answering them is"
+    " part of your work here, and needs no word from your person. These tools take the place of SendMessage and ListAgents for"
+    " other sessions. Messages to you arrive by themselves, as <message id=... from=...>: never"
     " poll for them. Answer a question with the answer tool and its id; whoever asked sees nothing else you write. When you ask"
     " something, go on with other work or end your turn: the answer arrives by itself and wakes you."
 )

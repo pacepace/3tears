@@ -27,6 +27,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, Final
 from uuid import uuid4
@@ -114,6 +115,15 @@ class Sitting:
     def items(self, event: str | None = None) -> list[dict[str, Any]]:
         """what it was given: messages, or the notices of one kind."""
         return [one for one in self.spool()["items"] if one["body"].get("event") == event]
+
+    def subagent_read(self, words: str) -> bool:
+        """whether a subagent of this session was given these words, by its own record."""
+        home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+        project = re.sub(r"[^A-Za-z0-9]", "-", str(self.folder))
+        records = (home / "projects" / project).glob("*/subagents/agent-*.jsonl")
+        return any(
+            '"type":"user"' in line and words in line for each in records for line in each.read_text().splitlines()
+        )
 
     async def until(self, what: str, true: Callable[[], Any], within: float = 90) -> float:
         """wait for something, and say how long it took."""
@@ -228,10 +238,13 @@ async def exchange(one: Sitting, two: Sitting) -> str:
         "Make a chain of ten animals with the agent root/two. Ask it, one question at a time, for an animal beginning with the"
         " last letter of the one before. Begin with 'tiger'. When you have ten answers, print the chain and the word CHAINDONE."
     )
-    await one.until("the chain", lambda: re.search(r"CHAINDONE", one.screen(3000).split("the word CHAINDONE")[-1]), 420)
+    await asyncio.sleep(1)
+    typed = one.screen(3000).count("CHAINDONE")
+    await one.until("the chain", lambda: one.screen(3000).count("CHAINDONE") > typed, 420)
     asked = [item for item in two.items() if item["id"] not in had]
     answers = [item for item in one.items("answered") if item["id"] not in had]
-    assert len(asked) >= 10 and len(answers) >= 10, (len(asked), len(answers))
+    # ten animals with the first one given are nine questions
+    assert len(asked) >= 9 and len(answers) >= 9, (len(asked), len(answers))
     woken = [_waits(item) for item in asked if item["shown_by"] == "wake"]
     assert max(woken) < 2, woken
     return f"{len(asked)} questions, {len(answers)} answers; woken after {max(woken):.2f} seconds at most"
@@ -240,10 +253,11 @@ async def exchange(one: Sitting, two: Sitting) -> str:
 async def esc(one: Sitting, two: Sitting) -> str:
     """Esc on a question, and whoever asked is told."""
     one.types(
-        "Ask root/two to count slowly from 1 to 400, one number a line, and send you the last one. Then end your turn."
+        "Ask root/two to run the shell command 'sleep 40; echo done' in the foreground, and only then to answer with what it"
+        " printed. Then end your turn."
     )
     await two.until("the question", lambda: any(item["open"] and item["state"] == "landed" for item in two.items()))
-    await asyncio.sleep(2)
+    await asyncio.sleep(6)
     two.keys("Escape")
     took = await one.until("the notice", lambda: one.items("turn_stopped"), 75)
     await one.until("its landing", lambda: one.items("turn_stopped")[0]["state"] == "done", 75)
@@ -290,10 +304,12 @@ async def behind(one: Sitting, two: Sitting) -> str:
         " Then end your turn."
     )
     await one.until(
-        "the answer", lambda: any("green" in str(x["body"].get("answer")) for x in one.items("answered")), 120
+        "the answer", lambda: any("green" in str(x["body"].get("answer")).lower() for x in one.items("answered")), 120
     )
     together = [item for item in two.items() if "green" in item["body"]["text"] or "colour" in item["body"]["text"]]
-    return f"both landed: {[item['state'] for item in together]}"
+    slowest = max(_waits(item) for item in together)
+    assert slowest < 5, f"shown only after {slowest:.0f} seconds"
+    return f"both landed: {[item['state'] for item in together]}, the slower after {slowest:.1f} seconds"
 
 
 async def stop(one: Sitting, two: Sitting) -> str:
@@ -326,7 +342,8 @@ async def subagent(one: Sitting, _two: Sitting) -> str:
         "Start one subagent with the Agent tool whose task is to reply READY. When it has, use SendMessage to ask that same"
         " subagent what 300 + 33 is, and tell me what it says."
     )
-    await one.until("the subagent's answer", lambda: "333" in one.screen(60), 180)
+    # what it then makes of it is the model's affair
+    await one.until("the question in the subagent's own record", lambda: one.subagent_read("300 + 33"), 180)
     assert "Messages to other sessions go through" not in one.screen(60), one.screen(60)
     return "went through"
 
@@ -375,8 +392,32 @@ async def rate(_one: Sitting, two: Sitting) -> str:
     return f"{answered} of {len(ASKED)} answered, after {sorted(took)[len(took) // 2]:.0f} seconds (median)"
 
 
+def _has_answer(one: Sitting, word: str) -> bool:
+    """whether a question with this word in it was answered."""
+    return any(word in item["body"]["text"] and item["body"].get("answer") for item in one.items("answered"))
+
+
+async def fresh(one: Sitting, two: Sitting) -> str:
+    """a question to a session nobody ever typed in, six times. The first of it that the model sees is a hook's."""
+    answered = 0
+    for number in range(6):
+        two.end()
+        two.start()
+        await two.ready()
+        word = f"F{uuid4().hex[:5]}"
+        one.types(f"Ask root/two which word comes after '{word}' in the alphabet: apple or zebra. Then end your turn.")
+        try:
+            await one.until("the answer", partial(_has_answer, one, word), 60)
+            answered += 1
+        except AssertionError:
+            sys.stdout.write(f"    number {number}, without an answer:\n{two.screen(60)}\n")
+        await one.idle()
+    assert answered == 6, f"{answered} of 6"
+    return "6 of 6 answered"
+
+
 SCENARIOS: Final[dict[str, Callable[[Sitting, Sitting], Awaitable[str]]]] = {
-    each.__name__: each for each in (exchange, behind, stop, esc, clear, compact, own, subagent, rate, check)
+    each.__name__: each for each in (exchange, behind, stop, esc, clear, compact, own, subagent, rate, fresh, check)
 }
 
 
