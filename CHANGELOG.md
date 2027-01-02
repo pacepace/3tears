@@ -6,6 +6,32 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### messaging, agent-acl: a directory of people, agents and their inboxes, and who may contact whom
+
+**New package, `3tears-messaging`.** `MessageDirectory` adds people and agents, makes and renames inboxes, decides who works
+each one, and lets others in and out. Every right is an `agent-acl` grant on a namespace of type `message`. A command refuses
+whoever is not in charge, gives no more than its caller holds, and leaves all its rows or none.
+
+**New in `agent-acl`:**
+
+- `resolve_held_beneath` answers what a person holds on a namespace and everything beneath it, what is made there later
+  included. It is the check for a `SUBTREE` grant, which had none.
+- `RoleAssignmentCollection.grant_within` and `revoke_within` give and take back a grant in a `CallerTransaction`, on one
+  namespace or on everything beneath it, and record who gave it.
+- `RoleAssignmentCollection.list_granted_by` lists the live grants one person made.
+- `ensure_platform_role` ensures a built-in role of an application's own.
+
+**Fixed:** two processes ensuring `PlatformBuiltinToolUser` at once both get its id. One of them used to fail with a
+`UniqueViolationError`.
+
+**Consumers:**
+
+- Run the `agent_acl` migrations: v013 adds one index to `role_assignments` and rewrites nothing.
+- A deployment whose own migrations create the access tables adds that index itself, `role_assignments_live_by_granter`, as
+  `RoleAssignmentCollection.schema` declares it, before pods of this version start.
+- `ensure_group_role_assignment` still writes no `granted_by`. To record who gave a grant, use `grant_within`.
+- Nothing has to take `3tears-messaging`.
+
 ### conversations: several agents can work one inbox, and each message is taken by one of them
 
 **New.** An app names some `right:` addresses as inboxes and says who works them, by passing an `Inboxes` of its own to

@@ -36,6 +36,7 @@ version history:
   stays the owner's name, the evaluator's in-process ownership key (3tears v0.95.0).
 - v012 widens ``role_assignments.scope_type`` to admit ``subtree`` and ``group_members.member_type`` to admit ``group``,
   the two shapes the evaluator resolves and v001's checks refused, and refuses a malformed subtree root (3tears v0.97.0).
+- v013 creates ``role_assignments_live_by_granter``, the live grants one person made.
 
 A deployment whose group names are labels, not identifiers (it tells a group apart by ``group_id``, and two groups of
 one scope may share a name), registers with ``group_names_unique=False``: v001 leaves out the two group-name unique
@@ -75,6 +76,7 @@ from threetears.agent.acl.migrations.v011_owner_namespace_by_id import owner_nam
 from threetears.agent.acl.migrations.v012_tables_admit_subtree_grants_and_nested_groups import (
     tables_admit_subtree_grants_and_nested_groups,
 )
+from threetears.agent.acl.migrations.v013_grants_by_who_made_them import grants_by_who_made_them
 from threetears.core.data.migrations import MigrationFunc, MigrationRunner, MigrationScope, PackageMigrations
 from threetears.core.data.store import DataStore
 from threetears.observe import get_logger
@@ -206,6 +208,7 @@ def register(runner: MigrationRunner, *, group_names_unique: bool = True) -> Pac
     pkg.version(10)(live_pages_read_live_indexes)
     pkg.version(11)(owner_namespace_by_id)
     pkg.version(12)(tables_admit_subtree_grants_and_nested_groups)
+    pkg.version(13)(grants_by_who_made_them)
     # the five access tables are switched on: each carries the write-mark trigger from this run
     pkg.mark_write_generation(
         GroupCollection.schema,

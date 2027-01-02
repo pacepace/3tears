@@ -394,6 +394,7 @@ def _role_assignments_table(metadata: MetaData) -> Table:
         Index("role_assignments_page_by_scope_type", text("scope_type ASC"), "assignment_id"),
         Index("role_assignments_page_by_role_scope_type", "role_id", "scope_type", "assignment_id"),
         Index("role_assignments_live_by_id", text("assignment_id ASC"), postgresql_where=text("NOT gone")),
+        Index("role_assignments_live_by_granter", "granted_by", "assignment_id", postgresql_where=text("NOT gone")),
         # the same table a process caches: a consumer's one metadata serves its L1 too
         info={L1_EVICTION_INFO: RoleAssignmentCollection.schema.l1_eviction},
     )

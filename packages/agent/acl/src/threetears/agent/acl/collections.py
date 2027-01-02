@@ -1638,6 +1638,11 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
             # the grant a lost ensure race left, read in either partition (the natural-key index spans both)
             "grant_winner",
             "delete_by_group_and_scope",
+            # a grant made or revoked in a caller's transaction, and one person's grants: read by the grant's natural key
+            # or by who made it, in either partition
+            "grant_within",
+            "revoke_within",
+            "list_granted_by",
             "delete_from_store",
             "save_entity",
             "create",
@@ -1737,6 +1742,15 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
                 asc="assignment_id",
                 purpose="packages/agent/acl/src/threetears/agent/acl/collections.py::_customer_backfill_plan",
                 plan_test="packages/agent/acl/tests/integration/test_index_plans.py::test_role_assignments_live_page",
+            ),
+            # agent_acl v013: the live grants one person made
+            Index(
+                "role_assignments_live_by_granter",
+                "granted_by",
+                "assignment_id",
+                where="NOT gone",
+                purpose="packages/agent/acl/src/threetears/agent/acl/collections.py::RoleAssignmentCollection.list_granted_by",
+                plan_test="packages/agent/acl/tests/integration/test_index_plans.py::test_role_assignments_by_granter",
             ),
             Index(
                 "uq_role_assignments_namespace_grant",
@@ -2149,7 +2163,8 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         - ``"all"`` — ``scope_id`` must be ``None``
         - ``"type_customer"`` and ``"subtree"`` — not supported via this
           method (raises ``ValueError``); no unique index holds their
-          natural key, so they are written with ``create`` and
+          natural key. a subtree grant is written with
+          :meth:`grant_within`, a type_customer one with ``create`` and
           ``save_entity``
 
         the ``managed_by`` argument stamps provenance onto freshly-
@@ -2181,7 +2196,7 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         """
         if scope_type not in ("namespace", "all"):
             raise ValueError(
-                f"unsupported scope_type for idempotent ensure: {scope_type}; use save_entity for type_customer and subtree scope",
+                f"unsupported scope_type for idempotent ensure: {scope_type}; use grant_within for subtree scope and save_entity for type_customer",
             )
         if scope_type == "namespace" and scope_id is None:
             raise ValueError(
@@ -2379,6 +2394,9 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         managed_by: str,
         customer_id: UUID | None,
         granted: datetime,
+        *,
+        granted_by: UUID | None = None,
+        conn: Any = None,
     ) -> tuple[UUID, str] | None:
         """the grant a revoke marked gone that absorbed this insert, made live again in place: its row keeps the
         grant's natural key (``ROW_STAMPED``: a revoke marks the row gone, never deletes it), so the deploying
@@ -2400,16 +2418,23 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         :ptype customer_id: UUID | None
         :param granted: the new grant's moment
         :ptype granted: datetime
+        :param granted_by: who makes the new grant, ``None`` for no one person: never whoever made the revoked one
+        :ptype granted_by: UUID | None
+        :param conn: the caller's transaction's connection the revive joins, or ``None`` for the pool
+        :ptype conn: Any
         :return: the revived row's ``assignment_id`` and ``row_scope``; None when no gone row holds the grant
         :rtype: tuple[UUID, str] | None
         """
         # the revived row, named once the statement says which it is, evicted and announced with its group
-        async with self.bypassing_write() as write:
+        async with self.bypassing_write(conn=conn) as write:
             row = (
                 await update_keyed(
-                    self.required_l3_pool,
+                    self.required_l3_pool if conn is None else conn,
                     "role_assignments",
-                    values=self.stamped_values({"gone": False, "date_granted": granted, "customer_id": customer_id}),
+                    values=self.stamped_values(
+                        {"gone": False, "date_granted": granted, "customer_id": customer_id, "granted_by": granted_by},
+                        conn=conn,
+                    ),
                     by={
                         "row_scope": k.AnyOf(("platform", "customer"), cast=None),
                         "group_id": group_id,
@@ -2465,6 +2490,198 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
             order=_GRANT_WINNER_ORDER,
         )
         return winners[0] if winners else None
+
+    @staticmethod
+    async def _grants_there(
+        conn: Any, group_id: UUID, namespace: AclNamespace, beneath: bool
+    ) -> list[tuple[str, UUID, UUID, str]]:
+        """a group's live grants that name ``namespace``, every role's, by idx_role_assignments_group_scope (group_id,
+        scope_type).
+
+        :param conn: what to read on, the caller's transaction
+        :ptype conn: Any
+        :param group_id: the group
+        :ptype group_id: UUID
+        :param namespace: the namespace
+        :ptype namespace: AclNamespace
+        :param beneath: the grants on everything beneath it, rather than those on it alone
+        :ptype beneath: bool
+        :return: each one's row scope, id, role and provenance
+        :rtype: list[tuple[str, UUID, UUID, str]]
+        :raises ValueError: when what is beneath a namespace with no name is asked about
+        """
+        if beneath:
+            if not namespace.name:
+                raise ValueError(f"namespace {namespace.id} has no name, so nothing is beneath it to grant on")
+            rows = await k.read_by(
+                conn,
+                "role_assignments",
+                by={
+                    "row_scope": k.AnyOf(("platform", "customer"), cast=None),
+                    "group_id": group_id,
+                    "scope_type": ScopeType.SUBTREE.value,
+                    "scope_namespace_name": namespace.name,
+                },
+                columns=("row_scope", "assignment_id", "role_id", "managed_by"),
+            )
+        else:
+            rows = await k.read_by(
+                conn,
+                "role_assignments",
+                by={
+                    "row_scope": k.AnyOf(("platform", "customer"), cast=None),
+                    "group_id": group_id,
+                    "scope_type": ScopeType.NAMESPACE.value,
+                    "scope_namespace_id": namespace.id,
+                },
+                columns=("row_scope", "assignment_id", "role_id", "managed_by"),
+            )
+        return [
+            (row["row_scope"], UUID(f"{row['assignment_id']}"), UUID(f"{row['role_id']}"), row["managed_by"])
+            for row in rows
+        ]
+
+    async def grant_within(
+        self,
+        conn: Any,
+        *,
+        group_id: UUID,
+        role_id: UUID,
+        namespace: AclNamespace,
+        beneath: bool = False,
+        granted_by: UUID | None = None,
+        managed_by: str = "manual",
+    ) -> tuple[UUID, bool]:
+        """give a group a role on a namespace, or on it and everything beneath it, in the caller's transaction.
+
+        the grant is there or not with the rest of the caller's work, and every cache of it settles when the transaction
+        ends. a grant already live is left as it is. one revoked before is made again, by whoever makes it now.
+
+        this writes; it does not decide whether the caller may. a caller acting for a person checks first
+        (:func:`~threetears.agent.acl.delegation.resolve_held_beneath` for a grant beneath,
+        :func:`~threetears.agent.acl.delegation.held_actions_on` for one namespace, then
+        :func:`~threetears.agent.acl.delegation.enforce_within_held_permissions`).
+
+        no unique index holds a subtree grant's natural key, so two callers that take turns on nothing can write it
+        twice. the evaluator reads the two as one, and :meth:`revoke_within` removes both.
+
+        :param conn: a connection whose transaction a ``CallerTransaction`` opened
+        :ptype conn: Any
+        :param group_id: the group that gets it
+        :ptype group_id: UUID
+        :param role_id: the role
+        :ptype role_id: UUID
+        :param namespace: the namespace; its name is the subtree's root when ``beneath``
+        :ptype namespace: AclNamespace
+        :param beneath: cover everything beneath the namespace too, what is made there later included
+        :ptype beneath: bool
+        :param granted_by: the person who grants it; ``None`` for one a service writes of its own accord
+        :ptype granted_by: UUID | None
+        :param managed_by: the grant's provenance
+        :ptype managed_by: str
+        :return: the grant's id, and whether this call made it
+        :rtype: tuple[UUID, bool]
+        :raises ValueError: when no ``CallerTransaction`` opened ``conn``'s transaction, or the namespace has no name
+            to be beneath
+        :raises asyncpg.UniqueViolationError: when another transaction made the same grant on one namespace meanwhile
+        """
+        live = [
+            grant_id
+            for _, grant_id, role, provenance in await self._grants_there(conn, group_id, namespace, beneath)
+            if role == role_id and provenance == managed_by
+        ]
+        if live:
+            return min(live), False
+        now = datetime.now(UTC)
+        if not beneath:
+            # a revoke marks its row gone, and the row keeps the grant's natural key: it is this grant made again
+            revived = await self._revive_gone_grant(
+                group_id,
+                role_id,
+                ScopeType.NAMESPACE.value,
+                namespace.id,
+                managed_by,
+                namespace.customer_id,
+                now,
+                granted_by=granted_by,
+                conn=conn,
+            )
+            if revived is not None:
+                return revived[0], True
+        grant = self.create(
+            {
+                "assignment_id": uuid7(),
+                "group_id": group_id,
+                "role_id": role_id,
+                "managed_by": managed_by,
+                "granted_by": granted_by,
+                "date_granted": now,
+                **(
+                    {"scope_type": ScopeType.SUBTREE.value, "scope_namespace_name": namespace.name}
+                    if beneath
+                    else {
+                        "scope_type": ScopeType.NAMESPACE.value,
+                        "scope_namespace_id": namespace.id,
+                        "customer_id": namespace.customer_id,
+                    }
+                ),
+            }
+        )
+        await self.save_entity(grant, conn=conn)
+        return UUID(f"{grant.to_dict()['assignment_id']}"), True
+
+    async def revoke_within(
+        self, conn: Any, *, group_id: UUID, namespace: AclNamespace, beneath: bool = False, role_id: UUID | None = None
+    ) -> int:
+        """take back what :meth:`grant_within` gave, in the caller's transaction, whoever gave it.
+
+        :param conn: a connection whose transaction a ``CallerTransaction`` opened
+        :ptype conn: Any
+        :param group_id: the group
+        :ptype group_id: UUID
+        :param namespace: the namespace the grant names
+        :ptype namespace: AclNamespace
+        :param beneath: whether the grant covers everything beneath it; one that does is never touched by a call
+            that says it does not, nor the other way round
+        :ptype beneath: bool
+        :param role_id: the role; every role the group has there when ``None``
+        :ptype role_id: UUID | None
+        :return: how many grants were taken back
+        :rtype: int
+        :raises ValueError: when no ``CallerTransaction`` opened ``conn``'s transaction, or the namespace has no name
+            to be beneath
+        """
+        found = [
+            (row_scope, grant_id)
+            for row_scope, grant_id, role, _ in await self._grants_there(conn, group_id, namespace, beneath)
+            if role_id is None or role == role_id
+        ]
+        for key in found:
+            await self.delete(key, conn=conn)
+        return len(found)
+
+    async def list_granted_by(self, user_id: UUID) -> list[RoleAssignmentEntity]:
+        """every live grant one person made, through ``role_assignments_live_by_granter``: what they leave behind when
+        they go, for someone to keep or take back.
+
+        :param user_id: the person
+        :ptype user_id: UUID
+        :return: the grants, promoted into L1/L2, in no promised order
+        :rtype: list[RoleAssignmentEntity]
+        """
+        read_ticket = self.scan_ticket()  # before the first await
+        result: list[RoleAssignmentEntity] = []
+        if self.l3_pool is not None:
+            rows = await keyset_rows(
+                self.l3_pool,
+                "role_assignments",
+                columns=_every_column("role_assignments"),
+                by={"granted_by": user_id},
+                order=(Sort("assignment_id", "uuid"),),
+                page=RAIL_PAGE,
+            )
+            result = self._promoted(rows, read_ticket)
+        return result
 
     async def _announce_rows(self, keys: Sequence[tuple[str, UUID]], group_id: UUID) -> None:
         """evict rows a statement of this class wrote by SQL, in one advance, naming their group.

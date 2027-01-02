@@ -38,6 +38,7 @@ from threetears.agent.acl import (
     escalating_permissions,
     evaluate_with_trail,
     held_actions_on,
+    resolve_held_beneath,
     resolve_held_permissions,
 )
 
@@ -599,3 +600,142 @@ def test_enforcement_passes_silently_when_within_the_ceiling() -> None:
         namespace_count=3,
     )
     enforce_within_held_permissions({"workspace": ["read"]}, held)
+
+
+# ---------------------------------------------------------------------------
+# a grant on a node and everything beneath it
+# ---------------------------------------------------------------------------
+
+
+def _node(customer_id: UUID, name: str | None = "boxes.a") -> Namespace:
+    """a named ``box`` namespace, the root of a prospective subtree grant.
+
+    :param customer_id: owning customer UUID
+    :ptype customer_id: UUID
+    :param name: the stored name
+    :ptype name: str | None
+    :return: namespace value
+    :rtype: Namespace
+    """
+    return Namespace(id=uuid4(), customer_id=customer_id, namespace_type="box", owner_agent_id=None, name=name)
+
+
+def _scoped(
+    store: FakeStore,
+    member_type: MemberType,
+    member_id: UUID,
+    actions: frozenset[str],
+    **scope: object,
+) -> None:
+    """one grant to one member, at any scope, through a platform group and role.
+
+    :param store: fake loader store to populate
+    :ptype store: FakeStore
+    :param member_type: the member's kind
+    :ptype member_type: MemberType
+    :param member_id: the member
+    :ptype member_id: UUID
+    :param actions: what the role allows on ``box``
+    :ptype actions: frozenset[str]
+    :param scope: the assignment's scope fields
+    :ptype scope: object
+    :return: nothing
+    :rtype: None
+    """
+    group = store.add_group(Group(id=uuid4(), name=f"g-{uuid4().hex[:8]}", customer_id=None))
+    role = store.add_role(
+        Role(id=uuid4(), name=f"r-{uuid4().hex[:8]}", permissions={"box": actions}, is_built_in=True, customer_id=None)
+    )
+    fields: dict[str, object] = {"scope_namespace_id": None, "scope_namespace_type": None, "scope_customer_id": None}
+    store.add_assignment(RoleAssignment(id=uuid4(), role_id=role.id, group_id=group.id, **{**fields, **scope}))  # type: ignore[arg-type]
+    store.add_membership(
+        GroupMembership(group_id=group.id, member_type=member_type, member_id=member_id, customer_id=None)
+    )
+
+
+@pytest.mark.parametrize(
+    ("scope", "held"),
+    [
+        ({"scope_type": ScopeType.SUBTREE, "scope_namespace_name": "boxes.a"}, True),
+        ({"scope_type": ScopeType.SUBTREE, "scope_namespace_name": "boxes"}, True),
+        ({"scope_type": ScopeType.SUBTREE, "scope_namespace_name": "boxes.a.one"}, False),
+        ({"scope_type": ScopeType.SUBTREE, "scope_namespace_name": "boxes.ab"}, False),
+        ({"scope_type": ScopeType.ALL}, True),
+    ],
+)
+async def test_only_a_grant_reaching_everything_beneath_is_held_beneath(scope: dict[str, object], held: bool) -> None:
+    """a subtree grant at the node or above it counts, and one below or beside it does not."""
+    store, admin, node = FakeStore(), uuid4(), _node(uuid4())
+    _scoped(store, MemberType.USER, admin, frozenset({"box.open"}), **scope)
+    answer = await resolve_held_beneath(
+        node=node, resource_types=["box"], user_id=admin, agent_id=None, cache=make_cache(store)
+    )
+    assert answer.actions_by_resource_type == {"box": frozenset({"box.open"} if held else ())}
+
+
+async def test_a_grant_on_every_namespace_of_a_type_is_held_beneath_for_that_type_only() -> None:
+    """a type grant reaches what is made later, in its own type and customer."""
+    store, admin, customer = FakeStore(), uuid4(), uuid4()
+    _scoped(
+        store,
+        MemberType.USER,
+        admin,
+        frozenset({"box.open"}),
+        scope_type=ScopeType.TYPE_CUSTOMER,
+        scope_namespace_type="box",
+        scope_customer_id=customer,
+    )
+    cache = make_cache(store)
+    here = await resolve_held_beneath(
+        node=_node(customer), resource_types=["box", "crate"], user_id=admin, agent_id=None, cache=cache
+    )
+    there = await resolve_held_beneath(
+        node=_node(uuid4()), resource_types=["box"], user_id=admin, agent_id=None, cache=cache
+    )
+    assert here.actions_by_resource_type == {"box": frozenset({"box.open"}), "crate": frozenset()}
+    assert there.actions_by_resource_type == {"box": frozenset()}
+
+
+async def test_a_grant_on_the_node_s_own_row_is_not_held_beneath() -> None:
+    """holding the node alone says nothing of what is beneath it, and the refusal still cites it."""
+    store, admin, node = FakeStore(), uuid4(), _node(uuid4())
+    _scoped(
+        store,
+        MemberType.USER,
+        admin,
+        frozenset({"box.open"}),
+        scope_type=ScopeType.NAMESPACE,
+        scope_namespace_id=node.id,
+    )
+    held = await resolve_held_beneath(
+        node=node, resource_types=["box"], user_id=admin, agent_id=None, cache=make_cache(store)
+    )
+    with pytest.raises(PermissionEscalation) as refused:
+        enforce_within_held_permissions({"box": ["box.open"]}, held)
+    assert len(refused.value.trails) == 1
+
+
+async def test_an_agent_caps_what_is_held_beneath() -> None:
+    """with an agent on the call both sides must hold the action beneath the node."""
+    store, admin, agent, node = FakeStore(), uuid4(), uuid4(), _node(uuid4())
+    beneath = {"scope_type": ScopeType.SUBTREE, "scope_namespace_name": "boxes.a"}
+    _scoped(store, MemberType.USER, admin, frozenset({"box.open", "box.close"}), **beneath)
+    _scoped(store, MemberType.AGENT, agent, frozenset({"box.open"}), **beneath)
+    held = await resolve_held_beneath(
+        node=node, resource_types=["box"], user_id=admin, agent_id=agent, cache=make_cache(store)
+    )
+    assert held.actions_by_resource_type == {"box": frozenset({"box.open"})}
+
+
+async def test_a_node_with_no_name_and_the_wildcard_bucket_hold_nothing_beneath() -> None:
+    """nothing is beneath an unnamed node, and the answer never carries the wildcard."""
+    store, admin = FakeStore(), uuid4()
+    _scoped(store, MemberType.USER, admin, frozenset({"box.open"}), scope_type=ScopeType.ALL)
+    held = await resolve_held_beneath(
+        node=_node(uuid4(), name=None),
+        resource_types=["box", WILDCARD_RESOURCE_TYPE],
+        user_id=admin,
+        agent_id=None,
+        cache=make_cache(store),
+    )
+    assert held.actions_by_resource_type == {"box": frozenset()}

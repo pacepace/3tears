@@ -65,6 +65,19 @@ its `timeout`, and across an account change. Chunk 06 tries both first. So the c
   look takes everything that waits, and a slow agent's messages never go back. `inbox_unread` is a setting.
 - **An answer and the reading of its message are one write**, and a message handed to the same agent again keeps its number: the
   receiver drops the repeat, so a new number would leave the agent unable to read or answer what it has. Decided in chunk 01.
+- **A person lets somebody in by naming a space or an inbox.** A space is its person and all their agents, two groups, because both
+  sides must hold a right. An inbox is whoever works it. Approving and managing go to a space's people only. Decided in chunk 02.
+- **Commands of one customer take turns.** Each reads one row of the customer's, checks, and saves it over the version it read as its
+  transaction's first write. If another got in between, it starts again, checks included. Decided in chunk 02: without it somebody
+  could be let in by a manager whose own right was just taken away. A write to the access tables outside these commands takes no part.
+- **Adding somebody new to an inbox is refused when its workers can do more than send to an inbox the caller is not in charge of.**
+  A person adding their own agent where they already work is not somebody new: the agent is capped by them. A system agent is, since it
+  is checked alone. Nor does the rule hold up adding an agent to a person's own agents. Decided in chunk 02.
+- **Whoever removes a person says of each grant they made whether it stays.** One not named is a refusal, so none is missed. A removed
+  person cannot add themselves again. Decided in chunk 02.
+- **Nobody is put in charge of a removed person's space.** Managers they had let in stay. Whether administrators take it over is the
+  owner's to decide, as it would let them read that person's messages.
+- **A second administrator is made by letting a person's space in to `system` as Manager.** No command of its own. Decided in chunk 02.
 - **Messages are kept 90 days after they settle**, then the words go and the record stays. The period is a setting.
 - **Small installs wait.** The request tables do not run on SQLite as written, and key proof needs NATS. Not part of this step.
 

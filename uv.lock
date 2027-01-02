@@ -34,6 +34,7 @@ exclude-newer-span = "P14D"
 3tears-interfaces = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-langgraph = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-mcp = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-messaging = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-models = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-nats = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-numbers = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
@@ -73,6 +74,7 @@ members = [
     "3tears-interfaces",
     "3tears-langgraph",
     "3tears-mcp",
+    "3tears-messaging",
     "3tears-models",
     "3tears-nats",
     "3tears-numbers",
@@ -1024,6 +1026,25 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.30" },
 ]
 provides-extras = ["grants"]
+
+[[package]]
+name = "3tears-messaging"
+version = "0.102.0"
+source = { editable = "packages/messaging" }
+dependencies = [
+    { name = "3tears" },
+    { name = "3tears-agent-acl" },
+    { name = "3tears-observe" },
+    { name = "asyncpg" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "3tears", editable = "packages/core" },
+    { name = "3tears-agent-acl", editable = "packages/agent/acl" },
+    { name = "3tears-observe", editable = "packages/observe" },
+    { name = "asyncpg" },
+]
 
 [[package]]
 name = "3tears-models"

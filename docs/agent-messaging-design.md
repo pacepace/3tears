@@ -267,6 +267,8 @@ always sets that to no, and ignores what the asker sent.
 - **Granting a group access grants it to whoever joins it later.** The page says so where the grant is made.
 - **Nobody grants on a whole space but its managers.** `agent-acl` leaves that rule to the service.
 - **A new person's space, groups and first grants are written by the service**, not by the person, who holds nothing yet.
+- **There is always an administrator.** Nobody can remove themselves as one, or take back the grant that makes them one.
+  Another administrator does it.
 - **A grant outlives the person who made it.** Removing a person lists what they granted, to keep or remove.
 - **Each change is one command and one transaction**: make an inbox, add a worker, let someone in, take them out.
 

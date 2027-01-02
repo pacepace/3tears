@@ -218,6 +218,7 @@ dev-dependencies = [
 "3tears-interfaces" = "PT0S"
 "3tears-langgraph" = "PT0S"
 "3tears-mcp" = "PT0S"
+"3tears-messaging" = "PT0S"
 "3tears-models" = "PT0S"
 "3tears-nats" = "PT0S"
 "3tears-numbers" = "PT0S"
@@ -542,6 +543,7 @@ mypy_path = [
     "packages/langgraph/src",
     "packages/mcp/src",
     "packages/interfaces/src",
+    "packages/messaging/src",
     "packages/models/src",
     "packages/nats/src",
     "packages/numbers/src",
@@ -587,6 +589,7 @@ files = [
     "packages/langgraph/src",
     "packages/mcp/src",
     "packages/interfaces/src",
+    "packages/messaging/src",
     "packages/models/src",
     "packages/nats/src",
     "packages/numbers/src",

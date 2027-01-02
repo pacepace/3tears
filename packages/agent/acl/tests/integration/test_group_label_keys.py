@@ -53,7 +53,7 @@ async def label_pool(db_container: str) -> AsyncIterator[asyncpg.Pool]:
     try:
         await conn.execute(f'CREATE SCHEMA "{schema}"')
         await conn.execute(f'SET search_path TO "{schema}"')
-        assert await runner.apply_for_platform_schema(_Store(conn)) == 16
+        assert await runner.apply_for_platform_schema(_Store(conn)) == 17
     finally:
         await conn.close()
     pool: asyncpg.Pool = await asyncpg.create_pool(

@@ -4,7 +4,7 @@
 # A new line only when the code needs the violation and its fix is not feasible now; its fix names what removes it.
 # The easy way out is never a reason. A site that is not a violation goes in _epoch_waivers.txt, not here.
 # Grammar and rules: threetears.enforcement.epoch_discipline; gate: test_epoch_discipline.py.
-packages/agent/acl/src/threetears/agent/acl/builtin_roles.py :: ensure_platform_builtin_tool_user_role :: INSERT roles :: 1 :: wrap the statement in collection.bypassing_write() naming its keys, or call announce_change(table, rows)
+packages/agent/acl/src/threetears/agent/acl/builtin_roles.py :: ensure_platform_role :: INSERT roles :: 1 :: wrap the statement in collection.bypassing_write() naming its keys, or call announce_change(table, rows)
 packages/agent/acl/src/threetears/agent/acl/collections.py :: ImpersonationGateCollection.disable :: UPDATE impersonation_gates :: 1 :: wrap the statement in collection.bypassing_write() naming its keys, or call announce_change(table, rows)
 packages/agent/acl/src/threetears/agent/acl/collections.py :: ImpersonationGateCollection.grant_enable :: INSERT impersonation_gates :: 1 :: wrap the statement in collection.bypassing_write() naming its keys, or call announce_change(table, rows)
 packages/agent/acl/src/threetears/agent/acl/collections.py :: ImpersonationGateCollection.request_enable :: INSERT impersonation_gates :: 1 :: wrap the statement in collection.bypassing_write() naming its keys, or call announce_change(table, rows)

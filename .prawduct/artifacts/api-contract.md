@@ -173,6 +173,7 @@ Tier meanings here: `stable` means no breaking change inside one minor line, and
 - `threetears.interfaces` — stable
 - `threetears.tool_schema` — stable
 - `threetears.conversations` — stable
+- `threetears.messaging` — new, unreleased; its service and connector are still being built
 - `threetears.datasources` — stable
 - `threetears.object_store` — stable
 - `threetears.backup` — stable

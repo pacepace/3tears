@@ -73,6 +73,13 @@ catalog gate as well. platform-owned roles keep it — the shipped
 resolving held permissions for a platform admin simply supplies the
 bucket.
 
+**a grant on a node and everything beneath it** (:attr:`ScopeType.SUBTREE`)
+is checked by :func:`resolve_held_beneath`, and not by enumerating what is
+beneath the node today: such a grant reaches namespaces made later too, and
+holding an action on every one that exists now says nothing about those. so
+only a grant of the caller's own that reaches everything beneath the node
+counts.
+
 refusals carry the :class:`~threetears.agent.acl.types.Trail` set the
 evaluator produced, because "you may not grant this" is only actionable
 next to "here is what you do hold, and via which group". that is the
@@ -98,8 +105,11 @@ from threetears.agent.acl.types import (
     WILDCARD_RESOURCE_TYPE,
     EvaluationContext,
     Namespace,
+    RoleAssignment,
+    ScopeType,
     Trail,
 )
+from threetears.core.namespaces import namespace_contains
 from threetears.observe import get_logger, traced
 
 __all__ = [
@@ -109,6 +119,7 @@ __all__ = [
     "enforce_within_held_permissions",
     "escalating_permissions",
     "held_actions_on",
+    "resolve_held_beneath",
     "resolve_held_permissions",
 ]
 
@@ -375,6 +386,81 @@ async def resolve_held_permissions(
         actions_by_resource_type=actions_by_resource_type,
         trails=tuple(trails),
         namespace_count=namespace_count,
+    )
+
+
+def _reaches_beneath(assignment: RoleAssignment, node: str, resource_type: str) -> bool:
+    """whether an assignment covers every ``resource_type`` namespace beneath ``node``, those not made yet included.
+
+    :param assignment: a grant that covers the node itself
+    :ptype assignment: RoleAssignment
+    :param node: the node's name
+    :ptype node: str
+    :param resource_type: the namespace type asked about
+    :ptype resource_type: str
+    :return: whether it does
+    :rtype: bool
+    """
+    result = False
+    if assignment.scope_type == ScopeType.ALL:
+        result = True
+    elif assignment.scope_type == ScopeType.SUBTREE:
+        root = assignment.scope_namespace_name
+        result = root is not None and namespace_contains(root, node)
+    elif assignment.scope_type == ScopeType.TYPE_CUSTOMER:
+        result = assignment.scope_namespace_type == resource_type
+    return result
+
+
+@traced
+async def resolve_held_beneath(
+    *,
+    node: Namespace,
+    resource_types: Iterable[str],
+    user_id: UUID,
+    agent_id: UUID | None,
+    cache: AclCache,
+) -> HeldPermissions:
+    """resolve what a caller holds on ``node`` and everything beneath it: the ceiling for a subtree grant.
+
+    the caller's grants are the evaluator's own (:func:`~threetears.agent.acl.evaluator.evaluate_with_trail` on the
+    node), and of those only the ones reaching everything beneath the node count: a subtree grant at the node or above
+    it, every namespace of a type in the customer, or everything. a grant on the node's own row alone is not one, nor is
+    a grant on each namespace that happens to be there now: the grant being written also reaches what is made later.
+
+    the result never carries a :data:`~threetears.agent.acl.types.WILDCARD_RESOURCE_TYPE` key, as
+    :func:`resolve_held_permissions`'s does not.
+
+    :param node: the namespace at the root of the prospective grant; one with no name holds nothing
+    :ptype node: Namespace
+    :param resource_types: bucket keys to resolve; typically the keys of the role's permissions
+    :ptype resource_types: Iterable[str]
+    :param user_id: the acting admin's user UUID
+    :ptype user_id: UUID
+    :param agent_id: acting agent UUID, or ``None``; capped against the user side as usual
+    :ptype agent_id: UUID | None
+    :param cache: shared :class:`AclCache`
+    :ptype cache: AclCache
+    :return: the caller's ceiling, with the trails behind it
+    :rtype: HeldPermissions
+    """
+    ctx = EvaluationContext(namespace=node, action=_HELD_ACTIONS_PROBE, user_id=user_id, agent_id=agent_id)
+    result = await evaluate_with_trail(ctx, cache=cache)
+    name = node.name
+
+    def held(trails: Sequence[Trail], resource_type: str) -> frozenset[str]:
+        reaching = (t.role for t in trails if name and _reaches_beneath(t.assignment, name, resource_type))
+        return frozenset(action for role in reaching for action in role.actions_for(resource_type))
+
+    sides = (result.trails,) if agent_id is None else (result.user_trails, result.agent_trails)
+    return HeldPermissions(
+        actions_by_resource_type={
+            resource_type: frozenset.intersection(*(held(side, resource_type) for side in sides))
+            for resource_type in sorted(set(resource_types))
+            if resource_type != WILDCARD_RESOURCE_TYPE
+        },
+        trails=tuple(trail for side in sides for trail in side),
+        namespace_count=1,
     )
 
 
