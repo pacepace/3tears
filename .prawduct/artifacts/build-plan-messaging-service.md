@@ -104,6 +104,9 @@ its `timeout`, and across an account change. Chunk 07 tries both first. So the c
   are the same agents. Decided in chunk 03.
 - **A sender says what, never who settles it.** `Message` has no field for who may close it or whether agents may approve. Decided in
   chunk 03, in place of ignoring what was sent.
+- **The service's own choices**, decided in chunk 06: a customer is set up by a command and never over HTTP. An agent says that it is one
+  by naming its claim. A person's token tied to a key is refused, as nobody checks a person's proof yet. People have no stream and look
+  at their inboxes. To read an event is to have received it.
 - **Messages are kept 90 days after they settle**, then the words go and the record stays. The period is a setting.
 - **Small installs wait.** The request tables do not run on SQLite as written, and key proof needs NATS. Not part of this step.
 

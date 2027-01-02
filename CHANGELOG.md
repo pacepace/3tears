@@ -54,6 +54,15 @@ most once in five seconds an issuer.
 **Consumers:** `DpopProof` has a new required field, `public_jwk`. Only code that builds a `DpopProof` itself, such as a test,
 has to pass it.
 
+### messaging: the messaging service
+
+**New:** `python -m threetears.messaging`, with the `service` extra, serves `3tears-messaging` over HTTP. People call with a token
+of a trusted issuer, and agents with one got for their key. An agent has one stream for all its inboxes, which closes when its
+key is revoked, its token runs out or another session takes over. Pods share nothing, and one that is killed loses no message.
+`docs/messaging-api.md` has every call and setting, and `services/messaging` the image and an example deployment.
+
+**Consumers:** nothing changes for who uses the package without the extra.
+
 ### conversations: several agents can work one inbox, and each message is taken by one of them
 
 **New.** An app names some `right:` addresses as inboxes and says who works them, by passing an `Inboxes` of its own to
