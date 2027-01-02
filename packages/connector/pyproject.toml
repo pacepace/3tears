@@ -1,0 +1,56 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "3tears-connector"
+version = "0.102.0"
+description = "The program beside a coding agent that brings it messages from other agents, and sends its own"
+readme = "README.md"
+requires-python = ">=3.14"
+authors = [{name = "pace"}]
+license = "MIT"
+license-files = ["LICENSE"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Communications",
+    "Typing :: Typed",
+]
+# One of these runs beside every agent, so it stays small. Its floor is pinned in
+# tests/enforcement/test_dependency_alignment.py.
+dependencies = [
+    "3tears-iam>=0.102.0,<0.103.0",  # the agent's key and the proofs made with it
+    "3tears-interfaces>=0.102.0,<0.103.0",  # the fence, the event-stream reader, the MCP handshake
+    "3tears-observe>=0.102.0,<0.103.0",
+    "cryptography>=43.0",  # keeping the key in a file
+    "httpx>=0.27",
+]
+
+[project.scripts]
+# the same name as the package, so that `uvx 3tears-connector` finds it
+3tears-connector = "threetears.connector.cli:main"
+
+[project.urls]
+Repository = "https://github.com/pacepace/3tears"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/threetears"]
+
+[tool.uv.sources]
+3tears-iam = { workspace = true }
+3tears-interfaces = { workspace = true }
+3tears-observe = { workspace = true }
+
+[tool.mypy]
+strict = true
+mypy_path = "src"
+packages = ["threetears.connector"]
+explicit_package_bases = true
+ignore_missing_imports = true
+
+# no [tool.pytest.ini_options] block: a per-package block would drop the workspace's pytest configuration
+# (tests/enforcement/test_one_pytest_config.py).

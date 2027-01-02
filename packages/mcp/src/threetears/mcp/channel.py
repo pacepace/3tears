@@ -30,13 +30,15 @@ import asyncio
 import json
 import re
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
 import httpx
 
+from threetears.interfaces.event_stream import sse_events
+from threetears.interfaces.mcp_handshake import HANDSHAKE_REVISIONS, MODERN_META_KEY, negotiate
 from threetears.observe import cancel_and_wait, contain, get_logger
 
 __all__ = [
@@ -53,10 +55,6 @@ log = get_logger(__name__)
 _CHANNEL_CAPABILITY: Final = "claude/channel"
 #: the notification Claude Code turns into a <channel> tag
 _NOTIFICATION: Final = "notifications/claude/channel"
-#: the protocol revisions the initialize handshake reaches, newest first (2026-07-28 is not one of them)
-_HANDSHAKE_REVISIONS: Final[tuple[str, ...]] = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-#: the key a 2026-07-28 request envelope carries in its ``_meta``
-_MODERN_META_KEY: Final = "io.modelcontextprotocol/protocolVersion"
 #: JSON-RPC error codes
 _METHOD_NOT_FOUND: Final = -32601
 _UNSUPPORTED_PROTOCOL_VERSION: Final = -32022
@@ -74,18 +72,6 @@ DEFAULT_INSTRUCTIONS: Final = (
     "never by replying here: this channel only carries words in. Notices about requests you asked arrive with "
     'event="answered" or "settled" and the answer as the body.'
 )
-
-
-def negotiate(requested: str | None) -> str:
-    """
-    the revision to answer an initialize with: the client's, when the handshake reaches it, else the newest that does.
-
-    :param requested: the client's ``protocolVersion``
-    :ptype requested: str | None
-    :return: the revision
-    :rtype: str
-    """
-    return requested if requested in _HANDSHAKE_REVISIONS else _HANDSHAKE_REVISIONS[0]
 
 
 def read_key(path: str | Path) -> str:
@@ -146,30 +132,6 @@ def _channel_params(body: Mapping[str, Any]) -> dict[str, Any]:
     return {"content": content, "meta": clean}
 
 
-async def _sse_events(lines: AsyncIterator[str]) -> AsyncIterator[tuple[str, str]]:
-    """
-    server-sent events from a stream's lines: ``(event, data)`` per event, keep-alive comments skipped.
-
-    :param lines: the response's lines
-    :ptype lines: AsyncIterator[str]
-    :return: the events
-    :rtype: AsyncIterator[tuple[str, str]]
-    """
-    event, data = "message", list[str]()
-    async for raw in lines:
-        line = raw.rstrip("\r")
-        if not line:
-            if data:
-                yield event, "\n".join(data)
-            event, data = "message", []
-        elif line.startswith(":"):
-            continue
-        elif line.startswith("event:"):
-            event = line[6:].strip()
-        elif line.startswith("data:"):
-            data.append(line[5:].removeprefix(" "))
-
-
 Write = Callable[[dict[str, Any]], Awaitable[None]]
 
 
@@ -226,7 +188,7 @@ class ChannelBridge:
             return
         params = message.get("params") or {}
         meta = params.get("_meta") if isinstance(params, Mapping) else None
-        if isinstance(meta, Mapping) and _MODERN_META_KEY in meta:
+        if isinstance(meta, Mapping) and MODERN_META_KEY in meta:
             await write(
                 {
                     "jsonrpc": "2.0",
@@ -234,7 +196,7 @@ class ChannelBridge:
                     "error": {
                         "code": _UNSUPPORTED_PROTOCOL_VERSION,
                         "message": "this channel speaks the initialize handshake",
-                        "data": {"supported": list(_HANDSHAKE_REVISIONS), "requested": meta.get(_MODERN_META_KEY)},
+                        "data": {"supported": list(HANDSHAKE_REVISIONS), "requested": meta.get(MODERN_META_KEY)},
                     },
                 }
             )
@@ -297,7 +259,7 @@ class ChannelBridge:
                         response.raise_for_status()
                         log.info("following the request stream", extra={"url": self.url})
                         wait = 1.0
-                        async for event, data in _sse_events(response.aiter_lines()):
+                        async for event, data in sse_events(response.aiter_lines()):
                             if event not in ("delivery", "notice"):
                                 continue
                             try:

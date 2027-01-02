@@ -18,6 +18,9 @@ One module per domain:
 | `threetears.interfaces.media` | Media capability Protocols, the value types that cross them, and the object-key builder |
 | `threetears.interfaces.keyed` | The keyed helpers' vocabulary and pure builders: each keyed read and write's SQL text and binds, and the connection Protocol they run on |
 | `threetears.interfaces.confirmation` | A gated tool's confirmation rule, which tools declare and the request broker reads |
+| `threetears.interfaces.fence` | The fence around text somebody else wrote, where a model reads it |
+| `threetears.interfaces.event_stream` | Reading server-sent events from any client's lines |
+| `threetears.interfaces.mcp_handshake` | The MCP revisions a hand-written stdio server answers `initialize` with |
 
 ## access
 

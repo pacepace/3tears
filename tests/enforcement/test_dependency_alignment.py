@@ -86,7 +86,7 @@ _DEPENDENCY_FLOORS = (
     ),
     DependencyFloor(
         package="packages/mcp",
-        allowed=("3tears-observe", "mcp", "httpx", "starlette", "uvicorn", "jsonschema"),
+        allowed=("3tears-interfaces", "3tears-observe", "mcp", "httpx", "starlette", "uvicorn", "jsonschema"),
         rationale=(
             "owner ruling 2026-10-17: a host that wants an MCP server -- testament, which is outside "
             "the family's platform -- takes the server, the tools, identity and PlatformHttpClient and "
@@ -96,7 +96,8 @@ _DEPENDENCY_FLOORS = (
             "server, though a server with its own Authorizer loads none of them. jsonschema added by "
             "owner ruling 2026-10-22: mcp 2.x's low-level server no longer checks a call's arguments against "
             "the tool's inputSchema, so McpServer does, with the library mcp itself depends on "
-            "(mcp requires jsonschema>=4.20) -- declared, it adds nothing to an install"
+            "(mcp requires jsonschema>=4.20) -- declared, it adds nothing to an install. interfaces is dependency-free: "
+            "the event-stream reader and the handshake the channel bridge shares with the messaging connector"
         ),
     ),
     DependencyFloor(
