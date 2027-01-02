@@ -27,7 +27,7 @@ _CHOICES: Final[dict[str, str]] = {
     "deliver_command": "a program and its arguments that hands messages to the session in place of waking it (none)",
     "deliver_url": "an address on this machine that does the same (none)",
     "ca_file": "a file with the service's own certificate authority, believed beside the public ones (none)",
-    "proxy": "the address of a proxy to the service (HTTPS_PROXY and NO_PROXY, where they are set)",
+    "proxy": "the address of a proxy to the service, or none (HTTPS_PROXY and NO_PROXY, where they are set)",
     "allow_http": "on or off: call a service on another machine without encryption, on a closed network (off)",
 }
 
@@ -85,7 +85,7 @@ def _parser() -> argparse.ArgumentParser:
     # all that follows, as a program's own arguments may begin with a dash
     setting.add_argument("value", nargs=argparse.REMAINDER, help="nothing for what it is by itself")
     add("mcp", "the process beside a session. Claude Code starts it")
-    add("sign-in", "a person: sign in on this machine, with a code", "address", "code")
+    add("sign-in", "a person: sign in on this machine, with a code, or - for one on standard input", "address", "code")
     add("sign-out", "a person: forget your key on this machine")
     adding = add("add-agent", "a person: add an agent, or make a new code for one", "name")
     adding.add_argument("--here", action="store_true", help="and join it in this folder at once")
@@ -99,8 +99,11 @@ def _parser() -> argparse.ArgumentParser:
         " sessions, as a program that makes them needs (add-agents)",
     )
     coding.add_argument("--only", action="store_true", help="print the code alone, for a program")
-    add(
+    session = add(
         "session-code", "a program: add the agent of a session, or find it, and print what `join --stdin` takes", "name"
+    )
+    session.add_argument(
+        "--direct", action="store_true", help="the session has a way to the service past the proxy in its environment"
     )
     add("agents", "a person: list your agents")
     add("contacts", "a person: list whom you may write to, and what each is doing")

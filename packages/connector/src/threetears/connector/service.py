@@ -218,8 +218,8 @@ class Service:
             headers={"user-agent": "3tears-connector"},
             transport=transport,
             verify=_trusted(chosen.ca_file),
-            proxy=None if here else chosen.proxy,
-            trust_env=not here,  # HTTPS_PROXY and NO_PROXY, as other programs have them
+            proxy=None if here or chosen.direct else chosen.proxy,
+            trust_env=not (here or chosen.direct),  # HTTPS_PROXY and NO_PROXY, as other programs have them
         )
 
     async def close(self) -> None:

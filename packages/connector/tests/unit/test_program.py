@@ -20,6 +20,7 @@ from packages.connector.tests.unit.session_support import Driven
 from threetears.connector.cli import main
 from threetears.connector.link import Link, LinkState
 from threetears.connector.mcp_stdio import McpStdio
+from threetears.connector.people import Ticket
 from threetears.connector.places import AgentRecord, ConnectorError, Places, run_folder
 from threetears.connector.plugin import write_plugin
 from threetears.connector.service import Service, key_as_pem, new_holder_key, read_key, web_address
@@ -333,6 +334,19 @@ def test_how_a_service_is_reached_is_a_setting(tmp_path: Path, monkeypatch: pyte
     Service("https://messages.example", new_holder_key(), settings=places.settings())
     monkeypatch.setenv("THREETEARS_CONNECTOR_RUN", str(tmp_path / "run"))
     assert run_folder() == tmp_path / "run"
+
+
+def test_a_session_with_its_own_way_to_the_service_goes_past_every_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "gopher://proxy.example")  # httpx refuses it where it is looked at
+    places = Places(tmp_path)
+    with pytest.raises(ValueError, match="proxy"):
+        Service("https://messages.example", new_holder_key(), settings=places.settings())
+    Ticket("https://messages.example", "code", direct=True).choose(places)
+    Service("https://messages.example", new_holder_key(), settings=places.settings())
+    Ticket("https://messages.example", "code").choose(places)
+    assert places.settings().proxy is None
 
 
 def test_the_plugin_runs_this_installation_s_files(tmp_path: Path) -> None:

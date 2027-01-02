@@ -8,7 +8,7 @@ title: A person's key has a purpose, and a program can give each session its age
 - **messaging:** a person's key is for `manage` (what a code makes unless it says more: all but answering approvals), `approve`, or `add-agents`
   (one call only). A key makes codes for no more than it may itself. `person-code --may-approve` makes the first one that approves. Migration v002.
 - **messaging:** `POST /v1/agents/for-session` adds the agent of a session, or finds it again by name, and makes its code.
-- **connector:** `session-code`, `join --stdin`, `leave`, `code --for`, `contacts` and `cut-off`. A session that runs becomes an agent when its key
+- **connector:** `session-code [--direct]`, `join --stdin`, `sign-in <address> -`, `leave`, `code --for`, `contacts` and `cut-off`. A session that runs becomes an agent when its key
   arrives, and is none when it is taken away, with no restart.
 
 ## Consumer note

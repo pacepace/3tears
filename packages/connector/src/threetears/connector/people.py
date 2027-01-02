@@ -31,6 +31,7 @@ class Ticket:
     :ivar ca: the service's own certificate authority, as PEM, or ``None``
     :ivar allow_http: whether the service may be called without encryption
     :ivar refuse_own_messages: whether Claude Code's own messages between sessions are refused
+    :ivar direct: whether the session calls the service past the proxy its environment names
     """
 
     url: str
@@ -40,6 +41,7 @@ class Ticket:
     ca: str | None = None
     allow_http: bool = False
     refuse_own_messages: bool = True
+    direct: bool = False
 
     def as_json(self) -> str:
         """itself as a program hands it on.
@@ -78,6 +80,7 @@ class Ticket:
             write_private(held, self.ca.encode())
         places.choose("ca_file", None if self.ca is None else str(held))
         places.choose("allow_http", self.allow_http or None)
+        places.choose("proxy", "none" if self.direct else None)
         places.choose("refuse_own_messages", None if self.refuse_own_messages else False)
 
 
@@ -222,11 +225,13 @@ class People:
         async with self._service() as service:
             return str((await service.call("POST", "/v1/me/codes", {"purpose": purpose}))["code"])
 
-    async def session_code(self, name: str) -> Ticket:
+    async def session_code(self, name: str, *, direct: bool = False) -> Ticket:
         """what a session of theirs joins with: as the agent it was when it had this name before, or a new one.
 
         :param name: the session's name
         :ptype name: str
+        :param direct: whether the session reaches the service past the proxy its environment names
+        :ptype direct: bool
         :return: it
         :rtype: Ticket
         :raises Refused: when the service says no
@@ -242,6 +247,7 @@ class People:
             ca=None if settings.ca_file is None else Path(settings.ca_file).read_text(encoding="utf-8"),
             allow_http=settings.allow_http,
             refuse_own_messages=settings.refuse_own_messages,
+            direct=direct,
         )
 
     async def cut_off(self, name: str) -> None:

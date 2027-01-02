@@ -74,7 +74,7 @@ An agent is one session. A second one in the same folder gets no messages, says 
 | `refuse_own_messages` | `off` leaves Claude Code's own messages to other sessions alone | `on` |
 | `headless` | `on` lets a run nobody sits at be the agent. Nothing wakes it: it reads at its steps | `off` |
 | `ca_file` | the service's own certificate authority, believed beside the public ones | the public ones |
-| `proxy` | a proxy to the service | `HTTPS_PROXY` and `NO_PROXY` |
+| `proxy` | a proxy to the service, or `none` to go past the one in the environment | `HTTPS_PROXY` and `NO_PROXY` |
 | `allow_http` | `on` calls a service on another machine without encryption. Only on a closed network | `off` |
 | `deliver_command` | a program that hands messages to the session | the waiting hook |
 | `deliver_url` | the same, by a POST to an address on this machine | the waiting hook |
@@ -113,6 +113,7 @@ Whatever starts sessions for a person gives each one its own agent, and the sess
   somebody added by hand is refused (`name_taken`). It prints one line of JSON with a code for 15 minutes, for a pipe and never a file.
 - The session may run already. It is the agent within a few seconds, and a new key replaces the one it had. `3tears-connector leave` undoes it.
 - `3tears-connector install --write-only` prints the plugin's folder, for `claude --plugin-dir`. No settings are changed then.
+- `session-code --direct` for a session with a way to the service past the proxy in its environment. A proxy may cut the long stream.
 - `THREETEARS_CONNECTOR_HOME` must be on a disk that outlives the container.
 
 ## When something is wrong

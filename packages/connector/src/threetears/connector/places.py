@@ -150,7 +150,7 @@ class Settings:
     :ivar deliver_command: a program that hands a message to the session in place of waking it: it gets JSON on its standard input
     :ivar deliver_url: an address on this machine that does the same
     :ivar ca_file: a certificate authority the service has of its own
-    :ivar proxy: a proxy to the service; what the environment names when ``None``
+    :ivar proxy: a proxy to the service; what the environment names when ``None``, and no proxy at all for ``none``
     :ivar allow_http: whether a service on another machine may be called without encryption
     """
 
@@ -161,6 +161,15 @@ class Settings:
     ca_file: str | None = None
     proxy: str | None = None
     allow_http: bool = False
+
+    @property
+    def direct(self) -> bool:
+        """whether the service is called past every proxy.
+
+        :return: whether it is
+        :rtype: bool
+        """
+        return self.proxy == "none"
 
 
 class Places:

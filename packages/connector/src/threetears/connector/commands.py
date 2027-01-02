@@ -302,7 +302,8 @@ async def _check(places: Places, _asked: argparse.Namespace) -> int:
 
 async def _sign_in(places: Places, asked: argparse.Namespace) -> None:
     """``sign-in``."""
-    about = await People(places).sign_in(asked.address, asked.code)
+    code = sys.stdin.readline().strip() if asked.code == "-" else asked.code
+    about = await People(places).sign_in(asked.address, code)
     _say(f"Signed in as {about['name']}. Your key is in {places.home / 'person'}.", *_PURPOSES[about["purpose"]])
 
 
@@ -335,7 +336,7 @@ async def _code(places: Places, asked: argparse.Namespace) -> None:
 
 async def _session_code(places: Places, asked: argparse.Namespace) -> None:
     """``session-code``."""
-    _say((await People(places).session_code(asked.name)).as_json())
+    _say((await People(places).session_code(asked.name, direct=asked.direct)).as_json())
 
 
 async def _cut_off(places: Places, asked: argparse.Namespace) -> None:
